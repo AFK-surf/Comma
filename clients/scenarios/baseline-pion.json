@@ -74,11 +74,11 @@
               "visible": false
             },
             "task.row": {
-              "x": 589.0,
-              "y": 806.0,
-              "w": 586.84,
-              "h": 20.0,
-              "visible": true
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
             },
             "task.archive_menu": {
               "x": 0.0,
@@ -141,10 +141,10 @@
               "visible": true
             },
             "chat.draft": {
-              "x": 571.0,
-              "y": 160.0,
-              "w": 89.18,
-              "h": 20.0,
+              "x": 558.0,
+              "y": 194.0,
+              "w": 132.18,
+              "h": 40.0,
               "visible": true
             },
             "chat.reply": {
@@ -176,11 +176,11 @@
               "visible": false
             },
             "task.row": {
-              "x": 589.0,
-              "y": 806.0,
-              "w": 586.84,
-              "h": 20.0,
-              "visible": true
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
             },
             "task.archive_menu": {
               "x": 0.0,
@@ -250,10 +250,10 @@
               "visible": false
             },
             "chat.reply": {
-              "x": 571.0,
-              "y": 160.0,
-              "w": 140.14,
-              "h": 20.0,
+              "x": 558.0,
+              "y": 194.0,
+              "w": 200.14,
+              "h": 40.0,
               "visible": true
             },
             "sidebar.panel": {
@@ -278,11 +278,11 @@
               "visible": false
             },
             "task.row": {
-              "x": 589.0,
-              "y": 806.0,
-              "w": 586.84,
-              "h": 20.0,
-              "visible": true
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
             },
             "task.archive_menu": {
               "x": 0.0,
@@ -338,7 +338,7 @@
           "l1": {
             "home.headline": {
               "x": 761.29,
-              "y": 437.0,
+              "y": 483.0,
               "w": 273.42,
               "h": 28.0,
               "visible": true
@@ -386,11 +386,11 @@
               "visible": false
             },
             "task.row": {
-              "x": 589.0,
-              "y": 806.0,
-              "w": 586.84,
-              "h": 20.0,
-              "visible": true
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
             },
             "task.archive_menu": {
               "x": 0.0,
@@ -431,7 +431,7 @@
             "hoverCardVisible": false,
             "menuOpen": false,
             "route": "home",
-            "sidebarConversationOpen": true,
+            "sidebarConversationOpen": false,
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
@@ -439,16 +439,16 @@
           },
           "l1": {
             "home.headline": {
-              "x": 379.29,
-              "y": 437.0,
+              "x": 537.29,
+              "y": 483.0,
               "w": 273.42,
               "h": 28.0,
               "visible": true
             },
             "composer.input": {
-              "x": 219.0,
+              "x": 475.0,
               "y": 851.0,
-              "w": 582.0,
+              "w": 386.0,
               "h": 20.0,
               "visible": true
             },
@@ -488,11 +488,11 @@
               "visible": false
             },
             "task.row": {
-              "x": 207.0,
-              "y": 806.0,
-              "w": 586.84,
-              "h": 20.0,
-              "visible": true
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
             },
             "task.archive_menu": {
               "x": 0.0,
@@ -542,7 +542,7 @@
           "l1": {
             "home.headline": {
               "x": 761.29,
-              "y": 437.0,
+              "y": 483.0,
               "w": 273.42,
               "h": 28.0,
               "visible": true
@@ -590,11 +590,11 @@
               "visible": false
             },
             "task.row": {
-              "x": 589.0,
-              "y": 806.0,
-              "w": 586.84,
-              "h": 20.0,
-              "visible": true
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
             },
             "task.archive_menu": {
               "x": 0.0,
@@ -644,7 +644,7 @@
           "l1": {
             "home.headline": {
               "x": 761.29,
-              "y": 437.0,
+              "y": 483.0,
               "w": 273.42,
               "h": 28.0,
               "visible": true
@@ -692,11 +692,11 @@
               "visible": false
             },
             "task.row": {
-              "x": 589.0,
-              "y": 806.0,
-              "w": 586.84,
-              "h": 20.0,
-              "visible": true
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
             },
             "task.archive_menu": {
               "x": 0.0,
@@ -786,16 +786,16 @@
               "visible": false
             },
             "task.chip": {
-              "x": 72.0,
+              "x": 68.0,
               "y": 190.0,
-              "w": 53.76,
-              "h": 18.0,
+              "w": 44.0,
+              "h": 16.0,
               "visible": true
             },
             "hover.card": {
-              "x": 72.0,
-              "y": 216.0,
-              "w": 192.0,
+              "x": 68.0,
+              "y": 214.0,
+              "w": 320.0,
               "h": 158.0,
               "visible": true
             },
@@ -908,17 +908,17 @@
               "visible": false
             },
             "task.row": {
-              "x": 124.0,
-              "y": 136.0,
-              "w": 220.0,
+              "x": 104.0,
+              "y": 134.0,
+              "w": 244.0,
               "h": 20.0,
               "visible": true
             },
             "task.archive_menu": {
-              "x": 244.0,
-              "y": 178.0,
-              "w": 196.0,
-              "h": 28.0,
+              "x": 236.0,
+              "y": 182.0,
+              "w": 228.0,
+              "h": 32.0,
               "visible": true
             },
             "browser.panel": {
@@ -1033,7 +1033,7 @@
               "x": 700.0,
               "y": 102.0,
               "w": 720.0,
-              "h": 449.0,
+              "h": 404.0,
               "visible": true
             },
             "focused.active": {
@@ -1135,7 +1135,7 @@
               "x": 700.0,
               "y": 102.0,
               "w": 720.0,
-              "h": 491.73,
+              "h": 447.56,
               "visible": true
             },
             "focused.active": {
@@ -1178,7 +1178,7 @@
           "l1": {
             "home.headline": {
               "x": 761.29,
-              "y": 437.0,
+              "y": 483.0,
               "w": 273.42,
               "h": 28.0,
               "visible": true
@@ -1226,11 +1226,11 @@
               "visible": false
             },
             "task.row": {
-              "x": 589.0,
-              "y": 806.0,
-              "w": 586.84,
-              "h": 20.0,
-              "visible": true
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.0,
+              "h": 0.0,
+              "visible": false
             },
             "task.archive_menu": {
               "x": 0.0,

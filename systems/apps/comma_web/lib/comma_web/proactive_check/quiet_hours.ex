@@ -25,6 +25,7 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
   @quiet_end_hour 9
   @quiet_pierce_due_ms 2 * 3_600_000
   @quiet_pierce_irreversible_due_ms 6 * 3_600_000
+  @waiting_recheck_delays_ms [24 * 3_600_000, 48 * 3_600_000]
 
   @doc false
   def urgency(decision), do: Map.get(@urgency, decision)
@@ -156,7 +157,10 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
   Returns the epoch millisecond until which delivery must wait, or `nil` when
   delivery is allowed now.
 
-  Urgent pierces always run first: fresh non-junk verification codes
+  Meeting prep skips only the automatic night window. An explicit quiet
+  window still applies, even when the meeting is imminent.
+
+  For other items, urgent pierces run first: fresh non-junk verification codes
   (`pool == "code"`, age <= 10 min), non-junk/non-signal obligations due within
   2 hours, and non-junk irreversible reserve emergencies pierce both night quiet
   hours and temporary quiet windows.
@@ -171,6 +175,9 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
   def quiet_hours_until_ms(timezone, item, pool, now_ms, opts)
       when is_integer(now_ms) and is_list(opts) do
     cond do
+      pool == "prep" or match?(%{"meeting_prep" => true}, item) ->
+        active_owner_quiet_until_ms(opts, now_ms)
+
       pool == "code" and not junk_matter?(item) and
           ProactiveOtpFastPath.freshness(item, now_ms) == :fresh ->
         nil
@@ -430,8 +437,23 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
 
   defp local_quiet_timezone?(_), do: false
 
+  @doc """
+  Whether an item is urgent, a verification code, meeting prep, reserve, or
+  eligible to pierce quiet hours (imminent deadline or irreversible emergency).
+  Such items must never be suppressed or deferred by desktop T/R state.
+  """
+  def urgent_or_pierce?(item, pool, now_ms) when is_map(item) and is_integer(now_ms) do
+    pool in ~w(code reserve prep) or
+      code?(item) or
+      item["decision"] == "interrupt" or
+      item["urgency"] in ~w(high critical) or
+      quiet_hours_pierce?(item, pool, now_ms)
+  end
+
+  def urgent_or_pierce?(_, _, _), do: false
+
   defp quiet_hours_pierce?(item, pool, now_ms) when is_map(item) do
-    if junk_matter?(item) or pool in ~w(signal prep) do
+    if junk_matter?(item) or pool == "signal" do
       false
     else
       assessment = item["assessment"] || %{}
@@ -481,6 +503,41 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
       _ -> nil
     end
   end
+
+  @doc """
+  Computes the next silence-recheck wake time for a `waiting` matter without an
+  independent `due_at`: 24h after the first settle (`waiting_checks == 0`), 48h
+  after the first silence recheck (`waiting_checks == 1`), and `nil` after 2
+  rechecks so waiting items never loop indefinitely. Aligns out of night quiet
+  hours (`22:00–09:00` local) and returns `nil` whenever `due_at` is set so
+  deadline-bearing waiting items stay on their independent due-time path.
+  """
+  def waiting_next_at(waiting_checks, due_at, now_ms, timezone \\ nil)
+
+  def waiting_next_at(_waiting_checks, due_at, _now_ms, _timezone) when is_integer(due_at),
+    do: nil
+
+  def waiting_next_at(waiting_checks, _due_at, now_ms, timezone)
+      when is_integer(waiting_checks) and waiting_checks >= 0 and is_integer(now_ms) do
+    case Enum.at(@waiting_recheck_delays_ms, waiting_checks) do
+      delay_ms when is_integer(delay_ms) ->
+        raw_next = now_ms + delay_ms
+
+        if local_quiet_timezone?(timezone) do
+          case next_quiet_hours_end_ms(timezone, raw_next) do
+            morning_ms when is_integer(morning_ms) -> morning_ms
+            _ -> raw_next
+          end
+        else
+          raw_next
+        end
+
+      nil ->
+        nil
+    end
+  end
+
+  def waiting_next_at(_waiting_checks, _due_at, _now_ms, _timezone), do: nil
 
   @doc false
   def due_wake_for(matter, assessment, now_ms, timezone \\ nil) do

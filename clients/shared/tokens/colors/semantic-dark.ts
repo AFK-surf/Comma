@@ -27,7 +27,8 @@ export const text = {
 } as const;
 
 export const border = {
-  primary: gray[700],
+  /** One step above `background.popupSecondary`, so a floating surface keeps its edge. */
+  primary: gray[650],
   /** Colors/Border/border-menu-primary → Gray (dark mode)/600. */
   menuPrimary: gray[600],
   secondary: gray[800],
@@ -67,16 +68,16 @@ export const foreground = {
 
 export const background = {
   primary: gray[950],
-  popupPrimary: gray[900],
-  popupSecondary: gray[800],
+  /** Floating surfaces: a half step above the panel (900) and the item (800) they open over. */
+  popupPrimary: gray[850],
+  popupSecondary: gray[750],
   secondary: gray[900],
   /** Figma Colors/Background/bg-secondary_hover. */
   secondaryHover: gray[800],
   tertiary: gray[800],
-  /** Figma Colors/Background/bg-quaternary → Gray (dark mode)/700. */
-  quaternary: gray[700],
-  /** Figma Colors/Background/bg-quaternary_hover → Gray (dark mode)/700. */
-  quaternaryHover: gray[700],
+  /** A menu row's hover and a keycap: one step above `popupSecondary`. */
+  quaternary: gray[650],
+  quaternaryHover: gray[650],
   active: gray[800],
   disabled: gray[800],
   overlay: gray[800],

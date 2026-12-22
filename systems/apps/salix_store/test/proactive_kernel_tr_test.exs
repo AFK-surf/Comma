@@ -335,4 +335,216 @@ defmodule SalixStore.ProactiveKernelTrTest do
 
     assert ProactiveKernel.tr_lane(%{base | r?: false, t?: false}) == {:skip, :abstain}
   end
+
+  test "canonical_identity_keys enforces P1-1/P1-2/P2-1 boundaries across all anchor types" do
+    cases = [
+      {"https://acme.slack.com/archives/C01234567/p1700000000000100",
+       "slack:C01234567/1700000000.000100", "slack:C01234567/1700000000.000100"},
+      {"https://github.com/Acme/Api/pull/42", "github:acme/api/42", "github:acme/api/42"},
+      {"https://github.com/Acme/Api/actions/runs/987654", "github-run:acme/api/987654",
+       "github-run:acme/api/987654"},
+      {"https://linear.app/acme/issue/ENG-42", "linear:ENG-42", "linear:acme/ENG-42"},
+      {"https://acme.feishu.cn/messenger/thread/omt_thread123456", "feishu:omt_thread123456",
+       "feishu:omt_thread123456"},
+      {"https://applink.larksuite.com/client/message/open?id=om_msg123456", "lark:om_msg123456",
+       "lark:om_msg123456"},
+      {"https://mail.google.com/mail/u/0/#inbox/18c4a1234567890a", "gmail:18c4a1234567890a",
+       "gmail:thread:18c4a1234567890a"},
+      {"https://mail.google.com/mail/?authuser=owner@example.com#inbox/18c4a1234567890a",
+       "gmail:18c4a1234567890a", "gmail:thread:18c4a1234567890a"},
+      {"https://outlook.office.com/mail/inbox/id/AAMkAGI2TG93AAA%3D", "outlook:AAMkAGI2TG93AAA=",
+       "outlook:message:AAMkAGI2TG93AAA="},
+      {"https://outlook.cloud.microsoft/mail/id/AAMkAGI2TG93AAA%3D", "outlook:AAMkAGI2TG93AAA=",
+       "outlook:message:AAMkAGI2TG93AAA="}
+    ]
+
+    for {url, expected_worker_key, expected_identity_key} <- cases do
+      {:ok, anchor} = ProactiveKernel.anchor(url)
+      assert ProactiveKernel.worker_match_key(anchor) == expected_worker_key
+
+      assert expected_worker_key in Enum.map(
+               ProactiveKernel.keys(%{"url" => url}),
+               &ProactiveKernel.legacy_key_normal/1
+             )
+
+      assert expected_identity_key in ProactiveKernel.canonical_identity_keys(anchor)
+      assert expected_identity_key in ProactiveKernel.canonical_identity_keys(url)
+      assert ProactiveKernel.canonical_identity_match?(anchor, %{"url" => url})
+    end
+
+    # P2-1: Desktop Gmail thread anchor T matches cloud Gmail item carrying threadId T + messageId M + authuser#inbox/M
+    {:ok, gmail_desktop} =
+      ProactiveKernel.anchor("https://mail.google.com/mail/u/0/#inbox/18c4a1234567890a")
+
+    gmail_cloud = %{
+      "account_id" => "ca_gmail_1",
+      "toolkit" => "gmail",
+      "url" => "https://mail.google.com/mail/?authuser=owner@example.com#inbox/18c4a9999999999b",
+      "provider_ids" => %{
+        "threadId" => "18c4a1234567890a",
+        "messageId" => "18c4a9999999999b"
+      }
+    }
+
+    assert ProactiveKernel.canonical_identity_match?(gmail_desktop, gmail_cloud)
+    # Message ID M must NOT be aliased into gmail:thread:M.
+    refute "gmail:thread:18c4a9999999999b" in ProactiveKernel.canonical_identity_keys(gmail_cloud)
+
+    # P2-1: Desktop Outlook outlook.cloud.microsoft matches cloud Outlook item by outlook:message:<id>.
+    {:ok, outlook_desktop} =
+      ProactiveKernel.anchor("https://outlook.cloud.microsoft/mail/id/AAMkAGI2TG93AAA%3D")
+
+    outlook_cloud = %{
+      "account_id" => "ca_outlook_1",
+      "toolkit" => "outlook",
+      "provider_ids" => %{"messageId" => "AAMkAGI2TG93AAA=", "threadId" => "AAQkThread123"}
+    }
+
+    assert ProactiveKernel.canonical_identity_match?(outlook_desktop, outlook_cloud)
+
+    # P1-1: Chat-level Feishu/Lark `oc_*` links NEVER emit cross-source suppression keys.
+    feishu_chat_url = "https://applink.feishu.cn/client/chat/open?openChatId=oc_chat123456"
+    {:ok, feishu_chat_anchor} = ProactiveKernel.anchor(feishu_chat_url)
+    assert ProactiveKernel.worker_match_key(feishu_chat_anchor) == "feishu:oc_chat123456"
+    assert MapSet.size(ProactiveKernel.canonical_identity_keys(feishu_chat_anchor)) == 0
+    assert MapSet.size(ProactiveKernel.canonical_identity_keys(feishu_chat_url)) == 0
+
+    refute ProactiveKernel.canonical_identity_match?(
+             %{"url" => feishu_chat_url, "provider_ids" => %{"chat_id" => "oc_chat123456"}},
+             %{"url" => feishu_chat_url, "provider_ids" => %{"open_chat_id" => "oc_chat123456"}}
+           )
+
+    # P1-2: Prose mentions in title/excerpt/summary and document anchors never trigger cross-source match.
+    {:ok, pr_anchor} = ProactiveKernel.anchor("https://github.com/acme/billing/pull/88")
+
+    slack_mentioning_pr = %{
+      "url" => "https://acme.slack.com/archives/C01234567/p1700000000000200",
+      "title" => "Please look at https://github.com/acme/billing/pull/88",
+      "excerpt" => "Unrelated request mentioning https://github.com/acme/billing/pull/88"
+    }
+
+    refute ProactiveKernel.canonical_identity_match?(pr_anchor, slack_mentioning_pr)
+
+    {:ok, notion_anchor} =
+      ProactiveKernel.anchor("https://www.notion.so/acme/Spec-0123456789abcdef0123456789abcdef")
+
+    {:ok, drive_anchor} =
+      ProactiveKernel.anchor("https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWx/edit")
+
+    assert MapSet.size(ProactiveKernel.canonical_identity_keys(notion_anchor)) == 0
+    assert MapSet.size(ProactiveKernel.canonical_identity_keys(drive_anchor)) == 0
+
+    # P1-2: Linear workspace slug is preserved so alpha/ENG-42 never collides with beta/ENG-42.
+    {:ok, lin_alpha} = ProactiveKernel.anchor("https://linear.app/alpha/issue/ENG-42")
+    {:ok, lin_beta} = ProactiveKernel.anchor("https://linear.app/beta/issue/ENG-42")
+    refute ProactiveKernel.canonical_identity_match?(lin_alpha, lin_beta)
+    assert ProactiveKernel.canonical_identity_match?(lin_alpha, "linear:alpha/ENG-42")
+
+    # P2-1: Gmail/Outlook message IDs vs thread IDs stay distinct even with `ca_*` account_id.
+    gmail_msg = %{
+      "account_id" => "ca_conn_gmail_1",
+      "toolkit" => "gmail",
+      "provider_ids" => %{"message_id" => "18c4a1234567890a"}
+    }
+
+    gmail_thread = %{
+      "account_id" => "ca_conn_gmail_1",
+      "toolkit" => "gmail",
+      "provider_ids" => %{"thread_id" => "18c4a1234567890a"}
+    }
+
+    refute ProactiveKernel.canonical_identity_match?(gmail_msg, gmail_thread)
+    assert "gmail:message:18c4a1234567890a" in ProactiveKernel.canonical_identity_keys(gmail_msg)
+
+    assert "gmail:thread:18c4a1234567890a" in ProactiveKernel.canonical_identity_keys(
+             gmail_thread
+           )
+
+    # R4-2: Historical Home Gmail entry (no provider_ids, no anchor_type, snake_case thread_id/message_id)
+    # matches desktop thread T and does NOT alias message M2 into gmail:thread:M2.
+    historical_home_gmail = %{
+      "account_id" => "ca_conn_gmail_1",
+      "thread_id" => "18c4a1234567890a",
+      "message_id" => "18c4a2222222222b",
+      "source_url" =>
+        "https://mail.google.com/mail/?authuser=owner@example.com#inbox/18c4a2222222222b"
+    }
+
+    hist_keys = ProactiveKernel.canonical_identity_keys(historical_home_gmail)
+    assert "gmail:thread:18c4a1234567890a" in hist_keys
+    assert "gmail:message:18c4a2222222222b" in hist_keys
+    refute "gmail:thread:18c4a2222222222b" in hist_keys
+    assert ProactiveKernel.canonical_identity_match?(gmail_desktop, historical_home_gmail)
+
+    # R4-2: Synthetic fallback IDs (`routine:`, `slack:`, `rk1:`, `meeting_prep:`, 64-char sha256 hex)
+    # are rejected and never emitted as mail provider identity keys.
+    sha64 = String.duplicate("a", 64)
+
+    for fake_id <- [
+          "routine:" <> sha64,
+          "slack:C01234567/1700000000.000100",
+          "meeting_prep:evt_123",
+          sha64
+        ] do
+      synthetic_entry = %{
+        "account_id" => "ca_conn_gmail_1",
+        "toolkit" => "gmail",
+        "thread_id" => fake_id,
+        "message_id" => fake_id
+      }
+
+      assert MapSet.size(ProactiveKernel.canonical_identity_keys(synthetic_entry)) == 0
+    end
+
+    rk_entry = %{
+      "account_id" => "ca_conn_gmail_1",
+      "toolkit" => "gmail",
+      "thread_id" => "rk1:" <> String.duplicate("b", 32),
+      "message_id" => "rk1:" <> String.duplicate("b", 32)
+    }
+
+    rk_keys = ProactiveKernel.canonical_identity_keys(rk_entry)
+    refute Enum.any?(rk_keys, &String.starts_with?(&1, "gmail:"))
+
+    # R5-1: Blank toolkit falls through to anchor_type; TR entry reads provider_ids without aliasing M as thread.
+    blank_toolkit_gmail = %{
+      "toolkit" => "",
+      "anchor_type" => "gmail",
+      "url" => nil,
+      "provider_ids" => %{"threadId" => "18c4a9999999999t", "messageId" => "18c4a1111111111a"}
+    }
+
+    bt_keys = ProactiveKernel.canonical_identity_keys(blank_toolkit_gmail)
+    assert "gmail:thread:18c4a9999999999t" in bt_keys
+    assert "gmail:message:18c4a1111111111a" in bt_keys
+    refute "gmail:thread:18c4a1111111111a" in bt_keys
+
+    tr_gmail_entry = %{
+      "account_id" => "proactive_root",
+      "thread_id" => "rk1:" <> String.duplicate("e", 32),
+      "message_id" => "ep_12345",
+      "source_url" =>
+        "https://mail.google.com/mail/?authuser=owner@example.com#inbox/18c4a1111111111a",
+      "provider_ids" => %{"threadId" => "18c4a9999999999t", "messageId" => "18c4a1111111111a"},
+      "tr" => %{"anchor" => "gmail:18c4a1111111111a"}
+    }
+
+    tr_keys = ProactiveKernel.canonical_identity_keys(tr_gmail_entry)
+    assert "gmail:thread:18c4a9999999999t" in tr_keys
+    assert "gmail:message:18c4a1111111111a" in tr_keys
+    refute "gmail:thread:18c4a1111111111a" in tr_keys
+    refute "gmail:message:ep_12345" in tr_keys
+
+    # R6 P2-1: Blank source_url does not shadow a valid url in infer_provider_type.
+    blank_src_url_gmail = %{
+      "source_url" => "",
+      "url" => "https://mail.google.com/mail/?authuser=owner@example.com#inbox/18c4a1111111111a",
+      "provider_ids" => %{"threadId" => "18c4a9999999999t", "messageId" => "18c4a1111111111a"}
+    }
+
+    bsu_keys = ProactiveKernel.canonical_identity_keys(blank_src_url_gmail)
+    assert "gmail:thread:18c4a9999999999t" in bsu_keys
+    assert "gmail:message:18c4a1111111111a" in bsu_keys
+    refute "gmail:thread:18c4a1111111111a" in bsu_keys
+  end
 end

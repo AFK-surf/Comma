@@ -1,0 +1,210 @@
+import "comma_app_state"
+import "comma_ui"
+import "comma_tokens"
+import "ui"
+import "view"
+
+test "Desktop surfaces: a status option paints its own semantic colour" {
+  let (_, _, t) = tfd_task_page(1920.0)
+  t.click(view::Role::Button, label=msg("task_panel_status_menu"))
+  t.run_for(400.0)
+  for st in [comma_ui::TaskStatus::Done, comma_ui::TaskStatus::Cancelled] {
+    let (x,y,w,h) = t.get(view::Role::MenuItem, label=st.label(locale())).rect
+    let mut painted = false
+    for d in t.drawn() {
+      if d.x >= x && d.x < x+w && d.y >= y && d.y < y+h && d.tint == st.look().1 { painted = true }
+    }
+    debug_assert(painted, st.label(locale()))
+  }
+  t.dispose()
+}
+
+test "Desktop surfaces: task sidebar buttons share a raised bordered surface" {
+  let m = comma_app_state::AppModel::new()
+  let t = page(m, w=1920.0)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-q4")))
+  t.run_for(400.0)
+  let (x,y,w,h) = t.get(view::Role::Button, label=msg("chat_task_open")).rect
+  let c = comma_ui::colors()
+  let mut raised = false
+  for d in t.drawn() {
+    if d.x < x && d.x + d.w > x + w && d.y < y && d.y + d.h > y + h && d.h <= h + 8.0 && d.ground == c.bg_primary && d.edge.0 > 0.0 && d.edge.1 == c.border_primary {
+      raised = uima_has_shadow_around(t, (d.x,d.y,d.w,d.h))
+    }
+  }
+  debug_assert(raised, "border, ground and shadow around expand and details")
+  t.dispose()
+}
+
+test "Desktop surfaces: a narrow router keeps the question glyph clear of its kind" {
+  set_locale(comma_i18n::Locale::En)
+  let card = AttentionCard::{ id:"q", message:"m", title:"Which day works?", kind:"question", expires_at:None, priority:0, in_folded_thread:false }
+  let run = comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], state:comma_app_state::TaskState::InProgress }
+  let looped = comma_app_state::TaskItem::{ ..run, id:"loop", state:comma_app_state::TaskState::Loops }
+  for width in [240.0, 280.0, 320.0, 340.0, 360.0, 380.0, 420.0, 480.0, 520.0, 700.0] {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = running_bar(root, fn() { [run, looped] }, cards=fn() { [card,card,card,card] })
+    }, w=width, h=100.0, theme=comma_ui::ui_theme)
+    t.run_for(400.0)
+    let left = t.get(view::Role::Button, label=card.title).rect
+    let right = t.get(view::Role::Button, label=attention_kind_label(card.kind) + " · " + attention_action_label(card.kind)).rect
+    let mut glyph_right = -1.0
+    let mut question_left = -1.0
+    for d in t.drawn() {
+      if d.tint == comma_ui::colors().fg_warning_primary && d.x >= left.0 && d.x < right.0 { glyph_right = d.x + d.w }
+      if d.words == attention_kind_label(card.kind) { question_left = d.x }
+    }
+    debug_assert(glyph_right > 0.0 && question_left >= glyph_right, "glyph ends at \{glyph_right}, Question starts at \{question_left}")
+    debug_assert(left.2 >= comma_tokens::space_xl && left.0 + comma_tokens::space_xl <= right.0, "glyph must fit before Question at \{width}: \{left.2}")
+    debug_assert(t.get(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount","4")])).rect.0 < width, "more is reachable")
+    t.dispose()
+  }
+}
+
+// The menu is 200px. Its submenus scale in and out from 224px or 256px.
+// Count surfaces, including two siblings of equal width, after group compositing.
+fn filter_panels_drawn(t : ui::Tester) -> Int {
+  let mut panels = 0
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().bg_popup_secondary && d.edge.0 > 0.0 &&
+      d.w > 210.0 && d.w < 257.0 && dof_seen(d) > 0.01 {
+      panels += 1
+    }
+  }
+  panels
+}
+
+fn check_filter_switch(hover : Bool) -> Unit {
+  let (m, _) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = page(m)
+  t.run_for(300.0)
+  let status = msg("tasks_filter_status")
+  tfd_open_filter(t, status)
+  debug_assert(filter_panels_drawn(t) == 1, "status painted")
+  let label = msg("tasks_filter_label")
+  let steps = if hover { [msg("tasks_loops"), msg("tasks_filter_loop_rule"), label] } else { [label] }
+  for step in steps {
+    if hover {
+      let (x,y,w,h) = t.get(view::Role::MenuItem, label=step).rect
+      t.move_to(x + w * 0.5, y + h * 0.5)
+    } else {
+      t.click(view::Role::MenuItem, label=step)
+    }
+    for frame in 0..<24 {
+      t.run_for(8.0)
+      debug_assert(filter_panels_drawn(t) <= 1, "overlap switching to \{step} at frame \{frame}")
+    }
+    debug_assert(filter_panels_drawn(t) == 1 && t.query(view::Role::Menu, label=step) is Some(_), "opened \{step}")
+  }
+  debug_assert(t.query(view::Role::Menu, label=status) is None, "status closed")
+  t.dispose()
+}
+
+test "Desktop surfaces: one filter submenu at a time on click" {
+  check_filter_switch(false)
+}
+
+test "Desktop surfaces: one filter submenu at a time on continuous hover" {
+  check_filter_switch(true)
+}
+
+test "Desktop surfaces: selected zero-count rule keeps its translated cadence" {
+  let (m, _) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let key = "cron:0 8 * * *@Asia/Singapore"
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_only(comma_app_state::task_by_loop_rule, key)))
+  let mut found = false
+  for s in task_filter_sections(m) {
+    for o in s.options {
+      if o.id == key { found = o.count == 0 && o.label == rule_words(comma_app_state::LoopCadence::Cron("0 8 * * *", "Asia/Singapore")) }
+    }
+  }
+  debug_assert(found, "daily at eight")
+  for key2 in ["interval:90","every:90"] {
+    debug_assert(selected_rule(key2) == comma_app_state::LoopCadence::EveryMinutes(90), "interval")
+  }
+  debug_assert(selected_rule("events:Slack") == comma_app_state::LoopCadence::Events("Slack"), "event")
+  debug_assert(!rule_words(selected_rule("cron:broken")).contains("cron:"), "malformed selection")
+}
+
+test "Desktop surfaces: the reel blurs Home, composites its peers and keeps a symmetric footer" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = reel_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [
+    comma_app_state::RoutineItem::{ ..hd_row("a","Review budget","https://example.com/a"), action:Some(comma_app_state::RoutineAction::{ kind:"send_to_comma", label:"", prompt:"Review", href:"" }) },
+    comma_app_state::RoutineItem::{ ..hd_row("b","Approve schedule","https://example.com/b"), action:Some(comma_app_state::RoutineAction::{ kind:"send_to_comma", label:"", prompt:"Review", href:"" }) },
+  ])])))
+  t.run_for(400.0)
+  hd_open_reel(t,m)
+  t.run_for(900.0)
+  let ask = t.get(view::Role::Button, label=msg("home_review_action_start_task")).rect
+  let leave = t.get(view::Role::Button, label=msg("home_deck_action_done")).rect
+  let field = t.get(view::Role::TextField, label=en_zh("Tell Comma…", "对 Comma 说点什么…")).rect
+  let mut blur = false
+  let mut peer = false
+  for v in t.drawn_instances() {
+    if v[5] == 14.0 && v[7] >= 23.9 { blur = true }
+    if v[5] == 15.0 && (v[11] - 0.4).abs() < 0.01 { peer = true }
+  }
+  debug_assert(blur && peer, "background blur \{blur}, translucent group \{peer}")
+  let mut pill = false
+  for d in t.drawn() {
+    if d.x <= field.0 && d.x + d.w >= field.0 + field.2 && d.y <= field.1 && d.y + d.h >= field.1 + field.3 && d.h == 40.0 && (d.x + d.w - 976.0).abs() < 1.0 && d.edge.0 > 0.0 { pill = true }
+  }
+  debug_assert(ask.3 == 40.0 && leave.3 == 40.0 && leave.2 == 40.0 && pill, "40px controls and 24px right inset")
+  debug_assert((ask.0 - 464.0).abs() < 1.0, "24px left inset")
+  debug_assert(shows(t,"Ask Comma") && ask.2 > 80.0 && ask.0 + ask.2 <= leave.0, "unclipped action \{ask.2} \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "Desktop surfaces: the three compact rows and a quoted task update when summaries arrive" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let message = comma_app_state::Message::{ id:"m", from:"Comma", at_ms:1L, parts:[comma_app_state::Part::TaskCard("a"),comma_app_state::Part::TaskCard("b"),comma_app_state::Part::TaskCard("c")] }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = message_node(root, message, [], model=m)
+    message_reply_preview(root,"m",Some(message),fn(_) { () },model=m)
+  }, w=860.0, h=600.0, theme=comma_ui::ui_theme)
+  t.run_for(400.0)
+  debug_assert(shows(t,msg("chat_ref_task")), "references initially pending")
+  let row = fn(id : String, title : String, state : comma_app_state::TaskState) {
+    comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id,title,state }
+  }
+  let rows = [row("a","Budget",comma_app_state::TaskState::Done),row("b","Release",comma_app_state::TaskState::InProgress),row("c","Notes",comma_app_state::TaskState::Cancelled)]
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskRefSnapshots(rows))))
+  t.run_for(400.0)
+  for item in rows {
+    let r = t.get(view::Role::Button, label=item.title).rect
+    let mut colored = false
+    for d in t.drawn() {
+      if d.y >= r.1 && d.y < r.1 + r.3 && d.tint == status_of(item.state).look().1 { colored = true }
+    }
+    debug_assert(colored, item.title)
+  }
+  debug_assert(t.query(view::Role::Button,label=msg("chat_reply_view",args=[("message","Budget")])) is Some(_), "quote follows the task")
+  t.dispose()
+}
+
+test "Desktop surfaces: conversation header keeps the read title over a failed summary" {
+  let (m, _, t) = tfd_task_page(1920.0)
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  m.act(comma_app_state::AppAction::ThreadTitleLoaded("t-q4", "Archived budget"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Archived budget"), "known title: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskRefMisses(["t-q4"]))))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Archived budget"), "after a miss: unavailable shown \{shows(t, msg("chat_ref_task_unavailable"))}")
+  t.dispose()
+}
+
+test "Desktop surfaces: the Inbox pane's title expression over a miss" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::ThreadTitleLoaded("t9", "Archived budget"))
+  debug_assert(chat_task_ref(m, "t9", m.thread_title("t9")).title == "Archived budget", "before")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskRefMisses(["t9"]))))
+  let named = comma_app_state::SideTab::Task(comma_app_state::TaskTab::{ group: "", task:"t9", title:"Quarterly budget" })
+  let empty = comma_app_state::SideTab::Task(comma_app_state::TaskTab::{ group: "", task:"t9", title:" " })
+  debug_assert(side_tab_name(m, named) == "Quarterly budget", "tab keeps its own title")
+  debug_assert(side_tab_name(m, empty) == msg("chat_ref_task_unavailable"), "untitled tab reports omission")
+  let now = chat_task_ref(m, "t9", m.thread_title("t9")).title
+  debug_assert(now == "Archived budget", "after a miss: \{now}")
+}

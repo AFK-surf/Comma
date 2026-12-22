@@ -11,6 +11,7 @@
 
 import "url"
 import "json"
+import "ecma_string"
 
 // --- Chat files --------------------------------------------------------------------------------------------------------
 
@@ -67,7 +68,7 @@ pub enum AttachmentOwner {
   HostStation(String)
 }
 
-// Why a read of a file a station keeps is refused here: this client has no channel to its station.
+// Operations requiring a server file route cannot consume a station attachment.
 pub let STATION_MESH_UNAVAILABLE : String = "station_mesh_unavailable"
 
 // The keeper of the attachments of conversation `conversation`.
@@ -442,6 +443,7 @@ pub fn content_range_total(h : String) -> Option[Int64] {
 
 // A span of a file (`FileRange`): its bytes, its type, and the file's whole size.
 pub struct FileSpan {
+  pub is_thumbnail : Bool
   pub bytes : Bytes
   pub media_type : String
   pub size : Int64
@@ -451,13 +453,13 @@ pub struct FileSpan {
 // that does not answers the whole file, bounded at 10 MB, and the span is cut from it; 416 is a span past the end.
 pub fn span_of(status : Int, headers : Array[(String, String)], body : Bytes, offset : Int64, length : Int64) -> Result[FileSpan, String] {
   if status == 416 {
-    return Ok(FileSpan::{ bytes: Bytes::new(0), media_type: "", size: offset })
+    return Ok(FileSpan::{ is_thumbnail: false, bytes: Bytes::new(0), media_type: "", size: offset })
   }
   let media_type = header_value(headers, "content-type").unwrap_or("")
   if status == 206 {
     match parsed_range(header_value(headers, "content-range").unwrap_or("")) {
       Some((start, end, total)) if start >= 0L && start == offset && body.length().to_int64() == end - start + 1L && body.length().to_int64() <= length =>
-        return Ok(FileSpan::{ bytes: body, media_type, size: total })
+        return Ok(FileSpan::{ is_thumbnail: false, bytes: body, media_type, size: total })
       _ => return Err("invalid_response")
     }
   }
@@ -471,7 +473,7 @@ pub fn span_of(status : Int, headers : Array[(String, String)], body : Bytes, of
   let from = if offset < 0L { 0L } else if offset > size { size } else { offset }
   let end = from + (if length < 0L { 0L } else { length })
   let to = if end > size { size } else { end }
-  Ok(FileSpan::{ bytes: body.slice(from.to_int(), to.to_int()), media_type, size })
+  Ok(FileSpan::{ is_thumbnail: false, bytes: body.slice(from.to_int(), to.to_int()), media_type, size })
 }
 
 // `readFile`: the whole file, asked as its span up to one byte past the bound, so a larger one fails without the rest.
@@ -759,11 +761,6 @@ pub fn decode_skill_file(v : json::Json, path : String) -> Result[String, Decode
   req_str(v, "content", path)
 }
 
-fn is_space(c : Int) -> Bool {
-  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C || c == 0xA0 || c == 0x3000 ||
-  c == 0x2028 || c == 0x2029 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F
-}
-
 // `maxMentions` (mentions.ts).
 pub let MENTIONS_MAX : Int = 10
 
@@ -778,7 +775,7 @@ pub fn skill_mention_matches(text : String) -> Array[(Int, Int, String)] {
   let out : Array[(Int, Int, String)] = []
   let mut i = 0
   while i < text.length() {
-    if text.code_unit_at(i) == 0x2F && (i == 0 || is_space(text.code_unit_at(i - 1))) && i + 1 < text.length() && skill_id_unit(text.code_unit_at(i + 1), true) {
+    if text.code_unit_at(i) == 0x2F && (i == 0 || ecma_string::is_white_space(text.code_unit_at(i - 1))) && i + 1 < text.length() && skill_id_unit(text.code_unit_at(i + 1), true) {
       let mut j = i + 2
       while j < text.length() && skill_id_unit(text.code_unit_at(j), false) {
         j = j + 1
@@ -1272,7 +1269,7 @@ fn sanitize_im_return_url(provider : String, raw : Option[String]) -> Option[Str
           }
           for i in 0..<body.length() {
             let c = body.code_unit_at(i)
-            if is_space(c) || (c == 0x40 && i != at) {
+            if ecma_string::is_white_space(c) || (c == 0x40 && i != at) {
               return None
             }
           }

@@ -21,6 +21,8 @@ pub let MAX_REVOCATIONS_PER_PASS : Int = 32
 // another generation is dropped (the lease it was made for is gone). A unit that hears its answer while its Account
 // stays open carries a `RequestMark` instead, and hands the answer to `on_product_alive`.
 enum Pending {
+  // A receipt that a proactive message was used (verification_codes.pion): its answer is not read.
+  ProactiveReceipt
   Probe(Int, String)
   // Passive Web Cookie reconcile (focus/online/BroadcastChannel): never advances epoch or disrupts SignedIn on network jitter.
   WebReconcile(Int)
@@ -49,6 +51,8 @@ enum Pending {
   Bootstrap(Int)
   Messages(Int, String, Bool)
   // A joined Task's conversation read again after it changed (conversationChannel.ts `pollDetail`).
+  AheadList(Int, String, String, String)
+  Ahead(Int, comma_protocol::TaskConversation)
   Detail(Int, String, Int)
   // A page that fills a gap between two ranges read (conversationChannel.ts `fillGaps`): (gen, conv, round, pages, after, next_range_start).
   GapPage(Int, String, Int, Int, Int64, Option[Int64])
@@ -60,6 +64,7 @@ enum Pending {
   MessageContext(Int, String, String)
   SendMsg(Int, String, String)
   TaskList(Int, String, Int)
+  TaskSummaries(Int, Int, String, Array[String])
   StationTaskList(Int, String, Int)
   // The requests of this wave's areas (live.pion).
   Live(Int, LiveReq)
@@ -122,6 +127,8 @@ enum VaultPending {
 }
 
 enum Timer {
+  MiniListRetry(Int, Int)
+  Ahead
   RequestTimeout(Int)
   // The presence's minute (activity.pion): its loop's number.
   Activity(Int)
@@ -294,6 +301,7 @@ pub struct ChatState {
   mut detail_req : Int
   mut wait_timer : Int
   mut detail_round : Int
+  mut saved_run : Option[json::Json]
   mut etag : String
   mut list_version : String
   mut refresh_needed : Bool
@@ -312,6 +320,8 @@ pub struct ChatState {
   mut shown : TaskShown
   mut instance : Int
   mut release_timer : Int
+  // Positive only for an unarchived, reviewable conversation detail.
+  mut review_version : Int64
   mut conv_updated : Double
   // What the conversation says of itself (its status, its activity's) and the reply it waits on: the send taken that
   // nothing answered yet (`locallyAwaitedClientRequestId`, "" none) and since when (0), and since when a reply has been
@@ -386,6 +396,7 @@ pub enum BootstrapStatus {
 }
 
 pub struct TasksState {
+  mut summaries : SummaryCache
   mut items : Array[comma_protocol::TaskConversation]
   mut station_items : Array[comma_protocol::TaskConversation]
   mut station_loading : Bool
@@ -511,6 +522,8 @@ pub struct Core {
   // The open Account instance's number: it moves on each time the account state is closed (`forget_account_state`),
   // never with the lease alone.
   mut account_open : Int
+  mut recent_tasks : Array[String]
+  ahead : ReadAhead
   chats : Map[String, ChatState]
   // Stream id -> conversation id.
   chat_streams : Map[Int, String]
@@ -633,6 +646,7 @@ pub fn Core::now_ms(self : Core) -> Int64 {
 
 fn new_tasks_state() -> TasksState {
   TasksState::{
+    summaries: new_summary_cache(),
     items: [],
     station_items: [],
     station_loading: false,
@@ -735,6 +749,8 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     legacy_keep: None,
     account_key: "",
     account_open: 0,
+    recent_tasks: [],
+    ahead: new_read_ahead(),
     chats: Map::new(),
     chat_streams: Map::new(),
     run_memory: [],
@@ -996,6 +1012,7 @@ fn Core::api_request_within(
         None => None
       }
       self.pending.set(id, p)
+      self.remember_member_route(id, path)
       let t = self.set_timer(Timer::RequestTimeout(id), timeout)
       self.timeouts.set(id, t)
       self.emit(Effect::Http(id, HttpRequest::{ method, path, headers, body: b, lease: Some(lease), credential: None }, timeout))
@@ -1145,6 +1162,11 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
       self.task_filter = b
       self.ver_tasks = self.ver_tasks + 1
     }
+    CoreCmd::AheadLists => if self.ahead.idle_attempts < 3 && self.ahead.idle_timer < 0 && !self.ahead.idled {
+      self.ahead.idle_timer = self.set_timer(Timer::Ahead, 1500L)
+    }
+    CoreCmd::AheadTasks(ids) => self.ahead_plan(ids.to_array())
+    CoreCmd::AheadHover(conv, over) => self.ahead_hover(conv, over)
     CoreCmd::OpenTask(conv) => self.open_task(conv)
     CoreCmd::OpenTaskIn(group, conv) => if group != "" && conv != "" { self.open_chat(group, conv) }
     CoreCmd::RefreshTasks => self.refresh_tasks()
@@ -1167,6 +1189,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ReadWorkspaceKeepalive(ws) => self.read_workspace_keepalive(ws)
     CoreCmd::ReleaseWorkspaceKeepalive(ws) => self.release_workspace_keepalive(ws)
     CoreCmd::Meeting(m) => self.on_meeting_cmd(m)
+    CoreCmd::ReadTaskSummaries(group, ids) => self.ask_task_summaries(group, ids.to_array())
     CoreCmd::VoiceCall(x) => self.on_voice_call_cmd(x)
     CoreCmd::LiveControl(x) => self.on_live_control_cmd(x)
     CoreCmd::HostRpc(x) => self.on_host_rpc_cmd(x)
@@ -1214,6 +1237,11 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::BootstrapRetry(gen) => if gen == self.lease_gen() { self.request_bootstrap() }
     Timer::ChatWait(conv, round) => self.on_chat_wait(conv, round, id)
     Timer::ReplyWait(conv) => self.on_reply_wait(conv, id)
+    Timer::MiniListRetry(gen, seq) => if gen == self.lease_gen() && seq == self.mini.mutation_seq && self.mini.open {
+      self.request_mini_list()
+      self.bump_mini()
+    }
+    Timer::Ahead => self.ahead_timer(id)
     Timer::ChatRelease(conv, inst) => self.on_chat_release(conv, inst, id)
     Timer::TasksReconnect(group, retry) => self.on_tasks_reconnect(group, retry)
     Timer::TaskListRetry(gen, ws, seq) => self.on_task_list_retry(gen, ws, seq)
@@ -1267,7 +1295,9 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     None => return
   }
   self.pending.remove(id)
+  self.member_route_done(id, r is HttpResult::Answered(404, _, _))
   match p {
+    Pending::ProactiveReceipt => ()
     Pending::Probe(epoch, ref_) => self.on_probe(epoch, ref_, r)
     Pending::WebReconcile(epoch) => self.on_web_reconcile(epoch, r)
     Pending::EmailLogin(epoch) =>
@@ -1307,6 +1337,8 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
       self.on_workspaces_error(e, request=id, retry_after=retry)
     })
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
+    Pending::AheadList(gen, ws, group, kind) => self.ahead_list_done(id, gen, ws, group, kind, r, timed_out)
+    Pending::Ahead(gen, t) => self.ahead_done(id, gen, t, r, timed_out)
     Pending::Detail(gen, conv, round) => self.on_detail(gen, conv, round, id, r, timed_out)
     Pending::GapPage(gen, conv, round, pages, after, next_range_start) => self.on_gap_page(gen, conv, round, id, pages, after, next_range_start, r, timed_out)
     Pending::Messages(gen, conv, older) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_messages(conv, older, v) }, fn(e : comma_protocol::ApiError) { self.on_messages_error(conv, older, e) })
@@ -1314,6 +1346,9 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::ActivityPage(gen, conv, before) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_activity_page(conv, before, v) }, fn(_e : comma_protocol::ApiError) { self.activity_stopped(conv) })
     Pending::MessageContext(gen, conv, message) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_message_context(conv, id, message, v) }, fn(_e : comma_protocol::ApiError) { self.message_context_ended(conv, id) })
     Pending::SendMsg(gen, conv, crid) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sent(conv, crid, v) }, fn(e : comma_protocol::ApiError) { self.on_send_error(conv, crid, e, send_refusal(r)) })
+    Pending::TaskSummaries(gen, serial, group, ids) => self.on_product(gen, r, timed_out,
+      fn(v) { self.finish_task_summaries(serial, group, ids, v.get_array("data")) },
+      fn(_) { self.finish_task_summaries(serial, group, ids, None) })
     Pending::TaskList(gen, ws, req_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_list(ws, req_gen, v) }, fn(e : comma_protocol::ApiError) { self.on_task_list_error(ws, req_gen, e) })
     Pending::StationTaskList(gen, ws, ws_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_station_task_list(ws, ws_gen, v) }, fn(_e : comma_protocol::ApiError) { self.on_station_task_list_error(ws, ws_gen) })
     Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
@@ -1438,6 +1473,7 @@ fn Core::cancel_request(self : Core, id : Int) -> Unit {
     return
   }
   self.pending.remove(id)
+  self.work.member_routes.remove(id)
   match self.timeouts.get(id) {
     Some(t) => {
       self.timeouts.remove(id)

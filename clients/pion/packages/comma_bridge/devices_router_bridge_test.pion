@@ -11,7 +11,7 @@ let drb_prompt : String = "Help me add a device to this workspace."
 let drb_chat_path : String = "/v1/comma/groups/g_p/assistant-chat"
 
 // (signed in over the fake host, on the Inbox with Settings › Devices open before the workspace is known)
-fn drb_signed_in() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+fn drb_signed_in(tasks~ : Bool = false) -> (comma_core::FakeHost, Bridge, () -> Unit) {
   let host = comma_core::FakeHost::new(test_info())
   let sig = comma_core::CoreSignals::new(host.core)
   let ports = BridgePorts::{
@@ -40,8 +40,12 @@ fn drb_signed_in() -> (comma_core::FakeHost, Bridge, () -> Unit) {
   let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_d\",\"token\":\"t-d\",\"user\":{\"id\":\"u_d\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
   let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_d\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
   settle()
-  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
-  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  if tasks {
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  } else {
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+    b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  }
   let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
   settle()
   (host, b, settle)
@@ -60,13 +64,13 @@ test "devices router bridge: the Router chat resolved for the ask; the core's ke
   let (host, b, settle) = drb_signed_in()
   let m = b.model
   debug_assert(m.ui.workspace_id.get() == "ws_p" && m.can_ask_router(), "in the workspace")
-  debug_assert(!drb_asked_chat(host, 0) && m.home_chat.get() == "", "Home never shown: its chat not asked for yet")
+  debug_assert(drb_asked_chat(host, 0) && host.has_request("GET", "/v1/comma/groups/g_p/router-notifications"), "background Router and unread requested before Home is shown")
   // (words this device kept for Home's Router chat, not yet read by the model)
   host.cmd(comma_core::CoreCmd::SetComposer("home:ws_p", "Ping Dana"))
   let before = host.sent.length()
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AskRouter(drb_prompt)))
   settle()
-  debug_assert(drb_asked_chat(host, before) && m.router_ask_pending(), "the chat asked for, the ask waiting")
+  debug_assert(!drb_asked_chat(host, before) && m.router_ask_pending(), "ask joins the pending background resolution")
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Devices), "Settings open meanwhile")
   debug_assert(host.respond("POST", drb_chat_path, 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "ready")
   settle()
@@ -114,4 +118,220 @@ test "devices router bridge: asked again after a failure, the Router chat is res
   for r in host.sent {
     debug_assert(!(r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_p/conversations/r_home/messages")), "nothing sent")
   }
+}
+
+test "Tasks cold start tracks Router replies in the background and reads only on opening" {
+  let (host, b, settle) = drb_signed_in(tasks=true)
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  let events = "/v1/comma/groups/g_p/conversations/r_home/events"
+  debug_assert(host.respond("POST", drb_chat_path, 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "Router ready behind Tasks")
+  debug_assert(host.respond("GET", path, 200, "{\"conversation_id\":\"r_home\",\"unread_count\":1,\"latest_message_id\":\"m1\",\"latest_seq\":1}"), "initial unread")
+  settle()
+  debug_assert(b.model.router_unread.get() == 1L && !host.has_request("POST", path + "/read"), "unread on Tasks")
+  let _ = host.answer_detail("g_p", "r_home", "{\"data\":[]}", kind="user_chat")
+  let _ = host.stream_accept(events, 200, "")
+  let _ = host.stream_push(events, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"r_home\",\"group_id\":\"g_p\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[]}\n\n")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("POST", path + "/read", 200, "{\"conversation_id\":\"r_home\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"), "Home activated")
+  debug_assert(host.respond("GET", path, 200, "{\"conversation_id\":\"r_home\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"), "Home refreshed")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  settle()
+  debug_assert(host.stream_open(events), "leaving Home keeps the conversation live")
+  let _ = host.stream_push(events, "event: message\ndata: {\"type\":\"message\",\"message\":{\"message_id\":\"m2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"Ready\"}]}}\n\n")
+  debug_assert(host.respond("GET", path, 200, "{\"conversation_id\":\"r_home\",\"unread_count\":1,\"latest_message_id\":\"m2\",\"latest_seq\":2}"), "new reply refreshed unread")
+  settle()
+  debug_assert(b.model.router_unread.get() == 1L && !host.has_request("POST", path + "/read"), "new unread after leaving Home")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  settle()
+  debug_assert(b.model.router_unread.get() == 0L && host.has_request("POST", path + "/read"), "opened and acknowledged")
+}
+
+// Comma.RouterNotifications deletes the read
+// positions, and with none left `latest_seq` is 0 and `latest_message_id` null (reconcile_positions_after_delete).
+let probe_read_answer : String = "{\"conversation_id\":\"r_home\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"
+
+fn probe_unread_on_tasks() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let (host, b, settle) = drb_signed_in(tasks=true)
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  let events = "/v1/comma/groups/g_p/conversations/r_home/events"
+  let _ = host.respond("POST", drb_chat_path, 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  let _ = host.respond("GET", path, 200, "{\"conversation_id\":\"r_home\",\"unread_count\":1,\"latest_message_id\":\"m1\",\"latest_seq\":1}")
+  let _ = host.answer_detail("g_p", "r_home", "{\"data\":[]}", kind="user_chat")
+  let _ = host.stream_accept(events, 200, "")
+  let _ = host.stream_push(events, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"r_home\",\"group_id\":\"g_p\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[]}\n\n")
+  settle()
+  (host, b, settle)
+}
+
+fn probe_reply(host : comma_core::FakeHost) -> Unit {
+  let _ = host.stream_push("/v1/comma/groups/g_p/conversations/r_home/events", "event: message\ndata: {\"type\":\"message\",\"message\":{\"message_id\":\"m2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"Ready\"}]}}\n\n")
+}
+
+test "PROBE A: visiting Home clears the unread count with the server's real read answer" {
+  let (host, b, settle) = probe_unread_on_tasks()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_p/router-notifications/read", 200, probe_read_answer), "read sent")
+  settle()
+  debug_assert(b.model.router_unread.get() == 0L, "Home read: the badge is cleared")
+}
+
+test "PROBE B: a reply after the floating Router was read and closed shows the badge again" {
+  let (host, b, settle) = probe_unread_on_tasks()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  settle()
+  debug_assert(host.respond("POST", path + "/read", 200, probe_read_answer), "read sent")
+  settle()
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  settle()
+  probe_reply(host)
+  debug_assert(host.respond("GET", path, 200, "{\"conversation_id\":\"r_home\",\"unread_count\":1,\"latest_message_id\":\"m2\",\"latest_seq\":2}"), "unread refreshed")
+  settle()
+  debug_assert(b.model.router_unread.get() == 1L, "the next reply shows the badge")
+}
+
+test "PROBE C: a reply seen on Home is not unread after going to Tasks" {
+  let (host, b, settle) = probe_unread_on_tasks()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("POST", path + "/read", 200, probe_read_answer), "Home acknowledged")
+  debug_assert(host.respond("GET", path, 200, probe_read_answer), "original GET")
+  settle()
+  probe_reply(host)
+  debug_assert(host.respond("GET", path, 200, "{\"conversation_id\":\"r_home\",\"unread_count\":1,\"latest_message_id\":\"m2\",\"latest_seq\":2}"), "unread refreshed")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  settle()
+  debug_assert(b.model.router_unread.get() == 0L, "seen on Home: no badge on Tasks")
+}
+
+// R2 PROBES (independent review of #8534)
+fn r2_home_read_m1() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let (host, b, settle) = probe_unread_on_tasks()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("POST", path + "/read", 200, probe_read_answer), "setup: m1 read")
+  debug_assert(host.respond("GET", path, 200, probe_read_answer), "setup: GET")
+  settle()
+  let _ = host.respond("GET", path, 200, probe_read_answer)
+  settle()
+  // m2 comes while Home is on screen: read, and that read is left in flight
+  probe_reply(host)
+  settle()
+  debug_assert(host.respond("GET", path, 200, r2_unread(1, "m2", 2)), "setup: GET m2")
+  settle()
+  debug_assert(r2_reads(host, "m2") == 1 && b.model.router_unread.get() == 0L, "setup: m2 read in flight")
+  (host, b, settle)
+}
+
+fn r2_unread(n : Int, id : String, seq : Int) -> String {
+  "{\"conversation_id\":\"r_home\",\"unread_count\":" + n.to_string() + ",\"latest_message_id\":\"" + id + "\",\"latest_seq\":" + seq.to_string() + "}"
+}
+
+fn r2_reads(host : comma_core::FakeHost, _id : String) -> Int {
+  let mut n = 0
+  for r in host.waiting() {
+    if r.req.method == "POST" && r.req.path == "/v1/comma/groups/g_p/router-notifications/read" { n = n + 1 }
+  }
+  n
+}
+
+fn r2_m3(host : comma_core::FakeHost) -> Unit {
+  let _ = host.stream_push("/v1/comma/groups/g_p/conversations/r_home/events", "event: message\ndata: {\"type\":\"message\",\"message\":{\"message_id\":\"m3\",\"seq\":3,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"More\"}]}}\n\n")
+}
+
+fn r2_tasks(b : Bridge) -> Unit {
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+}
+
+test "R2 D: m3 shown on Home while the read of m2 is in flight is read too" {
+  let (host, _b, settle) = r2_home_read_m1()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  r2_m3(host)
+  settle()
+  debug_assert(host.respond("POST", path + "/read", 200, r2_unread(1, "m3", 3)), "read up to m2: m3 remains")
+  settle()
+  let _ = host.respond("GET", path, 200, r2_unread(1, "m3", 3))
+  settle()
+  debug_assert(r2_reads(host, "m3") == 1, "m3 is on screen: read")
+}
+
+test "R2 E: m3 arriving on Tasks while the read of m2 is in flight shows the badge (equal counts)" {
+  let (host, b, settle) = r2_home_read_m1()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  r2_tasks(b)
+  settle()
+  r2_m3(host)
+  settle()
+  debug_assert(host.respond("POST", path + "/read", 200, r2_unread(1, "m3", 3)), "read up to m2: m3 remains")
+  settle()
+  let _ = host.respond("GET", path, 200, r2_unread(1, "m3", 3))
+  settle()
+  debug_assert(b.model.router_unread.get() == 1L, "m3 unseen: badge, got " + b.model.router_unread.get().to_string())
+}
+
+test "R2 F: a late answer of the read of m2 does not drop the badge of m3" {
+  let (host, b, settle) = r2_home_read_m1()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  r2_tasks(b)
+  settle()
+  r2_m3(host)
+  settle()
+  let _ = host.respond("GET", path, 200, r2_unread(1, "m3", 3))
+  settle()
+  debug_assert(host.respond("POST", path + "/read", 200, probe_read_answer), "answered before m3 was written, delivered after")
+  settle()
+  for _ in 0..<3 { if host.respond("GET", path, 200, r2_unread(1, "m3", 3)) { settle() } }
+  debug_assert(b.model.router_unread.get() == 1L, "m3 unseen: badge, got " + b.model.router_unread.get().to_string())
+}
+
+test "R2 G: a refused read (503) is sent again when Home is next opened" {
+  let (host, b, settle) = r2_home_read_m1()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  debug_assert(host.respond("POST", path + "/read", 503, "{\"error\":{\"code\":\"router_notifications_pending\"}}"), "refused")
+  settle()
+  r2_tasks(b)
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(r2_reads(host, "m2") == 1, "read again")
+}
+
+test "R2 H: control, m3 on Tasks after the read of m2 was answered shows the badge" {
+  let (host, b, settle) = r2_home_read_m1()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  debug_assert(host.respond("POST", path + "/read", 200, probe_read_answer), "answered")
+  settle()
+  r2_tasks(b)
+  settle()
+  r2_m3(host)
+  settle()
+  let _ = host.respond("GET", path, 200, r2_unread(1, "m3", 3))
+  settle()
+  debug_assert(b.model.router_unread.get() == 1L, "badge")
+}
+
+test "Home waits for the named reply even when another message is on screen" {
+  let (host, b, settle) = probe_unread_on_tasks()
+  let path = "/v1/comma/groups/g_p/router-notifications"
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("POST", path + "/read", 200, probe_read_answer), "m1 read")
+  debug_assert(host.respond("GET", path, 200, probe_read_answer), "initial refresh")
+  settle()
+  let _ = host.respond("GET", path, 200, probe_read_answer)
+  settle()
+  probe_reply(host)
+  settle()
+  debug_assert(host.respond("GET", path, 200, r2_unread(1, "m3", 3)), "notification precedes m3")
+  settle()
+  debug_assert(b.home_seen.length() > 0 && r2_reads(host, "m3") == 0, "m2 alone cannot acknowledge m3")
+  r2_m3(host)
+  settle()
+  debug_assert(r2_reads(host, "m3") == 1, "m3 is now visible")
 }

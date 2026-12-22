@@ -1058,7 +1058,10 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         )
 
       assert is_map(signal_handoff)
-      [_signal_header, signal_json] = String.split(signal_handoff["agent_input"].content, "\n", parts: 2)
+
+      [_signal_header, signal_json] =
+        String.split(signal_handoff["agent_input"].content, "\n", parts: 2)
+
       signal_payload = Jason.decode!(signal_json)
       assert is_nil(signal_payload["execution"])
     end
@@ -1243,7 +1246,9 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         )
 
       assert is_map(pr_681_ctx)
-      assert pr_681_ctx["agent_input"][:no_wake] == true or pr_681_ctx["agent_input"]["no_wake"] == true
+
+      assert pr_681_ctx["agent_input"][:no_wake] == true or
+               pr_681_ctx["agent_input"]["no_wake"] == true
 
       pr_681_ctx_json =
         Jason.decode!(pr_681_ctx["agent_input"][:content] || pr_681_ctx["agent_input"]["content"])
@@ -3049,7 +3054,9 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       # Any unsolicited model-authored card is ignored in favor of grounded reply drafts
       # (`draft_gmail` recommended, `reply_slack` never recommended, coding actions excluded).
-      grounded_zh = build_with.(Map.put(base, "card", unsolicited_card), grounded_reply_exec, "zh-CN")
+      grounded_zh =
+        build_with.(Map.put(base, "card", unsolicited_card), grounded_reply_exec, "zh-CN")
+
       q_zh = ConversationQuestion.question_block(grounded_zh["content"])
       assert q_zh["prompt"] == "需要我怎么跟进？"
 
@@ -3115,7 +3122,9 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
             Map.put(ask_item, "pool", "code"),
             Map.put(ask_item, "pool", "prep")
           ] do
-        assert is_nil(ConversationQuestion.question_block(build_with.(bad_ask, nil, "en")["content"]))
+        assert is_nil(
+                 ConversationQuestion.question_block(build_with.(bad_ask, nil, "en")["content"])
+               )
       end
 
       # When no grounded target applies, ignores any legacy model-authored card and emits
@@ -4550,7 +4559,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       refute inspect(with_preload_conv) =~ "SkipScrolledCardUnique"
     end
 
-    test "Slack thread identity converges root and replies onto one MailInteraction key and deterministically absorbs non-escalating unacted repeats",
+    test "Slack thread identity converges root and replies onto one MailInteraction key and absorbs only repeats unless escalating",
          c do
       group = c.workspace["default_group_id"]
       now_dt = SystemsClock.utc_now()
@@ -4678,20 +4687,27 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       {:ok, msgs_after_root} = Conversations.list_group_conversation_messages(group, c.home)
 
-      # 2. Non-escalating reply in same thread with repeats: false is absorbed deterministically.
+      # 2a. Non-duplicate reply in same active unacted thread (repeats: false) is NOT absorbed
+      # and routes onto the same thread key in place (bumping generation).
       reply_1 =
         insert_pending_item!(c.profile, "slack", reply_1_url, %{
-          "title" => "Deploy blocker follow-up",
-          "excerpt" => "+1 @peng",
+          "title" => "New certificate expiry in same thread",
+          "excerpt" => "Separate request: TLS cert expires tonight, please renew",
           "relationship" => "replied_in_your_thread"
         })
 
       {:ok, {:handoff, d_r1, msg_r1}} =
-        ProactiveCheck.decide(Map.put(base_answer, "id", reply_1["id"]), reply_1, now_dt)
+        ProactiveCheck.decide(
+          base_answer
+          |> Map.put("id", reply_1["id"])
+          |> Map.put("message", "同线程新请求：TLS 证书今晚过期，请续签。"),
+          reply_1,
+          now_dt
+        )
 
       {:ok, _, snap_1} = ProactiveDirectHome.snapshot_history(group, c.home)
 
-      assert {:ok, :quiet} =
+      assert {:ok, :routed} =
                ProactiveCheck.route_screened(
                  c.workspace,
                  c.ctx,
@@ -4704,12 +4720,57 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                  snapshot_tail_seq: snap_1
                )
 
-      {:ok, msgs_after_r1} = Conversations.list_group_conversation_messages(group, c.home)
-      assert length(msgs_after_r1) == length(msgs_after_root)
-      assert Repo.get!(MemberSourceItem, reply_1["id"]).attention["outcome"] == "duplicate"
-      assert Repo.get!(MemberSourceItem, reply_1["id"]).attention["of"] == thread_key
+      {:ok, conv_1b} = Conversations.get_group_conversation_record(group, c.home)
+      entries_1b = MailInteraction.entries(conv_1b)
+      assert map_size(entries_1b) == 1
+      assert entries_1b[thread_key]["generation"] == 2
+      assert Repo.get!(MemberSourceItem, reply_1["id"]).attention["outcome"] == "routed"
 
-      # 3. Escalating reply in same thread (irreversible -> reserve) routes and updates the SAME key in place.
+      {:ok, msgs_after_r1} = Conversations.list_group_conversation_messages(group, c.home)
+      assert length(msgs_after_r1) > length(msgs_after_root)
+
+      # 2b. Non-escalating repeat (repeats: true) on the same active unacted key IS absorbed.
+      reply_repeat_url =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000007000250?thread_ts=1795000000.000100&cid=C0BEVT4QPC7"
+
+      reply_repeat =
+        insert_pending_item!(c.profile, "slack", reply_repeat_url, %{
+          "title" => "Deploy blocker follow-up",
+          "excerpt" => "+1 @lin",
+          "relationship" => "replied_in_your_thread"
+        })
+
+      {:ok, {:handoff, d_rep, msg_rep}} =
+        ProactiveCheck.decide(
+          base_answer
+          |> Map.put("id", reply_repeat["id"])
+          |> Map.put("repeats", true),
+          reply_repeat,
+          now_dt
+        )
+
+      {:ok, _, snap_rep} = ProactiveDirectHome.snapshot_history(group, c.home)
+
+      assert {:ok, :quiet} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_1b,
+                 [{d_rep, {:ok, {:handoff, d_rep, msg_rep}}}],
+                 now_ms + 90_000,
+                 3,
+                 snapshot_tail_seq: snap_rep
+               )
+
+      {:ok, msgs_after_rep} = Conversations.list_group_conversation_messages(group, c.home)
+      assert length(msgs_after_rep) == length(msgs_after_r1)
+      assert Repo.get!(MemberSourceItem, reply_repeat["id"]).attention["outcome"] == "duplicate"
+      assert Repo.get!(MemberSourceItem, reply_repeat["id"]).attention["of"] == thread_key
+
+      # 3. Escalating repeat (repeats: true, irreversible -> reserve, earlier due) in same thread
+      # penetrates absorption and updates the SAME key in place.
       reply_2 =
         insert_pending_item!(c.profile, "slack", reply_2_url, %{
           "title" => "Deploy blocker urgent",
@@ -4720,6 +4781,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       escalated_answer =
         base_answer
         |> Map.put("id", reply_2["id"])
+        |> Map.put("repeats", true)
         |> Map.put("reversible", false)
         |> Map.put("due", DateTime.to_iso8601(DateTime.add(now_dt, 1_800, :second)))
         |> Map.put("message", "Deploy 升级为紧急故障，30 分钟内需处理。")
@@ -4746,7 +4808,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       {:ok, conv_3} = Conversations.get_group_conversation_record(group, c.home)
       entries_3 = MailInteraction.entries(conv_3)
       assert map_size(entries_3) == 1
-      assert entries_3[thread_key]["generation"] == 2
+      assert entries_3[thread_key]["generation"] == 3
       assert entries_3[thread_key]["pool"] == "reserve"
 
       # 4. Resent verification code in the same Gmail thread while first code is still active is NEVER absorbed.

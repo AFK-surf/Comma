@@ -52,8 +52,21 @@ if (command === "changes") {
   } catch {
     finish(["CLIENT_CI_NEEDS must contain the GitHub Actions needs JSON."]);
   }
+  const isMainPush =
+    process.env.GITHUB_EVENT_NAME === "push" &&
+    process.env.GITHUB_REF === "refs/heads/main";
+  const reusedJobs = isMainPush
+    ? (process.env.CLIENT_CI_REUSED_JOBS ?? "")
+        .split(",")
+        .map((name) => name.trim())
+        .filter(Boolean)
+    : [];
   finish(
-    validateClientGate(needs, { fullE2e: process.env.CLIENT_CI_FULL_E2E !== "false" }),
+    validateClientGate(needs, {
+      fullE2e: process.env.CLIENT_CI_FULL_E2E !== "false",
+      reusedJobs,
+      reuseJob: process.env.CLIENT_CI_REUSE_JOB || undefined,
+    }),
     "Required Client CI passed."
   );
 } else {

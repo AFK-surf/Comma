@@ -328,4 +328,54 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
       refute Map.has_key?(attr, "message_ts")
     end
   end
+
+  test "batch_query prefers structured query_text and skips invalid UTF-8" do
+    only_attachment = %{
+      @batch
+      | messages_json: [
+          %{
+            "message_id" => "1",
+            "text" => "[attached image: [draft]image.png]",
+            "query_text" => ""
+          }
+        ]
+    }
+
+    assert Knowledge.batch_query(only_attachment) == ""
+
+    parent = self()
+
+    reader = fn _project_id, opts ->
+      send(parent, {:reader_called, opts[:query]})
+      {:ok, []}
+    end
+
+    assert [] ==
+             Knowledge.read_for_batch(
+               {:ok, %{project_id: "prj_1", agent_id: "agt_1"}},
+               only_attachment,
+               context_reader: reader
+             )
+
+    refute_received {:reader_called, _}
+
+    # Invalid UTF-8 fragments are dropped without discarding valid fragments in the same batch.
+    mixed_utf8 = %{
+      @batch
+      | messages_json: [
+          %{
+            "message_id" => "4",
+            "text" => <<0xFF, 0xFE>>,
+            "reply_to" => %{"message_id" => "3", "text" => <<0x80, 0x81>>}
+          },
+          %{
+            "message_id" => "5",
+            "text" => "deploy window",
+            "reply_to" => %{"message_id" => "4", "text" => "quoted context"}
+          }
+        ]
+    }
+
+    assert Knowledge.batch_query(mixed_utf8) == "quoted context deploy window"
+  end
 end

@@ -90,6 +90,13 @@ import {
   preferDecider,
   questionDeciderTargetId,
 } from "./questionStates";
+import {
+  createSupersededCodes,
+  codeNoticeOf,
+  proactiveReceiptOf,
+  verificationCodeParts,
+  verificationCodesOf,
+} from "./verificationCodes";
 import { SeqCoverage } from "./seqCoverage";
 import {
   milestonesOfBlocks,
@@ -4197,9 +4204,8 @@ export class ConversationChannel {
       awaitingSince !== undefined &&
       this.env.now() - awaitingSince >= AWAITING_TIMEOUT_MS;
 
-    const messages = this.questionStates.inTranscript(
-      this.combineMessagesCached(),
-      this.qDec()
+    const messages = this.supersededCodes(
+      this.questionStates.inTranscript(this.combineMessagesCached(), this.qDec())
     );
     const awaited = awaitedRequest(this.serverMessages);
     const awaitingTurnKey = awaitingReply
@@ -4349,6 +4355,7 @@ export class ConversationChannel {
   }
 
   private readonly questionStates = createQuestionStates();
+  private readonly supersededCodes = createSupersededCodes();
 
   private combinedMessagesCache:
     | {
@@ -4821,6 +4828,9 @@ export function normalizeServerMessages(
       message.metadata?.source_message_ids
     );
     const voiceCallId = stringValue(message.metadata?.voice_call_id);
+    const proactiveReceiptEligible = platformMessage
+      ? undefined
+      : proactiveReceiptOf(message);
     const next: ChatMessage = {
       actorId: message.actor_type === "agent" ? message.agent_id : undefined,
       actorRole: messageActorRole(message, conversationKind),
@@ -4854,7 +4864,8 @@ export function normalizeServerMessages(
         conversationKind,
         strippedText,
         blockViews.attachments.length > 0,
-        current
+        current,
+        codeNoticeOf(message, strippedText)
       ),
       ...(milestones ? { milestones } : {}),
       ...(routerRequest(message, conversationKind)
@@ -4863,6 +4874,7 @@ export function normalizeServerMessages(
       ...(endsTurn(message) ? { endsTurn: true as const } : {}),
       ...(continuesTurn(message, messageType) ? { continuesTurn: true as const } : {}),
       ...(voiceCallId ? { voiceCallId } : {}),
+      ...(proactiveReceiptEligible ? { proactiveReceiptEligible } : {}),
       ...normalizedReplyFields(message, hiddenWatchReplies),
       ...(message.thread_summary &&
       message.thread_summary.root_message_id === message.message_id
@@ -4883,12 +4895,14 @@ export function normalizeServerMessages(
       status: "committed",
       text: strippedText,
     };
-    // A message kept from before the core parsed messages, or before it read a person's Quick Chat, is read now.
+    // A message kept from before the core parsed messages, or before it read a person's Quick Chat or a code, is read
+    // now.
     if (
       current &&
       sameMessage(current, next) &&
       (role !== "assistant" || current.markdown) &&
-      (role !== "user" || !announcesTasks(next) || current.createdTasks)
+      (role !== "user" || !announcesTasks(next) || current.createdTasks) &&
+      verificationCodesOf(current).length === verificationCodesOf(next).length
     )
       return [current];
     // Read once, when the message arrives or changes; what did not change in it stays as it was (keep.ts).
@@ -5129,6 +5143,7 @@ function sameMessage(a: ChatMessage, b: ChatMessage) {
     a.routerRequest === b.routerRequest &&
     a.endsTurn === b.endsTurn &&
     a.continuesTurn === b.continuesTurn &&
+    a.proactiveReceiptEligible === b.proactiveReceiptEligible &&
     a.clientRequestId === b.clientRequestId &&
     a.clientSource === b.clientSource &&
     a.blocksKey === b.blocksKey &&
@@ -5434,7 +5449,14 @@ function deriveBlockViews(
     const type = stringValue(block.type);
     if (type === "text") {
       const text = rawTextValue(block.text);
-      if (text !== undefined) {
+      // Only an agent sends a code.
+      const codeParts =
+        text !== undefined && sourceAgentId && block.verification_code !== undefined
+          ? verificationCodeParts(text, block.verification_code, messageId)
+          : undefined;
+      if (codeParts) {
+        parts.push(...codeParts);
+      } else if (text !== undefined) {
         (block.fallback_for === "question"
           ? questionFallbacks
           : block.fallback_for === "mac_app_item"
@@ -5919,7 +5941,9 @@ function noticeOf(
   conversationKind: CommaConversationKind,
   text: string,
   attached: boolean,
-  previous: ChatMessage | undefined
+  previous: ChatMessage | undefined,
+  /** What it says in the place of a code: a notification never holds one. */
+  codeNotice: string | undefined
 ): Pick<ChatMessage, "notice"> {
   if (role !== "assistant" || platformMessage || actorType === "system") return {};
   const router =
@@ -5927,6 +5951,7 @@ function noticeOf(
     (actorRole === undefined && conversationKind === "user_chat");
   // Only the Router's words are read for a preview: a Worker's are never shown in a banner.
   if (!router) return {};
+  if (codeNotice) return { notice: { preview: codeNotice } };
   // The preview parses the text: a message read before with the same text keeps the one it has.
   const preview =
     previous?.notice && previous.text === text

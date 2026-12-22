@@ -870,6 +870,10 @@ defmodule CommaWeb.ProactiveUnreadFallback do
               {:ok, _} ->
                 "sent"
 
+              {:error, reason} ->
+                release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
+                Enum.join(["error" | SalixIM.Provider.failure_log_fields(reason)], " ")
+
               _ ->
                 release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
                 "error"

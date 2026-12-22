@@ -36,5 +36,5 @@ test("meeting history opens existing source links and keeps preparation navigati
   await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
   await nav.getByRole("link", { name: "Settings", exact: true }).first().click();
   await expect(page.getByRole("heading", { level: 1, name: "Preparation settings" })).toBeVisible();
-  await expect(page.getByRole("checkbox", { name: "Send private reminders to all attendees" })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "Send private reminders to attendees" })).toBeVisible();
 });

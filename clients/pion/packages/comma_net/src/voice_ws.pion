@@ -56,12 +56,14 @@ pub fn parse_voice_ws_url(url : String) -> Result[(Origin, String), String] {
   Ok((ep.origin, ep.target))
 }
 
-fn voice_ws_client_parser(initial : Bytes) -> WsParser {
+// Salix currently cuts output into 16 KiB chunks. Tolerate larger downlink
+// batches without relaxing the microphone or JSON limits.
+pub fn voice_ws_client_parser(initial : Bytes) -> WsParser {
   WsParser::new(
     initial~,
     expect_masked=false,
     max_text_bytes=WS_MAX_TEXT_BYTES,
-    max_binary_bytes=comma_protocol::MAX_VOICE_FRAME_BYTES,
+    max_binary_bytes=256 * 1024,
   )
 }
 
@@ -819,7 +821,35 @@ fn encode_out_msg(msg : VoiceOutMsg) -> (Bytes, Bool) {
   }
 }
 
+// PCM16LE sample boundaries need not coincide with message boundaries.
+// Owned by the reader, so a reconnect or clear cannot inherit a half sample.
+pub struct VoicePcmStream {
+  mut low : Int
+}
+
+pub fn VoicePcmStream::new() -> VoicePcmStream {
+  VoicePcmStream::{ low: -1 }
+}
+
+pub fn VoicePcmStream::push(self : VoicePcmStream, pcm : Bytes) -> Bytes {
+  let data = if self.low < 0 {
+    pcm
+  } else {
+    let first = Bytes::new(1)
+    first[0] = self.low.to_byte()
+    bytes_concat(first, pcm)
+  }
+  let n = data.length()
+  if n % 2 == 0 {
+    self.low = -1
+    return data
+  }
+  self.low = data[n - 1].to_int()
+  data.slice(0, n - 1)
+}
+
 fn dispatch_ws_step(
+  stream : VoicePcmStream,
   step : WsParseStep,
   conn_id : Int,
   slot : VoiceCallSlot,
@@ -840,8 +870,11 @@ fn dispatch_ws_step(
       if slot.subprotocol == comma_protocol::LIVE_CONTROL_SUBPROTOCOL {
         return Some((Some(1003), "binary_frame"))
       }
-      if slot.revoked.load() == 0 && !slot.text_only && pcm.length() > 0 && pcm.length() <= comma_protocol::MAX_VOICE_FRAME_BYTES && pcm.length() % 2 == 0 {
-        send_voice_audio(slot.call_gen, VoiceAudioCmd::Pcm(slot.call_gen, pcm.to_imm()))
+      if slot.revoked.load() == 0 && !slot.text_only && pcm.length() > 0 {
+        let aligned = stream.push(pcm)
+        if aligned.length() > 0 {
+          send_voice_audio(slot.call_gen, VoiceAudioCmd::Pcm(slot.call_gen, aligned.to_imm()))
+        }
       }
       None
     }
@@ -850,6 +883,7 @@ fn dispatch_ws_step(
         match comma_protocol::decode_voice_server_frame(text) {
           Some(comma_protocol::VoiceServerFrame::OutputClear) =>
             if !slot.text_only {
+              stream.low = -1
               send_voice_audio(slot.call_gen, VoiceAudioCmd::Clear(slot.call_gen))
             }
           // Nothing plays a text-only call's audio: its marks are played at once.
@@ -1085,6 +1119,7 @@ fn run_duplex_ws(
   }
 
   // 4. Single-thread-owned non-blocking full-duplex loop (100% OpenSSL & Schannel thread-safe!).
+  let stream = VoicePcmStream::new()
   let dec = voice_ws_client_parser(leftover)
   let mut close_code = 1006
   let mut close_reason = ""
@@ -1205,7 +1240,7 @@ fn run_duplex_ws(
         }
         Ok(None) => break
         Ok(Some(step)) =>
-          match dispatch_ws_step(step, conn_id, slot, out_q, events) {
+          match dispatch_ws_step(stream, step, conn_id, slot, out_q, events) {
             Some((opt_code, reason)) => {
               close_code = opt_code.unwrap_or(1005)
               close_reason = reason
@@ -1410,6 +1445,7 @@ fn run_mactls_ws(
     })
 
     // Reader runs on this thread (`nw_connection_receive` directly, zero raw-fd polling!).
+    let stream = VoicePcmStream::new()
     let dec = voice_ws_client_parser(leftover)
     let mut done = false
     while !done && !out_q.is_aborted() && !intr.fired() {
@@ -1422,7 +1458,7 @@ fn run_mactls_ws(
           }
           Ok(None) => break
           Ok(Some(step)) =>
-            match dispatch_ws_step(step, conn_id, slot, out_q, events) {
+            match dispatch_ws_step(stream, step, conn_id, slot, out_q, events) {
               Some((opt_code, reason)) => {
                 close_info.with_lock(fn(a : Array[(Int, String)]) -> Unit { a.push((opt_code.unwrap_or(1005), reason)) })
                 let _ = out_q.push_control(VoiceOutMsg::Close(opt_code))
@@ -2455,8 +2491,8 @@ test "voice text-only call: no Router audio, marks played at once, silence every
   q.mark_established()
   debug_assert(slot.attach(1, q), "attached")
   // The Router's audio is dropped; its mark is acknowledged on the socket at once.
-  let _ = dispatch_ws_step(WsParseStep::Frame(WsFrame::Binary(Bytes::new(960))), 1, slot, q, events)
-  let _ = dispatch_ws_step(WsParseStep::Frame(WsFrame::Text("{\"type\":\"output.mark\",\"name\":\"m1\"}")), 1, slot, q, events)
+  let _ = dispatch_ws_step(VoicePcmStream::new(), WsParseStep::Frame(WsFrame::Binary(Bytes::new(960))), 1, slot, q, events)
+  let _ = dispatch_ws_step(VoicePcmStream::new(), WsParseStep::Frame(WsFrame::Text("{\"type\":\"output.mark\",\"name\":\"m1\"}")), 1, slot, q, events)
   match q.pop_next() {
     Some(VoiceOutMsg::Text(t)) => debug_assert(t == "{\"type\":\"output.played\",\"name\":\"m1\"}", "played at once")
     _ => debug_assert(false, "expected output.played")
@@ -2492,4 +2528,39 @@ test "B8 reconnect drops microphone, played and silence until resume is written"
   next.mark_established()
   vc_ok(slot.attach(2, next))
   vc_ok(bridge.send_pcm(Bytes::new(960)) && bridge.send_played("new"))
+}
+
+test "voice downlink accepts a large TTS message while retaining the text limit" {
+  let packet = ws_encode_server_frame(2, Bytes::new(20001))
+  match voice_ws_client_parser(packet).next_event() {
+    Ok(Some(WsParseStep::Frame(WsFrame::Binary(b)))) => vc_eq(b.length(), 20001)
+    _ => debug_assert(false, "large PCM frame rejected")
+  }
+}
+
+test "voice downlink: odd boundaries join in order, clear discards a half sample" {
+  let stream = VoicePcmStream::new()
+  let q = VoiceOutboundQueue::new(comma_tls::Interrupt::new())
+  let events : Channel[NetEvent] = Channel::new(8)
+  let ch : Channel[VoiceAudioCmd] = Channel::new(8)
+  let slot = VoiceCallSlot::new(72351)
+  register_call_override(slot.call_gen, ch)
+  let receive = fn(op : Int, data : Bytes) {
+    match voice_ws_client_parser(ws_encode_server_frame(op, data)).next_event() {
+      Ok(Some(step)) => { let _ = dispatch_ws_step(stream, step, 1, slot, q, events) }
+      _ => abort("voice frame rejected")
+    }
+  }
+  receive(2, "abc".to_bytes())
+  receive(2, "de".to_bytes())
+  receive(1, "{\"type\":\"output.clear\"}".to_bytes())
+  receive(2, "fg".to_bytes())
+  unregister_call_override(slot.call_gen)
+  for expected in ["ab", "cd", "", "fg"] {
+    match ch.try_recv() {
+      Ok(Some(VoiceAudioCmd::Pcm(_, data))) => vc_eq(data.to_bytes().to_string(), expected)
+      Ok(Some(VoiceAudioCmd::Clear(_))) => vc_eq(expected, "")
+      _ => abort("lost or reordered output")
+    }
+  }
 }

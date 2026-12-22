@@ -194,6 +194,9 @@ defmodule SalixAgent.DecideTest do
     assert metric.tag_values.(%{entrypoint: "proactive_file", reason: "timeout"}) ==
              %{operation: "proactive_file", reason: "timeout"}
 
+    assert metric.tag_values.(%{entrypoint: "home_mail_followup_recheck", reason: "timeout"}) ==
+             %{operation: "home_mail_followup_recheck", reason: "timeout"}
+
     assert metric.tag_values.(%{entrypoint: "user-42", reason: {:billing_unavailable, "x"}}) ==
              %{operation: "other", reason: "other"}
   end
@@ -212,6 +215,18 @@ defmodule SalixAgent.DecideTest do
 
     assert result[:guidance_reason] == "not_callable"
     settle_refute_receive({:decision_request, _, _, _})
+  end
+
+  test "miniskill_call records settlement=record with system attribution", %{ctx: ctx} do
+    args = DecideFixture.args()
+    deadline = SystemsClock.monotonic_time(:millisecond) + 3_000
+    assert {:ok, _} = Decide.miniskill_call(args, ctx, deadline)
+    settle_receive({:decision_request, _, _, _})
+    settle_receive({:decision_meter_before, before})
+    assert before.entrypoint == "miniskill"
+    assert before.actor_type == "system"
+    assert before.settlement == "record"
+    assert before.billing_context["billing_account_id"] == "decision-account"
   end
 
   test "collaboration_wake_gate_call records settlement=record with system attribution", %{

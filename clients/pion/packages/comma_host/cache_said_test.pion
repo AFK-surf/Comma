@@ -1,10 +1,14 @@
 // The host log's line on the cache (`cache_said`): the Windows drill fails a build whose cache did not open.
 
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
 import "comma_store"
 
 // A store kept on the device, as a SQLite cache that opened says it is.
 struct KeptStore {
-  mem : comma_store::MemoryStore
+  mem : dyn comma_store::KvStore
 }
 
 impl comma_store::KvStore for KeptStore {
@@ -29,4 +33,126 @@ test "cache: the host log says the cache is on the device, or that it is an Unke
   let lost = comma_store::UnkeptStore::new("cannot open the cache at C:/x/cache.sqlite (26: file is not a database)")
   let said = cache_said(lost)
   debug_assert(said == "cache: UnkeptStore, kept in memory for this run only: cannot open the cache at C:/x/cache.sqlite (26: file is not a database)", "a cache that does not open: " + said)
+}
+
+test "cache: an on-device store that fails its scan reports the error" {
+  let damaged = KeptStore::{ mem: comma_store::UnkeptStore::new("bad page") }
+  debug_assert(cache_said(damaged) == "cache: unreadable on device: bad page", cache_said(damaged))
+}
+
+test "cache: losing the consent leaf never opts in, even after another preference is saved" (w : World) {
+  let path = comma_store::temp_dir() + "/comma-consent-" + comma_net::os_random_i64().to_string() + ".sqlite"
+  let seed = comma_store::open_cache(w, path)
+  let writes : Array[comma_store::StoreWrite] = [comma_store::StoreWrite::Put(comma_core::PREFS_KEY, "[[\"usageAnalyticsEnabled\",\"false\"]]")]
+  for i in 0..<1600 {
+    writes.push(comma_store::StoreWrite::Put("row" + i.to_string(), "abcdefghijklmnopqrstuvwx"))
+  }
+  debug_assert(seed.batch(writes).is_ok(), "seed")
+  seed.close()
+  let bytes = match fs_read_bytes(w, path) {
+    Ok(b) => b
+    Err(_) => abort("read seed")
+  }
+  let page = bytes[16].to_int() * 256 + bytes[17].to_int()
+  let key = comma_core::PREFS_KEY.to_bytes()
+  let mut leaf = 0
+  for i in 0..<(bytes.length() - key.length()) {
+    if bytes[i] == key[0] && bytes.slice(i, i + key.length()) == key {
+      leaf = i / page * page
+      break
+    }
+  }
+  debug_assert(leaf > page && bytes[leaf].to_int() == 10, "found preference leaf")
+  bytes[leaf] = (0).to_byte()
+  debug_assert(fs_write_bytes(w, path, bytes).is_ok(), "damage preference leaf")
+  for run in 0..<4 {
+    let (store, read) = read_device_cache(w, path, fn(_line) { () })
+    let rows = match read {
+      Ok(es) => es
+      Err(why) => abort(why)
+    }
+    let app = comma_bridge::DemoApp::new(test_info(), fn(_s) { () })
+    for row in rows { app.host.store.set(row.0, row.1) }
+    let b = comma_bridge::Bridge::new(app.ports(fn(_u) { () }, comma_app_state::Platform::Linux, false))
+    app.on_step(fn() { b.sync() })
+    b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+    app.start()
+    b.sync()
+    let core = app.host.core
+    if run > 0 { debug_assert(core.device_pref("fontSize") == Some("large"), "other preference persisted") }
+    if run < 3 {
+      debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "silent on launch " + run.to_string())
+      if run == 0 {
+        b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+        b.act(comma_app_state::AppAction::SubmitEmail)
+        b.act(comma_app_state::AppAction::TypeCode("424242"))
+        debug_assert(core.current_workspace().is_some(), "entered workspace")
+        b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("theme", "dark"))))
+        let in_workspace = app.host.store.get(comma_core::PREFS_KEY).unwrap_or("")
+        debug_assert(in_workspace.contains("dark") && in_workspace.contains("null"), "kept in workspace")
+        debug_assert(store.put(comma_core::PREFS_KEY, in_workspace).is_ok(), "commit workspace change")
+        b.act(comma_app_state::AppAction::SignOut)
+        debug_assert(core.current_workspace().is_none(), "signed out")
+      }
+      let cmd = if run == 2 { comma_app_state::SettingsCmd::SetUsageAnalytics(false) } else { comma_app_state::SettingsCmd::SetPref("fontSize", "large") }
+      b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(cmd)))
+      b.sync()
+      let saved = app.host.store.get(comma_core::PREFS_KEY).unwrap_or("")
+      debug_assert(store.put(comma_core::PREFS_KEY, saved).is_ok(), "commit the core's write")
+    } else {
+      debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOff, "explicit opt-out persisted")
+      debug_assert(!store.get(comma_core::PREFS_KEY).unwrap_or("").contains("null"), "sentinel replaced")
+    }
+    store.close()
+  }
+  for base in [path, path + ".corrupt", path + ".recover.tmp"] {
+    for suffix in ["", "-wal", "-shm", "-journal", "-pion-lock", "-pion-readers"] {
+      let _ = fs_remove(w, base + suffix)
+    }
+  }
+}
+
+test "quit before the draft timer commits the last edit before SQLite closes" (w : World) {
+  let path = comma_store::temp_dir() + "/comma-drafts-" + comma_net::os_random_i64().to_string() + ".sqlite"
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let h = comma_core::FakeHost::new(test_info())
+  h.seed_credential("token", "s", "lin", "lin@example.com")
+  h.start()
+  let app = NetApp::from_core(h.core, calls, "", fn(_) { () }, fn(_) { () })
+  debug_assert(app.flush_drafts(timeout_ms=0L) && !(calls.try_recv() is Ok(Some(_))), "no edits, no worker call")
+  h.cmd(comma_core::CoreCmd::SetComposer("chat", "last edit"))
+  debug_assert(h.store.get("acct:lin:draft:chat") is None && h.core.drafts().length() == 1, "timer pending")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let store = comma_store::open_cache(w, path)
+      let worker = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), store)
+      worker.run(w, fn(_) { true })
+      store.close()
+    })
+    debug_assert(app.flush_drafts(), "worker confirmed the transaction")
+    h.cmd(comma_core::CoreCmd::SetComposer("chat", "edit after quit started"))
+    app.quit()
+  })
+  let disk = comma_store::open_cache(w, path)
+  let cold = comma_core::FakeHost::new(test_info())
+  for row in disk.entries().unwrap_or([]) { cold.store.set(row.0, row.1) }
+  disk.close()
+  let _ = fs_remove(w, path)
+  cold.seed_credential("token", "s", "lin", "lin@example.com")
+  cold.start()
+  debug_assert(cold.core.drafts() == [("chat", "edit after quit started")], "draft survives cold start")
+}
+
+test "draft commit times out without a worker and a late reply never blocks" {
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let h = comma_core::FakeHost::new(test_info())
+  h.seed_credential("token", "s", "lin", "lin@example.com")
+  h.start()
+  h.cmd(comma_core::CoreCmd::SetComposer("chat", "unsaved"))
+  let app = NetApp::from_core(h.core, calls, "", fn(_) { () }, fn(_) { () })
+  debug_assert(!app.flush_drafts(timeout_ms=1L), "no confirmation")
+  match calls.try_recv() {
+    Ok(Some(comma_net::NetEvent::CommitDrafts(_, done))) => debug_assert(done.send(true), "late reply fits")
+    _ => abort("missing commit request")
+  }
 }

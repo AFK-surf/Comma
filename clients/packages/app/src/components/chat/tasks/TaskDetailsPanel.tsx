@@ -75,6 +75,8 @@ export interface TaskDetailsPanelProps {
   run?: ChatTaskRun | undefined;
   /** Active worker sessions on a multi-session Task (rendered only when > 1). */
   workerSessions?: readonly ChatWorkerSession[] | undefined;
+  /** Opens a Worker session's history (the sidebar's Session history tab); absent where this device shows none. */
+  onOpenWorkerSession?: ((session: ChatWorkerSession) => void) | undefined;
   /**
    * A coding Task's sandbox, where the panel's coding actions and reads go (its changes, record, terminal and pull
    * request); absent where the panel only shows the Task.
@@ -171,6 +173,7 @@ export function TaskDetailsPanel({
   groupId,
   run,
   workerSessions,
+  onOpenWorkerSession,
   coding,
   onOpenCodingChanges,
   onOpenCodingTerminal,
@@ -556,6 +559,7 @@ export function TaskDetailsPanel({
         ) : null}
 
         <WorkerSessionsRoster
+          onOpenSession={onOpenWorkerSession}
           primaryModelFallback={runModel ?? undefined}
           sessions={workerSessions}
         />

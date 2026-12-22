@@ -35,7 +35,11 @@ import {
   DeviceSettingsSection,
   deviceSettingsButtonClassName,
 } from "./DeviceSettingsContent";
-import { SettingsBanner, SettingsDisclosure } from "./SettingsDetailHeader";
+import {
+  SettingsBanner,
+  SettingsDisclosure,
+  SettingsStatusText,
+} from "./SettingsDetailHeader";
 
 /** How far the workspace's agents may go on a computer. */
 export type DeviceAccessLevel = "off" | "read" | "full";
@@ -310,20 +314,13 @@ function ListRow({
         )}
       </span>
       <span className="comma-devices__row-state" id={`${id}-state`}>
-        {attention ? (
-          <span className="comma-devices__row-status" data-tone="warning">
-            {attentionLabel}
-          </span>
-        ) : pending ? (
-          <span className="comma-devices__row-status">
-            <LoadingIndicator label={status} />
-            {status}
-          </span>
-        ) : (
-          <span className="comma-devices__row-status" data-tone={tone}>
-            {status}
-          </span>
-        )}
+        <SettingsStatusText
+          status={{
+            label: attention ? attentionLabel : status,
+            tone: attention ? "warning" : tone,
+            ...(pending && !attention ? { loading: true } : {}),
+          }}
+        />
       </span>
       <ChevronRightSmallIcon className="comma-devices__row-chevron size-4" />
     </button>

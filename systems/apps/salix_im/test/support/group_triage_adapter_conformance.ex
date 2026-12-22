@@ -98,8 +98,9 @@ defmodule SalixIM.TestSupport.GroupTriageAdapterConformance do
     assert Enum.map(context, & &1["message_id"]) == Enum.map(Enum.drop(earlier, 1), & &1.id)
   end
 
-  # A thread longer than one page gives the ten messages right before the
-  # batch, never its first page.
+  # A thread longer than one page gives the ten newest messages right before the
+  # batch (or `[root | nine newest]` when the adapter preserves the thread root),
+  # never just its first page.
   def check(:long_thread_context, spec) do
     ms = 1_795_080_000_000
     root = %{id: spec.id.(ms, 0), ms: ms, text: "root"}
@@ -117,8 +118,14 @@ defmodule SalixIM.TestSupport.GroupTriageAdapterConformance do
 
     context = recent_context(spec, batch, world)
 
-    assert Enum.map(context, & &1["message_id"]) ==
-             Enum.map(Enum.slice(replies, 140..149), & &1.id)
+    expected =
+      if Map.get(spec, :preserves_thread_root, false) do
+        [root.id | Enum.map(Enum.slice(replies, 141..149), & &1.id)]
+      else
+        Enum.map(Enum.slice(replies, 140..149), & &1.id)
+      end
+
+    assert Enum.map(context, & &1["message_id"]) == expected
   end
 
   defp target_batch(spec) do

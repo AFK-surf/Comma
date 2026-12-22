@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const [platform, ...shardFiles] = process.argv.slice(2);
 const macOS = platform === "macos";
@@ -14,11 +15,28 @@ if (!(macOS && !shardFiles.length) && !(platform === "linux" && shardFiles.lengt
 const macTag = "macos-host";
 const temp = mkdtempSync(join(tmpdir(), "comma-browser-platform-"));
 const readReport = (path) => JSON.parse(readFileSync(path, "utf8"));
+const clientsDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const vitestBinName = process.platform === "win32" ? "vitest.cmd" : "vitest";
+const vitestBin = [
+  join(clientsDir, "node_modules", ".bin", vitestBinName),
+  join(clientsDir, "..", "node_modules", ".bin", vitestBinName),
+].find((candidate) => existsSync(candidate));
 const runVitest = (command, args) =>
-  execFileSync("pnpm", ["exec", "vitest", command, "--project", "browser", ...args], {
-    env: { ...process.env, NODE_ENV: "test" },
-    stdio: "inherit",
-  });
+  execFileSync(
+    vitestBin ?? "pnpm",
+    [
+      ...(vitestBin ? [] : ["exec", "vitest"]),
+      command,
+      "--project",
+      "browser",
+      ...args,
+    ],
+    {
+      env: { ...process.env, NODE_ENV: "test" },
+      stdio: "inherit",
+      ...(vitestBin && process.platform === "win32" ? { shell: true } : {}),
+    }
+  );
 
 try {
   const list = join(temp, "list.json");

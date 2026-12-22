@@ -619,3 +619,27 @@ test "team seats: a change under way without its key is checked by reading the o
   h.cmd(tx(TeamCmd::CheckSeatChange("ws_t")))
   debug_assert(h.has_request("GET", overview) && !h.has_request("PATCH", "/v1/comma/workspaces/ws_t/team-admin/seats"), "read again; nothing sent")
 }
+
+test "P-344 only the latest URL check settles and a failure ends checking" {
+  let h = wx_host()
+  let path = "/v1/comma/me/team-workspaces/slug-availability?slug="
+  h.cmd(tx(TeamCmd::CheckTeamSlug("alpha")))
+  h.cmd(tx(TeamCmd::CheckTeamSlug("beta")))
+  debug_assert(h.respond("GET", path + "beta", 200, "{\"slug\":\"beta\",\"available\":true}"), "current")
+  debug_assert(h.respond("GET", path + "alpha", 200, "{\"slug\":\"alpha\",\"available\":false,\"reason\":\"reserved\"}"), "late")
+  debug_assert(h.core.slug_availability("beta") is Some(_) && h.core.slug_availability("alpha") is None, "stale check ignored")
+  h.cmd(tx(TeamCmd::CheckTeamSlug("beta")))
+  debug_assert(h.core.slug_availability("beta") is None, "checking again")
+  debug_assert(h.respond("GET", path + "beta", 400, "{}") && h.core.failed_slug() == "beta", "unknown after request failure")
+}
+
+test "P-344 create refusal supersedes the availability reply for that URL" {
+  let h = wx_host()
+  for pair in [("slug_taken", "taken"), ("reserved_slug", "reserved"), ("invalid_slug", "invalid_format")] {
+    h.cmd(tx(TeamCmd::CheckTeamSlug("acme")))
+    h.cmd(tx(TeamCmd::CreateTeam("Acme", "acme")))
+    debug_assert(h.respond("POST", "/v1/comma/me/team-workspaces", 409, "{\"error\":\"" + pair.0 + "\"}"), "refused")
+    debug_assert(h.respond("GET", "/v1/comma/me/team-workspaces/slug-availability?slug=acme", 200, "{\"slug\":\"acme\",\"available\":true}"), "stale check")
+    debug_assert(omo(h.core.slug_availability("acme"), "", fn(a : comma_protocol::SlugAvailability) { a.reason.unwrap_or("") }) == pair.1, "create decides availability")
+  }
+}

@@ -3050,5 +3050,116 @@ defmodule SalixIM.GroupTriageTest do
 
       refute is_nil(effect_started_at)
     end
+
+    test "LarkSuite ingress sets empty query_text for synthetic media types while preserving literal [image] text",
+         %{connects: connects} do
+      connect = connects["feishu"]
+      sender = %{"sender_type" => "user", "sender_id" => %{"open_id" => "ou_lin"}}
+      parent = SystemsRuntime.Proc.self()
+
+      reader = fn _project_id, opts ->
+        SystemsRuntime.Proc.send(parent, {:reader_called, opts[:query]})
+        {:ok, []}
+      end
+
+      t0 = SystemsClock.utc_now()
+      base_ms = DateTime.to_unix(t0, :millisecond)
+
+      for {msg_type, idx} <- Enum.with_index(~w(image file audio media), 1) do
+        :ok =
+          GroupTriage.LarkSuite.observe_ambient(
+            "feishu",
+            connect,
+            %{
+              "chat_id" => @chat,
+              "chat_type" => "group",
+              "message_id" => "om_media_#{idx}",
+              "message_type" => msg_type,
+              "content" => Jason.encode!(%{"image_key" => "img_#{idx}"}),
+              "create_time" => Integer.to_string(base_ms + idx * 1_000)
+            },
+            sender
+          )
+
+        assert {:ok, [batch]} =
+                 Store.claim_due_batches("node_media_#{idx}", 10,
+                   now: DateTime.add(t0, idx * 120, :second)
+                 )
+
+        [msg] = batch.messages_json
+        assert msg["text"] == "[#{msg_type}]"
+        assert msg["query_text"] == ""
+        assert SalixIM.GroupTriage.Knowledge.batch_query(batch) == ""
+
+        assert [] ==
+                 SalixIM.GroupTriage.Knowledge.read_for_batch(
+                   {:ok, %{project_id: "prj_1", agent_id: "agt_1"}},
+                   batch,
+                   context_reader: reader
+                 )
+
+        refute_received {:reader_called, _}
+        Repo.query!("DELETE FROM lark_suite_triage_batches WHERE id = $1", [batch.id])
+      end
+
+      # User literally writes "[image]" in a text message: query_text is omitted and preserved.
+      :ok =
+        GroupTriage.LarkSuite.observe_ambient(
+          "feishu",
+          connect,
+          %{
+            "chat_id" => @chat,
+            "chat_type" => "group",
+            "message_id" => "om_literal_image",
+            "message_type" => "text",
+            "content" => Jason.encode!(%{"text" => "[image]"}),
+            "create_time" => Integer.to_string(base_ms + 10_000)
+          },
+          sender
+        )
+
+      assert {:ok, [text_batch]} =
+               Store.claim_due_batches("node_literal", 10, now: DateTime.add(t0, 600, :second))
+
+      [text_msg] = text_batch.messages_json
+      assert text_msg["text"] == "[image]"
+      refute Map.has_key?(text_msg, "query_text")
+      assert SalixIM.GroupTriage.Knowledge.batch_query(text_batch) == "[image]"
+    end
+
+    test "Standard CFT (:router) on LarkSuite passes durable_memory?: true to intake gate and includes knowledge_query",
+         %{connects: connects} do
+      connect = connects["feishu"]
+      owner = SystemsRuntime.Proc.self()
+      at = Integer.to_string(SystemsClock.system_time(:millisecond))
+
+      gate = fn _request, _identity, gate_opts ->
+        SystemsRuntime.Proc.send(owner, {:lark_gate_opts, gate_opts})
+        :investigate
+      end
+
+      handoff = fn _group_id, _content, _metadata, _source_id, enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:lark_router_enqueue_opts, enqueue_opts})
+        {:ok, :queued}
+      end
+
+      deliver("feishu", connect, envelope("om_cft_router_1", at: at, text: "发布窗口改到周五"))
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 intake_gate: gate,
+                 router_handoff: handoff,
+                 provider_call:
+                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
+               )
+
+      assert_received {:lark_gate_opts, gate_opts}
+      assert Keyword.get(gate_opts, :durable_memory?) == true
+      assert_received {:lark_router_enqueue_opts, enqueue_opts}
+      assert Keyword.get(enqueue_opts, :assigned) == false
+      assert Keyword.get(enqueue_opts, :knowledge_query) == "发布窗口改到周五"
+      refute Keyword.has_key?(enqueue_opts, :command_text)
+    end
   end
 end

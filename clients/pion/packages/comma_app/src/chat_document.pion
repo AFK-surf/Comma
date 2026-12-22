@@ -168,6 +168,22 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
       return
     }
     let shown = doc_version_title(vs[at], at + 1)
+    let confirming = signals::signal(false)
+    let ask_restore = fn() { comma_ui::cause(fn() { confirming.set(true) }) }
+    if edits && at < vs.length() - 1 {
+      comma_ui::dialog_node(layer, confirming, fn() { msg("file_preview_document_restore") }, owner=bars,
+        description=fn() { shown.0 + " · " + shown.1 + "\n" + msg("file_preview_document_restore_description") },
+        actions=fn(a : view::View) {
+          let close = fn() { comma_ui::cause(fn() { confirming.set(false) }) }
+          let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_editor_cancel") }, close)
+          let _ = comma_ui::dialog_action_node(a, fn() { msg("file_preview_document_restore_confirm") }, fn() {
+            if signals::untracked(fn() { confirming.get() }) {
+              close()
+              restore()
+            }
+          }, hierarchy=comma_ui::Hierarchy::Primary)
+        })
+    }
     let _ = bars.box(fn(row : view::View) -> Unit {
       let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).shrink(view::Live::Is(0.0))
       let open = signals::signal(false)
@@ -204,7 +220,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
           rows.push(comma_ui::menu_item(msg("file_preview_document_compare"), fn() { comma_ui::cause(fn() { comparing.set(if signals::untracked(fn() { comparing.get() }) == "" { previous } else { "" }) }) }, checked=base != "", divided=!draft, key="compare"))
         }
         if edits && at < vs.length() - 1 {
-          rows.push(comma_ui::menu_item(msg("file_preview_document_restore"), restore, divided=at == 0 && !draft, key="restore"))
+          rows.push(comma_ui::menu_item(msg("file_preview_document_restore"), ask_restore, divided=at == 0 && !draft, key="restore"))
         }
         rows
       }, label~, width=comma_ui::tw(72.0))
@@ -217,7 +233,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
           doc_bar_words(w, msg("file_preview_document_earlier"))
           doc_bar_words(w, shown.0, name=true)
         })
-        let _ = comma_ui::button_node(bar, fn() { msg("file_preview_document_restore") }, restore, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
+        let _ = comma_ui::button_node(bar, fn() { msg("file_preview_document_restore") }, ask_restore, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
       })
     }
     // (two versions compared: the earlier the changes are counted from, then the shown one; Done shows the version

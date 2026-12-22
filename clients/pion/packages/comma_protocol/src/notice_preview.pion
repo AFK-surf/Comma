@@ -9,6 +9,7 @@
 // other directive's is dropped, and the closing line goes. A cut that would split a character past U+FFFF keeps the
 // whole character out: JavaScript keeps its first half, which no system shows as the character.
 
+import "ecma_string"
 import "markdown"
 
 let NOTICE_PREVIEW_MAX : Int = 500
@@ -33,7 +34,7 @@ pub fn notice_preview(text : String) -> String {
   let sb = StringBuilder::new()
   let mut first = true
   for line in lines {
-    let l = np_js_trim(np_squeeze_blanks(line))
+    let l = ecma_string::trim(np_squeeze_blanks(line))
     if l != "" {
       if !first {
         sb.write_string("\n")
@@ -80,7 +81,7 @@ fn np_row_words(cells : Array[markdown::TableCell]) -> String {
     if i > 0 {
       sb.write_string(" · ")
     }
-    let w = np_js_trim(np_squeeze_space(np_inline_words(c.inlines)))
+    let w = ecma_string::trim(np_squeeze_space(np_inline_words(c.inlines)))
     sb.write_string(if w == "" { "—" } else { w })
   }
   sb.to_string()
@@ -176,7 +177,7 @@ fn np_squeeze_space(s : String) -> String {
   let mut blank = false
   while i < n {
     let k = np_next_char(s, i)
-    if np_is_js_space(s, i, k) {
+    if ecma_string::is_white_space(np_code_point(s, i, k)) {
       if !blank {
         sb.write_string(" ")
       }
@@ -213,43 +214,8 @@ fn np_squeeze(s : String, blank_byte : (Int) -> Bool) -> String {
   sb.to_string()
 }
 
-// (JavaScript's `trim`: its white space and line terminators, U+FEFF and the Unicode space separators)
-fn np_js_trim(s : String) -> String {
-  let n = s.length()
-  let mut a = 0
-  while a < n {
-    let k = np_next_char(s, a)
-    if !np_is_js_space(s, a, k) {
-      break
-    }
-    a = k
-  }
-  let mut b = n
-  while b > a {
-    let mut st = b - 1
-    while st > a && (np_at(s, st) & 0xC0) == 0x80 {
-      st = st - 1
-    }
-    if !np_is_js_space(s, st, b) {
-      break
-    }
-    b = st
-  }
-  if a == 0 && b == n { s } else { s.slice(a, b) }
-}
-
 fn np_is_js_space_byte(c : Int) -> Bool {
   c == 0x20 || (c >= 0x09 && c <= 0x0D)
-}
-
-// (the character `s[i..k]`)
-fn np_is_js_space(s : String, i : Int, k : Int) -> Bool {
-  if k - i == 1 {
-    return np_is_js_space_byte(np_at(s, i))
-  }
-  let cp = np_code_point(s, i, k)
-  cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
-  cp == 0x205F || cp == 0x3000 || cp == 0xFEFF
 }
 
 fn np_code_point(s : String, i : Int, k : Int) -> Int {
@@ -309,7 +275,7 @@ fn np_read_directives(text : String) -> String {
     let t = np_trim_start_upto3(line)
     if fence != "" {
       let run = np_leading(t, np_at(fence, 0))
-      if run >= fence.length() && np_js_trim(t.slice(run, t.length())) == "" {
+      if run >= fence.length() && ecma_string::trim(t.slice(run, t.length())) == "" {
         fence = ""
       }
       sb.write_string(line)
@@ -324,7 +290,7 @@ fn np_read_directives(text : String) -> String {
     let colons = np_leading(t, 0x3A)
     if colons >= 3 {
       let rest = t.slice(colons, t.length())
-      if open.length() > 0 && np_js_trim(rest) == "" && colons >= open[open.length() - 1] {
+      if open.length() > 0 && ecma_string::trim(rest) == "" && colons >= open[open.length() - 1] {
         let _ = open.pop()
         sb.write_string("\n")
         continue
@@ -375,7 +341,7 @@ fn np_directive_title(rest : String) -> Option[String] {
     keys = np_attribute_names(rest.slice(i + 1, i + j))
     i = i + j + 1
   }
-  if np_js_trim(rest.slice(i, n)) != "" {
+  if ecma_string::trim(rest.slice(i, n)) != "" {
     return None
   }
   if !ADMONITIONS.contains(name) {
@@ -391,7 +357,7 @@ fn np_directive_title(rest : String) -> Option[String] {
 fn np_attribute_names(attrs : String) -> Array[String] {
   let out : Array[String] = []
   for raw in attrs.split(" ") {
-    let w = np_js_trim(raw)
+    let w = ecma_string::trim(raw)
     if w == "" {
       continue
     }

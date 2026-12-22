@@ -27,6 +27,17 @@ test "context menu: opens at the pointer, its first row takes the keys, a row ac
   debug_assert(t.focus_said().contains("Reply"), "the first row has the keys: \{t.focus_said()}")
   let (mx, my, mw, _) = rect_of(t, view::Role::Menu, "Message actions")
   debug_assert((mx - (ax + 100.0 + comma_tokens::space_xs)).abs() < 1.0 && (my - (ay + 50.0)).abs() < 1.0, "its top left is spacing.xs right of the pointer: \{mx},\{my}")
+  debug_assert(rect_of(t, view::Role::MenuItem, "Reply").3 == 28.0, "default context row is h-7")
+  let shadows = t.drawn_shadows()
+  let expected = elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg)
+  debug_assert(shadows.length() == expected.length(), "default menu shadow layers")
+  for layer in expected {
+    let mut found = false
+    for sh in shadows {
+      if sh.5 == layer.blur / 2.0 && sh.6 == layer.color { found = true }
+    }
+    debug_assert(found, "default menu shadow-lg")
+  }
   debug_assert(mw >= tw(44.0), "at least min-w-44: \{mw}")
   debug_assert(t.query(view::Role::Separator) is Some(_), "Forward comes after a separator")
   t.key(ui::key_code_down)
@@ -373,5 +384,106 @@ test "context menu: an open submenu closes with its menu" {
   cm.open_at(10.0, 10.0)
   t.run_shown(400.0)
   debug_assert(t.query(view::Role::MenuItem, label="Preview") is None, "it closed with its menu and does not come back open")
+  t.dispose()
+}
+
+test "Desktop surfaces: nested submenus: ancestors stay open, switching rows leaves nothing hanging" {
+  let layer = Layer::new()
+  let open = signals::signal(false)
+  let nested = menu_item("Deep", fn() { () }, children=[menu_item("Leaf", fn() { () }), menu_item("Leaf2", fn() { () })])
+  let deep2 = menu_item("Deep2", fn() { () }, children=[menu_item("Leaf3", fn() { () })])
+  let rows = [menu_item("AAA", fn() { () }, children=[nested, deep2]), menu_item("BBB", fn() { () }, children=[menu_item("Other", fn() { () })])]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(20.0)))
+      menu_node(layer, b, open, fn() { rows }, label="Top")
+    })
+  }, w=1200.0, h=600.0, theme=ui_theme)
+  t.run_for(50.0)
+  cause(fn() { open.set(true) })
+  t.run_for(300.0)
+  let has = fn(l : String) { t.query(view::Role::MenuItem, label=l) is Some(_) }
+  t.click(view::Role::MenuItem, label="AAA")
+  t.run_for(400.0)
+  debug_assert(has("Deep"), "A open")
+  t.click(view::Role::MenuItem, label="Deep")
+  t.run_for(400.0)
+  debug_assert(has("Leaf") && has("Deep") && has("AAA"), "ancestors kept: leaf \{has("Leaf")} deep \{has("Deep")}")
+  t.click(view::Role::MenuItem, label="Deep2")
+  for frame in 0..<20 {
+    t.run_for(8.0)
+    let mut panels = 0
+    for d in t.drawn() {
+      if d.ground == colors().bg_popup_secondary && d.edge.0 > 0.0 && d.w < 180.0 {
+        let mut opacity = d.alpha
+        if ui::view_tree() is Some(tree) {
+          tree.group_alpha_bound_each(fn(id, ga) { if id == d.id || tree.holds(id, d.id) { opacity = opacity * ga } })
+        }
+        if opacity > 0.01 { panels += 1 }
+      }
+    }
+    debug_assert(panels <= 2, "overlapping nested panels at frame \{frame}")
+  }
+  debug_assert(has("Leaf3") && !has("Leaf") && has("Deep"), "nested siblings exclusive")
+  t.click(view::Role::MenuItem, label="BBB")
+  let mut leaf_frames = 0
+  for i in 0..<20 {
+    t.run_for(8.0)
+    let mut l = false
+    for d in t.drawn() { if d.words == "Leaf3" && d.alpha > 0.01 { l = true } }
+    if l { leaf_frames += 1 }
+  }
+  t.run_for(400.0)
+  debug_assert(has("Other") && !has("Deep") && !has("Leaf3"), "switched: other \{has("Other")} deep \{has("Deep")} leaf3 \{has("Leaf3")}")
+  t.click(view::Role::MenuItem, label="AAA")
+  t.run_for(400.0)
+  debug_assert(has("Deep") && !has("Leaf3") && !has("Leaf") && !has("Other"), "reopened clean")
+  t.move_to(1100.0, 550.0)
+  t.run_for(400.0)
+  cause(fn() { open.set(false) })
+  t.run_for(400.0)
+  debug_assert(!has("Deep") && !has("AAA"), "all gone")
+  cause(fn() { open.set(true) })
+  t.run_for(400.0)
+  debug_assert(has("AAA") && !has("Deep"), "opened again: AAA \{has("AAA")} Deep \{has("Deep")}")
+  t.dispose()
+  debug_assert(leaf_frames == 0, "grandchild painted for \{leaf_frames} frames after its ancestor was replaced")
+}
+
+test "Desktop surfaces: only a replacement removes the exiting submenu immediately from pointer hits" {
+  let a = signals::signal(true)
+  let b = signals::signal(false)
+  let siblings = [a, b]
+  let last : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let hit = ui::ref_new("")
+  let t = layered(fn(page : view::View, layer : Layer) {
+    let _ = page.says(view::Live::Is(Some(view::said(view::Role::Button, label="Page")))).on_press(fn() { hit.v = "page" })
+    show_submenu(layer.holder(page), siblings, a, fn(panel : view::View) -> Unit {
+      last.v = Some(panel)
+      let _ = panel.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(view::Live::Is(Some(180.0))).height(view::Live::Is(Some(120.0)))
+      .says(view::Live::Is(Some(view::said(view::Role::Button, label="Panel"))))
+      .on_press(fn() { hit.v = "panel" })
+    })
+  })
+  let mounted = fn() { match last.v { Some(p) => p.alive(); None => false } }
+  t.run_for(200.0)
+  t.tap(60.0, 60.0)
+  debug_assert(hit.v == "panel", "the open panel receives a tap")
+  set_submenu_open(siblings, a, false)
+  t.run_for(8.0)
+  debug_assert(mounted(), "ordinary close keeps the panel during exit")
+  t.run_for(comma_tokens::ms_menu_exit + 16.0)
+  debug_assert(!mounted(), "ordinary exit completes")
+  set_submenu_open(siblings, a, true)
+  t.run_for(200.0)
+  debug_assert(mounted(), "reopened")
+  set_submenu_open(siblings, b, true)
+  t.run_for(8.0)
+  debug_assert(!mounted(), "replaced before the first frame")
+  t.tap(60.0, 60.0)
+  debug_assert(hit.v == "page", "the former panel cannot intercept the tap")
   t.dispose()
 }

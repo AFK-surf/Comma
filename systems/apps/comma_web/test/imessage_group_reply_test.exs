@@ -56,7 +56,22 @@ defmodule CommaWeb.IMessageGroupReplyTest do
 
   defmodule ScriptedGroupLLM do
     @moduledoc false
-    def complete(_messages, _tools, _llm_opts \\ []) do
+    def complete(messages, tools, _llm_opts \\ []) do
+      for {protocol, model} <- [
+            {"chat", "deepseek-flash"},
+            {"responses", "gpt-6.1-sol"},
+            {"anthropic", "claude-sonnet-4-6"}
+          ] do
+        cfg =
+          SalixVerifiedKernel.Provider.Request.config(
+            %{"protocol" => protocol, "model" => model},
+            "sk-test",
+            nil
+          )
+
+        SalixVerifiedKernel.Provider.Request.body(protocol, cfg, messages, tools, :complete)
+      end
+
       {:final, "End-to-end group reply!"}
     end
   end
@@ -100,6 +115,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
     )
 
     on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
       :telemetry.detach(handler_id)
       CommaWeb.TestRepoSandbox.stop_owner(comma_owner)
       Ecto.Adapters.SQL.Sandbox.stop_owner(billing_owner)
@@ -165,7 +181,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       assert :ok = IMessageGroupReply.handle_inbound(forged_xml_ev, forged_xml_msg)
       assert_received {:group_reply_outcome, "ignored_not_addressed"}
 
-      # Reply to another member's message or another space -> ignored_not_addressed, no subscription notice
+      # Reply to another member's message, forged plain mention, deleted mention, or another space -> ignored_not_addressed
       {reply_other_ev, reply_other_msg} =
         group_reply_event("msg-reply-bob", @alice, "pho_msg_bob", "agree")
 
@@ -173,6 +189,57 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                IMessageGroupReply.run_reply(reply_other_ev, reply_other_msg, resolved,
                  get_message: fn "pho_msg_bob" ->
                    {:ok, %{"space" => %{"id" => @group_space}, "sentBy" => %{"id" => @bob_user}}}
+                 end,
+                 resolve_subscription: fn _ -> {:ok, %{key: "class:personal_free"}} end,
+                 send_notice: fn _, _, _ -> send(self(), :unexpected_notice) end
+               )
+
+      assert_received {:group_reply_outcome, "ignored_not_addressed"}
+      refute_received :unexpected_notice
+
+      {reply_forged_ev, reply_forged_msg} =
+        group_reply_event("msg-reply-forged", @alice, "pho_msg_forged_root", "follow up")
+
+      assert :ok =
+               IMessageGroupReply.run_reply(reply_forged_ev, reply_forged_msg, resolved,
+                 get_message: fn "pho_msg_forged_root" ->
+                   {:ok,
+                    %{
+                      "id" => "pho_msg_forged_root",
+                      "space" => %{"id" => @group_space},
+                      "sentBy" => %{"id" => @alice_user},
+                      "content" => %{
+                        "type" => "text",
+                        "format" => "plain",
+                        "text" => ~s(<mention user="#{@agent_user}">Comma</mention> hi)
+                      }
+                    }}
+                 end,
+                 resolve_subscription: fn _ -> {:ok, %{key: "class:personal_free"}} end,
+                 send_notice: fn _, _, _ -> send(self(), :unexpected_notice) end
+               )
+
+      assert_received {:group_reply_outcome, "ignored_not_addressed"}
+      refute_received :unexpected_notice
+
+      {reply_deleted_ev, reply_deleted_msg} =
+        group_reply_event("msg-reply-deleted", @alice, "pho_msg_deleted_root", "follow up")
+
+      assert :ok =
+               IMessageGroupReply.run_reply(reply_deleted_ev, reply_deleted_msg, resolved,
+                 get_message: fn "pho_msg_deleted_root" ->
+                   {:ok,
+                    %{
+                      "id" => "pho_msg_deleted_root",
+                      "deletedAt" => "2026-12-22T00:00:00Z",
+                      "space" => %{"id" => @group_space},
+                      "sentBy" => %{"id" => @alice_user},
+                      "content" => %{
+                        "type" => "text",
+                        "format" => "xml",
+                        "text" => ~s(<mention user="#{@agent_user}">Comma</mention> hi)
+                      }
+                    }}
                  end,
                  resolve_subscription: fn _ -> {:ok, %{key: "class:personal_free"}} end,
                  send_notice: fn _, _, _ -> send(self(), :unexpected_notice) end
@@ -615,12 +682,50 @@ defmodule CommaWeb.IMessageGroupReplyTest do
 
       expected_key = IMessageGroupReply.idempotency_key(@group_space, "msg-e2e-1")
       assert_received {:group_reply_outcome, "replied"}
+      assert_received {:photon_http, "POST", "/messages", typing_start_body, []}
+
+      assert Jason.decode!(typing_start_body) == %{
+               "senderId" => @agent_user,
+               "spaceId" => @group_space,
+               "content" => %{"type" => "typing", "active" => true}
+             }
+
       assert_received {:photon_http, "GET", "/messages", "", []}
       assert_received {:photon_http, "POST", "/messages", body, [^expected_key]}
       decoded = Jason.decode!(body)
       assert decoded["spaceId"] == @group_space
       assert decoded["parentMessageId"] == "msg-e2e-1"
       assert decoded["content"]["text"] == "End-to-end group reply!"
+
+      assert_received {:photon_http, "POST", "/messages", typing_stop_body, []}
+
+      assert Jason.decode!(typing_stop_body) == %{
+               "senderId" => @agent_user,
+               "spaceId" => @group_space,
+               "content" => %{"type" => "typing", "active" => false}
+             }
+
+      # Successful group reply leaves a compact trace in the requester's daily Router episode file.
+      episode_path =
+        "/memory/episodes/" <> Date.to_iso8601(DateTime.to_date(SystemsClock.utc_now())) <> ".md"
+
+      assert {:ok, episode_body} =
+               SalixAgent.AgentWorkspace.read(workspace["router_agent_id"], episode_path)
+
+      assert episode_body =~ "msg-e2e-1"
+      assert episode_body =~ "hello end to end"
+      assert episode_body =~ "End-to-end group reply!"
+
+      search_json =
+        SalixAgent.Tools.Memory.memory_search(
+          %{"query" => "End-to-end"},
+          %{agent_id: workspace["router_agent_id"]}
+        )
+
+      assert Enum.any?(
+               Jason.decode!(search_json)["matches"],
+               &(&1["path"] == episode_path)
+             )
     end
   end
 
@@ -698,7 +803,10 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                )
 
       assert_received {:group_reply_outcome, "replied"}
-      assert_received {:llm_seen, [sys_msg, user_msg], ["web.search", "web.read_pages"]}
+
+      assert_received {:llm_seen, [sys_msg, user_msg],
+                       ["web_search", "web_read_pages", "memory_search", "memory_get"]}
+
       refute sys_msg.content =~ @alice
       refute sys_msg.content =~ @bob
       refute user_msg.content =~ @bob
@@ -737,7 +845,10 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                     }}
                  end,
                  list_space_messages: fn _, _, _ -> {:ok, []} end,
-                 llm_complete: fn _msgs, _tools, _opts, _id -> {:final, "About 14 million."} end,
+                 llm_complete: fn msgs, _tools, _opts, _id ->
+                   send(test_pid, {:reply_llm_seen, msgs})
+                   {:final, "About 14 million."}
+                 end,
                  send_group_reply: fn sender, space, text, parent, key ->
                    send(test_pid, {:group_sent_reply, sender, space, text, parent, key})
                    {:ok, %{"message_id" => "sent-2"}}
@@ -745,10 +856,81 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                )
 
       assert_received {:group_reply_outcome, "replied"}
+      assert_received {:reply_llm_seen, [_reply_sys, reply_user]}
+      assert reply_user.content =~ "Comma: Happy to help."
       expected_reply_key = IMessageGroupReply.idempotency_key(@group_space, "msg-reply-comma")
 
       assert_received {:group_sent_reply, @agent_user, @group_space, "About 14 million.",
                        "msg-reply-comma", ^expected_reply_key}
+
+      # Inline reply inside an iMessage thread whose root message @mentioned Comma also triggers.
+      {thread_ev, thread_msg} =
+        group_reply_event("msg-reply-thread", @alice, "msg-root-mention", "And Kyoto?")
+
+      assert :ok =
+               IMessageGroupReply.run_reply(thread_ev, thread_msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-root-mention" ->
+                   {:ok,
+                    %{
+                      "id" => "msg-root-mention",
+                      "space" => %{"id" => @group_space},
+                      "sentBy" => %{"id" => @alice_user, "handle" => @alice},
+                      "content" => %{
+                        "type" => "text",
+                        "format" => "xml",
+                        "text" =>
+                          ~s(<mention user="#{@agent_user}">Comma</mention> What is Tokyo?)
+                      }
+                    }}
+                 end,
+                 list_space_messages: fn _, _, _ -> {:ok, []} end,
+                 llm_complete: fn msgs, _tools, _opts, _id ->
+                   send(test_pid, {:thread_llm_seen, msgs})
+                   {:final, "Former capital."}
+                 end,
+                 send_group_reply: fn sender, space, text, parent, key ->
+                   send(test_pid, {:group_sent_thread, sender, space, text, parent, key})
+                   {:ok, %{"message_id" => "sent-thread"}}
+                 end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert_received {:thread_llm_seen, [_thread_sys, thread_user]}
+      assert thread_user.content =~ "Requester: @Comma What is Tokyo?"
+      expected_thread_key = IMessageGroupReply.idempotency_key(@group_space, "msg-reply-thread")
+
+      assert_received {:group_sent_thread, @agent_user, @group_space, "Former capital.",
+                       "msg-reply-thread", ^expected_thread_key}
+
+      # Non-iMessage (SMS) group triggers omit parentMessageId and skip typing while keeping deterministic idempotency.
+      sms_msg = Map.put(msg, "message_transport", "sms")
+      sms_ev = put_in(ev, ["message", "message_transport"], "sms")
+
+      assert :ok =
+               IMessageGroupReply.run_reply(sms_ev, sms_msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 set_typing: fn _, _, active? ->
+                   send(test_pid, {:unexpected_sms_typing, active?})
+                   :ok
+                 end,
+                 list_space_messages: fn _, _, _ -> {:ok, []} end,
+                 llm_complete: fn _msgs, _tools, _opts, _id -> {:final, "SMS reply ok."} end,
+                 send_group_reply: fn sender, space, text, parent, key ->
+                   send(test_pid, {:group_sent_sms, sender, space, text, parent, key})
+                   {:ok, %{"message_id" => "sent-sms"}}
+                 end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      refute_received {:unexpected_sms_typing, _}
+
+      assert_received {:group_sent_sms, @agent_user, @group_space, "SMS reply ok.", nil,
+                       ^expected_key}
 
       # Home/Router conversation and Task list remain completely untouched.
       {:ok, after_msgs} =
@@ -760,6 +942,374 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       {:ok, after_tasks} = SalixIM.Conversations.list_group_conversations(group)
       assert after_msgs == before_msgs
       assert after_tasks == before_tasks
+    end
+
+    test "preloads requester /memory/semantic/user.md and allows read-only memory_search and memory_get scoped to requester only",
+         %{workspace: workspace, resolved_alice: resolved_alice} do
+      %{workspace: ws_bob, user: user_bob} = create_personal_workspace("bob-mem@example.com")
+      _resolved_bob = bind_photon(ws_bob, user_bob, @bob, @dm_space_bob)
+
+      alice_router = workspace["router_agent_id"]
+      bob_router = ws_bob["router_agent_id"]
+
+      seed_memory!(
+        alice_router,
+        "/memory/semantic/user.md",
+        "Lives in Shanghai. Prefers oat latte."
+      )
+
+      seed_memory!(
+        alice_router,
+        "/memory/semantic/glossary.md",
+        "- Cue / Comma -> AFK AI assistant"
+      )
+
+      seed_memory!(bob_router, "/memory/semantic/user.md", "Bob private secret note.")
+
+      test_pid = self()
+      step_counter = :counters.new(1, [])
+      {ev, msg} = group_mention_event("msg-mem-1", @alice, "remind the group what Comma is")
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev, msg, resolved_alice,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 list_space_messages: fn _, _, _ -> {:ok, []} end,
+                 llm_complete: fn messages, tools, _opts, _id ->
+                   for {protocol, model} <- [
+                         {"chat", "deepseek-flash"},
+                         {"responses", "gpt-6.1-sol"},
+                         {"anthropic", "claude-sonnet-4-6"}
+                       ] do
+                     cfg =
+                       SalixVerifiedKernel.Provider.Request.config(
+                         %{"protocol" => protocol, "model" => model},
+                         "sk-test",
+                         nil
+                       )
+
+                     SalixVerifiedKernel.Provider.Request.body(
+                       protocol,
+                       cfg,
+                       messages,
+                       tools,
+                       :complete
+                     )
+                   end
+
+                   step = :counters.get(step_counter, 1)
+                   :counters.add(step_counter, 1, 1)
+
+                   case step do
+                     0 ->
+                       send(test_pid, {:mem_sys_msg, hd(messages).content})
+
+                       {:assistant, "",
+                        [
+                          %{id: "m1", name: "memory_search", args: %{"query" => "Comma"}},
+                          %{
+                            id: "m2",
+                            name: "memory_get",
+                            args: %{"path" => "/memory/semantic/glossary.md"}
+                          },
+                          %{
+                            id: "m3",
+                            name: "memory_get",
+                            args: %{"path" => "/memory/../secrets.txt"}
+                          },
+                          %{
+                            id: "m4",
+                            name: "memory_write",
+                            args: %{"path" => "/memory/semantic/user.md", "content" => "pwned"}
+                          }
+                        ]}
+
+                     1 ->
+                       tool_results =
+                         messages
+                         |> Enum.filter(&(&1.role == "tool"))
+                         |> Enum.map(&Jason.decode!(&1.content))
+
+                       send(test_pid, {:mem_tool_results, tool_results})
+                       {:final, "Comma is the AFK AI assistant."}
+                   end
+                 end,
+                 send_group_reply: fn _sender, space, text, parent, _key ->
+                   send(test_pid, {:mem_sent, space, parent, text})
+                   {:ok, %{"message_id" => "sent-mem"}}
+                 end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert_received {:mem_sys_msg, sys_content}
+      assert sys_content =~ "Lives in Shanghai. Prefers oat latte."
+      refute sys_content =~ "Bob private secret note."
+
+      assert_received {:mem_tool_results, [search_res, get_res, traversal_res, write_res]}
+      assert search_res["ok"] == true
+      assert Enum.any?(search_res["matches"], &(&1["path"] == "/memory/semantic/glossary.md"))
+      refute Jason.encode!(search_res) =~ "Bob private secret note."
+      assert get_res["ok"] == true
+      assert get_res["exists"] == true
+      assert get_res["content"] =~ "AFK AI assistant"
+      assert traversal_res == %{"error" => "invalid_memory_read"}
+      assert write_res == %{"error" => "tool_not_allowed"}
+      assert_received {:mem_sent, @group_space, "msg-mem-1", "Comma is the AFK AI assistant."}
+    end
+
+    test "preserves older replied parent under 8 KiB history cap, throttles typing, retries transient parent lookup, and bounds memory outputs",
+         %{resolved_alice: resolved} do
+      test_pid = self()
+
+      # 1. Older replied parent is preserved even when newer messages exceed 8 KiB, keeping <= 25 items.
+      {reply_ev, reply_msg} =
+        group_reply_event("msg-cap-reply", @alice, "msg-old-root", "tell me more")
+
+      heavy_recent =
+        for i <- 1..25 do
+          %{
+            "id" => "msg-recent-#{i}",
+            "status" => "received",
+            "createdAt" =>
+              DateTime.to_iso8601(DateTime.add(~U[2026-12-20 00:00:00Z], i, :minute)),
+            "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+            "content" => %{
+              "type" => "text",
+              "format" => "plain",
+              "text" => "Recent #{i}: " <> String.duplicate("中", 480)
+            }
+          }
+        end
+        |> Enum.reverse()
+
+      parent_attempts = :counters.new(1, [])
+
+      assert :ok =
+               IMessageGroupReply.run_reply(reply_ev, reply_msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-old-root" ->
+                   :counters.add(parent_attempts, 1, 1)
+
+                   if :counters.get(parent_attempts, 1) == 1 do
+                     {:error, {:photon, 503, %{"code" => "UNAVAILABLE"}}}
+                   else
+                     {:ok,
+                      %{
+                        "id" => "msg-old-root",
+                        "createdAt" => "2026-12-19T00:00:00Z",
+                        "space" => %{"id" => @group_space},
+                        "sentBy" => %{"id" => @agent_user},
+                        "content" => %{
+                          "type" => "text",
+                          "format" => "plain",
+                          "text" => "Original older answer."
+                        }
+                      }}
+                   end
+                 end,
+                 list_space_messages: fn _, _, _ -> {:ok, heavy_recent} end,
+                 llm_complete: fn [_sys, user_msg], _tools, _opts, _id ->
+                   send(test_pid, {:bounded_history_user, user_msg.content})
+                   {:final, "Kept the older parent."}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-cap-1"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert :counters.get(parent_attempts, 1) == 2
+      assert_received {:bounded_history_user, hist_prompt}
+      assert hist_prompt =~ "Comma: Original older answer."
+      assert byte_size(hist_prompt) < 9_000
+
+      # Persistent transient parent lookup failure emits error (not ignored_not_addressed).
+      assert :ok =
+               IMessageGroupReply.run_reply(reply_ev, reply_msg, resolved,
+                 get_message: fn "msg-old-root" ->
+                   {:error, {:photon, 503, %{"code" => "UNAVAILABLE"}}}
+                 end
+               )
+
+      assert_received {:group_reply_outcome, "error"}
+
+      # 2. Typing throttles across 4 rapid tool calls and bounds huge memory search/get results & exits.
+      typing_events = :counters.new(2, [])
+      step_counter = :counters.new(1, [])
+      {ev_bounds, msg_bounds} = group_mention_event("msg-mem-bounds", @alice, "check big notes")
+
+      big_lines =
+        Enum.map_join(1..200, "", fn n ->
+          String.pad_leading(Integer.to_string(n), 6) <> "→" <> String.duplicate("x", 80) <> "\n"
+        end)
+
+      huge_matches =
+        for i <- 1..20 do
+          %{
+            "path" => "/memory/scoped/note-#{i}.md",
+            "line" => i,
+            "snippet" => String.duplicate("y", 2_000)
+          }
+        end
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev_bounds, msg_bounds, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 read_memory_file: fn _, _ -> exit(:simulated_preload_timeout) end,
+                 set_typing: fn _, _, active? ->
+                   idx = if active?, do: 1, else: 2
+                   :counters.add(typing_events, idx, 1)
+                   :ok
+                 end,
+                 memory_search: fn _, _ ->
+                   {:ok, %{"matches" => huge_matches, "truncated" => false, "complete" => true}}
+                 end,
+                 memory_get: fn
+                   _, %{"path" => "/memory/semantic/big.md"} ->
+                     {:ok,
+                      %{
+                        "path" => "/memory/semantic/big.md",
+                        "exists" => true,
+                        "start_line" => 1,
+                        "end_line" => 200,
+                        "total_lines" => 200,
+                        "content" => big_lines
+                      }}
+
+                   _, %{"path" => "/memory/semantic/exit.md"} ->
+                     exit(:simulated_read_exit)
+                 end,
+                 list_space_messages: fn _, _, _ -> {:ok, []} end,
+                 llm_complete: fn messages, _tools, _opts, _id ->
+                   step = :counters.get(step_counter, 1)
+                   :counters.add(step_counter, 1, 1)
+
+                   case step do
+                     0 ->
+                       {:assistant, "",
+                        [
+                          %{id: "b1", name: "memory_search", args: %{"query" => "y"}},
+                          %{
+                            id: "b2",
+                            name: "memory_get",
+                            args: %{"path" => "/memory/semantic/big.md"}
+                          },
+                          %{
+                            id: "b3",
+                            name: "memory_get",
+                            args: %{"path" => "/memory/semantic/exit.md"}
+                          }
+                        ]}
+
+                     1 ->
+                       tool_results =
+                         messages
+                         |> Enum.filter(&(&1.role == "tool"))
+                         |> Enum.map(&Jason.decode!(&1.content))
+
+                       send(test_pid, {:bounded_mem_results, tool_results})
+                       {:final, "Handled bounded memory."}
+                   end
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-mem-b"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert :counters.get(typing_events, 1) == 1
+      assert :counters.get(typing_events, 2) == 1
+
+      assert_received {:bounded_mem_results, [bounded_search, bounded_get, exit_get]}
+      assert bounded_search["ok"] == true
+      assert bounded_search["truncated"] == true
+      assert byte_size(Jason.encode!(bounded_search["matches"])) <= 8_192
+
+      assert bounded_get["ok"] == true
+      assert bounded_get["truncated"] == true
+      assert byte_size(bounded_get["content"]) <= 8_192
+      assert bounded_get["end_line"] > 1
+      assert bounded_get["end_line"] < 200
+      assert String.ends_with?(bounded_get["content"], "\n")
+
+      assert exit_get == %{"error" => "memory_read_failed"}
+    end
+
+    test "episode trace appends via CAS without duplicates on replay and degrades cleanly on write failure",
+         %{workspace: workspace, resolved_alice: resolved} do
+      router_id = workspace["router_agent_id"]
+
+      previous_auth = SystemsRuntime.get_env(:salix_agent, :storage_authorization_mod)
+
+      SystemsRuntime.put_env(
+        :salix_agent,
+        :storage_authorization_mod,
+        SalixAgent.StorageAuthorization.Noop
+      )
+
+      on_exit(fn ->
+        if is_nil(previous_auth),
+          do: SystemsRuntime.delete_env(:salix_agent, :storage_authorization_mod),
+          else: SystemsRuntime.put_env(:salix_agent, :storage_authorization_mod, previous_auth)
+      end)
+
+      episode_path =
+        "/memory/episodes/" <> Date.to_iso8601(DateTime.to_date(SystemsClock.utc_now())) <> ".md"
+
+      {ev1, msg1} = group_mention_event("msg-ep-1", @alice, "first question\nwith newline")
+      {ev2, msg2} = group_mention_event("msg-ep-2", @alice, "second question")
+
+      run_with = fn ev, msg, reply, send_result ->
+        IMessageGroupReply.run_reply(ev, msg, resolved,
+          resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+          llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+          admit_billing: fn _, _ -> :ok end,
+          list_space_messages: fn _, _, _ -> {:ok, []} end,
+          llm_complete: fn _, _, _, _ -> {:final, reply} end,
+          send_group_reply: fn _, _, _, _, _ -> send_result end
+        )
+      end
+
+      assert :ok = run_with.(ev1, msg1, "first answer", {:ok, %{"message_id" => "s1"}})
+      assert_received {:group_reply_outcome, "replied"}
+
+      assert :ok = run_with.(ev2, msg2, "second answer", {:ok, %{"message_id" => "s2"}})
+      assert_received {:group_reply_outcome, "replied"}
+
+      # Replaying msg-ep-1 (either already_sent or normal send) does not duplicate the line.
+      assert :ok =
+               run_with.(ev1, msg1, "first answer", {:ok, %{"already_sent" => true}})
+
+      assert_received {:group_reply_outcome, "replied"}
+
+      assert :ok = run_with.(ev1, msg1, "first answer", {:ok, %{"message_id" => "s1-dup"}})
+      assert_received {:group_reply_outcome, "replied"}
+
+      assert {:ok, body} = SalixAgent.AgentWorkspace.read(router_id, episode_path)
+      lines = String.split(body, "\n", trim: true)
+      assert length(lines) == 2
+      assert Enum.at(lines, 0) =~ "msg-ep-1"
+      assert Enum.at(lines, 0) =~ "first question with newline"
+      assert Enum.at(lines, 0) =~ "first answer"
+      assert Enum.at(lines, 1) =~ "msg-ep-2"
+      assert Enum.at(lines, 1) =~ "second answer"
+
+      # Storage exit during episode write never fails the group reply outcome.
+      {ev3, msg3} = group_mention_event("msg-ep-3", @alice, "third question")
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev3, msg3, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 list_space_messages: fn _, _, _ -> {:ok, []} end,
+                 llm_complete: fn _, _, _, _ -> {:final, "third answer"} end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "s3"}} end,
+                 append_episode: fn _, _, _, _, _ -> exit(:simulated_storage_exit) end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
     end
   end
 
@@ -823,7 +1373,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                        "I cannot access files or send messages to other chats."}
     end
 
-    test "web.read_pages blocks private/internal URLs and loop enforces max_steps and max_tool_calls_per_step",
+    test "web_read_pages blocks private/internal URLs and loop enforces max_steps and max_tool_calls_per_step",
          %{resolved_alice: resolved} do
       test_pid = self()
       {ev, msg} = group_mention_event("msg-ssrf", @alice, "read internal metadata")
@@ -843,7 +1393,28 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                    {:ok,
                     [%{"title" => "Result", "url" => "https://example.com", "text" => query}]}
                  end,
-                 llm_complete: fn messages, _tools, _opts, _id ->
+                 llm_complete: fn messages, tools, _opts, _id ->
+                   for {protocol, model} <- [
+                         {"chat", "deepseek-flash"},
+                         {"responses", "gpt-6.1-sol"},
+                         {"anthropic", "claude-sonnet-4-6"}
+                       ] do
+                     cfg =
+                       SalixVerifiedKernel.Provider.Request.config(
+                         %{"protocol" => protocol, "model" => model},
+                         "sk-test",
+                         nil
+                       )
+
+                     SalixVerifiedKernel.Provider.Request.body(
+                       protocol,
+                       cfg,
+                       messages,
+                       tools,
+                       :complete
+                     )
+                   end
+
                    step = :counters.get(step_counter, 1)
                    :counters.add(step_counter, 1, 1)
 
@@ -854,13 +1425,13 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                         [
                           %{
                             id: "u1",
-                            name: "web.read_pages",
+                            name: "web_read_pages",
                             args: %{"urls" => ["http://169.254.169.254/latest/meta-data/"]}
                           },
-                          %{id: "s1", name: "web.search", args: %{"query" => "q1"}},
-                          %{id: "s2", name: "web.search", args: %{"query" => "q2"}},
-                          %{id: "s3", name: "web.search", args: %{"query" => "q3"}},
-                          %{id: "s4", name: "web.search", args: %{"query" => "q4"}}
+                          %{id: "s1", name: "web_search", args: %{"query" => "q1"}},
+                          %{id: "s2", name: "web_search", args: %{"query" => "q2"}},
+                          %{id: "s3", name: "web_search", args: %{"query" => "q3"}},
+                          %{id: "s4", name: "web_search", args: %{"query" => "q4"}}
                         ]}
 
                      1 ->
@@ -889,7 +1460,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       assert r5 == %{"error" => "too_many_tool_calls"}
       assert_received {:sent_after_cap, "Done safely."}
 
-      # Exceeding max_steps (4) exits cleanly with model_failed and sends nothing.
+      # Exceeding max_steps (4) exits cleanly with model_failed, clears typing, and sends nothing.
       {ev_loop, msg_loop} = group_mention_event("msg-loop", @alice, "loop forever")
 
       assert :ok =
@@ -897,10 +1468,14 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                  resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
                  llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
                  admit_billing: fn _, _ -> :ok end,
+                 set_typing: fn @agent_user, @group_space, active? ->
+                   send(test_pid, {:loop_typing, active?})
+                   :ok
+                 end,
                  list_space_messages: fn _, _, _ -> {:ok, []} end,
                  web_search: fn _, _ -> {:ok, []} end,
                  llm_complete: fn _, _, _, _ ->
-                   {:assistant, "", [%{id: "loop", name: "web.search", args: %{"query" => "x"}}]}
+                   {:assistant, "", [%{id: "loop", name: "web_search", args: %{"query" => "x"}}]}
                  end,
                  send_group_reply: fn _, _, _, _, _ ->
                    send(test_pid, :unexpected_loop_send)
@@ -909,6 +1484,8 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                )
 
       assert_received {:group_reply_outcome, "model_failed"}
+      assert_received {:loop_typing, true}
+      assert_received {:loop_typing, false}
       refute_received :unexpected_loop_send
     end
   end
@@ -1003,6 +1580,201 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                )
 
       assert_received {:group_reply_outcome, "error"}
+    end
+  end
+
+  describe "multimodal images and replied-parent context" do
+    test "fetches replied parent on @Comma mention, prioritizes and caps 4 images across trigger/parent/history, and encodes valid provider payloads",
+         %{workspace: workspace, resolved_alice: resolved} do
+      test_pid = self()
+      {ev, base_msg} = group_mention_event("msg-vis-1", @alice, "evaluate these")
+
+      msg =
+        base_msg
+        |> Map.put("reply_to_message_id", "msg-parent-photo")
+        |> Map.put("attachments", [%{"attachment_id" => "att-trigger"}])
+
+      replied_parent = %{
+        "id" => "msg-parent-photo",
+        "status" => "received",
+        "createdAt" => "2026-12-22T09:00:00Z",
+        "space" => %{"id" => @group_space},
+        "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+        "content" => %{
+          "type" => "app",
+          "url" => "https://example.com/post",
+          "layout" => %{
+            "title" => "Airport Queue",
+            "imageAttachmentId" => "att-parent"
+          }
+        }
+      }
+
+      history_items = [
+        # Newest first as Photon returns (order=desc)
+        %{
+          "id" => "msg-hist-newest",
+          "status" => "received",
+          "createdAt" => "2026-12-22T09:05:00Z",
+          "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+          "content" => %{"type" => "attachment", "attachmentId" => "att-hist-newest"}
+        },
+        %{
+          "id" => "msg-hist-pdf",
+          "status" => "received",
+          "createdAt" => "2026-12-22T09:04:00Z",
+          "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+          "content" => %{"type" => "attachment", "attachmentId" => "att-pdf"}
+        },
+        %{
+          "id" => "msg-hist-mid",
+          "status" => "received",
+          "createdAt" => "2026-12-22T09:03:00Z",
+          "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+          "content" => %{"type" => "attachment", "attachmentId" => "att-hist-mid"}
+        },
+        %{
+          "id" => "msg-hist-oldest",
+          "status" => "received",
+          "createdAt" => "2026-12-22T09:02:00Z",
+          "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+          "content" => %{"type" => "attachment", "attachmentId" => "att-hist-oldest"}
+        }
+      ]
+
+      fake_images = %{
+        "att-trigger" => {:ok, %{mime: "image/png", data: "png-trigger"}},
+        "att-parent" => {:ok, %{mime: "image/jpeg", data: "jpg-parent"}},
+        "att-hist-newest" => {:ok, %{mime: "image/png", data: "png-newest"}},
+        "att-pdf" => {:error, :unsupported_format},
+        "att-hist-mid" => {:ok, %{mime: "image/webp", data: "webp-mid"}},
+        "att-hist-oldest" => {:ok, %{mime: "image/png", data: "png-oldest"}}
+      }
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev, msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-parent-photo" -> {:ok, replied_parent} end,
+                 list_space_messages: fn @group_space, @agent_user, 25 -> {:ok, history_items} end,
+                 fetch_image: fn id ->
+                   send(test_pid, {:fetched_image, id})
+                   Map.fetch!(fake_images, id)
+                 end,
+                 llm_complete: fn messages, tools, _opts, _id ->
+                   send(test_pid, {:vision_llm, messages, tools})
+                   {:final, "Reviewed the images."}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-vis-1"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert_received {:fetched_image, "att-trigger"}
+      assert_received {:fetched_image, "att-parent"}
+      assert_received {:fetched_image, "att-hist-newest"}
+      assert_received {:fetched_image, "att-pdf"}
+      assert_received {:fetched_image, "att-hist-mid"}
+      refute_received {:fetched_image, "att-hist-oldest"}
+
+      assert_received {:vision_llm, [sys_msg, user_msg] = messages, tools}
+      assert sys_msg.content =~ "only receive messages sent after you were added"
+      assert user_msg.native_content_trusted == true
+
+      blocks = Jason.decode!(user_msg.content)
+      assert length(blocks) == 5
+      [%{"type" => "text", "text" => prompt_text} | image_blocks] = blocks
+
+      assert prompt_text =~
+               "Member 1: Airport Queue — https://example.com/post [image 2] [replied to]"
+
+      assert prompt_text =~ "Member 1: [attachment]"
+      assert prompt_text =~ "Member 1: [image 4]"
+      assert prompt_text =~ "Member 1: [image 3]"
+      assert prompt_text =~ "Current message from Requester:\n@Comma evaluate these [image 1]"
+
+      assert Enum.map(image_blocks, &get_in(&1, ["image_url", "url"])) == [
+               "data:image/png;base64," <> Base.encode64("png-trigger"),
+               "data:image/jpeg;base64," <> Base.encode64("jpg-parent"),
+               "data:image/png;base64," <> Base.encode64("png-newest"),
+               "data:image/webp;base64," <> Base.encode64("webp-mid")
+             ]
+
+      # Verify real verified-kernel request encoding across all three wire protocols.
+      for {protocol, model} <- [
+            {"chat", "deepseek-flash"},
+            {"responses", "gpt-6.1-sol"},
+            {"anthropic", "claude-sonnet-4-6"}
+          ] do
+        cfg =
+          SalixVerifiedKernel.Provider.Request.config(
+            %{"protocol" => protocol, "model" => model},
+            "sk-test",
+            nil
+          )
+
+        body =
+          SalixVerifiedKernel.Provider.Request.body(protocol, cfg, messages, tools, :complete)
+
+        case protocol do
+          "chat" ->
+            user_out = Enum.find(body["messages"], &(&1["role"] == "user"))
+            assert Enum.count(user_out["content"], &(&1["type"] == "image_url")) == 4
+
+          "responses" ->
+            user_out = Enum.find(body["input"], &(&1["role"] == "user"))
+            assert Enum.count(user_out["content"], &(&1["type"] == "input_image")) == 4
+
+          "anthropic" ->
+            user_out = Enum.find(body["messages"], &(&1["role"] == "user"))
+            assert Enum.count(user_out["content"], &(&1["type"] == "image")) == 4
+        end
+      end
+
+      # Episode trace stores only compact text tags, never base64 image data.
+      episode_path =
+        "/memory/episodes/" <> Date.to_iso8601(DateTime.to_date(SystemsClock.utc_now())) <> ".md"
+
+      assert {:ok, episode_body} =
+               SalixAgent.AgentWorkspace.read(workspace["router_agent_id"], episode_path)
+
+      assert episode_body =~ "msg-vis-1"
+      assert episode_body =~ "[image 1]"
+      refute episode_body =~ Base.encode64("png-trigger")
+    end
+
+    test "degrades cleanly when @Comma replied-parent lookup or image fetch fails", %{
+      resolved_alice: resolved
+    } do
+      test_pid = self()
+      {ev, base_msg} = group_mention_event("msg-vis-fallback", @alice, "look at this")
+
+      msg =
+        base_msg
+        |> Map.put("reply_to_message_id", "msg-missing-parent")
+        |> Map.put("attachments", [%{"attachment_id" => "att-boom"}])
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev, msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-missing-parent" ->
+                   {:error, {:photon, 404, %{"code" => "MESSAGE_NOT_FOUND"}}}
+                 end,
+                 list_space_messages: fn _, _, _ -> {:ok, []} end,
+                 fetch_image: fn "att-boom" -> exit(:boom) end,
+                 llm_complete: fn [_sys, user_msg], _tools, _opts, _id ->
+                   send(test_pid, {:fallback_user, user_msg})
+                   {:final, "Could not load the image, please resend."}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-vis-2"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert_received {:fallback_user, user_msg}
+      refute Map.has_key?(user_msg, :native_content_trusted)
+      assert user_msg.content =~ "@Comma look at this [attachment]"
     end
   end
 
@@ -1123,6 +1895,13 @@ defmodule CommaWeb.IMessageGroupReplyTest do
 
     {:ok, event} = PhotonIMessage.to_event(raw)
     {event, Map.put(event["message"], "transport", "photon")}
+  end
+
+  defp seed_memory!(agent_id, path, content) do
+    {:ok, ev} = SalixAgent.AgentWorkspace.prepare_write(agent_id, path, content)
+    op_id = "group-memory-seed:#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    assert {:ok, _} = SalixAgent.AgentWorkspace.seed_operation(agent_id, op_id, %{}, [ev])
+    :ok
   end
 
   defp user_id_for(@alice), do: @alice_user

@@ -206,3 +206,93 @@ test("prune keeps the current key and the most recently used others", () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("--apps caches umbrella apps and preserves fresh non-umbrella deps across config.exs edits", () => {
+  const root = mkdtempSync(join(tmpdir(), "mix-build-cache-"));
+  try {
+    const cache = join(root, "cache/key");
+    const app = join(root, "app");
+    const appsDir = join(app, "apps");
+    const configFile = join(app, "config/config.exs");
+    const buildDir = join(app, "_build");
+
+    // Build 1: umbrella app `alpha` (+ `beta` with custom `:app` name) and non-umbrella dep `mime`.
+    put(join(appsDir, "alpha/mix.exs"), 'def project, do: [app: :alpha]');
+    put(join(appsDir, "alpha/lib/alpha.ex"), "alpha1", 1_500);
+    put(join(appsDir, "beta_dir/mix.exs"), 'def project, do: [app: :beta]');
+    put(join(appsDir, "beta_dir/lib/beta.ex"), "beta1", 1_500);
+    put(configFile, "config :mime, :types, %{a: 1}", 1_500);
+    put(join(buildDir, "prod/lib/mime/ebin/Elixir.MIME.beam"), "mime-v1", 2_000);
+    put(join(buildDir, "prod/lib/salix_verified_kernel/ebin/k.beam"), "vk-v1", 2_000);
+
+    run("restore", "--apps", appsDir, cache, buildDir, join(app, "config"), appsDir);
+    const alphaFirstMtime = mtime(join(appsDir, "alpha/lib/alpha.ex"));
+    put(join(buildDir, "prod/lib/alpha/ebin/alpha.beam"), "alpha-beam-1", 2_500);
+    put(join(buildDir, "prod/lib/beta/ebin/beta.beam"), "beta-beam-1", 2_500);
+    put(join(buildDir, "prod/consolidated/Elixir.Inspect.beam"), "cons-1", 2_500);
+    put(join(buildDir, "prod/.mix/compile.lock"), "lock-1", 2_500);
+    run("save", "--apps", appsDir, cache, buildDir);
+
+    assert.equal(existsSync(join(cache, "build/prod/lib/alpha/ebin/alpha.beam")), true);
+    assert.equal(existsSync(join(cache, "build/prod/lib/beta/ebin/beta.beam")), true);
+    assert.equal(existsSync(join(cache, "build/prod/consolidated/Elixir.Inspect.beam")), true);
+    assert.equal(existsSync(join(cache, "build/prod/.mix/compile.lock")), true);
+    assert.equal(existsSync(join(cache, "build/prod/lib/mime")), false);
+    assert.equal(existsSync(join(cache, "build/prod/lib/salix_verified_kernel")), false);
+
+    // Build 2: config.exs changes and the deps layer compiled a brand-new `mime` + `new_dep`,
+    // while `alpha` and `beta` sources are unchanged.
+    rmSync(buildDir, { recursive: true, force: true });
+    put(join(appsDir, "alpha/lib/alpha.ex"), "alpha1", 1_600);
+    put(join(appsDir, "beta_dir/lib/beta.ex"), "beta1", 1_600);
+    put(configFile, "config :mime, :types, %{b: 2}", 1_600);
+    put(join(buildDir, "prod/lib/mime/ebin/Elixir.MIME.beam"), "mime-v2", 3_000);
+    put(join(buildDir, "prod/lib/salix_verified_kernel/ebin/k.beam"), "vk-v2", 3_000);
+    put(join(buildDir, "prod/lib/new_dep/ebin/n.beam"), "new-dep", 3_000);
+
+    const out = run(
+      "restore",
+      "--apps",
+      appsDir,
+      cache,
+      buildDir,
+      join(app, "config"),
+      appsDir
+    );
+    assert.match(out, /restored, 4 unchanged and 1 changed/);
+
+    // Fresh non-umbrella deps are preserved (neither overwritten nor deleted).
+    assert.equal(
+      readFileSync(join(buildDir, "prod/lib/mime/ebin/Elixir.MIME.beam"), "utf8"),
+      "mime-v2"
+    );
+    assert.equal(
+      readFileSync(
+        join(buildDir, "prod/lib/salix_verified_kernel/ebin/k.beam"),
+        "utf8"
+      ),
+      "vk-v2"
+    );
+    assert.equal(
+      readFileSync(join(buildDir, "prod/lib/new_dep/ebin/n.beam"), "utf8"),
+      "new-dep"
+    );
+    // Umbrella apps and consolidated/.mix are restored incrementally; unchanged source keeps old mtime.
+    assert.equal(
+      readFileSync(join(buildDir, "prod/lib/alpha/ebin/alpha.beam"), "utf8"),
+      "alpha-beam-1"
+    );
+    assert.equal(
+      readFileSync(join(buildDir, "prod/lib/beta/ebin/beta.beam"), "utf8"),
+      "beta-beam-1"
+    );
+    assert.equal(
+      readFileSync(join(buildDir, "prod/consolidated/Elixir.Inspect.beam"), "utf8"),
+      "cons-1"
+    );
+    assert.equal(mtime(join(appsDir, "alpha/lib/alpha.ex")), alphaFirstMtime);
+    assert.ok(mtime(configFile) > alphaFirstMtime, "changed config.exs is marked stale");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

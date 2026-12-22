@@ -4,7 +4,8 @@ defmodule BridgeForTeamsWeb.DashboardAPITriageTest do
   """
   use BridgeForTeamsWeb.DashboardCase, async: false
 
-  alias BridgeForTeams.{Agents, Memberships, ProjectKnowledge}
+  alias BridgeForTeams.{Agents, Memberships}
+  alias BridgeForTeams.TestSupport.KnowledgeFixtures
   alias BridgeForTeams.Salix.ReadCache
 
   defmodule Stub do
@@ -294,11 +295,11 @@ defmodule BridgeForTeamsWeb.DashboardAPITriageTest do
 
   defp seed_assertion(project, user, kind, content, ref) do
     source = %{type: "slack_receipt", ref: ref, observed_at: SystemsClock.utc_now()}
-    _ = ProjectKnowledge.register_alias(project.id, {:person, user.id}, user.name, source)
-    _ = ProjectKnowledge.register_alias(project.id, {:project, project.id}, project.name, source)
+    _ = KnowledgeFixtures.register_alias(project.id, {:person, user.id}, user.name, source)
+    _ = KnowledgeFixtures.register_alias(project.id, {:project, project.id}, project.name, source)
 
     {:ok, assertion} =
-      ProjectKnowledge.append_assertion(
+      KnowledgeFixtures.append_assertion(
         project.id,
         kind,
         content,

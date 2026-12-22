@@ -197,7 +197,7 @@ export function macAppsHostDistPath(appDir: string) {
   return resolve(sharedMacOSNativeDistDir(appDir), macAppsBinaryName);
 }
 
-/** Shared SkydiveHost binary (Pion + thin C/ObjC) and its minimal Rust `skydive_rtc` media library. */
+/** Prebuilt SkydiveHost binary and `skydive_rtc` media library from `monoid.garden` public release. */
 export function skydiveHostBinaryName(platform: string = currentPlatform) {
   return platform === "win32" ? "SkydiveHost.exe" : "SkydiveHost";
 }

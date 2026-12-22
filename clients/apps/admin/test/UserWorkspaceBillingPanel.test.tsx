@@ -133,6 +133,71 @@ describe("UserWorkspaceBillingPanel", () => {
     expect(confirmation).not.toBeInTheDocument();
   });
 
+  it("shows a model the product's model policy sets and offers only the platform model as a change", async () => {
+    const models = workspaceAgentModelsFixture({
+      worker: {
+        agent_id: "agent_worker",
+        role: "worker" as const,
+        source: "org_policy" as const,
+        model: "gpt-5.6-terra",
+        provider: "openai",
+        selection: { kind: "catalog" as const, model: "gpt-5.6-terra" },
+      },
+    });
+    const api = {
+      getUserWorkspaceSignalNumber: vi.fn().mockReturnValue(ok(noSignalNumber)),
+      getUserWorkspaceSandboxLimit: vi.fn().mockReturnValue(ok(defaultSandboxLimit)),
+      getUserWorkspaceAlwaysOn: vi.fn().mockReturnValue(ok(defaultAlwaysOn)),
+      getUserWorkspaceAgentModels: vi.fn().mockReturnValue(ok(models)),
+      getUserWorkspaceBilling: vi.fn().mockReturnValue(
+        ok({
+          workspace: {
+            id: "wsp_owner",
+            name: "Owner Workspace",
+            status: "ready",
+            tenant_id: "tnt_owner",
+            group_id: "grp_owner",
+            billing_account_id: "billing_owner",
+            created_at: 1_784_880_000,
+            updated_at: 1_784_880_500,
+          },
+          billing: {
+            account_id: "billing_owner",
+            account_status: "active",
+            current_credits: 1_200,
+            active_grants: [],
+            has_more: false,
+          },
+        })
+      ),
+    } satisfies Partial<AdminApiShape>;
+    const interaction = userEvent.setup({ delay: null });
+
+    await mountPanel(api, {
+      id: "usr_owner",
+      email: "owner@example.com",
+      name: "Owner",
+      status: "active",
+    });
+
+    expect(
+      screen.getByText("gpt-5.6-terra · Model policy · openai · agent_worker")
+    ).toBeVisible();
+
+    await interaction.click(
+      screen.getByRole("button", { name: "Change Worker model" })
+    );
+    await settle();
+    const picker = screen.getByRole("combobox", { name: "Worker model" });
+    expect(picker).toHaveValue("current");
+    expect(
+      screen.getByRole("option", { name: "gpt-5.6-terra (current choice)" })
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Change model…" })).toBeDisabled();
+    await interaction.selectOptions(picker, "Platform default (GPT-5.6 Luna)");
+    expect(screen.getByRole("button", { name: "Change model…" })).toBeEnabled();
+  });
+
   it("shows the Tenant and Agent group ids that the Workspace references", async () => {
     const api = {
       getUserWorkspaceSignalNumber: vi.fn().mockReturnValue(ok(noSignalNumber)),

@@ -485,6 +485,29 @@ fn sh_debug_panel(parent : view::View, entry : comma_app_state::SessionHistoryEn
   })
 }
 
+// Shared bounds for the toolbar and wheel, in fractions of the folded axis.
+fn sh_window(anchor : Double, size : Double, pointer~ : Double = 0.0) -> Option[(Double, Double)] {
+  if size >= 1.0 { return None }
+  let span = if size < 0.00001 { 0.00001 } else { size }
+  let left = anchor - pointer * span
+  let start = if left < 0.0 { 0.0 } else if left > 1.0 - span { 1.0 - span } else { left }
+  Some((start, start + span))
+}
+
+// sessionWheelWindow operates on the folded base axis, before conversion to milliseconds.
+// The outer option is event ownership; the inner None restores the whole axis.
+fn sh_wheel(from : Double, to : Double, zoomed : Bool, w : view::Wheel) -> Option[Option[(Double, Double)]] {
+  if w.w <= 0.0 || to <= from { return None }
+  let pan = (w.mods & ui::wheel_mod_shift) != 0 || w.dx.abs() > w.dy.abs()
+  if pan && !zoomed { return None }
+  let size = to - from
+  let delta = if pan && w.dx != 0.0 { w.dx } else { w.dy }
+  let scaled = if pan { size } else { size * dmath::exp(delta * 0.002) }
+  let pointer = if pan { 0.0 } else { w.x / w.w }
+  let anchor = from + (if pan { delta / w.w } else { pointer }) * size
+  Some(sh_window(anchor, scaled, pointer~))
+}
+
 // Top 3-swim-lane timeline overview (P2-220): Input / Model / Tool lanes, zoom In/Out/All,
 // drag-select range filter, idle-gap markers, click bar to select & jump in ledger.
 fn sh_timeline_overview(
@@ -522,6 +545,22 @@ fn sh_timeline_overview(
     let _ = sec.shrink(view::Live::Is(0.0))
       .says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("session_timeline_title")))))
 
+    let active_idle : signals::Signal[Option[(Int, Double, String)]] = signals::signal(None)
+    let zoomable = fn() {
+      let (model, axis) = tl_memo.get()
+      axis.base_position(model.end_ms) > axis.base_position(model.start_ms)
+    }
+    let change_zoom = fn(window : Option[(Double, Double)]) {
+      let base = signals::untracked(fn() { tl_memo.get().1 })
+      comma_ui::cause(fn() {
+        zoom.set(match window {
+          None => None
+          Some((a, b)) => Some((base.base_time_at(a), base.base_time_at(b)))
+        })
+        range.set(None)
+        active_idle.set(None)
+      })
+    }
     // Toolbar: title, active-time label, Zoom In / Zoom Out / All, Reset Filter
     let _ = sec.box(fn(bar : view::View) -> Unit {
       // `.comma-session-overview-toolbar`: gap 8px, padding 10px 10px
@@ -531,45 +570,22 @@ fn sh_timeline_overview(
       let _ = words_node(bar, fn() { msg("session_timeline_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
       let _ = words_node(bar, fn() { msg("session_timeline_time") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
       let _ = spring_node(bar)
-      let zoomable = fn() {
-        let (model, base_axis) = tl_memo.get()
-        base_axis.base_position(model.end_ms) > base_axis.base_position(model.start_ms)
-      }
       let _ = comma_ui::button_node(bar, fn() { msg("session_timeline_zoom_in") }, fn() {
         let ax = signals::untracked(fn() { active_axis.get() })
         let (f, t) = match signals::untracked(fn() { range.get() }) {
           Some((rs, re)) => (rs, re)
           None => (0.5, 1.0)
         }
-        let ns = ax.time_at(f)
-        let ne = ax.time_at(t)
-        comma_ui::cause(fn() {
-          zoom.set(Some((ns, ne)))
-          range.set(None)
-        })
+        let size = ax.to - ax.from
+        change_zoom(sh_window(ax.from + f * size, (t - f) * size))
       }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { !zoomable() })
       let _ = comma_ui::button_node(bar, fn() { msg("session_timeline_zoom_out") }, fn() {
-        let (_, base_axis) = signals::untracked(fn() { tl_memo.get() })
         let ax = signals::untracked(fn() { active_axis.get() })
-        let cur = ax.to - ax.from
-        let next_size = if cur * 2.0 > 1.0 { 1.0 } else { cur * 2.0 }
-        let center = (ax.from + ax.to) / 2.0
-        let raw_s = center - next_size / 2.0
-        let s = if raw_s < 0.0 { 0.0 } else if raw_s > 1.0 - next_size { 1.0 - next_size } else { raw_s }
-        comma_ui::cause(fn() {
-          if next_size >= 0.999 {
-            zoom.set(None)
-          } else {
-            zoom.set(Some((base_axis.base_time_at(s), base_axis.base_time_at(s + next_size))))
-          }
-          range.set(None)
-        })
+        let size = (ax.to - ax.from) * 2.0
+        change_zoom(sh_window((ax.from + ax.to - size) / 2.0, size))
       }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { zoom.get().is_none() })
       let _ = comma_ui::button_node(bar, fn() { msg("session_timeline_zoom_all") }, fn() {
-        comma_ui::cause(fn() {
-          zoom.set(None)
-          range.set(None)
-        })
+        change_zoom(None)
       }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { zoom.get().is_none() })
       bar.show(fn() { range.get().is_some() }, fn(rst : view::View) {
         let _ = comma_ui::button_node(rst, fn() { msg("session_timeline_reset") }, fn() {
@@ -583,7 +599,6 @@ fn sh_timeline_overview(
     let label_col_w = 44.0 // `.comma-session-overview-plot { grid-template-columns: 44px minmax(0, 1fr) }`
     let drag_origin : signals::Ref[Option[Double]] = signals::ref_new(None)
     let track_w : signals::Signal[Double] = signals::signal(280.0)
-    let active_idle : signals::Signal[Option[(Int, Double, String)]] = signals::signal(None)
     let lane_tracks_of = fn(model : comma_app_state::SessionTimelineModel, lane : Int) -> Int {
       if lane >= 0 && lane < model.tracks.length() && model.tracks[lane] > 1 { model.tracks[lane] } else { 1 }
     }
@@ -633,6 +648,14 @@ fn sh_timeline_overview(
         }
         let _ = trk.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::By(fn() { Some(plot_h()) })).clips(view::Live::Is(true))
           .cursor(view::Live::Is(Some(view::Cursor::Crosshair)))
+          .on_wheel_moves(fn(w : view::Wheel) -> Bool {
+            if !zoomable() { return false }
+            let ax = active_axis.get()
+            guard sh_wheel(ax.from, ax.to, zoom.get() != None, w) is Some(window) else { return false }
+            if window == None && zoom.get() == None { return true }
+            change_zoom(window)
+            true
+          })
           .on_drag(fn(d : view::Drag) {
             let w = if d.w > 1.0 { d.w } else { signals::untracked(actual_w) }
             if d.w > 1.0 && d.w != signals::untracked(fn() { track_w.get() }) {

@@ -1,0 +1,427 @@
+// AscNewTabSection, AscPanel and the parts of AscKit shared by both surfaces.
+import "color"
+import "comma_app_state"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn asc_entry(name : String) -> (String, String, String) {
+  match name {
+    "xcode-cloud" => ("asc_view_xcode_cloud", "asc_view_xcode_cloud_summary", "CloudIcon")
+    "testflight" => ("asc_view_testflight", "asc_view_testflight_summary", "AirplaneIcon")
+    "app-info" => ("asc_view_app_info", "asc_view_app_info_summary", "CircleInfoIcon")
+    "iap" => ("asc_view_iap", "asc_view_iap_summary", "ShoppingBagIcon")
+    "app-clips" => ("asc_view_app_clips", "asc_view_app_clips_summary", "SquareCursorIcon")
+    "app-review" => ("asc_view_app_review", "asc_view_app_review_summary", "CircleCheckIcon")
+    "aso" => ("asc_view_aso", "asc_view_aso_summary", "SearchIcon")
+    _ => ("asc_view_sales", "asc_view_sales_summary", "SignalBarsIcon")
+  }
+}
+
+fn asc_icon(name : String) -> String { asc_entry(name).2 }
+fn asc_title(name : String) -> String { msg(asc_entry(name).0) }
+fn asc_description(name : String) -> String { msg(asc_entry(name).1) }
+
+fn asc_needle(query : String) -> String {
+  let q = ascii_lower(query.trim(" \t\r\n").to_string())
+  if q.contains(".") || q.contains("/") || q.contains(":") { "" } else { q }
+}
+
+fn asc_matches(name : String, query : String) -> Bool {
+  let q = asc_needle(query)
+  q == "" || ascii_lower(asc_title(name)).contains(q) || ascii_lower(asc_description(name)).contains(q)
+}
+
+fn asc_act(m : comma_app_state::AppModel, a : comma_app_state::SidebarAct) -> Unit {
+  m.act(comma_app_state::AppAction::Sidebar(a))
+}
+
+fn asc_pad(p : view::View, x : Double, y : Double) -> Unit {
+  let _ = p.padding(view::Live::Is((x, y, x, y)))
+}
+
+fn asc_row(p : view::View, gap : Double) -> Unit {
+  let _ = p.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(gap))
+}
+
+// asc.css: 3.5% ink below light cards, 5% white above the dark canvas.
+fn asc_canvas() -> Int64 {
+  let c = comma_ui::colors()
+  if comma_ui::is_dark() { c.main_panel_bg } else { color::mix_rgba_oklab(c.fg_primary, 0.035, c.main_panel_bg) }
+}
+
+fn asc_surface() -> Int64 {
+  let c = comma_ui::colors()
+  if comma_ui::is_dark() { color::mix_rgba_oklab(c.fg_white, 0.05, c.main_panel_bg) } else { c.bg_primary }
+}
+
+fn asc_divider(c : view::View, left : Double) -> Unit {
+  let _ = c.box(fn(line : view::View) {
+    let _ = line.padding(view::Live::Is((left, 0.0, comma_tokens::space_lg, 0.0)))
+    let _ = comma_ui::divider_node(line)
+  })
+}
+
+fn asc_card(parent : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(c : view::View) {
+    comma_ui::face(c, fn() { comma_tokens::radius_xl }, asc_surface,
+      edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) },
+      shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    body(c)
+  })
+}
+
+fn asc_label(p : view::View, title : String, big~ : Bool = false) -> Unit {
+  let _ = words_node(p, fn() { title }, if big { comma_tokens::type_regular } else { comma_tokens::type_small },
+    fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
+}
+
+fn asc_note(p : view::View, line : String, wrap~ : Bool = false) -> Unit {
+  let _ = words_node(p, fn() { line }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap~, max_lines=if wrap { 0 } else { 1 })
+}
+
+// AscAppIcon: load public artwork through the browser's credential-free
+// picture path. An unavailable icon leaves the app's own initial.
+fn asc_app_icon(p : view::View, m : comma_app_state::AppModel, app : comma_protocol::AscApp, side : Double) -> Unit {
+  let url = app.icon_url.unwrap_or("")
+  let key = if url.starts_with("https://") { web_picture_key(url) } else { "" }
+  if key != "" {
+    p.reacts(fn() { m.media_of(key) is None }, fn(missing : Bool) {
+      if missing { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key)))) }
+    })
+  }
+  p.switch_by(fn() { if key == "" { None } else { m.media_of(key) } }, fn(tile : view::View, media : Option[comma_app_state::MediaState]) {
+    let _ = tile.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    // AscAppIcon rounded-[22.5%]
+    comma_ui::face(tile, fn() { side * 0.225 }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    if media is Some(comma_app_state::MediaState::MediaHere(bytes, _)) && picture_sides(bytes).is_some() {
+      ui::add_image(mem_key(key), bytes)
+      let _ = tile.image(view::Live::Is(Some((mem_key(key), "", 0))))
+    } else {
+      let words = app.name.trim(" ").to_string().split(" ")
+      let first = if words.is_empty() { "" } else { words[0] }
+      let _ = words_node(tile, fn() { comma_ui::initials(first) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    }
+  })
+}
+
+fn asc_switcher(p : view::View, f : Frame, s : comma_protocol::AscStatus, app : comma_protocol::AscApp) -> Unit {
+  if s.apps.length() < 2 {
+    asc_app_icon(p, f.model, app, comma_ui::tw(5.0))
+    asc_label(p, app.name)
+    return
+  }
+  let open = signals::signal(false)
+  let anchor = plain_button(p, fn() { msg("asc_switch_app") + ": " + app.name }, fn() { open.set(true) }, fn(b : view::View) {
+    asc_row(b, comma_tokens::space_sm)
+    asc_pad(b, comma_tokens::space_sm, comma_tokens::space_xs)
+    asc_app_icon(b, f.model, app, comma_ui::tw(5.0))
+    asc_label(b, app.name)
+    let _ = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+  }, disabled=fn() { f.model.asc.get().acting != "" })
+  comma_ui::menu_node(f.layer, anchor, open, fn() {
+    let rows : Array[comma_ui::MenuRow] = []
+    for a in s.apps {
+      rows.push(comma_ui::menu_item(a.name, fn() {
+        if a.id != app.id { asc_act(f.model, comma_app_state::SidebarAct::AscDo("default-app", a.id)) }
+      }, checked=a.id == app.id, key=a.id, leading=fn(tile : view::View) { asc_app_icon(tile, f.model, a, comma_ui::tw(4.0)) }))
+    }
+    rows
+  }, label=msg("asc_switch_app"))
+}
+
+fn asc_header(p : view::View, f : Frame, current : () -> comma_protocol::AscSnapshot, name : String, turning : () -> Bool) -> Unit {
+  let _ = p.box(fn(h : view::View) {
+    asc_row(h, comma_tokens::space_md)
+    asc_pad(h, comma_tokens::space_lg, if name == "" { 0.0 } else { comma_tokens::space_sm })
+    asc_label(h, if name == "" { msg("asc_title") } else { asc_title(name) }, big=true)
+    let _ = spring_node(h)
+    h.switch_by(fn() { current().status }, fn(menu : view::View, status : Option[comma_protocol::AscStatus]) {
+      if status is Some(s) && s.app() is Some(app) {
+        asc_row(menu, comma_tokens::space_md)
+        asc_switcher(menu, f, s, app)
+      }
+    })
+    if name == "" { return }
+    h.switch_by(fn() {
+      let v = current()
+      (v.read_at, v.reading || turning(), v.stale)
+    }, fn(refresh : view::View, state : (Option[Int64], Bool, Bool)) {
+      if state.0 is Some(at) {
+        asc_row(refresh, comma_tokens::space_md)
+        asc_note(refresh, if state.1 { msg("asc_refreshing") } else if state.2 { msg("asc_shell_update_failed") }
+          else { msg("asc_updated", args=[("time", origin_time_label(at, at))]) })
+        let icon = browser_tool_button(refresh, fn() { ic("ReloadIcon") }, fn() { msg("asc_refresh") },
+          fn() { asc_act(f.model, comma_app_state::SidebarAct::AscDo("refresh", name)) }, disabled=fn() { state.1 })
+        if state.1 { comma_ui::task_status_spin(icon) }
+      }
+    })
+  })
+}
+
+fn asc_state(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::AscSnapshot, name : String) -> Unit {
+  let _ = p.gap(view::Live::Is(comma_tokens::space_lg))
+  asc_pad(p, comma_tokens::space_lg, comma_tokens::space_lg)
+  let retry = fn() { asc_act(m, comma_app_state::SidebarAct::AscDo("refresh", name)) }
+  if v.reading || v.problem is None {
+    let spin = comma_ui::icon_node(p, ic("CircleDashedIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_tertiary })
+    comma_ui::task_status_spin(spin)
+    return
+  }
+  let disabled = v.problem == Some(comma_protocol::AscProblem::Disabled)
+  if disabled || v.problem == Some(comma_protocol::AscProblem::LoadFailed) {
+    asc_label(p, if disabled { msg("asc_shell_disabled_title") } else { msg("asc_shell_load_failed_title") })
+    asc_note(p, if disabled { msg("asc_disabled") } else { msg("asc_shell_load_failed_body") }, wrap=true)
+    let _ = comma_ui::button_node(p, fn() { if disabled { msg("asc_shell_open_plugins") } else { msg("asc_retry") } }, fn() {
+      if disabled { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))) }
+      else { retry() }
+    }, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+    return
+  }
+  let compact = name == ""
+  let again = v.problem == Some(comma_protocol::AscProblem::Reauthorize)
+  let _ = p.box(fn(identity : view::View) {
+    if compact { asc_row(identity, comma_tokens::space_lg) }
+    else { let _ = identity.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)) }
+    let _ = identity.box(fn(mark : view::View) {
+      let side = if compact { comma_ui::tw(8.0) } else { comma_ui::tw(14.0) }
+      let _ = mark.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      comma_ui::face(mark, fn() { if compact { comma_tokens::radius_lg } else { comma_tokens::radius_2xl } }, asc_surface, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      let _ = comma_ui::brand_logo_node(mark, "AppStoreConnectProviderLogo", if compact { comma_ui::tw(4.0) } else { comma_ui::tw(8.0) })
+    })
+    let _ = identity.box(fn(copy : view::View) {
+      let _ = copy.shrink(view::Live::Is(1.0)).gap(view::Live::Is(comma_tokens::space_xxs))
+      asc_label(copy, if again { msg("asc_reconnect_title") } else { msg("asc_connect_title") })
+      asc_note(copy, if v.task.is_some() { msg("asc_shell_connect_waiting") } else if again { msg("asc_reconnect_body") } else { msg("asc_connect_body") }, wrap=true)
+    })
+  })
+  let _ = p.box(fn(actions : view::View) {
+    asc_row(actions, comma_tokens::space_md)
+    if compact { let _ = gap_node(actions, w=comma_tokens::space_4xl + comma_tokens::space_lg - comma_tokens::space_md) }
+    if v.task.is_some() {
+      let _ = comma_ui::button_node(actions, fn() { msg("asc_shell_connect_done") }, retry, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+    }
+    let action = if v.task.is_some() { msg("asc_shell_connect_open_task") } else { msg("asc_connect_action") }
+    let _ = plain_button(actions, fn() { action }, fn() {
+      match v.task {
+        Some(t) => asc_act(m, comma_app_state::SidebarAct::AscTask(t.0, t.1, msg("asc_connect_task_title")))
+        None => asc_act(m, comma_app_state::SidebarAct::AscDo("connect", ""))
+      }
+    }, fn(b : view::View) {
+      asc_pad(b, comma_tokens::space_lg, comma_tokens::space_xs)
+      let _ = b.height(view::Live::Is(Some(comma_ui::tw(7.0)))).lies_along(view::Live::Is(view::Lies::Middle))
+      comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { if v.acting != "" { comma_ui::colors().fg_tertiary } else { comma_ui::colors().fg_primary } })
+      let _ = words_node(b, fn() { action }, comma_tokens::type_mini, fn() { comma_ui::colors().bg_primary }, weight=comma_tokens::weight_medium)
+    }, disabled=fn() { v.acting != "" })
+  })
+}
+
+fn asc_line(v : comma_protocol::AscSnapshot, name : String) -> comma_protocol::AscSummaryItem {
+  if v.summary is Some(summary) {
+    for item in summary.items { if item.view == name { return item } }
+  }
+  comma_protocol::AscSummaryItem::{ view: name, tone: "neutral", text: asc_description(name) }
+}
+
+fn asc_link(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::AscSnapshot, name : String, queue~ : Bool = false) -> Unit {
+  let item = asc_line(v, name)
+  let title = asc_title(name)
+  let attention = item.tone == "attention"
+  let _ = plain_button(p, fn() { title + ": " + item.text }, fn() {
+    asc_act(m, comma_app_state::SidebarAct::OpenAsc(v.workspace, name))
+  }, fn(b : view::View) {
+    asc_row(b, comma_tokens::space_lg)
+    asc_pad(b, comma_tokens::space_lg, comma_tokens::space_md)
+    if queue {
+      let _ = b.box(fn(dot : view::View) {
+        let _ = dot.width(view::Live::Is(Some(comma_ui::tw(1.5)))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if attention { comma_ui::colors().fg_warning_primary } else { comma_ui::colors().fg_quinary } }))
+      })
+      asc_label(b, title)
+    } else {
+      let _ = b.box(fn(tile : view::View) {
+        let _ = tile.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let logo = match name { "xcode-cloud" => asc_xcode_logo; "testflight" => asc_testflight_logo; _ => None }
+        if logo is Some(bytes) {
+          let key = mem_key("asc-logo:" + name)
+          ui::add_image(key, bytes)
+          let _ = tile.clips(view::Live::Is(true)).image(view::Live::Is(Some((key, "", 0))))
+        } else {
+          let _ = comma_ui::icon_node(tile, ic(asc_icon(name)), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_secondary })
+        }
+      })
+    }
+    let _ = b.box(fn(copy : view::View) {
+      let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs)).clips(view::Live::Is(true))
+      if !queue { asc_label(copy, title) }
+      if v.summary is None && v.reading {
+        let _ = copy.box(fn(bar : view::View) {
+          let _ = bar.width(view::Live::Is(Some(comma_ui::tw(28.0)))).height(view::Live::Is(Some(comma_ui::tw(2.5)))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+        })
+      } else { asc_note(copy, item.text) }
+    })
+    if !queue && item.tone != "neutral" {
+      let _ = comma_ui::badge_node(b, fn() { if attention { msg("asc_readiness_attention") } else { msg("asc_readiness_progress") } }, tone=if attention { comma_ui::Tone::Warning } else { comma_ui::Tone::Gray })
+    }
+    let _ = comma_ui::icon_node(b, ic("ChevronRightSmallIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+  })
+}
+
+fn asc_hero(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::AscSnapshot, app : String, summary : comma_protocol::AscSummary) -> Unit {
+  let needs : Array[String] = []
+  let progress : Array[String] = []
+  let issues : Array[String] = []
+  for name in comma_protocol::asc_views {
+    let item = asc_line(v, name)
+    if item.tone == "attention" {
+      needs.push(name)
+      issues.push(asc_title(name) + ": " + item.text)
+    } else if item.tone == "progress" { progress.push(name) }
+  }
+  let queue = if needs.is_empty() { progress } else { needs }
+  let ready = summary.items.length() - needs.length() - progress.length()
+  let title = if queue.is_empty() { msg("asc_hero_ready") }
+    else if needs.is_empty() { msg("asc_hero_progress", args=[("count", progress.length().to_string())]) }
+    else { msg("asc_hero_attention", args=[("count", needs.length().to_string())]) }
+  asc_card(p, fn(c : view::View) {
+    let _ = c.box(fn(h : view::View) {
+      asc_row(h, comma_tokens::space_md)
+      asc_pad(h, comma_tokens::space_lg, comma_tokens::space_lg)
+      if queue.is_empty() {
+        let _ = comma_ui::icon_node(h, ic("CircleCheckIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_success_primary })
+      }
+      let _ = h.box(fn(words : view::View) {
+        let _ = words.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+        asc_label(words, title, big=true)
+        asc_note(words, msg("asc_hero_ratio", args=[("ready", ready.to_string()), ("total", summary.items.length().to_string())]))
+      })
+      let host = comma_app_state::sidebar_host(m.route.untracked())
+      if !needs.is_empty() && !host.starts_with("place:") && host != "" {
+        let all = needs.length() > 1
+        let prompt = if all { msg("asc_agent_prompt_all", args=[("app", app), ("issues", issues.join(msg("asc_agent_list_separator")))]) }
+          else { msg("asc_agent_prompt", args=[("app", app), ("view", asc_title(needs[0])), ("issue", asc_line(v, needs[0]).text)]) }
+        let _ = comma_ui::button_node(h, fn() { if all { msg("asc_agent_all") } else { msg("asc_agent_action") } }, fn() {
+          asc_act(m, comma_app_state::SidebarAct::AscDraft(prompt))
+          m.say(msg("asc_agent_drafted"))
+        }, words_shown=fn() { if all { msg("asc_agent_action_all") } else { msg("asc_agent_action") } },
+          hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Small)
+      }
+    })
+    for name in queue {
+      asc_divider(c, comma_tokens::space_lg)
+      asc_link(c, m, v, name, queue=true)
+    }
+  })
+}
+
+fn asc_list(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::AscSnapshot, names : Array[String]) -> Unit {
+  asc_card(p, fn(c : view::View) {
+    for i, name in names {
+      if i > 0 { asc_divider(c, comma_tokens::space_lg * 2.0 + comma_tokens::space_3xl) }
+      asc_link(c, m, v, name)
+    }
+  })
+}
+
+fn asc_new_tab(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::AscSnapshot, app : String, query : String) -> Unit {
+  if asc_needle(query) != "" {
+    let names : Array[String] = []
+    for name in ["xcode-cloud", "testflight", "app-info", "app-clips", "app-review", "iap", "sales-reports", "aso"] {
+      if asc_matches(name, query) { names.push(name) }
+    }
+    if names.is_empty() { asc_note(p, msg("asc_search_empty", args=[("query", query.trim(" \t\r\n").to_string())])) }
+    else { asc_list(p, m, v, names) }
+    return
+  }
+  if v.stale { asc_note(p, msg("asc_shell_update_failed")) }
+  if v.summary is Some(summary) { asc_hero(p, m, v, app, summary) }
+  else if v.reading { asc_note(p, msg("asc_refreshing")) }
+  else {
+    asc_note(p, msg("asc_shell_load_failed_title"))
+    let _ = comma_ui::button_node(p, fn() { msg("asc_retry") }, fn() { asc_act(m, comma_app_state::SidebarAct::AscDo("refresh", "")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+  }
+  for phase in [(msg("asc_phase_build"), ["xcode-cloud", "testflight"]), (msg("asc_phase_listing"), ["app-info", "iap", "app-clips"]), (msg("asc_phase_review"), ["app-review"]), (msg("asc_phase_growth"), ["aso", "sales-reports"])] {
+    let _ = p.box(fn(section : view::View) {
+      let _ = section.gap(view::Live::Is(comma_tokens::space_md))
+      let _ = section.box(fn(h : view::View) {
+        asc_pad(h, comma_tokens::space_lg, comma_tokens::space_xxs)
+        asc_label(h, phase.0)
+      })
+      asc_list(section, m, v, phase.1)
+    })
+  }
+}
+
+fn asc_panel(p : view::View, f : Frame, ws : String, name : String, query : () -> String) -> Unit {
+  let m = f.model
+  // AscPanel.useShownReading keeps the refresh arrow visible for one turn.
+  let turning = signals::signal(false)
+  if name != "" {
+    p.reacts(fn() {
+      let value = m.asc.get()
+      value.view == name && value.reading && value.read_at.is_some()
+    }, fn(reading : Bool) {
+      if reading {
+        turning.set(true)
+        let _ = p.at_moment(p.cause_at() + 600.0, fn() { turning.set(false) })
+      }
+    })
+  }
+  let current = fn() {
+    let value = m.asc.get()
+    if ws != "" && ws != value.workspace {
+      comma_protocol::AscSnapshot::{ ..comma_protocol::asc_empty(ws), problem: Some(comma_protocol::AscProblem::Disabled) }
+    } else if name != value.view { comma_protocol::asc_empty(value.workspace) } else { value }
+  }
+  // Only a different workspace replaces the page. A background refresh owns
+  // neither the scroll position nor the open app menu.
+  p.switch_by(fn() { current().workspace }, fn(slot : view::View, _workspace : String) {
+    let _ = slot.fill().ground(view::Live::By(asc_canvas))
+    let header = fn(parent : view::View) {
+      asc_header(parent, f, current, name, fn() { turning.get() })
+      parent.show(fn() { current().failed_action != "" }, at_once=true, fn(note : view::View) {
+        let _ = words_node(note, fn() {
+          if current().failed_action == "connect" { msg("asc_connect_failed") } else { msg("asc_action_failed") }
+        }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+    }
+    if name != "" { header(slot) }
+    slot.switch_by(fn() {
+      let v = current()
+      name == "" || (v.status.is_some() && v.read_at.is_some())
+    }, fn(area : view::View, ready : Bool) {
+      let _ = area.fill()
+      if !ready {
+        area.switch_by(current, fn(center : view::View, v : comma_protocol::AscSnapshot) {
+          let _ = center.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          asc_state(center, m, v, name)
+        })
+        return
+      }
+      let _ = comma_ui::scroll_area_node(area, fn(body : view::View) {
+        let lg = comma_tokens::space_lg
+        let _ = body.gap(view::Live::Is(comma_tokens::space_3xl)).padding(view::Live::Is((lg, lg, lg, comma_tokens::space_4xl)))
+        if name != "" {
+          // The view body follows its own payload in the next waves.
+          asc_note(body, asc_description(name), wrap=true)
+          return
+        }
+        header(body)
+        body.switch_by(fn() {
+          let v = current()
+          // Only the initial skeleton depends on reading.
+          if v.summary.is_some() { comma_protocol::AscSnapshot::{ ..v, reading: false } } else { v }
+        }, fn(list : view::View, v : comma_protocol::AscSnapshot) {
+          if v.status is None { asc_card(list, fn(c : view::View) { asc_state(c, m, v, name) }); return }
+          let app = match v.status { Some(s) => match s.app() { Some(a) => a.name; None => "" }; None => "" }
+          list.switch_by(query, fn(content : view::View, q : String) {
+            let _ = content.gap(view::Live::Is(comma_tokens::space_3xl))
+            asc_new_tab(content, m, v, app, q)
+          })
+        })
+      }, label=if name == "" { msg("asc_title") } else { asc_title(name) })
+    })
+  })
+}

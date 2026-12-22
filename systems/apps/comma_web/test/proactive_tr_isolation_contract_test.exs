@@ -195,6 +195,7 @@ defmodule CommaWeb.ProactiveTrIsolationContractTest do
                "owner_id" => @owner,
                "automatic" => true,
                "state" => state,
+               "home_message_id" => "msg-#{account}-#{i}",
                "decision" => %{"decision" => "notify"},
                "subject" => "Release checklist #{i}",
                "source_url" => "https://github.com/acme/api/issues/#{i}",

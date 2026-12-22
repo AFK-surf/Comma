@@ -1284,6 +1284,51 @@ defmodule SalixIM.StationTaskWatchTest do
     assert %{worker_agent_id: nil} = :sys.get_state(watch, :infinity)
   end
 
+  test "a station Task Request freezes first_result_seq promptly under default 60s grace and polls with short backoff under 10m recheck_ms",
+       ctx do
+    SystemsRuntime.put_env(:salix_im, :task_worker_watch_grace_ms, 60_000)
+
+    SystemsRuntime.put_env(
+      :salix_im,
+      :station_task_watch,
+      Keyword.merge(@thresholds, recheck_ms: :timer.minutes(10), pending_review_poll_ms: 2_000)
+    )
+
+    Stations.answer(@given)
+
+    # Case 1: station is already idle when the result lands -> enters ready_for_review
+    # after the short 2s settle window (not 60s), freezing first_result_seq before an owner follow-up.
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+    {conv_immediate, _watch1, worker_pid1} = requested_task(ctx, "requested-station-immediate")
+
+    assert {:ok, %{"seq" => result_seq1}} =
+             station_post(ctx, conv_immediate, worker_pid1, "Station answer A", nil)
+
+    settle_after(2_500)
+    assert task_status(ctx, conv_immediate) == "ready_for_review"
+
+    assert {:ok, %{"metadata" => %{"task_request" => %{"first_result_seq" => ^result_seq1}}}} =
+             Conversations.get_group_conversation_record(ctx.group_id, conv_immediate)
+
+    # Case 2: station is still running when the first check fires -> uses 2s backoff instead of
+    # waiting 10 minutes (recheck_ms), freezing as soon as the session goes idle.
+    Stations.session({:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}})
+    {conv_backoff, _watch2, worker_pid2} = requested_task(ctx, "requested-station-backoff")
+
+    assert {:ok, %{"seq" => result_seq2}} =
+             station_post(ctx, conv_backoff, worker_pid2, "Station answer B", nil)
+
+    settle_after(2_500)
+    assert task_status(ctx, conv_backoff) == "active"
+
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+    settle_after(2_500)
+    assert task_status(ctx, conv_backoff) == "ready_for_review"
+
+    assert {:ok, %{"metadata" => %{"task_request" => %{"first_result_seq" => ^result_seq2}}}} =
+             Conversations.get_group_conversation_record(ctx.group_id, conv_backoff)
+  end
+
   test "a Task from another person's request fails when its station's Worker stops without a result, and waits through a recoverable stall",
        ctx do
     {conversation_id, _watch, _worker_pid} = requested_task(ctx, "requested-stopped")

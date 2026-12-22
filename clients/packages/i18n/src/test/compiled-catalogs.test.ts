@@ -321,6 +321,7 @@ export const items = /** @type {(inputs: ItemsInputs) => LocalizedString} */ (i)
     calls,
     ensure,
     generator,
+    output,
     read: (file: string) => readFileSync(join(output, file + ".d.ts"), "utf8"),
   };
 }
@@ -363,6 +364,130 @@ describe("catalog declarations", () => {
     expect(calls).toEqual([false, true]);
     expect(read("messages/_index")).toBe("native");
     expect(await ensure()).toBe("current");
+  });
+
+  it("compacts validated message modules into one static ESM file with full parity", async () => {
+    const runtimeJs = [
+      "export let experimentalStaticLocale = undefined;",
+      "let current = 'en';",
+      "export const setLocale = (l) => { current = l; };",
+      "export const setStatic = (l) => { experimentalStaticLocale = l; };",
+      "export const getLocale = () => current;",
+    ].join("\n");
+    const registryJs =
+      "export const plural = (locale, count) => (locale === 'en' && count === 1 ? 'one' : Number.isFinite(count) && count >= 0 ? 'other' : 'zero');";
+    const { ensure, generator, output } = declarations((files) => {
+      files["runtime.js"] = runtimeJs;
+      files["registry.js"] = registryJs;
+      files["messages/en.js"] = files["messages/en.js"]!.replace(
+        "`Hello, ${i?.name}`",
+        () => "`~$${i?.name} \\`quoted\\`\\nline`"
+      );
+      files["messages/zh-CN.js"] = files["messages/zh-CN.js"]!.replace(
+        "`Hello, ${i?.name}`",
+        () => "`约$${i?.name} \\`引用\\`\\n行`"
+      );
+    });
+    const scripts = join(output, "../../scripts");
+    writeFileSync(
+      generator,
+      readFileSync(join(import.meta.dirname, "../../scripts/declarations.mjs"), "utf8")
+    );
+    for (const [name, src] of [
+      ["runtime", runtimeJs],
+      ["registry", registryJs],
+    ] as const) {
+      writeFileSync(
+        join(scripts, "declarations", `${name}.d.ts.txt`),
+        `// ${createHash("sha256").update(src).digest("hex")}\nexport {};\n`
+      );
+    }
+    expect(await ensure()).toBe("compiled");
+    expect(existsSync(join(output, "messages/en.js"))).toBe(false);
+    expect(existsSync(join(output, "messages/zh-CN.js"))).toBe(false);
+    expect(existsSync(join(output, "messages/_index.js"))).toBe(true);
+    expect(existsSync(join(output, "messages/_index.d.ts"))).toBe(true);
+    expect(existsSync(join(output, "messages/en.d.ts"))).toBe(true);
+    expect(existsSync(join(output, "messages/zh-CN.d.ts"))).toBe(true);
+    const compacted = readFileSync(join(output, "messages/_index.js"), "utf8");
+    expect(compacted).not.toContain("@typedef");
+    expect(compacted).not.toContain("__zh_cn2");
+    expect(compacted).toContain(
+      'import { getLocale, experimentalStaticLocale } from "../runtime.js";'
+    );
+    expect(compacted).toContain('import * as registry from "../registry.js";');
+    // Evaluate in-process so tests remain compatible with in-memory tmpdir().
+    let currentLocale = "en";
+    let staticLocale: string | undefined;
+    const registry = {
+      plural: (locale: string, count: unknown) =>
+        locale === "en" && count === 1
+          ? "one"
+          : typeof count === "number" && Number.isFinite(count) && count >= 0
+            ? "other"
+            : "zero",
+    };
+    const body = compacted
+      .replace(/^\/\* eslint-disable \*\/\n/, "")
+      .replace(
+        'import { getLocale, experimentalStaticLocale } from "../runtime.js";\n',
+        ""
+      )
+      .replace('import * as registry from "../registry.js";\n', "")
+      .replaceAll(/^export const /gm, "const ");
+    const m = new Function(
+      "getLocale",
+      "experimentalStaticLocale",
+      "registry",
+      `${body}\nreturn { hello, greeting, items };`
+    )(() => currentLocale, staticLocale, registry);
+    expect(m.hello()).toBe("export");
+    expect(m.hello(undefined, { locale: "zh-CN" })).toBe("export");
+    expect(m.greeting({ name: "42" })).toBe("~$42 `quoted`\nline");
+    expect(m.greeting({ name: "42" }, { locale: "zh-CN" })).toBe("约$42 `引用`\n行");
+    expect(m.greeting({ name: "42" }, { locale: "fr" })).toBe("约$42 `引用`\n行");
+    expect(m.items({ count: 1, label: "One" })).toBe("One item");
+    expect(m.items({ count: 2, label: "Two" })).toBe("Two items");
+    expect(m.items({ count: -1, label: "Bad" })).toBe("items");
+    expect(m.items({ count: 1, label: "一" }, { locale: "zh-CN" })).toBe("一 items");
+    currentLocale = "zh-CN";
+    expect(m.greeting({ name: "7" })).toBe("约$7 `引用`\n行");
+    staticLocale = "en";
+    const mStatic = new Function(
+      "getLocale",
+      "experimentalStaticLocale",
+      "registry",
+      `${body}\nreturn { greeting };`
+    )(() => currentLocale, staticLocale, registry);
+    expect(mStatic.greeting({ name: "7" }, { locale: "zh-CN" })).toBe(
+      "~$7 `quoted`\nline"
+    );
+  });
+
+  it("keeps native message modules when locales disagree on plain vs plural shape", async () => {
+    const { calls, ensure, generator, output } = declarations((files) => {
+      files["messages/zh-CN.js"] = files["messages/zh-CN.js"]!.replace(
+        `export const items = /** @type {(inputs: ItemsInputs) => LocalizedString} */ (i) => {const countPlural = registry.plural("zh-CN", i?.count, {});
+\tif (countPlural === "one") return /** @type {LocalizedString} */ (\`\${i?.label} item\`);
+\tif (countPlural === "other") return /** @type {LocalizedString} */ (\`\${i?.label} items\`);
+\treturn /** @type {LocalizedString} */ ("items");
+};`,
+        () => `export const items = /** @type {(inputs: ItemsInputs) => LocalizedString} */ (i) => {
+\treturn /** @type {LocalizedString} */ (\`\${i?.label} items\`)
+};`
+      );
+    });
+    writeFileSync(
+      generator,
+      readFileSync(join(import.meta.dirname, "../../scripts/declarations.mjs"), "utf8")
+    );
+    expect(await ensure()).toBe("compiled");
+    expect(calls).toEqual([false]);
+    expect(existsSync(join(output, "messages/en.js"))).toBe(true);
+    expect(existsSync(join(output, "messages/zh-CN.js"))).toBe(true);
+    expect(readFileSync(join(output, "messages/_index.js"), "utf8")).toContain(
+      "__zh_cn2"
+    );
   });
 
   it("invalidates declarations when the generator changes", async () => {

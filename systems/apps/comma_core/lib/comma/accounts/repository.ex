@@ -44,7 +44,7 @@ defmodule Comma.Accounts.Repository do
 
         {:error, :not_found} ->
           # DNS is read before the transaction, so no lock waits on it.
-          routed = Comma.Auth.EmailRestriction.cloudflare_routed?(normalized)
+          routed = Comma.Auth.EmailRestriction.restricted?(normalized)
 
           case target_repo.transaction(fn ->
                  registration =
@@ -87,9 +87,7 @@ defmodule Comma.Accounts.Repository do
     # DNS is read before the transaction, so no lock waits on it.
     eligible =
       changeset.valid? and Ecto.Changeset.get_field(changeset, :signup_credit_eligible) == true and
-        not Comma.Auth.EmailRestriction.cloudflare_routed?(
-          Ecto.Changeset.get_field(changeset, :email)
-        )
+        not Comma.Auth.EmailRestriction.restricted?(Ecto.Changeset.get_field(changeset, :email))
 
     target_repo.transaction(fn ->
       changeset =

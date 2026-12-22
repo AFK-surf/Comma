@@ -45,6 +45,30 @@ defmodule CommaWeb.ProactiveNotebookTest do
     end)
   end
 
+  test "a reminder held by quiet hours shows the owner's reason, never the stored code" do
+    held = %{"state" => "snoozed", "run_at" => @now + 2 * @hour}
+
+    later =
+      %{
+        matters: [
+          matter(
+            "kept",
+            Map.merge(held, %{
+              "followup_reason" => "before the review",
+              "snooze_cause" => "quiet_hours"
+            })
+          ),
+          matter("legacy", Map.put(held, "followup_reason", "quiet_hours"))
+        ]
+      }
+      |> facts()
+      |> ProactiveNotebook.render()
+
+    assert later =~ "before the review"
+    assert later =~ "legacy"
+    refute later =~ "quiet_hours"
+  end
+
   test "each matter lands where the owner looks for it, with Comma's reason" do
     notebook =
       ProactiveNotebook.render(
@@ -123,6 +147,11 @@ defmodule CommaWeb.ProactiveNotebookTest do
                 "isolated" => true,
                 "at" => @now
               }
+            },
+            %MemberSourceItem{
+              title: "given up",
+              url: "https://example.com/g",
+              attention: %{"outcome" => "invalid", "at" => @now}
             },
             %MemberSourceItem{
               title: "teammate pr",
@@ -208,6 +237,9 @@ defmodule CommaWeb.ProactiveNotebookTest do
 
     assert quiet =~
              "[unanswerable](https://example.com/u) — the model could not judge this one yet"
+
+    # The last attempt is used up: the notebook does not promise another one.
+    assert quiet =~ "[given up](https://example.com/g) — could not be judged this time; skipped"
 
     assert section(notebook, "Recently done") =~ "[done]"
     refute notebook =~ "[old]"
@@ -724,7 +756,7 @@ defmodule CommaWeb.ProactiveNotebookTest do
       ]
     }
 
-    for {locale, expected_reason} <- [{"en", "during quiet hours"}, {"zh-CN", "夜间免打扰"}] do
+    for {locale, expected_reason} <- [{"en", "during quiet hours"}, {"zh-CN", "免打扰，"}] do
       rendered =
         ProactiveNotebook.render(
           facts(%{
@@ -737,6 +769,7 @@ defmodule CommaWeb.ProactiveNotebookTest do
 
       assert rendered =~ "Unpushed routine item"
       assert rendered =~ expected_reason
+      refute rendered =~ "夜间"
 
       stripped = ProactiveNotebook.strip_briefing(rendered)
       refute stripped =~ "Unpushed routine item"
@@ -940,5 +973,69 @@ defmodule CommaWeb.ProactiveNotebookTest do
     assert zh_quiet =~ "Muted alert](https://example.com/m) — 按你的静音规则已忽略"
     assert zh_quiet =~ "Brief-only digest](https://example.com/b) — 按你的规则收入每日晨报"
     assert zh_quiet =~ "Brief-only already in briefing](https://example.com/b-in) — 在最新简报里"
+  end
+
+  test "renders feishu_chat and lark_chat scope rules with human labels and redacts raw IDs" do
+    rules = %{
+      "feishu_chat:oc_feishugroup1" => %{
+        "mode" => "muted",
+        "label" => "Release Room",
+        "updated_at" => @now - 1_000
+      },
+      "feishu_chat:oc_feishuraw2" => %{
+        "mode" => "brief_only",
+        "label" => "Ops (oc_feishuraw2)",
+        "updated_at" => @now - 2_000
+      },
+      "feishu_chat:oc_feishuonly3" => %{
+        "mode" => "muted",
+        "label" => "oc_feishuonly3",
+        "updated_at" => @now - 3_000
+      },
+      "lark_chat:oc_larkgroup1" => %{
+        "mode" => "brief_only",
+        "label" => "Customer Escalations",
+        "updated_at" => @now - 4_000
+      },
+      "lark_chat:oc_larkraw2" => %{
+        "mode" => "muted",
+        "label" => "feishu_chat:oc_larkraw2 ou_123 om_456",
+        "updated_at" => @now - 5_000
+      }
+    }
+
+    en_watch =
+      ProactiveNotebook.render(facts(%{locale: "en", scope_rules: rules}))
+      |> section("Watching")
+
+    assert en_watch =~ "Rule: Release Room — muted (no interruptions)"
+    assert en_watch =~ "Rule: Feishu chat — daily brief only"
+    assert en_watch =~ "Rule: Feishu chat — muted (no interruptions)"
+    assert en_watch =~ "Rule: Customer Escalations — daily brief only"
+    assert en_watch =~ "Rule: Lark chat — muted (no interruptions)"
+    refute en_watch =~ "oc_feishugroup1"
+    refute en_watch =~ "oc_feishuraw2"
+    refute en_watch =~ "oc_feishuonly3"
+    refute en_watch =~ "oc_larkgroup1"
+    refute en_watch =~ "oc_larkraw2"
+    refute en_watch =~ "ou_123"
+    refute en_watch =~ "om_456"
+
+    zh_watch =
+      ProactiveNotebook.render(facts(%{locale: "zh-CN", scope_rules: rules}))
+      |> section("我在盯着")
+
+    assert zh_watch =~ "规则：Release Room — 已静音（不再主动提醒）"
+    assert zh_watch =~ "规则：飞书群聊 — 仅放每日晨报"
+    assert zh_watch =~ "规则：飞书群聊 — 已静音（不再主动提醒）"
+    assert zh_watch =~ "规则：Customer Escalations — 仅放每日晨报"
+    assert zh_watch =~ "规则：Lark 群聊 — 已静音（不再主动提醒）"
+    refute zh_watch =~ "oc_feishugroup1"
+    refute zh_watch =~ "oc_feishuraw2"
+    refute zh_watch =~ "oc_feishuonly3"
+    refute zh_watch =~ "oc_larkgroup1"
+    refute zh_watch =~ "oc_larkraw2"
+    refute zh_watch =~ "ou_123"
+    refute zh_watch =~ "om_456"
   end
 end

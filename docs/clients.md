@@ -114,18 +114,17 @@ Quick Control Computer ends its Workspace and `generation` text call after 60 s 
 Unused calls end after 15 s idle or on close. Full-display captures can include the [overlay](../clients/apps/electron/src/main/quick-cua.ts).
 
 Set or clear `quickControlComputerShortcut` in Settings > Debug or Keyboard Shortcuts (macOS ⌥Space, Windows Alt+Space).
-Windows uses Skydive. On macOS, select Skydive in Debug > Quick Control Computer (`quickControlComputerEngine: "skydive"`).
-`SkydiveHost` uses `skydive-rtc` to connect directly to ChatGPT at `chatgpt.com/realtime/sd`.
-Set `quickControlComputerDryRun` and `quickControlComputerReasoning` (low, medium by default, high) there for the next session.
+Windows uses Skydive. On macOS, select it in Debug > Quick Control Computer (`quickControlComputerEngine: "skydive"`).
+[SkydiveHost](architecture/DOMAIN_CONCEPTS.md#skydivehost) connects directly to ChatGPT.
+Set `quickControlComputerDryRun` and `quickControlComputerReasoning` (low, medium (default), high) there for the next session.
 Takeover pauses input. Resume captures a fresh frame and preserves Dry Run.
-You can confirm actions, mute and send follow-ups (8192 UTF-8 bytes each).
+Confirm actions, mute or send follow-ups (8192 UTF-8 bytes each).
 Ctrl+Alt+End stops control. Injected Escape does not.
+`quickControlComputerUnrestricted` (Debug, Skydive only) is off by default. Only the person can turn it on, after a red confirmation.
+It lets Skydive use password managers and secure fields, and answers every `computer.confirm` with `continued`.
+Lock screen, secure desktop, Windows UIPI, OpenAI refusals and Live Control isolation stay. Decided by `zuozijian@cue.surf`, 2026-12-22.
 Skydive bypasses LiveControl Station and daemon isolation for capture and input.
-On macOS, `SCContentFilter` excludes SkydiveHost overlays and Comma Quick Control Computer panels from capture.
-macOS uses VideoToolbox for hardware encoding and `CGEventPost(kCGHIDEventTap)` for input.
-Windows uses DXGI for capture, Media Foundation for hardware encoding and `SendInput` for input.
-Windows uses Magnification (`MagSetWindowFilterList`) to exclude panels and overlays. GDI fallback can include them.
-These filters do not affect system screenshots.
+Capture (not system screenshots) excludes Skydive overlays and Quick Control Computer panels. GDI fallback may include them.
 
 ### Voice call file delivery
 

@@ -595,6 +595,7 @@ pub enum RequestPlace {
   RequestDefault
   RequestCloudImplicit
   RequestCloud(String, String)
+  RequestStation(String, String, String, String)
 }
 
 ///|
@@ -771,11 +772,13 @@ pub struct SettingsFeed {
   shared_more : Bool
   shared_failed : String
   briefing : Option[BriefingView]
+  briefing_sources_checked : Bool
   briefing_failed : String
   // The owner's automatic proactive messages (useProactiveSetting.ts): `on`, `off`, `owner_only` (hidden), `failed`,
   // or "" while read.
   proactive : String
   voice : Option[VoiceView]
+  browser_clear : Option[(String, String)]
   voice_failed : Bool
   people : Option[Array[PersonRow]]
   // Every Requests page shown now, by its `prefer` (`AppModel::requests_page`).
@@ -896,9 +899,11 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   shared_more: false,
   shared_failed: "",
   briefing: None,
+  briefing_sources_checked: false,
   briefing_failed: "",
   proactive: "",
   voice: None,
+  browser_clear: None,
   voice_failed: false,
   people: None,
   requests_pages: [],
@@ -1003,6 +1008,7 @@ pub enum SettingsCmd {
   // The owner's automatic proactive messages on or off (`proactive.set`); `proactive` is busy meanwhile.
   SetProactive(Bool)
   RemoveVoiceNumber(String)
+  ClearBrowserStorage(String)
   VoiceVerifyStart(String, String)
   VoiceVerifyCheck(String, String, String)
   ClearVoiceVerify
@@ -1276,6 +1282,7 @@ pub enum SettingsDialog {
   RenameAgent
   // Over a profile's page (useModelsCategory.tsx `rename.kind === "profile"`, `removing`): its rename, and its removal
   // asked again (the profile's id).
+  EnableProfile(String, Bool)
   RenameProfile(String)
   RemoveProfileConfirm(String)
   // Over a local model server's page (`removingLocalModel`): its removal asked again (the runtime).
@@ -1664,11 +1671,13 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       // succeeds; on failure it stays with the typed value and error preserved (P1-238, P1-116).
       if was.busy.contains("model:profile") && !f.busy.contains("model:profile") && (match f.failed { Some((k, _)) => k != "model:profile"; None => true }) {
         if signals::untracked(fn() { self.models_page.get() }) is ModelsPage::ModelsConnect(_, _) {
+          self.notice_added_profile(was, f)
           self.models_page.set(ModelsPage::ModelsRoot)
         }
       }
       if (was.busy.contains("model:signin") && !f.busy.contains("model:signin") || was.sign_in.is_some()) && f.sign_in.is_none() && f.sign_in_error == "" && (match f.failed { Some((k, _)) => k != "model:signin"; None => true }) {
         if signals::untracked(fn() { self.models_page.get() }) is ModelsPage::ModelsConnect(_, _) {
+          self.notice_added_profile(was, f)
           self.models_page.set(ModelsPage::ModelsRoot)
         }
       }
@@ -1921,6 +1930,8 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
               }
             None => ()
           }
+        SettingsCmd::ClearBrowserStorage(_) =>
+          if f.browser_clear != None { self.settings_feed.set(SettingsFeed::{ ..f, browser_clear: None }) }
         SettingsCmd::ClearVoiceVerify =>
           match f.voice {
             Some(v) =>
@@ -2499,6 +2510,11 @@ pub fn AppModel::quick_cua_reasoning(self : AppModel) -> String {
 }
 
 pub let quick_cua_dry_run_pref : String = "quickControlComputerDryRun"
+
+///|
+/// Skydive's unrestricted switch (off by default): password managers and secure fields reachable, every confirmation
+/// continued by Comma. Settings asks first; an agent cannot change it (`client_settings_patch_ok`).
+pub let quick_cua_unrestricted_pref : String = "quickControlComputerUnrestricted"
 
 pub let open_comma_default : String = "Alt+,"
 

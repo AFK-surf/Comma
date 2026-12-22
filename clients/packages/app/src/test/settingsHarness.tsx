@@ -3,6 +3,7 @@ import {
   createSettingsRegistry,
   SettingsDialog,
   type SettingsCategoryDefinition,
+  type SettingsCategoryGroupDefinition,
 } from "@comma/ui/components/settings";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { AppSettingsRoute } from "../components/AppSettingsRoute";
@@ -92,6 +93,34 @@ export function SettingsCategory({
       registry={createSettingsRegistry({
         groups: [{ id: "category", categories: [category] }],
       })}
+      searchAriaLabel="Search settings"
+      searchPlaceholder="Search"
+    />
+  );
+}
+
+/**
+ * One or more category groups in the Settings dialog. A test that exercises
+ * tab switching or sidebar group structure mounts only those groups.
+ */
+export function SettingsGroups({
+  activeCategoryId,
+  groups,
+  onActiveCategoryChange,
+}: {
+  activeCategoryId: string;
+  groups: readonly SettingsCategoryGroupDefinition[];
+  onActiveCategoryChange?: (id: string) => void;
+}) {
+  return (
+    <SettingsDialog
+      activeCategoryId={activeCategoryId}
+      ariaLabel="Settings sections"
+      closeLabel="Close settings"
+      contentAriaLabel="Settings content"
+      {...(onActiveCategoryChange ? { onActiveCategoryChange } : {})}
+      onClose={() => undefined}
+      registry={createSettingsRegistry({ groups: Array.from(groups) })}
       searchAriaLabel="Search settings"
       searchPlaceholder="Search"
     />

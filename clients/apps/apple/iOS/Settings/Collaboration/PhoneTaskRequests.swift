@@ -405,8 +405,6 @@ struct PhoneRequestDetail: View {
     let model: PhoneTaskRequestsModel
     let request: NSDictionary
     let incoming: Bool
-    @State private var title = ""
-    @State private var content = ""
     @State private var reason = ""
     @State private var declining = false
     @State private var editedCftReply: String?
@@ -457,7 +455,6 @@ struct PhoneRequestDetail: View {
                 }
             }
         }
-        .onAppear { title = request.text("title") ?? ""; content = request.text("content") ?? "" }
         .alert("Decline this request?", isPresented: $declining) {
             TextField("Reason (optional)", text: $reason)
                 .onChange(of: reason) { _, value in
@@ -612,7 +609,7 @@ struct PhoneRequestDetail: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// Incoming pending request review: sender metadata, a labeled editable request card, and a pinned Decline / Create task footer.
+    /// Incoming pending request review: sender metadata, a labeled read-only request card, and a pinned Decline / Create task footer.
     private var pendingIncomingBody: some View {
         let sender = current.object("sender")
         let senderID = sender?.string("id")
@@ -621,7 +618,9 @@ struct PhoneRequestDetail: View {
         let timestamp = current.int("created_at").map {
             Date(timeIntervalSince1970: TimeInterval($0)).formatted(date: .abbreviated, time: .shortened)
         } ?? ""
-        let canAccept = !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let requestTitle = current.text("title") ?? ""
+        let requestContent = current.text("content") ?? ""
+        let canAccept = !requestContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 cftReview
@@ -645,9 +644,11 @@ struct PhoneRequestDetail: View {
                         Text("Title")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(CommaTheme.textTertiary)
-                        TextField("Title", text: $title)
+                        Text(verbatim: requestTitle)
                             .font(.body.weight(.semibold))
-                            .foregroundStyle(CommaTheme.textPrimary)
+                            .foregroundStyle(CommaTheme.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
                             .accessibilityIdentifier("incomingRequestTitle")
                     }
                     .padding(.horizontal, 16)
@@ -660,35 +661,23 @@ struct PhoneRequestDetail: View {
                         Text("Request content")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(CommaTheme.textTertiary)
-                        ZStack(alignment: .topLeading) {
-                            if content.isEmpty {
-                                Text("Request content")
-                                    .font(.body)
-                                    .foregroundStyle(CommaTheme.textPlaceholder)
-                                    .padding(.top, 8)
-                                    .padding(.leading, 4)
-                                    .allowsHitTesting(false)
-                            }
-                            TextEditor(text: $content)
-                                .font(.body)
-                                .foregroundStyle(CommaTheme.textPrimary)
-                                .scrollContentBackground(.hidden)
-                                .frame(minHeight: 120)
-                                .padding(.horizontal, -5)
-                                .accessibilityLabel("Request content")
-                                .accessibilityIdentifier("incomingRequestContent")
-                        }
+                        Text(verbatim: requestContent)
+                            .font(.body)
+                            .foregroundStyle(CommaTheme.textSecondary)
+                            .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
+                            .textSelection(.enabled)
+                            .accessibilityLabel("Request content")
+                            .accessibilityIdentifier("incomingRequestContent")
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, 14)
-                    .padding(.bottom, 10)
+                    .padding(.vertical, 14)
                 }
                 .background(
                     GroupedSurface.surface,
                     in: RoundedRectangle(cornerRadius: GroupedSurface.radius, style: .continuous)
                 )
 
-                Text("Creates a new task in your workspace. You can edit the title or content before accepting.")
+                Text("Creates a new task in your workspace.")
                     .font(.footnote)
                     .foregroundStyle(CommaTheme.textTertiary)
                     .padding(.horizontal, 4)
@@ -701,7 +690,6 @@ struct PhoneRequestDetail: View {
             .padding(.bottom, 20)
             .frame(maxWidth: 600).frame(maxWidth: .infinity)
         }
-        .scrollDismissesKeyboard(.interactively)
         .background(CommaTheme.bgPrimary)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
@@ -717,7 +705,7 @@ struct PhoneRequestDetail: View {
                         Task {
                             guard let answer = await model.scope.perform(
                                 "taskRequests.accept",
-                                ["request": id, "title": title, "content": content]
+                                ["request": id]
                             ) else { return }
                             dismiss()
                             if let task = answer.object?.object("task")?.string("id") {

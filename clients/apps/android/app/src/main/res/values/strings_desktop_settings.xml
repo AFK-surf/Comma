@@ -293,16 +293,6 @@
     <string name="ds_plugins_stations">工作区</string>
     <string name="ds_plugins_stations_load_failed">无法读取已连接的 Monoid 工作区。</string>
     <string name="ds_plugins_stations_none">还没有连接工作区。连接后会得到一行连接码，粘贴到对应的 Monoid station 即可。</string>
-    <string name="ds_plugins_stillfail_notifications">通知</string>
-    <string name="ds_plugins_stillfail_notifications_action_needed">需要处理时</string>
-    <string name="ds_plugins_stillfail_notifications_action_needed_description">对话需要你批准、登录、选择或回复时提醒。</string>
-    <string name="ds_plugins_stillfail_notifications_all">所有动态</string>
-    <string name="ds_plugins_stillfail_notifications_all_description">对话完成且 3 分钟未读时也会提醒。</string>
-    <string name="ds_plugins_stillfail_notifications_issues">需要处理或出错时</string>
-    <string name="ds_plugins_stillfail_notifications_issues_description">对话出错中止时也会提醒。</string>
-    <string name="ds_plugins_stillfail_notifications_off">关闭</string>
-    <string name="ds_plugins_stillfail_notifications_off_description">不提醒 Monoid 对话。你仍可随时向 Comma 询问。</string>
-    <string name="ds_plugins_stillfail_notifications_save_failed">无法保存提醒级别，请重试。</string>
     <string name="ds_plugins_account_ending">尾号 %1$s 的账号</string>
     <string name="ds_plugins_add_account">添加账号</string>
     <string name="ds_plugins_remove_account">移除</string>
@@ -315,7 +305,7 @@
     <string name="ds_rename">重命名</string>
     <string name="ds_requests">任务请求</string>
     <string name="ds_requests_accept">创建任务</string>
-    <string name="ds_requests_accept_note">接受后会在你的工作区创建新任务。接受前可修改标题或内容。</string>
+    <string name="ds_requests_accept_note">接受后会在你的工作区创建新任务。</string>
     <string name="ds_requests_accept_invite">接受邀请</string>
     <string name="ds_requests_accept_invite_action">接受邀请</string>
     <string name="ds_requests_accept_invite_footer">邀请仅可使用一次，七天后过期。</string>

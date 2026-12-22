@@ -9,6 +9,7 @@
 
 import "comma_protocol"
 import "comma_workspace"
+import "ecma_string"
 
 ///|
 /// Maximum number of Unicode scalar values kept in a single-line Notch progress string
@@ -99,12 +100,6 @@ fn notch_code_point(s : String, start : Int, len : Int) -> Int {
   }
 }
 
-fn notch_is_ws_cp(cp : Int) -> Bool {
-  cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x0B || cp == 0x0C ||
-  cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
-  cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF
-}
-
 fn notch_collapse_ws(s : String) -> String {
   let sb = StringBuilder::new()
   let mut i = 0
@@ -114,7 +109,7 @@ fn notch_collapse_ws(s : String) -> String {
     let n = notch_utf8_len(s.code_unit_at(i))
     let end = if i + n > s.length() { s.length() } else { i + n }
     let cp = notch_code_point(s, i, end - i)
-    if notch_is_ws_cp(cp) {
+    if ecma_string::is_white_space(cp) {
       in_ws = true
     } else {
       if in_ws && wrote {
@@ -144,7 +139,7 @@ fn notch_trim_end_ws(s : String) -> String {
   while k > 0 {
     let st = starts[k - 1]
     let en = ends[k - 1]
-    if notch_is_ws_cp(notch_code_point(s, st, en - st)) {
+    if ecma_string::is_white_space(notch_code_point(s, st, en - st)) {
       k = k - 1
     } else {
       break

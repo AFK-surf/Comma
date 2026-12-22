@@ -5,7 +5,7 @@
  *
  * Light elevation uses gray-blue pigment at low alpha. Dark mode keeps the same
  * geometry but switches to pure black at higher alpha so shadows stay visible on
- * window/popup surfaces (#0f0f10 / #18191b / #27282b).
+ * window/popup surfaces (#0f0f10 / #1d1e20 / #2d2e31).
  */
 export const shadow = {
   xs: "0 1px 2px 0 rgba(16, 24, 40, 0.05)",

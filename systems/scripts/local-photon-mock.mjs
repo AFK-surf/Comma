@@ -270,9 +270,15 @@ export function createPhotonMockServer({
 
     if (request.method === "POST" && subPath === "/messages") {
       const spaceId = body.spaceId || "";
+      const id = `pho_msg_out_${++seq}`;
+
+      if (body.content?.type === "typing") {
+        json(response, 202, { id, status: "dispatched", content: body.content });
+        return;
+      }
+
       const handle = handlesBySpace.get(spaceId) || spaceId;
       const text = body.content?.text || "";
-      const id = `pho_msg_out_${++seq}`;
       const createdAt = new Date().toISOString();
 
       const raw = {

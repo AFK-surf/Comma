@@ -35,6 +35,13 @@ test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and al
   t.run_for(200.0)
   debug_assert(shows(t, msg("settings_debug_skydive_status_connected")), "connected status badge")
   debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_disconnect")) is Some(_), "Disconnect button shown")
+  // The badge stands beside the title on its line, not by the button at the row's end
+  let page = (0.0, 0.0, 1280.0, 4000.0)
+  let (tx, ty, tw, th) = pp_word_in(t, msg("settings_debug_skydive_account"), page)
+  let (bx, by, _, bh) = pp_word_in(t, msg("settings_debug_skydive_status_connected"), page)
+  debug_assert(bx > tx + tw && bx - tx - tw < 48.0, "the state follows the title: \{tx + tw} -> \{bx}")
+  debug_assert((by + bh / 2.0 - ty - th / 2.0).abs() < 1.5, "one line: \{ty + th / 2.0}, \{by + bh / 2.0}")
+  debug_assert(rect_of_button(t, msg("settings_debug_skydive_disconnect")).0 > bx + 200.0, "the button keeps the row's end")
   // Pending state: Waiting badge + Cancel button
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(comma_app_state::SkydiveAuthState::{
     status: "pending",
@@ -52,6 +59,48 @@ test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and al
   }))))
   t.run_for(200.0)
   debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_connect")) is None, "unavailable hides Connect")
+  t.dispose()
+}
+
+test "Skydive unrestricted control turns on only from the red button, off at once, and shows with Skydive alone" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(w=1280.0, h=840.0, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat"]))))
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "live_control"))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1280.0, h=840.0, theme=comma_ui::ui_theme, words_over_held=false)
+  t.run_for(400.0)
+  let name = msg("settings_debug_skydive_unrestricted")
+  let title = msg("settings_debug_skydive_unrestricted_confirm_title")
+  let on = fn() { m.pref_on(comma_app_state::quick_cua_unrestricted_pref, false) }
+  let asked = fn() { t.query(view::Role::Dialog, label=title) is Some(_) }
+  let press = fn(role : view::Role, label : String) {
+    t.act(role, view::Action::Activate, label~)
+    t.run_for(400.0)
+  }
+  debug_assert(t.query(view::Role::Switch, label=name) is None, "no row for Live Control")
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "skydive"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Switch, label=name) is Some(_) && !on(), "a row for Skydive, off by default")
+  press(view::Role::Switch, name)
+  debug_assert(asked() && !on(), "turning it on asks first")
+  debug_assert(shows(t, msg("settings_debug_skydive_unrestricted_confirm_danger")), "says it is dangerous")
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  debug_assert(asked() && !on(), "Enter does not accept")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(!asked() && !on(), "Escape leaves it off")
+  press(view::Role::Switch, name)
+  press(view::Role::Button, msg("settings_debug_skydive_unrestricted_confirm_cancel"))
+  debug_assert(!asked() && !on(), "Cancel leaves it off")
+  press(view::Role::Switch, name)
+  press(view::Role::Button, msg("settings_debug_skydive_unrestricted_confirm_accept"))
+  debug_assert(!asked() && on(), "the red button turns it on")
+  debug_assert(shows(t, msg("settings_debug_skydive_unrestricted_on")), "says it is on")
+  press(view::Role::Switch, name)
+  debug_assert(!asked() && !on(), "off at once")
+  debug_assert(!shows(t, msg("settings_debug_skydive_unrestricted_on")), "and no longer said")
   t.dispose()
 }
 

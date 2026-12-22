@@ -499,7 +499,7 @@ test("attendee DMs stay off for a bot without the Slack permissions", async ({
   });
 
   const dms = page.getByRole("checkbox", {
-    name: "Send private reminders to all attendees",
+    name: "Send private reminders to attendees",
   });
   await expect(dms).toBeDisabled();
   // Attendee reminders and organizer DMs need the same permissions.

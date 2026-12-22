@@ -70,7 +70,7 @@ test "follow-ups: task_turn_failed and legacy station warning notices are exclud
       return
     }
   }
-  let view = comma_core::ChatView::{
+  let view = comma_core::ChatView::{ hosted: false,
     conversation_id: "t-smoke",
     group_id: "g_demo",
     title: "Smoke",
@@ -209,7 +209,7 @@ test "follow-ups: no suggestions under an unanswered question or a request the R
     Ok(m) => m
     Err(e) => panic(e.to_string())
   }
-  let view = comma_core::ChatView::{
+  let view = comma_core::ChatView::{ hosted: false,
     conversation_id: "c",
     group_id: "g",
     title: "",

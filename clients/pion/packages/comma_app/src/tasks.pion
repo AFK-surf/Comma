@@ -420,7 +420,7 @@ fn board_card_live(
 /// title (TaskSummaryCard.tsx): a Loop that does not run now stands for it (its glyph, why it stopped or what wakes it
 /// on its second line, when it runs next in its footer). `step`: what its Worker does now, in place of its status's
 /// words, shimmering while work runs. `chips`: its chips between its words and its footer (`taskCardBadges`).
-pub fn board_card(parent : view::View, t : comma_app_state::TaskItem, open : () -> Unit, width? : Double, checked~ : () -> Bool = fn() { false }, spins~ : Bool = false, action_room~ : Bool = false, meta? : comma_app_state::TaskMeta, step~ : () -> String = fn() { "" }, chips? : (view::View) -> Unit, lifted~ : Bool = false) -> view::View {
+pub fn board_card(parent : view::View, t : comma_app_state::TaskItem, open : () -> Unit, width? : Double, checked~ : () -> Bool = fn() { false }, spins~ : Bool = false, action_room~ : Bool = false, meta? : comma_app_state::TaskMeta, step~ : () -> String = fn() { "" }, chips? : (view::View) -> Unit, lifted~ : Bool = false, unavailable~ : Bool = false) -> view::View {
   let stop = loop_stop(t.state, meta)
   let standing = if stop is Some(_) { None } else { loop_standing(t.state, meta) }
   plain_button(parent, fn() { t.title }, open, fn(card : view::View) {
@@ -437,7 +437,7 @@ pub fn board_card(parent : view::View, t : comma_app_state::TaskItem, open : () 
         let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
         let _ = r.box(fn(slot : view::View) -> Unit {
           let _ = slot.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0))
-          task_glyph(slot, t.state, stop, standing, step, spins)
+          if !unavailable { task_glyph(slot, t.state, stop, standing, step, spins) }
         })
         let _ = r.box(fn(ti : view::View) -> Unit {
           let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -448,7 +448,7 @@ pub fn board_card(parent : view::View, t : comma_app_state::TaskItem, open : () 
         })
       })
       // (taskMeta: only a Task whose work runs has progress to say; the others' glyphs say where they landed)
-      if active_bucket(t.state) {
+      if !unavailable && active_bucket(t.state) {
         let _ = body.box(fn(r : view::View) -> Unit {
           let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
           let _ = gap_node(r, w=comma_tokens::space_xl)
@@ -504,7 +504,21 @@ fn closeable(m : comma_app_state::AppModel, t : comma_app_state::TaskItem) -> Bo
 // `right_pad` adds any horizontal padding `wrap` itself carries around `target` when `wrap` is a `scrolls_window` slot)
 // (a List row's is TaskWorkspaceListRow's `overlay="sidebar-item"` (`.comma-task-sidebar-action`: `top: spacing-md`,
 // `right: spacing-lg`, no room kept for it: the row's date fades out as it shows), a card's `overlay="task-card"`)
+// Pointer intent is a host hint, never a user action or navigation.
+pub let task_intent : ui::Context[Option[(String, Bool) -> Unit]] = ui::Context::new(fn() { None })
+
+fn task_hover_intent(row : view::View, read_id : () -> String) -> Unit {
+  if task_intent.get(row) is Some(hint) {
+    let last = signals::ref_new("")
+    row.reacts(fn() { ui::pointing() == ui::Pointing::Mouse && (row.pointed() || row.pointed_in()) }, fn(over : Bool) {
+      if over { last.v = read_id() }
+      hint(last.v, over)
+    }, at_start=false)
+  }
+}
+
 fn task_with_menu_on_dyn(wrap : view::View, target : view::View, f : Frame, read_id : () -> String, can_archive : () -> Bool, list : Bool, can_close~ : () -> Bool = fn() { false }, on_request_close~ : (String) -> Unit = fn(_) { () }, dragged~ : () -> Bool = fn() { false }, right_pad~ : Double = 0.0) -> Unit {
+  task_hover_intent(target, read_id)
   let m = f.model
   let top = comma_tokens::space_md
   let right = (if list { comma_tokens::space_lg } else { comma_tokens::space_lg - comma_tokens::space_xxs }) + right_pad
@@ -782,6 +796,23 @@ fn rule_words(c : comma_app_state::LoopCadence) -> String {
   if w != "" { w } else { trigger_words(c) }
 }
 
+// A restored selection can outlive the last matching task. Decode the persisted facet,
+// keeping the key for selection only (task_loop_rule_key).
+fn selected_rule(key : String) -> comma_app_state::LoopCadence {
+  if key.starts_with("cron:") {
+    let fields = key.slice(5, key.length()).to_string().split("@")
+    if fields.length() == 2 && fields[0] != "" && fields[1] != "" {
+      return comma_app_state::LoopCadence::Cron(fields[0], fields[1])
+    }
+  } else if key.starts_with("events:") {
+    return comma_app_state::LoopCadence::Events(key.slice(7, key.length()).to_string())
+  } else if key.starts_with("interval:") || key.starts_with("every:") {
+    let n = key.slice(if key.starts_with("every:") { 6 } else { 9 }, key.length()).to_string().to_int().unwrap_or(0)
+    if n > 0 { return comma_app_state::LoopCadence::EveryMinutes(n) }
+  }
+  comma_app_state::LoopCadence::NoCadence
+}
+
 // (the filter's sections over the Tasks there are (TasksRoute.tsx filterSections, TaskStatusFilter): Status, every
 // bucket; Loops once a Task is one or the filter narrows by it; Trigger rule once a Loop has one; Label once the
 // catalog is read, its labels and No label; Request once a Task came of one, each sender under its heading and the
@@ -873,7 +904,9 @@ fn task_filter_sections(m : comma_app_state::AppModel) -> Array[TaskFilterSectio
       }
     }
     if rule_now != "" && of(by_rule, rule_now) == 0 {
-      rules.push((rule_now, rule_now, "", 0))
+      let cadence = selected_rule(rule_now)
+      let tail = match cadence { comma_app_state::LoopCadence::Cron(c, z) => c + " · " + z; _ => "" }
+      rules.push((rule_now, rule_words(cadence), tail, 0))
     }
     let options : Array[TaskFilterOption] = [TaskFilterOption::{ id: all_tasks_choice, label: msg("tasks_all"), count: tasks.length(), lead: None, group: "" }]
     let named : Array[TaskFilterOption] = []
@@ -1136,14 +1169,14 @@ fn task_filter_panel(sp : view::View, sub : headless::Submenu, read : () -> Task
 fn task_filter_row(p : view::View, f : Frame, menu : headless::Menu, subs : Array[signals::Signal[Bool]], kept : Array[view::View], label : String, icon : String, width : Double, panel : (view::View, headless::Submenu, () -> Double) -> Unit, words~ : () -> Double = fn() { 1.0 }) -> Unit {
   let sub_open : signals::Signal[Bool] = signals::signal(false)
   subs.push(sub_open)
-  let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::cause(fn() { sub_open.set(v) }) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+  let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::set_submenu_open(subs, sub_open, v) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
   let _ = p.box(fn(g : view::View) -> Unit {
     let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
     let trigger = menu.sub_trigger(g, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
       comma_ui::menu_row_look(r, it, comma_ui::menu_item(label, fn() { () }, icon=ic(icon)), chevron=true)
     })
     let sh = f.layer.holder(trigger)
-    sh.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(sp : view::View) -> Unit {
+    comma_ui::show_submenu(sh, subs, sub_open, fn(sp : view::View) -> Unit {
       kept.push(sp)
       let se = comma_ui::opening(sp, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
       let _ = sp.beside(trigger.id(), side=view::Side::Left, along=view::Along::Start, offset=0.0)
@@ -1753,7 +1786,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
               })
             }
             let make_reused_board_card = fn(sv : view::View, read_id : () -> String) -> Unit {
-              let _ = sv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+              let _ = sv.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
               let read_id_untracked = fn() -> String { signals::untracked(read_id) }
               let init_id = signals::untracked(read_id)
               let seed = match signals::untracked(fn() { item_by.get(init_id) }) {
@@ -1789,7 +1822,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
                   m.act(comma_app_state::AppAction::SelectTask(Some(tid)))
                 }
               }, checked=fn() { picked_by.get(read_id()) is Some(_) }, spins=true, title_look=board_title_look, date_look=board_date_look)
-              task_with_menu_on_dyn(sv, card, f, read_id_untracked, fn() { archivable(read_item()) }, false, can_close=fn() { closeable(m, read_item()) }, on_request_close~, dragged=fn() { is_dragged(read_id()) }, right_pad=comma_tokens::space_lg)
+              task_with_menu_on_dyn(sv, card, f, read_id_untracked, fn() { archivable(read_item()) }, false, can_close=fn() { closeable(m, read_item()) }, on_request_close~, dragged=fn() { is_dragged(read_id()) }, right_pad=comma_tokens::space_md)
               let drag_ph : signals::Ref[Option[view::View]] = signals::ref_new(None)
               let apply_dragged = fn(on : Bool) -> Unit {
                 if on {
@@ -1798,7 +1831,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
                     Some(ph) => { let _ = ph.hides(view::Live::Is(false)) }
                     None => {
                       let ph = sv.box(fn(p : view::View) -> Unit {
-                        let _ = p.over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(0.0), Some(comma_tokens::space_lg), Some(0.0)))
+                        let _ = p.over(view::Live::Is(true), edges=(Some(comma_tokens::space_md), Some(0.0), Some(comma_tokens::space_md), Some(0.0)))
                         .points(view::Live::Is(false))
                         .radius(view::Live::Is(comma_tokens::radius_xl))
                         .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
@@ -1842,7 +1875,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
             // Keep each slot alive through a drop. Invar reorders splits a moved key into
             // two rows, discarding the offset that board_column_drag carries across the commit.
             let _ = holder.scrolls_window(scroll, fn() { end_keys.get() }, fn(sv : view::View, id : String) -> Unit {
-              let _ = sv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+              let _ = sv.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
               if id == board_end_key {
                 end_row(sv, m)
                 return
@@ -1875,7 +1908,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
                   m.act(comma_app_state::AppAction::SelectTask(Some(id)))
                 }
               }, checked=fn() { picked_by.get(id) is Some(_) }, spins=true, title_look=board_title_look, date_look=board_date_look)
-              task_with_menu_on(sv, card, f, id, fn() { archivable(read_item()) }, false, can_close=fn() { closeable(m, read_item()) }, on_request_close~, dragged=fn() { is_dragged(id) }, right_pad=comma_tokens::space_lg)
+              task_with_menu_on(sv, card, f, id, fn() { archivable(read_item()) }, false, can_close=fn() { closeable(m, read_item()) }, on_request_close~, dragged=fn() { is_dragged(id) }, right_pad=comma_tokens::space_md)
               let drag_ph : signals::Ref[Option[view::View]] = signals::ref_new(None)
               let apply_dragged = fn(on : Bool) -> Unit {
                 if on {
@@ -1884,7 +1917,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
                     Some(ph) => { let _ = ph.hides(view::Live::Is(false)) }
                     None => {
                       let ph = sv.box(fn(p : view::View) -> Unit {
-                        let _ = p.over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(0.0), Some(comma_tokens::space_lg), Some(0.0)))
+                        let _ = p.over(view::Live::Is(true), edges=(Some(comma_tokens::space_md), Some(0.0), Some(comma_tokens::space_md), Some(0.0)))
                         .points(view::Live::Is(false))
                         .radius(view::Live::Is(comma_tokens::radius_xl))
                         .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
@@ -1907,7 +1940,7 @@ fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : sig
               card_views.set(id, (card, fn() { id }))
               let _ = sv.owns(fn() { card_views.remove(id) })
             }, est=112.0, gap=comma_tokens::space_lg, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, comes=fn(_) { true }, goes=fn(_) { true }, leaves_room=fn(_) { true }, reused=reused_board_kind, make_reused=make_reused_board_card, place=place, foot=fn(fv : view::View) -> Unit {
-              let _ = fv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, comma_tokens::space_lg)))
+              let _ = fv.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
             })
             board_drag_lifted(holder, f, card_views, drag_card, drag_delta, fn(id : String) -> Option[comma_app_state::TaskItem] {
               match signals::untracked(fn() { item_by.get(id) }) { Some(x) => Some(x.1); None => None }
@@ -2409,6 +2442,25 @@ fn task_detail_pane(
   on_select_seq~ : Option[(String) -> Unit] = None,
 ) -> Unit {
   let m = f.model
+  let _ = slot.fill()
+  slot.switch_by(fn() { match m.task_people(id) { Some(p) => p.role == "outside"; None => false } }, fn(body : view::View, outside : Bool) -> Unit {
+    let _ = body.fill()
+    if outside {
+      let _ = body.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+      let _ = body.box(fn(line : view::View) -> Unit {
+        let _ = line.max_width(view::Live::Is(Some(comma_tokens::width_xs))).words(view::Live::By(fn() { msg("people_not_in_task") }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+      let _ = comma_ui::button_node(body, fn() { msg("people_not_in_task_back") }, fn() {
+        m.act(comma_app_state::AppAction::ReplaceRoute(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
+      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+    } else {
+      task_conversation(body, f, id, chat, switching, sequence, on_select_seq)
+    }
+  })
+}
+
+fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Array[comma_app_state::Message]], switching : Option[signals::Signal[Bool]], sequence : Option[() -> Array[String]], on_select_seq : Option[(String) -> Unit]) -> Unit {
+  let m = f.model
   let sw = match switching {
     Some(s) => s
     None => signals::signal(false)
@@ -2495,6 +2547,7 @@ fn task_detail_pane(
     })
     // (the Task's model that cannot start: its card over the composer while it stands)
     task_run_blocked_card(page, f, id)
+    task_review_action(page, m, id)
     let _ = composer_zone(page, fn(s : String) {
       follow_send(ts)
       m.act(comma_app_state::AppAction::SendTo(id, s))
@@ -2683,10 +2736,10 @@ fn properties_section(p : view::View, f : Frame, id : String) -> Unit {
           if targets.length() > 0 {
             let pill = panel_pill(rows, lead, fn() { status_of(t.state).label(locale()) }, press=fn() { if !signals::untracked(pending) { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, on=fn() { open.get() }, label=msg("task_panel_status_menu"))
             comma_ui::menu_node(f.layer, pill, open, fn() {
-              let items = [comma_ui::menu_item(status_of(t.state).label(locale()), fn() { () }, checked=true, icon=status_of(t.state).glyph())]
+              let items = [comma_ui::menu_item(status_of(t.state).label(locale()), fn() { () }, checked=true, leading=fn(g : view::View) { let _ = status_glyph_node(g, t.state, comma_tokens::space_xl) })]
               for x in targets {
                 let (state, status) = x
-                items.push(comma_ui::menu_item(status_of(state).label(locale()), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetTaskStatus(id, status)))) }, icon=status_of(state).glyph(), disabled=signals::untracked(pending)))
+                items.push(comma_ui::menu_item(status_of(state).label(locale()), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetTaskStatus(id, status)))) }, leading=fn(g : view::View) { let _ = status_glyph_node(g, state, comma_tokens::space_xl) }, disabled=signals::untracked(pending)))
               }
               items
             }, label=msg("task_panel_status_menu"), width=comma_ui::tw(44.0), ground_first=true)
@@ -2827,23 +2880,6 @@ fn label_picker(anchor : view::View, f : Frame, id : String, picking : signals::
   })
 }
 
-// (WorkerSessionsRoster: a Task several Worker sessions work on, each its label, model and state; none for one)
-fn workers_section(p : view::View, m : comma_app_state::AppModel, id : String) -> Unit {
-  p.switch_by(fn() { match detail_of(m, id) { Some(d) => d.workers; None => [] } }, fn(v : view::View, workers : Array[comma_app_state::TaskWorkerRow]) -> Unit {
-    if workers.length() <= 1 {
-      return
-    }
-    panel_section(v, fn() { msg("task_panel_sessions") }, fn(sec : view::View) {
-      for w in workers {
-        let state = match w.state { "active" => "task_worker_session_state_active"; "waiting" => "task_worker_session_state_waiting"; "error" => "task_worker_session_state_error"; _ => "task_worker_session_state_idle" }
-        let words = w.label + (if w.model != "" { " · " + w.model } else { "" }) + " · " + msg(state)
-        let vend = comma_icons::worker_vendor(w.runtime, w.model)
-        let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, vend) }, fn() { words })
-      }
-    })
-  })
-}
-
 // (Environment (TaskDetailsPanel.tsx's `run ?` section): shown once the Task's run is known (the status snapshot the
 // open Task's participant feed sends, or its answer). Where it runs: a sandbox's row, else a pill: a station by the
 // still.fail mark where the Task runs on one of a Monoid workspace (`runs_on.kind === "stillfail"`) or the Macbook,
@@ -2851,7 +2887,7 @@ fn workers_section(p : view::View, m : comma_app_state::AppModel, id : String) -
 // model by its maker's mark (WorkerModelMark: Comma's own while no maker is said), which opens the switch to another
 // (TaskRunDialog) where the Task can be switched (ConversationView.tsx `canSwitchRun`: not a coding Task's sandbox,
 // not several sessions), else its model alone where one is named)
-fn environment_section(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool]) -> Unit {
+fn environment_section(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool], sidebar : Bool) -> Unit {
   let m = f.model
   let box_of = fn() { match m.coding_task(id) { Some(c) => c.sandbox; None => None } }
   let sessions = fn() { match detail_of(m, id) { Some(d) => d.workers.length(); None => 0 } }
@@ -2886,6 +2922,9 @@ fn environment_section(p : view::View, f : Frame, id : String, switching : signa
         } else if model != "" {
           let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { model })
         }
+      }
+      if sidebar && r.place == "station" && r.device_id != "" {
+        task_screen_rows(sec, f, id, r.device_id)
       }
       match sandbox {
         Some(s) => sandbox_rows(sec, f, id, s, ask)
@@ -3196,8 +3235,9 @@ fn activity_section(p : view::View, m : comma_app_state::AppModel, id : String, 
 
 ///|
 /// A Task's details in `p` (TaskDetailsPanel.tsx, `.comma-task-panel-inner`: its sections `gap-4xl` apart): Properties,
-/// Request, Label, Files, its Worker sessions, Environment, its Loop and Activity, each where the Task has it.
-pub fn task_details_sections(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool], gives_way~ : () -> Unit = fn() { () }) -> Unit {
+/// Request, Label, Files, its Worker sessions, Environment, its Loop and Activity, each where the Task has it. `ground`:
+/// what they stand on.
+pub fn task_details_sections(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool], sidebar~ : Bool = false, gives_way~ : () -> Unit = fn() { () }, ground~ : () -> Int64 = fn() { comma_ui::colors().main_panel_bg }) -> Unit {
   let m = f.model
   let _ = p.says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("task_panel_region")))))
   // (the Task read: what it runs on, and where the account stands in one together)
@@ -3209,8 +3249,8 @@ pub fn task_details_sections(p : view::View, f : Frame, id : String, switching :
   request_section(p, m, id)
   p.show(fn() { part() == "" && !m.is_together(id) }, at_once=true, fn(v : view::View) -> Unit { labels_section(v, f, id) })
   task_files_section(p, f, id)
-  workers_section(p, m, id)
-  environment_section(p, f, id, switching)
+  workers_section(p, f, id, ground)
+  environment_section(p, f, id, switching, sidebar)
   loop_section(p, m, id)
   // (a coding Task's record stands in for its Activity: its steps come from the sandbox, not from milestones)
   coding_record_sections(p, f, id, fn(v : view::View) { activity_section(v, m, id, gives_way~) })
@@ -3381,7 +3421,9 @@ fn task_details_toggle_in(head : view::View, f : Frame, id : String, wide : () -
   h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
-    let _ = p.beside(t.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
+    // (a file or a session of it opens the Chat Sidebar, which takes its room from the route at once: it goes with its
+    // button, in the frame the route is laid out anew in)
+    let _ = p.beside(t.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs).lays_anew(view::Live::By(fn() { m.route_width() }))
     // (the surface is not cut to itself, so its `shadow-lg` lies around it as the menu surface's does; its column
     // scrolls, cut to itself, inside: `.comma-task-panel { overflow: hidden }` within the popover, not on it)
     let _ = p.width(view::Live::Is(Some(comma_tokens::width_xxs))).max_height(view::Live::Is(Some(comma_tokens::width_md)))
@@ -3391,7 +3433,7 @@ fn task_details_toggle_in(head : view::View, f : Frame, id : String, wide : () -
     let _ = comma_ui::scroll_area_node(p, fn(inner : view::View) {
       let _ = inner.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
       // (the popover covers the transcript, so it gives way to a milestone's message (TaskDetailsPopover.tsx))
-      task_details_sections(inner, f, id, switching, gives_way=close)
+      task_details_sections(inner, f, id, switching, sidebar=true, gives_way=close, ground=fn() { comma_ui::colors().bg_popup_secondary })
     }, label=msg("task_panel_region"))
   })
 }
@@ -3404,7 +3446,7 @@ fn docked_details(parent : view::View, f : Frame, id : String, on : () -> Bool, 
     .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("task_panel_region")))))
     let _ = comma_ui::scroll_area_node(col, fn(inner : view::View) {
       let _ = inner.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_xl)))
-      task_details_sections(inner, f, id, switching)
+      task_details_sections(inner, f, id, switching, sidebar=true)
     }, label=msg("task_panel_region"))
   })
 }
@@ -4680,7 +4722,7 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
     }
     let monoid = x.runs_on is Some(_)
     if x.together.length() > 0 {
-      // (TaskTogetherChip: the faces of the people it was started with, three at most, then how many more;
+      // (TaskTogetherChip: the faces of the people it was started with, three slots including the overflow count;
       // hovering opens a HoverCard listing each member and where they stand)
       let together_ids = x.together
       let together_task = x.id
@@ -4720,27 +4762,40 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
         msg("people_together_with", args=[("names", names.join(", "))])
       }
       let faces = bs.box(fn(faces : view::View) -> Unit {
-        // 16px overlapping avatar stack (`AvatarStack.tsx:20` `2xs`, `TogetherChip.tsx:44` `-ml-1` = -4px).
+        // AvatarStack max=3, size=2xs: the overflow count takes the last face.
         let _ = faces.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(0.0)).points(view::Live::Is(true))
         .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=together_label())) }))
+        let shown = if together_total > 3 && together_ids.length() > 2 { 2 } else { together_ids.length() }
         for i, who in together_ids {
-          if i >= 3 {
+          if i >= shown {
             break
           }
           let id_ = who
           let idx = i
           let _ = faces.box(fn(av : view::View) -> Unit {
             let _ = av.shrink(view::Live::Is(0.0))
-            .margin(view::Live::Is((if idx == 0 { 0.0 } else { -comma_tokens::space_xs }, 0.0, 0.0, 0.0)))
-            // (`ring-2 ring-todo-kanban-bg-card-primary`: the hole round each face, under it (seat_node))
-            comma_ui::seat_node(av, comma_tokens::space_xxs, fn() { comma_ui::colors().todo_kanban_bg_card_primary })
-            let _ = keyed_face(av, m, fn() { resolve_face(id_) }, fn() { people_avatar_of(m, id_) }, size=comma_ui::AvatarSize::Avatar2xs)
+            .margin(view::Live::Is((if idx == 0 { 0.0 } else { -comma_tokens::space_xxs }, 0.0, 0.0, 0.0)))
+            // (`ring-1 ring-todo-kanban-bg-card-primary`: the hole round each face, under it (seat_node))
+            comma_ui::seat_node(av, 1.0, fn() { comma_ui::colors().todo_kanban_bg_card_primary })
+            // StackedAvatar disables the standalone avatar ring and draws a 0.5px primary hairline above the photo.
+            let _ = comma_ui::avatar_node(av, fn() { resolve_face(id_) }, size=comma_ui::AvatarSize::Avatar2xs,
+              src=face_picture(av, m, fn() { people_avatar_of(m, id_) }), ring=fn() { 0L })
+            let _ = av.box(fn(edge : view::View) -> Unit {
+              let _ = edge.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_full))
+              .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+            })
           })
         }
-        if together_total > 3 {
+        if together_total > shown {
           let _ = faces.box(fn(ov : view::View) -> Unit {
-            let _ = ov.shrink(view::Live::Is(0.0)).margin(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
-            let _ = words_node(ov, fn() { "+\{together_total - 3}" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+            let side = comma_ui::tw(4.0)
+            let _ = ov.shrink(view::Live::Is(0.0)).margin(view::Live::Is((-comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+            .width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).radius(view::Live::Is(side / 2.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            // AvatarStack 2xs: ring-1 on the overflow count too.
+            comma_ui::seat_node(ov, 1.0, fn() { comma_ui::colors().todo_kanban_bg_card_primary }, fill=fn() { comma_ui::colors().bg_secondary })
+            // AvatarStack: text-[8px]
+            let _ = words_node(ov, fn() { "+\{together_total - shown}" }, comma_ui::with_line(comma_tokens::TypeRole::{ ..comma_tokens::type_mini, size: 8.0 }, side), fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
           })
         }
       })
@@ -4761,7 +4816,7 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
       comma_ui::hover_card_node(f.layer, faces, fn(hc : view::View) -> Unit {
         // Reactive member list (`TogetherChip.tsx:63-75`): subscribes while open so `invited -> active/left` updates live.
         hc.switch_by(fn() { m.task_people(together_task) }, fn(list : view::View, tp : Option[comma_app_state::TaskPeople]) -> Unit {
-          let _ = list.gap(view::Live::Is(comma_tokens::space_sm))
+          let _ = list.min_width(view::Live::Is(Some(comma_ui::tw(48.0)))).gap(view::Live::Is(comma_tokens::space_sm))
           let standing_by : Map[String, String] = Map::new()
           match tp {
             Some(people) => {
@@ -4794,7 +4849,7 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
             })
           }
         })
-      }, label=signals::untracked(together_label), side=view::Side::Bottom, width=comma_ui::tw(48.0), open=hc_open)
+      }, label=signals::untracked(together_label), side=view::Side::Bottom, width=comma_ui::tw(80.0), open=hc_open)
     } else if origin == "task_request" && x.requested_by != "" {
       // (TaskRequestChip: who sent it, by face and name)
       let key = comma_app_state::task_request_key(x)
@@ -5771,7 +5826,7 @@ fn feed_column(cv : view::View, f : Frame, deck : FeedDeck, s : comma_app_state:
         // feed)
         let _ = plain_button(hv, fn() { msg("task_feed_back_to_column") }, fn() { deck.undrill(s) }, fn(b : view::View) {
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_md))
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_tokens::space_4xl))).clips(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_md))
           .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).margin(view::Live::Is((0.0 - comma_tokens::space_sm, 0.0, 0.0, 0.0)))
           .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
           let _ = comma_ui::icon_node(b, ic("ArrowLeftIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_primary })
@@ -6408,4 +6463,40 @@ fn reveal_missing(m : comma_app_state::AppModel, id : String, msgs : Array[comma
     }
   }
   true
+}
+
+// ConversationView's review action sits above the composer. Only the matching
+// version owns the pending/failed feedback, even if another answer arrives later.
+fn task_review_action(parent : view::View, m : comma_app_state::AppModel, id : String) -> Unit {
+  parent.switch_by(fn() { m.more.task_review.get() }, fn(slot : view::View, review : Option[(String, String, Int64)]) -> Unit {
+    let (_, group, version) = match review { Some(r) if r.0 == id && r.2 > 0L => r; _ => return }
+    let status = fn() {
+      let d = m.more.task_feed.get()
+      if d.accept_versions.contains((id, version)) { comma_app_state::feed_status_of(d.accepts, id) } else { "" }
+    }
+    let sending = fn() { status() == "sending" || status() == "sent" }
+    let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_md)))
+    let _ = slot.box(fn(card : view::View) -> Unit {
+      // .comma-task-review-action: min(480px, 100%), min-height 58px, padding 10px 12px.
+      let _ = card.width(view::Live::Is(Some(comma_tokens::width_sm))).max_width(view::Live::Is(Some(comma_tokens::width_sm)), within=true).min_height(view::Live::Is(Some(58.0))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_ui::tw(2.5), comma_tokens::space_lg, comma_ui::tw(2.5))))
+      comma_ui::face(card, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+      let _ = card.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+        let _ = row.box(fn(copy : view::View) -> Unit {
+          let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_ui::tw(0.25)))
+          let _ = words_node(copy, fn() { msg("chat_task") }, comma_tokens::type_micro, fn() { comma_ui::colors().text_tertiary })
+          let _ = words_node(copy, fn() { msg("tasks_review_prompt") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+        })
+        let _ = comma_ui::button_node(row, fn() { msg(if sending() { "tasks_accepting_result" } else { "tasks_accept_result" }) }, fn() {
+          if m.more.task_review.untracked() == review {
+            feed_act(m, comma_app_state::MoreCmd::FeedAccept(group, id, version))
+          }
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=sending)
+      })
+      card.show(fn() { status() != "" && !sending() }, fn(error : view::View) {
+        let _ = error.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("tasks_accept_result_failed")))))
+        let _ = words_node(error, fn() { msg("tasks_accept_result_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      })
+    })
+  })
 }

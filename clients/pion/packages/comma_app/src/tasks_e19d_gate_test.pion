@@ -213,7 +213,7 @@ test "P2-073: collaborative task card renders 16px overlapping avatars and Hover
   )))
   let t = page(m)
   t.run_shown(120.0)
-  debug_assert(e19d_has(t, "+1"), "4 members renders +1 overflow badge beside 3 avatars")
+  debug_assert(e19d_has(t, "+2"), "4 members render two avatars and a +2 badge")
   let stack = t.query(view::Role::Group, label=msg("people_together_with", args=[("names", "Ann Lee, Bo Chen, Cy Park, Da Kim")]))
   debug_assert(stack is Some(_), "avatar stack has accessible together label")
   match stack {

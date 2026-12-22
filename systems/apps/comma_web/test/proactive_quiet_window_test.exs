@@ -310,7 +310,13 @@ defmodule CommaWeb.ProactiveQuietWindowTest do
                now_ms
              ) == qw["until_ms"]
 
-      # Future scheduled window renders scheduled line in notebook.
+      # Once the active one is cleared, a scheduled window renders its line in the notebook.
+      assert {:ok, %{"quiet_window" => nil}} =
+               Proactive.act(
+                 %{"action" => "quiet_window", "clear" => true, "request_id" => "req-qw-end"},
+                 ctx
+               )
+
       future_from_ms = now_ms + 4 * 3_600_000
       future_until_ms = future_from_ms + 2 * 3_600_000
 
@@ -588,10 +594,21 @@ defmodule CommaWeb.ProactiveQuietWindowTest do
       assert MailInteraction.entries(conv_short)[snooze_key]["run_at"] == short_until_ms
       assert MailInteraction.entries(conv_short)[manual_snooze_key]["run_at"] == manual_run_at
 
-      # 2) Rescheduling currently active window to TOMORROW (new_until > old_until, from_ms > now_ms)
-      #    releases current deferred items & quiet-snoozed jobs immediately, still preserving ordinary/manual jobs.
+      # 2) Moving the active window to TOMORROW (clear, then set) releases current deferred items &
+      #    quiet-snoozed jobs immediately, still preserving ordinary/manual jobs. Setting tomorrow's
+      #    window alone would keep the active one.
       tomorrow_from = now_ms + 24 * 3_600_000
       tomorrow_until = tomorrow_from + 6 * 3_600_000
+
+      assert {:ok, _} =
+               Proactive.act(
+                 %{
+                   "action" => "quiet_window",
+                   "clear" => true,
+                   "request_id" => "req-qw-move-end"
+                 },
+                 ctx
+               )
 
       assert {:ok, _} =
                Proactive.act(
@@ -649,6 +666,31 @@ defmodule CommaWeb.ProactiveQuietWindowTest do
                )
              )
     end
+  end
+
+  test "the screening reads the notebook without the portrait, which the owner's file keeps" do
+    {:ok, owner} =
+      Accounts.create_user(%{
+        "email" => "notebook-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+      })
+
+    workspace = create_ready_workspace!(owner, %{"name" => "Notebook"})
+    {:ok, _} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+
+    preloaded = %{
+      portrait: [
+        %{"kind" => "duty", "text" => "About you · Lin runs the Example Garden releases"}
+      ]
+    }
+
+    assert {:ok, file} = ProactiveNotebook.render_for(workspace, owner["id"], preloaded)
+    assert file =~ "Example Garden"
+
+    context =
+      ProactiveNotebook.context(workspace, owner["id"], workspace["router_agent_id"], preloaded)
+
+    assert context =~ "## Watching"
+    refute context =~ "Example Garden"
   end
 
   describe "ProactiveMorningBrief respects explicit quiet_window without blocking 08:00 night quiet" do
@@ -713,12 +755,10 @@ defmodule CommaWeb.ProactiveQuietWindowTest do
         last_seen_at: DateTime.add(brief_now, -3600, :second),
         changed_at: DateTime.add(brief_now, -3600, :second),
         attention: %{
-          "outcome" => "deferred",
-          "reason" => "quiet_hours",
-          "role" => "act",
-          "urgency" => "high",
+          "outcome" => "quiet",
+          "role" => "reference",
           "at" => brief_now_ms - 3_600_000,
-          "assessment" => %{"role" => "act", "link" => "mentioned"}
+          "assessment" => %{"scope_brief_only" => true, "scope_label" => "#finance"}
         }
       })
 
@@ -973,6 +1013,7 @@ defmodule CommaWeb.ProactiveQuietWindowTest do
       deferred = Repo.get!(MemberSourceItem, record.id)
       assert deferred.attention["outcome"] == "deferred"
       assert deferred.attention["reason"] == "quiet_hours"
+      assert deferred.attention["judged_reason"] == "needs sign-off"
       assert deferred.attention["next_at"] == until_ms
 
       {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
@@ -980,6 +1021,90 @@ defmodule CommaWeb.ProactiveQuietWindowTest do
       refute Enum.any?(msgs, fn msg ->
                get_in(msg, ["metadata", "proactive_direct"]) == true
              end)
+    end
+
+    test "a focus window set now keeps tomorrow's window, and each applies in its own time" do
+      {:ok, owner} =
+        Accounts.create_user(%{
+          "email" => "qw-two-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(owner, %{"name" => "Two Quiet Windows Test"})
+      {:ok, _profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+      {:ok, _workspace, ctx, home} = HomeMail.context(owner, %{}, workspace["default_group_id"])
+
+      now_ms = SystemsClock.system_time(:millisecond)
+      hour = 3_600_000
+      focus_end = now_ms + 2 * hour
+      {trip_from, trip_until} = {now_ms + 26 * hour, now_ms + 31 * hour}
+
+      assert {:ok, %{"quiet_window" => %{"from_ms" => ^trip_from}}} =
+               Proactive.act(
+                 %{
+                   "action" => "quiet_window",
+                   "quiet_from_at" => trip_from,
+                   "quiet_until_at" => trip_until,
+                   "reason" => "明天下午出差",
+                   "request_id" => "qw-trip"
+                 },
+                 ctx
+               )
+
+      assert {:ok, %{"quiet_window" => %{"until_ms" => ^focus_end}}} =
+               Proactive.act(
+                 %{
+                   "action" => "quiet_window",
+                   "quiet_until_at" => focus_end,
+                   "request_id" => "qw-focus"
+                 },
+                 ctx
+               )
+
+      assert {:ok, state} = Proactive.state(%{}, ctx)
+
+      assert [%{"until_ms" => ^focus_end}, %{"from_ms" => ^trip_from, "until_ms" => ^trip_until}] =
+               state["quiet_windows"]
+
+      {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group_id, home)
+      opts = [conversation: conversation, owner_id: owner["id"]]
+      until = &QuietHours.quiet_hours_until_ms("UTC", %{}, "ordinary", &1, opts)
+
+      assert until.(now_ms + hour) == focus_end
+      assert until.(focus_end) == nil
+      assert QuietHours.quiet_hours_from_ms("UTC", focus_end, opts) == trip_from
+      assert until.(trip_from) == trip_until
+      assert until.(trip_until) == nil
+
+      # Ending the focus early names it, so tomorrow's window stays. The request
+      # has nothing that the previous release would take for clearing them all.
+      [focus, _trip] = state["quiet_windows"]
+      named = %{"clear" => true, "quiet_from_at" => focus["from_ms"]}
+
+      assert {:ok, %{"clear_window" => window} = params} =
+               Proactive.build_quiet_window_params(
+                 Map.put(named, "quiet_until_at", focus["until_ms"])
+               )
+
+      assert window == Map.take(focus, ~w(from_ms until_ms))
+      refute Map.has_key?(params, "clear") or Map.has_key?(params, "until_ms")
+
+      assert {:error, :invalid_proactive_quiet_window} =
+               Proactive.build_quiet_window_params(named)
+
+      assert {:ok, %{"clear" => true}} =
+               Proactive.build_quiet_window_params(%{"clear" => true})
+
+      assert {:ok, %{"quiet_windows" => [%{"from_ms" => ^trip_from}]}} =
+               Proactive.act(
+                 %{
+                   "action" => "quiet_window",
+                   "clear" => true,
+                   "quiet_from_at" => focus["from_ms"],
+                   "quiet_until_at" => focus["until_ms"],
+                   "request_id" => "qw-focus-end"
+                 },
+                 ctx
+               )
     end
 
     test "HomeMail.receive_schedule re-snoozes automatic followup during active quiet_window" do
@@ -1019,7 +1144,7 @@ defmodule CommaWeb.ProactiveQuietWindowTest do
           "generation" => 1,
           "request_id" => "snooze-followup-qw-1",
           "run_at" => now_ms + 10_000,
-          "reason" => "quiet_hours"
+          "reason" => "Check whether legal replied"
         })
 
       schedule_id = snoozed["schedule_id"]
@@ -1052,9 +1177,352 @@ defmodule CommaWeb.ProactiveQuietWindowTest do
       {:ok, conv_after} = Conversations.get_group_conversation_record(group_id, home)
       entry_after = MailInteraction.entries(conv_after)[key]
       assert entry_after["state"] == "snoozed"
-      assert entry_after["followup_reason"] == "quiet_hours"
+      assert entry_after["followup_reason"] == "Check whether legal replied"
+      assert entry_after["snooze_cause"] == "quiet_hours"
       assert entry_after["request_id"] == "quiet:" <> schedule_id
       assert entry_after["run_at"] == until_ms
+
+      # The owner links a Task, which replaces the request ID of the snooze.
+      assert {:ok, %{"request_id" => "task:conv_qw"}} =
+               ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+                 "action" => "link_task",
+                 "key" => key,
+                 "generation" => entry_after["generation"],
+                 "request_id" => "task:conv_qw",
+                 "task_id" => "conv_qw"
+               })
+
+      # Shortening and then clearing the window pulls the recheck forward and keeps the reason.
+      short_until_ms = now_ms + 3_600_000
+
+      for {args, latest} <- [
+            {%{"quiet_until_at" => short_until_ms}, short_until_ms},
+            {%{"clear" => true}, now_ms + 60_000}
+          ] do
+        assert {:ok, _} =
+                 Proactive.act(
+                   Map.merge(args, %{
+                     "action" => "quiet_window",
+                     "request_id" => "qw-followup-#{latest}"
+                   }),
+                   ctx
+                 )
+
+        {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+        pulled = MailInteraction.entries(conv)[key]
+        assert pulled["run_at"] <= latest
+        assert pulled["followup_reason"] == "Check whether legal replied"
+        assert pulled["snooze_cause"] == "quiet_hours"
+      end
+    end
+  end
+
+  describe "an off-page item held through a long quiet window" do
+    setup do
+      {:ok, owner} =
+        Accounts.create_user(%{
+          "email" => "qw-held-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+        })
+
+      workspace = create_ready_workspace!(owner, %{"name" => "Held QW Test"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+
+      profile =
+        profile
+        |> Ecto.Changeset.change(%{
+          timezone: "Etc/UTC",
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update!()
+
+      {:ok, workspace, ctx, home} = HomeMail.context(owner, %{}, workspace["default_group_id"])
+      now = SystemsClock.utc_now()
+
+      # The latest page no longer returns the item.
+      Repo.insert!(%MemberSourceState{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        app: "Slack",
+        current_keys: [],
+        collected_at: now,
+        attempted_at: now
+      })
+
+      record =
+        Repo.insert!(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_slack",
+          toolkit: "slack",
+          item_key: "held",
+          url: "https://acme.slack.com/archives/C01234567/p1795000013000200",
+          app: "Slack",
+          title: "Need your sign-off",
+          excerpt: "Please review",
+          relationship: "mentioned_you",
+          facts: %{},
+          fingerprint: "v3:held",
+          baseline: false,
+          first_seen_at: now,
+          last_seen_at: now,
+          changed_at: now
+        })
+
+      f = %{workspace: workspace, profile: profile, ctx: ctx, home: home, id: record.id}
+      Map.put(f, :start_ms, DateTime.to_unix(now, :millisecond))
+    end
+
+    @hour 3_600_000
+
+    defp quiet_until!(f, until_ms) do
+      assert {:ok, _} =
+               Proactive.act(
+                 %{
+                   "action" => "quiet_window",
+                   "quiet_until_at" => until_ms,
+                   "request_id" => "qw-held-#{until_ms}"
+                 },
+                 f.ctx
+               )
+    end
+
+    defp held(f), do: Repo.get(MemberSourceItem, f.id)
+
+    defp matter(f) do
+      record = held(f)
+
+      %{
+        "id" => record.id,
+        "record" => record,
+        "sourceId" => record.source_id,
+        "toolkit" => record.toolkit,
+        "url" => record.url,
+        "title" => record.title,
+        "excerpt" => record.excerpt,
+        "relationship" => record.relationship,
+        "facts" => record.facts,
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "needs sign-off",
+        "assessment" => %{"role" => "act", "link" => "mentioned", "due" => f[:due]}
+      }
+    end
+
+    # The check judged the item worth an interruption: hold it back or deliver it.
+    defp dispose(f, busy, conversation \\ nil) do
+      conversation = conversation || home_conversation(f)
+
+      CommaWeb.ProactiveCheck.Delivery.dispose(
+        f.workspace,
+        f.ctx,
+        f.home,
+        f.profile,
+        conversation,
+        matter(f),
+        "Please sign off.",
+        SystemsClock.system_time(:millisecond),
+        busy
+      )
+    end
+
+    defp home_conversation(f) do
+      {:ok, conversation} =
+        Conversations.get_group_conversation_record(f.workspace["default_group_id"], f.home)
+
+      conversation
+    end
+
+    # Runs `fun` once, right after the check stored its deferral.
+    defp after_deferral!(fun) do
+      handler = "qw-race-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      test_pid = self()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:comma, :repo, :query],
+          fn _event, _measurements, %{query: query}, _config ->
+            if self() == test_pid and query =~ ~r/^UPDATE "comma_member_source_items"/ do
+              :telemetry.detach(handler)
+              fun.()
+              send(test_pid, :raced)
+            end
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+    end
+
+    # Moves the clock, and collects an empty page then.
+    defp at!(f, ms) do
+      SystemsClock.advance(ms - SystemsClock.system_time(:millisecond))
+      now = SystemsClock.utc_now()
+
+      Repo.update_all(from(s in MemberSourceState, where: s.profile_id == ^f.profile.id),
+        set: [collected_at: now, attempted_at: now]
+      )
+
+      Comma.MemberSourceItems.expire(now)
+    end
+
+    defp pending?(f), do: Comma.MemberSourceItems.pending?(f.profile.id)
+
+    test "waits through a meeting that covers the end of the window", f do
+      ends_at = f.start_ms + 6 * 24 * @hour
+      quiet_until!(f, ends_at)
+      assert {:ok, :deferred} = dispose(f, nil)
+      at!(f, ends_at)
+      assert pending?(f)
+      after_meeting = ends_at + 2 * @hour
+      assert {:ok, :deferred} = dispose(f, {:busy, after_meeting})
+
+      assert %{"reason" => "in_meeting", "next_at" => ^after_meeting} = held(f).attention
+      refute pending?(f)
+      assert Comma.MemberSourceItems.next_wakeup_at(f.profile.id, ends_at) == after_meeting
+      assert held(f).attention["quiet_hold_until"] == ends_at + 24 * @hour
+
+      at!(f, after_meeting)
+      assert pending?(f)
+
+      # Another meeting does not move the end of the protection.
+      assert {:ok, :deferred} = dispose(f, {:busy, ends_at + 30 * @hour})
+      assert Comma.MemberSourceItems.next_wakeup_at(f.profile.id, after_meeting) == nil
+      at!(f, ends_at + 25 * @hour)
+      assert held(f) == nil
+    end
+
+    test "waits through an unclear and a failed screening until the protection ends", f do
+      ends_at = f.start_ms + 6 * 24 * @hour
+      quiet_until!(f, ends_at)
+      assert {:ok, :deferred} = dispose(f, nil)
+      at!(f, ends_at)
+
+      :ok = CommaWeb.ProactiveCheck.Closure.retry([matter(f)])
+      assert %{"outcome" => "retry", "attempts" => 1} = held(f).attention
+      at!(f, ends_at + @hour)
+      assert pending?(f)
+
+      :ok = CommaWeb.ProactiveCheck.Closure.failed([matter(f)], :timeout)
+      assert %{"outcome" => "retry", "failures" => 1} = held(f).attention
+      assert held(f).attention["quiet_hold_until"] == ends_at + 24 * @hour
+      at!(f, ends_at + 23 * @hour)
+      assert pending?(f)
+
+      at!(f, ends_at + 25 * @hour)
+      refute pending?(f)
+      assert held(f) == nil
+    end
+
+    test "a stopped collection never leaves it both waiting and expired", f do
+      ends_at = f.start_ms + 6 * 24 * @hour
+      quiet_until!(f, ends_at)
+      assert {:ok, :deferred} = dispose(f, nil)
+
+      # The last collection runs four hours in.
+      at!(f, f.start_ms + 4 * @hour)
+      SystemsClock.advance((6 * 24 + 12 - 4) * @hour)
+      assert pending?(f)
+      assert Comma.MemberSourceItems.expire() == 0
+      SystemsClock.advance(13 * @hour)
+      refute pending?(f)
+      assert Comma.MemberSourceItems.expire() == 1
+    end
+
+    test "a check that shortens its own deferral never undoes the owner's newer end", f do
+      day = 24 * @hour
+      quiet_until!(f, f.start_ms + 5 * day)
+      stale = home_conversation(f)
+      quiet_until!(f, f.start_ms + 3 * day)
+
+      # The owner's newer end reaches the row before the check pulls it back to day 3.
+      after_deferral!(fn ->
+        from(i in MemberSourceItem, where: i.id == ^f.id)
+        |> Comma.MemberSourceItems.move_quiet_deferrals(f.start_ms + day, f.start_ms, 0)
+      end)
+
+      assert {:ok, :deferred} = dispose(f, nil, stale)
+      assert_received :raced
+      assert held(f).attention["next_at"] == f.start_ms + day
+      assert held(f).attention["quiet_hold_until"] == f.start_ms + 2 * day
+    end
+
+    test "a check that started before the owner extended the window defers to the new end", f do
+      day = 24 * @hour
+      quiet_until!(f, f.start_ms + 5 * day)
+      stale = home_conversation(f)
+      quiet_until!(f, f.start_ms + 7 * day)
+
+      assert {:ok, :deferred} = dispose(f, nil, stale)
+      assert held(f).attention["next_at"] == f.start_ms + 7 * day
+      assert held(f).attention["quiet_hold_until"] == f.start_ms + 8 * day
+      wake_at = f.start_ms + 7 * day - @hour
+      assert Comma.MemberSourceItems.next_wakeup_at(f.profile.id, wake_at) == f.start_ms + 7 * day
+    end
+
+    test "a late extension keeps the earlier check for a due time", f do
+      day = 24 * @hour
+      quiet_until!(f, f.start_ms + 5 * day)
+      stale = home_conversation(f)
+      quiet_until!(f, f.start_ms + 7 * day)
+      due_ms = f.start_ms + 6 * day
+      due = due_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+
+      assert {:ok, :deferred} = dispose(Map.put(f, :due, due), nil, stale)
+      assert held(f).attention["next_at"] == due_ms - 2 * @hour
+    end
+
+    test "a longer window moves the check and the protection, but not a check for a due time",
+         f do
+      day = 24 * @hour
+      quiet_until!(f, f.start_ms + 5 * day)
+      assert {:ok, :deferred} = dispose(f, nil)
+      base = Map.take(held(f), MemberSourceItem.__schema__(:fields)) |> Map.delete(:id)
+      due_ms = f.start_ms + 6 * day
+
+      other = fn key, attention ->
+        struct(MemberSourceItem, base)
+        |> Map.merge(%{item_key: key, attention: Map.merge(base.attention, attention)})
+        |> Repo.insert!()
+      end
+
+      due =
+        other.("due", %{
+          "due_at" => due_ms,
+          "assessment" => %{
+            "due" => due_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+          }
+        })
+
+      over = other.("over", %{"next_at" => f.start_ms, "quiet_hold_until" => f.start_ms})
+
+      at!(f, f.start_ms + 5 * day - @hour)
+      quiet_until!(f, f.start_ms + 7 * day)
+
+      assert %{"next_at" => next_at, "quiet_hold_until" => hold} = held(f).attention
+      assert {next_at, hold} == {f.start_ms + 7 * day, f.start_ms + 8 * day}
+      assert Repo.get!(MemberSourceItem, due.id).attention == due.attention
+      assert Repo.get!(MemberSourceItem, over.id).attention == over.attention
+
+      # The check at the old end never ran.
+      at!(f, f.start_ms + 7 * day - @hour)
+      refute held(f) == nil
+      at!(f, f.start_ms + 7 * day)
+      assert held(f).id in Enum.map(Comma.MemberSourceItems.pending(f.profile.id, 9), & &1.id)
+
+      # A sooner end brings both back.
+      quiet_until!(f, f.start_ms + 9 * day)
+      quiet_until!(f, f.start_ms + 8 * day)
+      assert held(f).attention["next_at"] == f.start_ms + 8 * day
+      assert held(f).attention["quiet_hold_until"] == f.start_ms + 9 * day
     end
   end
 

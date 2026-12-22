@@ -199,10 +199,10 @@ fn b2_view(ready : Bool, users : Array[(String, String)], draft : Option[(String
     None => ()
   }
   let ps = match error {
-    Some(at) => Some(comma_protocol::ParticipantStatus::{ conversation_id: "c_1", participant_id: "p_1", state: "error", updated_at: at, issue: "runtime_failed", issue_trigger: "", issue_source: "", issue_profile_name: "", issue_reset_at_ms: 0L, issue_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_at: 0L, working_conversation_ids: [], actor_role: "", tool_name: "", tool_goal: "", tool_target: "" })
+    Some(at) => Some(comma_protocol::ParticipantStatus::{ conversation_id: "c_1", participant_id: "p_1", state: "error", updated_at: at, issue: "runtime_failed", issue_trigger: "", issue_source: "", issue_profile_id: "", issue_credits: false, issue_profile_name: "", issue_reset_at_ms: 0L, issue_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_at: 0L, working_conversation_ids: [], actor_role: "", tool_name: "", tool_goal: "", tool_target: "" })
     None => None
   }
-  comma_core::ChatView::{ conversation_id: "c_1", group_id: "g_1", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: true, error: None, history_known: ready, reply_to: None, participant_status: ps, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  comma_core::ChatView::{ hosted: false, conversation_id: "c_1", group_id: "g_1", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: true, error: None, history_known: ready, reply_to: None, participant_status: ps, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
 }
 
 // (the reviewer's three moments) A ready conversation with an error already there: ready alone. Another identity

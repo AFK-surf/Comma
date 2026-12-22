@@ -868,9 +868,11 @@ pub fn doc_turn_into(b : DocBlock, kind : DocKind) -> DocBlock {
 
 ///|
 /// What a table's row or column does (DocumentTableControls.tsx): insert one before or after, duplicate, clear its
-/// cells, remove it; a column's alignment.
+/// cells, move or remove it; a column's alignment.
 #derive(Eq)
 pub enum TableAct {
+  MoveRow(Int, Int)
+  MoveColumn(Int, Int)
   RowAbove(Int)
   RowBelow(Int)
   RowDuplicate(Int)
@@ -884,6 +886,19 @@ pub enum TableAct {
   ColumnAlign(Int, String)
   AddRow
   AddColumn
+}
+
+// Both positions are final indices. Shift only the interval crossed by the item.
+fn table_moved[T](items : Array[T], from : Int, to : Int) -> Array[T] {
+  let out = items.copy()
+  let step = if from < to { 1 } else { -1 }
+  let mut i = from
+  while i != to {
+    out[i] = items[i + step]
+    i += step
+  }
+  out[to] = items[from]
+  out
 }
 
 ///|
@@ -921,6 +936,26 @@ pub fn doc_table_act(b : DocBlock, act : TableAct) -> Option[DocBlock] {
     out
   }
   match act {
+    TableAct::MoveRow(from, to) => {
+      if from <= 0 || to <= 0 || from >= b.cells.length() || to >= b.cells.length() || from == to {
+        return Some(b)
+      }
+      Some(DocBlock::{ ..b, cells: table_moved(b.cells, from, to) })
+    }
+    TableAct::MoveColumn(from, to) => {
+      if from < 0 || to < 0 || from >= cols || to >= cols || from == to {
+        return Some(b)
+      }
+      let move_cells = fn(row : Array[String]) {
+        if row.length() >= cols { return table_moved(row, from, to) }
+        let cells = row.copy()
+        while cells.length() < cols {
+          cells.push("")
+        }
+        table_moved(cells, from, to)
+      }
+      Some(DocBlock::{ ..b, aligns: move_cells(b.aligns), cells: map_cols(move_cells) })
+    }
     TableAct::RowAbove(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { if i == at && at > 0 { out.push(empty_row()) }; out.push(r); if i == 0 && at == 0 { out.push(empty_row()) } }) })
     TableAct::RowBelow(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { out.push(r); if i == at { out.push(empty_row()) } }) })
     TableAct::RowDuplicate(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { out.push(r); if i == at { out.push(r.copy()) } }) })

@@ -411,7 +411,7 @@ impl comma_store::KvStore for FailingDestKv {
         for e in snap {
           self.data.set(e.0, e.1)
         }
-        return r
+        return Err("batch failed")
       }
     }
     Ok(())
@@ -623,7 +623,8 @@ test "keychain: a read with an empty or over-long service or account is refused 
 test "store: a batch asked to be kept is answered by its own id" {
   let events : Channel[NetEvent] = Channel::new(8)
   let kv = FailingDestKv::{ data: Map::new(), fail_key: "acct:u_1:broken" }
-  let host = NetHost::new(events, MemorySecretStore::new(), kv)
+  let logs : Array[String] = []
+  let host = NetHost::new(events, MemorySecretStore::new(), kv, cache_log=fn(line) { logs.push(line) })
   let answer = fn() -> Option[(Int, Bool)] {
     match events.recv() {
       Some(NetEvent::StoreKept(id, ok)) => Some((id, ok))
@@ -633,7 +634,13 @@ test "store: a batch asked to be kept is answered by its own id" {
   host.apply_store_call(HostCall::StoreKeep(7, [comma_core::StoreOp::Put("acct:u_1:broken", "x")].to_imm()))
   debug_assert(answer() == Some((7, false)), "not kept: said so, by its id")
   host.apply_store_call(HostCall::StorePut("acct:u_1:broken", "y"))
+  host.apply_store_call(HostCall::StoreBatch([comma_core::StoreOp::Put("acct:u_1:broken", "x")].to_imm()))
+  debug_assert(logs == ["cache: write failed: batch failed"], "one log for repeated failures")
   host.apply_store_call(HostCall::StoreKeep(8, [comma_core::StoreOp::Put("acct:u_1:fine", "z")].to_imm()))
+  host.apply_store_call(HostCall::StorePut("acct:u_1:fine", "z"))
+  debug_assert(logs.length() == 2 && logs[1] == "cache: writes recovered", "one recovery log")
+  host.apply_store_call(HostCall::StorePut("acct:u_1:broken", "again"))
+  debug_assert(logs.length() == 3 && logs[2] == "cache: write failed: simulated write failure", "log the next failure")
   debug_assert(answer() == Some((8, true)), "kept, whatever another write did")
   debug_assert(to_input(NetEvent::StoreKept(8, true)) is Some(comma_core::Input::StoreKept(8, true)), "handed to the core")
 }
@@ -655,4 +662,37 @@ test "store: a batch on a cache that did not open is answered not kept" {
   let host = NetHost::new(events, MemorySecretStore::new(), comma_store::UnkeptStore::new("did not open"))
   host.apply_store_call(HostCall::StoreKeep(1, [comma_core::StoreOp::Put("k", "v")].to_imm()))
   debug_assert(events.recv() is Some(NetEvent::StoreKept(1, false)), "not kept")
+}
+
+test "station downloads: write binary parts in order, remove on cancellation or failure, publish only at completion" (w : World) {
+  let events : Channel[NetEvent] = Channel::new(8)
+  let host = NetHost::new(events, MemorySecretStore::new(), comma_store::MemoryStore::new())
+  let dir = scratch_dir("comma_net_station")
+  host.set_downloads(dir)
+  let name = "station-test.bin"
+  let bytes = Bytes::new(3)
+  bytes[1] = (255).to_byte()
+  for id in 1..<4 {
+    host.save_station_part(w, id, name, 0L, 4L, bytes.to_string())
+    debug_assert(events.recv() is Some(NetEvent::DownloadProgress(_, 3L, 4L)), "one write acknowledged")
+    let part = host.station_parts.get(id).unwrap_or("")
+    debug_assert(fs_size(w, part) == 3L && !fs_exists(w, dir + "/" + name), "partial only")
+    if id == 1 {
+      host.discard_station_part(w, id)
+    } else if id == 2 {
+      host.save_station_part(w, id, name, 2L, 4L, "d")
+      debug_assert(events.recv() is Some(NetEvent::DownloadFailed(2, "write_failed")), "wrong offset rejected")
+    } else {
+      host.save_station_part(w, id, name, 3L, 4L, "d")
+      match events.recv() {
+        Some(NetEvent::Downloaded(3, path, 4L)) => {
+          debug_assert(fs_read(w, path) == Ok(bytes.to_string() + "d"), "binary intact")
+          debug_assert(fs_remove(w, path), "remove test file")
+        }
+        _ => debug_assert(false, "not saved")
+      }
+    }
+    debug_assert(!fs_exists(w, part), "no partial left")
+  }
+  debug_assert(remove_scratch_dir(dir), "empty scratch directory")
 }

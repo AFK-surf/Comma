@@ -48,9 +48,13 @@ import "view"
 /// station about its devices (the core's `AskScreenStation`), `done` told once its answer's JSON or why not; `close`
 /// gives it up.
 pub struct ScreenWay {
+  // None while resolving this computer's identity or watching itself.
+  audio_source : (String) -> Option[String]
   open : (String, String, String, String, (Bytes) -> Unit, (String, String) -> Unit) -> Int
   write : (Int, Bytes) -> Unit
   close : (Int) -> Unit
+  quality : Option[comma_app::ScreenQuality]
+  via : (Int) -> String
   screens : (Int) -> Array[comma_core::ListedScreen]
   shutdown : (Int, String, (Bool) -> Unit) -> Unit
   listed : (Int) -> json::Json
@@ -79,6 +83,8 @@ let look_again_ms : Array[Double] = [1000.0, 2000.0, 4000.0, 8000.0, 15000.0]
 ///|
 /// One open screen in its panel.
 pub struct ScreenView {
+  mut audio : Option[ScreenAudio]
+  mut audio_asked : Bool
   device : String
   task : String
   screen : String
@@ -154,6 +160,12 @@ pub struct ScreenView {
   mut control_in_flight : Option[Bool]
   // The debug actions under way, by their stream: what gives each up (remote_screen_debug.pion).
   debugs : Map[Int, () -> Unit]
+  mut side : Int
+  mut orientation : Int
+  mut hinge : Option[Int]
+  mut fold : String
+  mut chosen_pose : String
+  mut chosen_reached : Bool
   // The apps an `app` view shows (a card's: `look`; none the frontmost).
   mut apps : Array[String]
   // A device's view that last ended as not listed (`unsupported`) or with another instance in its place (`409`).
@@ -165,7 +177,7 @@ pub struct ScreenView {
 /// rather have first.
 pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen : String, codecs : Array[String]) -> ScreenView {
   ScreenView::{
-    device, task, screen, way, codecs,
+    device, task, screen, way, codecs, audio: None, audio_asked: false,
     now: signals::signal(if codecs.length() == 0 { comma_app::ScreenNow::ScreenFailed(comma_app::screen_decoder_unsupported) } else { comma_app::ScreenNow::ScreenConnecting }),
     control: signals::signal(false),
     refused: signals::signal(""),
@@ -177,12 +189,12 @@ pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen :
     frames: 0, frame_bytes: 0L, counted: None, rate: None,
     copies: signals::signal((0, false)),
     pic: None,
-    stream_no: signals::signal(1),
+    stream_no: signals::signal(0),
     stream: None, node: None, call: -1, gen: 0, reader: comma_mesh::ScreenFrameReader::new(), picture: (0, 0),
     shown: false, live: false, tries: 0, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
     closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], clicks_before: -1, press_clicks: Map::new(), pending: 0, stalled: 0, codec: "",
     played: false, failures: 0, let_go: 0, bound_instance: "", pose: signals::signal(""), shortcuts: Map::new(), agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [],
-    gone: false,
+    gone: false, side: 0, orientation: 0, hinge: None, fold: "", chosen_pose: "", chosen_reached: false,
   }
 }
 
@@ -206,7 +218,46 @@ pub fn ScreenView::mount(self : ScreenView, slot : view::View) -> Unit {
   self.node = Some(slot)
   let frame = InputFrame::new(fn(e : json::Json) { self.send(e) }, device=self.touch)
   self.input = Some(frame)
-  self.open()
+  match self.way.quality {
+    Some(q) => {
+      if self.touch {
+        // Measure the slot before opening. Decoded frames can change shape without a resize.
+        // A quality change and a resize in one frame must open just once, with the new bounds.
+        let changed = signals::ref_new(false)
+        let measure = fn(_x : Double, _y : Double, w : Double, h : Double) {
+          if self.closed || w <= 0.0 || h <= 0.0 { return }
+          let pixels = (if w > h { w } else { h }) * slot.pixel_scale()
+          let mut side = 2560
+          for step in [480, 720, 1080, 1440, 1920] {
+            if pixels <= step.to_double() { side = step; break }
+          }
+          let previous = self.side
+          if side > previous { self.side = side }
+          if changed.v {
+            changed.v = false
+            self.retry()
+          } else if previous == 0 && self.call < 0 {
+            self.open()
+          } else if side > previous && self.call >= 0 {
+            let quality = signals::untracked(q.read)
+            if comma_mesh::screen_quality_bounds(quality, side) != comma_mesh::screen_quality_bounds(quality, previous) { self.retry() }
+          }
+        }
+        let stop = signals::ref_new(slot.on_layout(measure))
+        slot.reacts(q.read, fn(_ : String) {
+          if self.closed || self.side == 0 { return }
+          changed.v = true
+          (self.cancel_wait)()
+          (stop.v)()
+          stop.v = slot.on_layout(measure)
+        }, at_start=false)
+      } else {
+        slot.reacts(q.read, fn(_ : String) { if !self.closed { self.retry() } }, at_start=false)
+        self.open()
+      }
+    }
+    None => self.open()
+  }
   let _ = ui::key_catcher_node(slot, comma_app::msg("remote_screen_keys"), fn(k : ui::KeyIn) { self.keyed(k) }, fn(kc : view::View) {
     let _ = kc.fill()
     // (its keys lose the focus: what is held is let go of)
@@ -584,7 +635,18 @@ pub fn ScreenView::open(self : ScreenView) -> Unit {
   self.rate = None
   self.figures.set(comma_app::screen_stats_none())
   self.reader = comma_mesh::ScreenFrameReader::new()
-  self.call = (self.way.open)(self.device, self.task, self.screen, comma_mesh::screen_ask(self.codecs, self.opened, instance=self.bound_instance, apps=self.apps), fn(b : Bytes) {
+  let quality = match self.way.quality { Some(q) => signals::untracked(q.read); _ => "auto" }
+  self.stop_sound()
+  let source = signals::untracked(fn() { (self.way.audio_source)(self.device) })
+  self.audio_asked = self.audio is Some(_) && source is Some(_)
+  match (self.audio, source) {
+    (Some(a), Some(key)) => {
+      a.source = key
+      a.muted.set(a.preferences.get(a.key()).unwrap_or(false))
+    }
+    _ => ()
+  }
+  self.call = (self.way.open)(self.device, self.task, self.screen, comma_mesh::screen_ask(self.codecs, self.opened, instance=self.bound_instance, apps=self.apps, quality~, side=self.side, audio=self.audio_asked), fn(b : Bytes) {
     if gen == self.gen {
       self.bytes(b)
     }
@@ -593,6 +655,10 @@ pub fn ScreenView::open(self : ScreenView) -> Unit {
       self.ended(code, why)
     }
   })
+  match self.audio {
+    Some(a) if self.audio_asked && a.muted.untracked() => self.write(comma_mesh::screen_sound(false))
+    _ => ()
+  }
 }
 
 /// The open view given up here (its decoder failed, its bytes were not frames): nothing more of it is heard.
@@ -600,6 +666,7 @@ fn ScreenView::drop_call(self : ScreenView) -> Unit {
   let call = self.call
   self.gen += 1
   self.call = -1
+  self.stop_sound()
   self.pending = 0
   if call >= 0 {
     (self.way.close)(call)
@@ -641,6 +708,17 @@ fn ScreenView::bytes(self : ScreenView, b : Bytes) -> Unit {
     if f.0 == comma_mesh::SCREEN_STATE {
       self.figures_said(f.1)
     }
+    if f.0 == comma_mesh::SCREEN_AUDIO_CONFIG || f.0 == comma_mesh::SCREEN_AUDIO {
+      if !self.audio_asked { continue }
+      let a = match self.audio { Some(a) => a; None => continue }
+      let allowed = signals::untracked(fn() { (self.way.audio_source)(self.device) }) == Some(a.source)
+      if f.0 == comma_mesh::SCREEN_AUDIO_CONFIG {
+        a.configure(f.1)
+      }
+      a.allow(allowed)
+      if f.0 == comma_mesh::SCREEN_AUDIO { a.packet(f.1) }
+      continue
+    }
     match comma_mesh::screen_event(f.0, f.1) {
       Some(comma_mesh::ScreenEvent::State(st)) => self.state(st)
       Some(comma_mesh::ScreenEvent::Config(c)) => {
@@ -664,13 +742,26 @@ fn ScreenView::bytes(self : ScreenView, b : Bytes) -> Unit {
           None => self.write(comma_mesh::screen_ack(ts))
         }
       }
-      None => ()
+      _ => ()
     }
   }
 }
 
 fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
-  if ["open", "closed", "book"].contains(st.pose) { self.pose.set(st.pose) }
+  if ["open", "closed", "book"].contains(st.pose) { self.fold = st.pose }
+  self.orientation = st.orientation.unwrap_or(self.orientation)
+  if self.touch && self.call >= 0 && (st.pose != "" || st.orientation is Some(_) || st.hinge is Some(_)) {
+    self.hinge = st.hinge
+    let row = comma_core::listed_screen(self.screen, (self.way.listed)(self.call))
+    if row.poses.contains("tent") {
+      if self.chosen_pose != "" && !self.chosen_reached {
+        for p in comma_app_state::duo_postures {
+          if p.0 == self.chosen_pose { self.chosen_reached = self.posture_reached(p.2, p.4) }
+        }
+      }
+      self.pose.set(comma_app_state::duo_posture_shown(self.chosen_pose, self.chosen_reached, self.fold, self.orientation, self.hinge))
+    } else { self.pose.set(self.fold) }
+  }
   if st.alive {
     self.says = true
   }
@@ -811,7 +902,9 @@ fn ScreenView::decoder_failed(self : ScreenView) -> Unit {
 /// The view ended (`code` "" it finished): opened again after a wait where it had shown and trying again can help
 /// (`screenFailureRetries`), else failed.
 fn ScreenView::ended(self : ScreenView, code : String, why : String) -> Unit {
+  self.gen += 1
   self.call = -1
+  self.stop_sound()
   self.pending = 0
   if self.closed {
     return
@@ -900,6 +993,7 @@ pub fn ScreenView::retry(self : ScreenView) -> Unit {
   (self.cancel_wait)()
   self.let_go(false)
   self.drop_call()
+  self.live = false
   self.tries = 0
   self.refused.set("")
   self.now.set(comma_app::ScreenNow::ScreenConnecting)
@@ -1016,11 +1110,31 @@ fn screen_look(at : () -> Option[ScreenView]) -> comma_app::ScreenLook {
 pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = screen_codecs, save~ : (String, Bytes, (Result[String, String]) -> Unit) -> Unit = fn(name : String, b : Bytes, told : (Result[String, String]) -> Unit) { keep_download(name, b, told) }, pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None) -> comma_app::ScreenPort {
   let views : Map[String, ScreenView] = Map::new()
   let of = fn(device : String) -> Option[ScreenView] { views.get(device) }
+  let now = fn(device : String) { match of(device) { Some(v) => v.now.get(); None => comma_app::ScreenNow::ScreenFailed("no_transport") } }
+  let preferences : Map[String, Bool] = Map::new()
   comma_app::ScreenPort::{
     mount: fn(slot : view::View, device : String, task : String, screen : String, apps : Array[String]) -> Bool {
       match views.get(device) { Some(old) => old.close(); None => () }
       let v = ScreenView::new(way, device, task, screen, codecs())
       v.apps = apps
+      match files {
+        Some(io) if !v.touch => {
+          let a = ScreenAudio::{ files: io, available: signals::signal(false), muted: signals::signal(false),
+            preferences, source: "", suffix: "\n" + task + "\n" + apps.join("\n"), configured: false,
+            id: -1, stopped: AtomicInt::new(0), pending: AtomicInt::new(0) }
+          v.audio = Some(a)
+          slot.reacts(fn() { (way.audio_source)(device) }, fn(source : Option[String]) {
+            if v.closed { return }
+            if source is None { a.allow(false) }
+            else if !v.audio_asked || source != Some(a.source) { v.retry() }
+            else { a.allow(true) }
+          }, at_start=false)
+          comma_app::bind_screen_sound(slot, device, now, comma_app::ScreenSound::{
+            available: a.available, muted: a.muted, toggle: fn() { v.toggle_mute(a) },
+          })
+        }
+        _ => ()
+      }
       views.set(device, v)
       let _ = slot.owns(fn() {
         match views.get(device) {
@@ -1031,7 +1145,7 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
       v.mount(slot)
       true
     },
-    now: fn(device : String) { match of(device) { Some(v) => v.now.get(); None => comma_app::ScreenNow::ScreenFailed("no_transport") } },
+    now,
     retry: fn(device : String) { match views.get(device) { Some(v) => v.retry(); None => () } },
     control: fn(device : String) { match of(device) { Some(v) => v.control.get(); None => false } },
     choose: fn(device : String, on : Bool) { match views.get(device) { Some(v) => v.choose(on); None => () } },
@@ -1039,7 +1153,7 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
     again: fn(device : String) { match of(device) { Some(v) => v.again.get(); None => false } },
     stats: fn(device : String) {
       match of(device) {
-        Some(v) if v.now.get() == comma_app::ScreenNow::ScreenLive => Some(comma_app::ScreenStats::{ ..v.figures.get(), frames: v.frames, bytes: v.frame_bytes, rate: v.rate })
+        Some(v) if v.now.get() == comma_app::ScreenNow::ScreenLive => Some(comma_app::ScreenStats::{ ..v.figures.get(), via: (way.via)(v.call), frames: v.frames, bytes: v.frame_bytes, rate: v.rate })
         _ => None
       }
     },
@@ -1074,7 +1188,9 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
               }
             }
           }
-          comma_app::ScreenFacts::{ choices, pose: v.pose.get(), agent: v.agent.get(), phone, can_control: v.drives_here() && (!v.touch || v.bound_instance != "") }
+          let pose = v.pose.get()
+          let selected = if pose == "" && comma_core::listed_screen(v.screen, listed).poses.contains("tent") { "coverPortrait" } else { pose }
+          comma_app::ScreenFacts::{ choices, pose: selected, agent: v.agent.get(), phone, can_control: v.drives_here() && (!v.touch || v.bound_instance != "") }
         }
         None => comma_app::screen_facts_none()
       }
@@ -1151,7 +1267,18 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
       hook.v = -1
     }
   }
+  let changed = signals::signal(0)
+  let seen_quality = signals::ref_new(core.screen_quality())
+  let identity = signals::signal((core.version_settings_devices(), core.current_workspace()))
   let pump = fn() {
+    // A local identity can resolve without any incoming screen frames.
+    identity.set((core.version_settings_devices(), core.current_workspace()))
+    // Account changes and restored preferences need not change a duplex.
+    let cur = core.screen_quality()
+    if cur != seen_quality.v {
+      seen_quality.v = cur
+      changed.set(changed.untracked() + 1)
+    }
     if core.version_duplex() == seen.v {
       return
     }
@@ -1204,7 +1331,33 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
     }
     v
   }
+  // Recheck identity on change, without copying the device list for every PCM packet.
+  let version = signals::ref_new(-1)
+  let local = signals::ref_new("")
+  let resolving = signals::ref_new(true)
   ScreenWay::{
+    audio_source: fn(device : String) {
+      let _ = identity.get()
+      if version.v != core.version_settings_devices() {
+        version.v = core.version_settings_devices()
+        let devices = core.settings_devices()
+        local.v = devices.local
+        resolving.v = devices.local_resolving
+      }
+      if resolving.v || device == local.v { None } else { Some(core.current_workspace().unwrap_or("") + "\n" + device) }
+    },
+    quality: Some(comma_app::ScreenQuality::{
+      read: fn() {
+        let _ = changed.get()
+        core.screen_quality()
+      },
+      choose: fn(q : String) {
+        dispatch(comma_core::CoreCmd::ChooseScreenQuality(q))
+        seen_quality.v = core.screen_quality()
+        changed.set(changed.untracked() + 1)
+      },
+    }),
+    via: fn(id : Int) { core.screen_via(key_of(id)) },
     open: fn(device : String, task : String, screen : String, ask : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit) {
       let v = add("screen-view-", bytes, ended, fn(_n : Int64) { () }, fn(_j : json::Json) { () })
       dispatch(comma_core::CoreCmd::OpenScreenView(v.key, "", device, screen, [(comma_mesh::SCREEN_HEADER, ask)].to_imm()))
@@ -1318,7 +1471,7 @@ fn drop_view(views : Array[CoreView], id : Int) -> Unit {
 ///|
 /// The sidebar's screens on `way`; None where the app has no way to a station's screen (the panel says so).
 pub fn install_remote_screen(way : Option[ScreenWay], files~ : Option[ScreenFiles] = None) -> Unit {
-  comma_app::set_screen_view(match way { Some(w) => Some(remote_screen_port(w, files~)); None => None })
+  comma_app::set_screen_view(match way { Some(w) => Some(remote_screen_port(w, files~)); None => None }, quality=match way { Some(w) => w.quality; None => None })
 }
 
 fn screen_choice(row : comma_core::ListedScreen) -> comma_app_state::ScreenChoice {
@@ -1329,7 +1482,16 @@ fn ScreenView::device_actions(self : ScreenView) -> Array[String] {
   if !self.touch || !self.control.untracked() || self.call < 0 || self.bound_instance == "" || self.closed { return [] }
   let row = comma_core::listed_screen(self.screen, (self.way.listed)(self.call))
   if row.instance != self.bound_instance { return [] }
-  screen_choice(row).actions(true, self.pose.untracked())
+  let pose = self.pose.untracked()
+  screen_choice(row).actions(true, if pose == "" && row.poses.contains("tent") { "coverPortrait" } else { pose })
+}
+
+fn ScreenView::posture_reached(self : ScreenView, panel : String, opening : Int) -> Bool {
+  if self.fold == "" || (self.fold == "closed") != (panel == "cover") { return false }
+  match self.hinge {
+    None => true
+    Some(h) => h - opening >= -10 && h - opening <= 10
+  }
 }
 
 fn ScreenView::device_press(self : ScreenView, action : String) -> Unit {
@@ -1340,6 +1502,17 @@ fn ScreenView::device_press(self : ScreenView, action : String) -> Unit {
       self.send(device_key(down, if home { "h" } else { "l" }, if home { "KeyH" } else { "KeyL" }, if home { ui::key_in_meta | ui::key_in_shift } else { ui::key_in_meta }))
     }
     return
+  }
+  for p in comma_app_state::duo_postures {
+    if p.1 == action {
+      self.chosen_pose = p.0
+      self.chosen_reached = self.posture_reached(p.2, p.4)
+      self.pose.set(p.0)
+      let angle = json::Json::Int(p.4.to_int64())
+      self.send(json::Json::obj([("t", json::Json::Str("orient")), ("degrees", json::Json::Int(p.3.to_int64())), ("screen", json::Json::Str(p.2)), ("hinge", angle)]))
+      self.send(json::Json::obj([("t", json::Json::Str("hinge")), ("degrees", angle), ("ms", json::Json::Int(600L))]))
+      return
+    }
   }
   for pair in comma_app_state::screen_poses {
     if pair.1 == action {

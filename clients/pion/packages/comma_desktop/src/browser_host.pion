@@ -277,7 +277,12 @@ pub fn drop_browser_partitions(bridge : comma_bridge::Bridge, partitions : Array
 /// any first-time task partition with an in-flight browser import).
 pub fn clear_browser_logins(bridge : comma_bridge::Bridge) -> Bool {
   let m = bridge.model
-  let base = signals::untracked(fn() { comma_app_state::browser_partition_of(m.ui.workspace_id.get(), m.browser_partition_team_now(), false, "") })
+  let (ws, team) = signals::untracked(fn() { (m.ui.workspace_id.get(), m.browser_partition_team_now()) })
+  clear_workspace_logins(bridge, ws, team)
+}
+
+fn clear_workspace_logins(bridge : comma_bridge::Bridge, ws : String, team : Bool) -> Bool {
+  let base = comma_app_state::browser_partition_of(ws, team, false, "")
   let invalidated = browser_import_invalidate_prefix(base)
   let drop_list = comma_app_state::browser_partitions_under(partitions_kept(bridge), base)
   for p in invalidated {
@@ -327,13 +332,16 @@ pub fn drop_all_browser_partitions(bridge : comma_bridge::Bridge) -> Unit {
   }
 }
 
-// (a link out of the web: only mail and phone links a person's own click set off go to the system)
-fn browser_leaves(bridge : comma_bridge::Bridge, url : String, gesture : Bool) -> Unit {
-  let lower = comma_host::ascii_lower(url)
-  if gesture && (lower.starts_with("mailto:") || lower.starts_with("tel:")) {
-    (bridge.ports.open_url)(url)
+// Only a user gesture can open a single-recipient mail link outside the browser.
+fn browser_leaves(bridge : comma_bridge::Bridge, url : String, gesture : Bool, log~ : (String) -> Unit = hostapi::log) -> Unit {
+  if !gesture {
+    log("browser: blocked external navigation without a user gesture")
+  } else if !comma_host::ascii_lower(url).starts_with("mailto:") {
+    log("browser: blocked external protocol, only mailto is allowed")
+  } else if !comma_bridge::external_url_ok(url) {
+    log("browser: blocked invalid mailto link")
   } else {
-    hostapi::log("browser: a link out of the web not followed")
+    (bridge.ports.open_url)(url)
   }
 }
 
@@ -657,6 +665,7 @@ pub fn install_browser(bridge : comma_bridge::Bridge,
     },
     site_enforced: true,
     clear_logins: fn() -> Bool { clear_browser_logins(bridge) },
+    clear_workspace_logins: fn(ws : String, team : Bool) { clear_workspace_logins(bridge, ws, team) },
     imports: true,
   }))
 }

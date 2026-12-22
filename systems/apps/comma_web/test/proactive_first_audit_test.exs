@@ -160,6 +160,17 @@ defmodule CommaWeb.ProactiveFirstAuditTest do
       assert is_map(ctx_event)
       assert get_in(ctx_event, ["metadata", "context_only"]) == true
 
+      # Router context payload must carry populated items and rendered text even though
+      # ConversationServer.append_group_conversation_agent_message returns a receipt only.
+      ctx_json = Enum.find(ctx_event["content"], &(&1["type"] == "text"))["text"]
+      router_ctx = Jason.decode!(ctx_json)
+      assert router_ctx["event"] == "proactive_first_audit_posted"
+      assert router_ctx["text"] == text
+      assert length(router_ctx["items"]) == 2
+      item_urls = Enum.map(router_ctx["items"], & &1["url"])
+      assert "https://mail.google.com/mail/u/0/#inbox/msg_1" in item_urls
+      assert "https://mail.google.com/mail/u/0/#inbox/msg_2" in item_urls
+
       # Zero MailInteraction.entries pollution: audit uses dedicated client_request_id idempotency.
       {:ok, home_conv} = Conversations.get_group_conversation_record(group_id, home)
       assert %{} == MailInteraction.entries(home_conv)

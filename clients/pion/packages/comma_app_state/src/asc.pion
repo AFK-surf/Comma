@@ -1,0 +1,13 @@
+import "comma_protocol"
+
+// Only a New Tab page with no address is replaced. The tab strip owns
+// selection, pinning, de-duplication and choosing a neighbour on close.
+fn AppModel::open_asc(self : AppModel, ws : String, name : String) -> Array[Effect] {
+  if ws == "" || !comma_protocol::asc_views.contains(name) { return [] }
+  let before = self.sidebar_now()
+  let fx = self.sidebar_open_tab(SideTab::Asc(ws, name))
+  if before.panel is SidebarPanel::PanelItem(SidebarItem::SidePage(p)) && p.url == "" {
+    fx.extend(self.sidebar_close([before.active()]))
+  }
+  fx
+}

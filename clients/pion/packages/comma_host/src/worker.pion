@@ -2,7 +2,9 @@
 // Everything it is given crosses as `Send` values (its inbox, the sink, where to keep things); its stores are opened
 // on its own thread and never leave it.
 
+import "comma_core"
 import "comma_net"
+import "comma_protocol"
 import "comma_store"
 import "ui"
 
@@ -32,11 +34,11 @@ pub struct Place {
 // thread (the core's presence, activity.pion; -1: not told, as the phones are); `log` where the host's log is told
 // whether the cache opened on the device (`cache_said`).
 pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "", mesh_lib~ : String = "", idle~ : () -> Double = fn() { -1.0 }, log~ : (String) -> Unit = fn(_l : String) { () }) -> Unit {
-  let (secrets, store) = open_stores(w, place)
+  let (secrets, store, read) = open_stores(w, place, log)
   if !place.memory {
-    log(cache_said(store))
+    log(cache_status(store.on_device(), read))
   }
-  let host = comma_net::NetHost::new(calls, secrets, store)
+  let host = comma_net::NetHost::new(calls, secrets, store, cache_log=log, cold_read=Some(read))
   host.set_idle_reader(idle)
   host.set_downloads(downloads)
   host.set_mesh_lib(mesh_lib)
@@ -62,24 +64,47 @@ pub fn open_secret_store(place : Place) -> dyn comma_net::SecretStore {
 /// The host log's line on the cache as it opened: on the device, or kept in memory for this run only and why (an old
 /// cache this build's SQLite does not open; the Windows drill reads it).
 pub fn cache_said(store : dyn comma_store::KvStore) -> String {
-  if store.on_device() {
-    return "cache: on the device"
+  let read = store.entries()
+  cache_status(store.on_device(), read)
+}
+
+fn cache_status(device : Bool, read : Result[Array[(String, String)], String]) -> String {
+  if device {
+    return match read {
+      Ok(_) => "cache: on the device"
+      Err(why) => "cache: unreadable on device: " + why
+    }
   }
-  match store.entries() {
+  match read {
     Ok(_) => "cache: UnkeptStore, kept in memory for this run only"
     Err(why) => "cache: UnkeptStore, kept in memory for this run only: " + why
   }
 }
 
-fn open_stores(w : World, place : Place) -> (dyn comma_net::SecretStore, dyn comma_store::KvStore) {
+fn open_stores(w : World, place : Place, log : (String) -> Unit) -> (dyn comma_net::SecretStore, dyn comma_store::KvStore, Result[Array[(String, String)], String]) {
   if place.memory {
     let s : dyn comma_net::SecretStore = comma_net::MemorySecretStore::new()
     let k : dyn comma_store::KvStore = comma_store::MemoryStore::new()
-    return (s, k)
+    return (s, k, k.entries())
   }
   let _ = fs_mkdir_p(w, place.dir)
   let secrets = open_secret_store(place)
   // (a cache that does not open only costs the cold start: the app reads everything from the server again, and the core
   // is told its start is not the cache's whole and that no write was kept: `comma_store::open_cache`)
-  (secrets, comma_store::open_cache(w, place.dir + "/cache.sqlite"))
+  let (store, read) = read_device_cache(w, place.dir + "/cache.sqlite", log)
+  (secrets, store, read)
+}
+
+fn read_device_cache(w : World, path : String, log : (String) -> Unit) -> (dyn comma_store::KvStore, Result[Array[(String, String)], String]) {
+  // An unreadable consent row stays silent until an explicit choice replaces it.
+  // A missing row, unlike a failed lookup, still follows normal first-run rules.
+  let keys = [
+    (comma_core::SETTINGS_KEY, None),
+    (comma_core::PREFS_KEY, Some("[[\"usageAnalyticsEnabled\",null]]")),
+    (comma_core::LEGACY_SETTINGS_DONE_KEY, Some("true")),
+    (comma_core::CREDIT_DISMISSED_KEY, None),
+    (comma_protocol::MEETING_JOURNAL_KEY, None),
+    (comma_core::STATION_KEY_DOC, None),
+  ]
+  comma_store::read_cache(w, path, keys, log)
 }

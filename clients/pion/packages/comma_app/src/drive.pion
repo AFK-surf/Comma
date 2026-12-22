@@ -2037,7 +2037,7 @@ fn image_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
     match (st, signals::untracked(fn() { file_bytes(fl.id) })) {
       (1, Some(Ok(raw))) => {
         // (a TIFF decoded and drawn as a PNG (TiffFilePreview.tsx), past 32 MB or unreadable said so; any other
-        // picture as it is, the host drawing it: tiff_decode.pion)
+        // picture as it is, the host drawing it: picture_bytes.pion)
         let b = match drawable_picture(raw) {
           Ok(x) => x
           Err(why) => {
@@ -2224,10 +2224,13 @@ fn media_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
       (1, Some(Ok(b)), Some(l)) => {
         let media = player::Media::new(key="comma-drive-media/" + fl.id)
         media.open(bytes_track(fl.name, media_mime(fl.name), b, audio), play=false)
-        let _ = comma_ui::media_player_node(slot, l, media, kind=if audio { comma_ui::MediaKind::Audio } else { comma_ui::MediaKind::Video }, label=fl.name, pip=signals::signal(false))
+        let generation = m.more.workspace_generation.untracked()
+        let _ = comma_ui::media_player_node(slot, l, media, attached=fn() { m.more.workspace_generation.get() == generation }, kind=if audio { comma_ui::MediaKind::Audio } else { comma_ui::MediaKind::Video }, label=fl.name, labels=fn() { pip_labels(fl.name) }, pip=signals::signal(false))
         if !audio {
           media_menu(slot, l, m, fl, None, video=media)
         }
+        // Cancel a pending frame grab before releasing its native player.
+        let _ = slot.owns(fn() { media.close() })
       }
       (2, Some(Err(why)), _) => read_failed_node(slot, m, fl, why)
       _ => file_chip(slot, fl.name, if audio { "AudioIcon" } else { "VideoIcon" }, if st == 1 { msg("file_preview_unavailable") } else { msg("file_preview_loading") })
@@ -2336,6 +2339,23 @@ pub fn drive_preview_tab(parent : view::View, m : comma_app_state::AppModel, id 
                 let ob = comma_ui::shell_icon_button_node(doc, ic("ListBulletsIcon"), fn() { msg("file_preview_document_outline") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) })
                 comma_ui::menu_node(l, ob, open, fn() {
                   let rows : Array[comma_ui::MenuRow] = []
+                  // Editing can change the outline while the saved preview stays put.
+                  if doc_editing(fid) is Some(editor) {
+                    for i, b in editor.blocks.v {
+                      if b.kind is comma_app_state::DocKind::DocHeading(_) {
+                        let target = i
+                        rows.push(comma_ui::menu_item(b.text, fn() {
+                          editor.show_block(target, reveal=fn(field : view::View) {
+                            if page_at.area.length() > 0 {
+                              let area = page_at.area[0]
+                              page_at.scroll.put(page_at.scroll.at(area.tree) + field.rect().1 - area.rect().1)
+                            }
+                          })
+                        }))
+                      }
+                    }
+                    return rows
+                  }
                   for h in heads {
                     // (DocumentOutline's onAction: the page scrolled so the heading is at its top)
                     let block = h.block

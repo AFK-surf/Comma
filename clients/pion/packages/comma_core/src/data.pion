@@ -37,6 +37,9 @@ fn Core::put_kept(self : Core, what : String, v : json::Json) -> Unit {
 
 // The lease opened, closed or moved to another session (from `publish`).
 fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLease], after : Option[comma_protocol::SessionLease]) -> Unit {
+  self.stop_ahead()
+  self.ahead.until_ms = 0L
+  self.ahead.idled = false
   match before {
     Some(_) => {
       self.close_streams()
@@ -135,7 +138,12 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.lost_ws = None
   self.bootstrap = BootstrapStatus::Preparing(false)
   self.chats.clear()
+  self.ahead.idle_attempts = 0
+  self.ahead.cooldown.clear()
+  self.recent_tasks = []
+  self.run_memory = []
   self.tasks.items = []
+  self.tasks.summaries = new_summary_cache()
   self.tasks.read_at = 0L
   self.tasks.kept = false
   self.tasks.station_items = []
@@ -408,6 +416,10 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     Some(c) => c == id
     None => false
   }
+  if !same {
+    self.cancel_station_files("")
+    self.reset_asc("")
+  }
   self.current_workspace = Some(id)
   if self.lost_ws.is_some() {
     self.lost_ws = None
@@ -420,6 +432,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
   }
   self.ver_account = self.ver_account + 1
   if !same {
+    self.reset_navigation_reads()
     self.work_lease_changed()
     self.requests_workspaces_changed()
     self.ver_settings = self.ver_settings + 1
@@ -430,6 +443,9 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     // (the conversations closed and not yet let go are the workspace before's: let go now, SurfaceLeases.ts
     // `disposeWorkspaceIdle`)
     self.dispose_released_chats()
+    for id in self.recent_tasks { self.drop_idle_task(id) }
+    self.recent_tasks = []
+    self.run_memory = []
     self.lc_close_inner(true)
     for id in self.live.qc_point_bindings.keys() { self.drop_point_request(id) }
     self.live.home = new_home()
@@ -451,6 +467,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.devices.stillfail_catalog_gen = self.devices.stillfail_catalog_gen + 1
     self.devices.ver = self.devices.ver + 1
     self.tasks.items = []
+    self.tasks.summaries = new_summary_cache()
     self.tasks.read_at = 0L
     self.tasks.kept = false
     self.invalidate_task_list_reads()
@@ -609,6 +626,9 @@ fn Core::on_task_list(self : Core, ws : String, req_gen : Int, v : json::Json) -
       let ids : Array[String] = Array::with_capacity(page.data.length())
       for t in page.data {
         ids.push(t.id)
+        if comma_protocol::normalize_task_status(t.status) == "archived" {
+          self.forget_task_snapshot(t.group_id, t.id)
+        }
       }
       if self.tasks.paged {
         // (a first page read again: what later pages loaded stays, less the Tasks the new first page has and the old
@@ -635,6 +655,7 @@ fn Core::on_task_list(self : Core, ws : String, req_gen : Int, v : json::Json) -
         self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
       }
       self.tasks.first_ids = ids
+      self.refresh_task_summaries()
       self.tasks.error = None
       self.tasks.read_at = self.now
       self.tasks.kept = true
@@ -756,6 +777,7 @@ fn Core::on_task_list_error(self : Core, ws : String, req_gen : Int, e : comma_p
     return
   }
   self.tasks.loading = false
+  self.stop_ahead()
   self.tasks.error = Some(task_list_error_code(e))
   self.ver_tasks = self.ver_tasks + 1
   if self.lease().is_some() && task_list_retryable(e) {
@@ -887,6 +909,7 @@ fn Core::tasks_changed(self : Core, version : String) -> Unit {
 }
 
 fn Core::tasks_stream_failed(self : Core) -> Unit {
+  self.stop_ahead()
   self.tasks.down = true
   match self.tasks.stream_id {
     Some(id) => self.emit(Effect::CloseStream(id))

@@ -93,9 +93,13 @@ defmodule SalixIM.GroupTriage.Adapter do
   @doc "The batch's `recent_context` as one untrusted Router pre-delivery, or `nil` when empty."
   @callback router_thread_pre_delivery(batch(), connect(), [map()], String.t()) :: map() | nil
 
+  @doc "Formats message text for Router display only without mutating stored or queried text."
+  @callback format_display_text(batch(), connect(), String.t(), [map()]) :: String.t()
+
   @optional_callbacks coordination: 3,
                       wants_router_thread_context?: 2,
-                      router_thread_pre_delivery: 4
+                      router_thread_pre_delivery: 4,
+                      format_display_text: 4
 
   @doc "Whether the Router may still answer in the batch's chat (a Telegram connect's allowed chats)."
   @callback router_allowed?(batch(), connect()) :: boolean()

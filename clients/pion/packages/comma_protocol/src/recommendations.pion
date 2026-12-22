@@ -11,6 +11,7 @@
 // `{envelope}`; `POST …/dismissals` `{sourceId, sourceUrl, reason?}` answering the envelope without that item (#6497:
 // `handled` hides only what came before it, `dismissed` for good). `recommendations_path` is in workspace_extra.pion.
 
+import "ecma_string"
 import "json"
 import "url"
 
@@ -481,7 +482,7 @@ fn space_at(t : String, i : Int) -> Int {
     let b1 = t.code_unit_at(i + 1)
     let b2 = t.code_unit_at(i + 2)
     let cp = ((c & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-    if cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+    if ecma_string::is_white_space(cp) {
       return 3
     }
   }

@@ -12,6 +12,7 @@ defmodule SalixIM.MailInteraction do
   @automatic_stale_evict_ms 3 * 24 * 60 * 60 * 1000
   @automatic_overflow_evict_ms 60 * 60 * 1000
   @max_reason_chars 200
+  @max_advised_text_chars 300
 
   # Proactive reminders have no daily pool caps or spacing budgets. Delivery
   # throttling is handled by night quiet hours, active meeting deferral, 24h/7d
@@ -21,8 +22,6 @@ defmodule SalixIM.MailInteraction do
   # `agent`, `agent_code`) are retained as semantic priority and piercing
   # classes (for example, `reserve_eligible?/2` determines urgent quiet-hours
   # and active-meeting piercing as well as repeat-dedup overrides).
-  @stillfail_notification_levels ~w(off action_needed issues all)
-  @default_stillfail_notification_level "action_needed"
   # The action window of `reserve_eligible?/2`:
   # - Reversible costs: overdue by at most 2h to due within 6h.
   # - Irreversible costs: overdue by at most 24h to due within 72h, or undated
@@ -133,59 +132,20 @@ defmodule SalixIM.MailInteraction do
 
   def configure(_, _, _, _, _), do: {:error, :invalid_proactive_settings}
 
-  @doc "Valid proactive notification levels for still.fail station chats, from quietest to broadest."
-  def stillfail_notification_levels, do: @stillfail_notification_levels
+  # A row before `snooze_cause` kept the code as `followup_reason`. A later manual
+  # snooze inherits that, so there the automatic request ID decides.
+  @doc "Whether quiet hours moved this recheck."
+  def quiet_snooze?(%{"state" => "snoozed", "snooze_cause" => cause}) when is_binary(cause),
+    do: cause == "quiet_hours"
 
-  @doc "The owner's still.fail proactive notification level; defaults to `\"action_needed\"`."
-  def stillfail_notification_level(conversation, owner) do
-    case get_in(conversation, ["metadata", "proactive", owner, "stillfail_notification_level"]) do
-      level when level in @stillfail_notification_levels -> level
-      _ -> @default_stillfail_notification_level
-    end
-  end
+  def quiet_snooze?(%{"state" => "snoozed", "followup_reason" => "quiet_hours"} = entry),
+    do: String.starts_with?(entry["request_id"] || "", ["quiet:", "qw-resched:"])
 
-  @doc "Whether a still.fail proactive notification level admits the given stop kind (`need`, `failed`, `done`)."
-  def stillfail_notification_allows?("off", _kind), do: false
-  def stillfail_notification_allows?("action_needed", "need"), do: true
-  def stillfail_notification_allows?("action_needed", _kind), do: false
-  def stillfail_notification_allows?("issues", kind) when kind in ~w(need failed), do: true
-  def stillfail_notification_allows?("issues", _kind), do: false
-  def stillfail_notification_allows?("all", kind) when kind in ~w(need failed done), do: true
-  def stillfail_notification_allows?(_, _), do: false
+  def quiet_snooze?(_entry), do: false
 
-  def configure_stillfail_notifications(conversation, owner, level, request_id, timestamp)
-      when is_binary(owner) and level in @stillfail_notification_levels and
-             is_binary(request_id) and byte_size(request_id) in 1..128 do
-    owners = get_in(conversation, ["metadata", "proactive"]) || %{}
-    current = owners[owner] || %{}
-
-    cond do
-      current["stillfail_request_id"] == request_id and
-          current["stillfail_notification_level"] != level ->
-        {:error, :mail_request_conflict}
-
-      current["stillfail_request_id"] == request_id ->
-        conversation
-
-      map_size(owners) >= 16 and not Map.has_key?(owners, owner) ->
-        {:error, :mail_tracking_capacity}
-
-      true ->
-        preference =
-          Map.merge(current, %{
-            "stillfail_notification_level" => level,
-            "stillfail_request_id" => request_id,
-            "revision" => (current["revision"] || 0) + 1
-          })
-
-        conversation
-        |> put_owner(owners, owner, preference)
-        |> Map.put("updated_at", timestamp)
-    end
-  end
-
-  def configure_stillfail_notifications(_, _, _, _, _),
-    do: {:error, :invalid_proactive_settings}
+  @doc "Why the owner wants the recheck, for people and the recheck itself; `nil` when unknown."
+  def followup_reason(%{"followup_reason" => "quiet_hours"}), do: nil
+  def followup_reason(entry), do: entry["followup_reason"]
 
   @max_scope_rules 64
   @scope_dismiss_window_ms 14 * 86_400_000
@@ -194,10 +154,237 @@ defmodule SalixIM.MailInteraction do
   @max_quiet_window_ms 7 * 86_400_000
   @max_quiet_window_future_ms 365 * 86_400_000
   @max_quiet_window_reason_chars 120
+  @max_quiet_windows 8
+  @interaction_receipt_ttl_ms 14 * 86_400_000
+  @max_interaction_receipts 200
+  @max_interaction_receipt_key_bytes 600
+  @valid_interaction_receipt_actions ~w(copied link_opened)
 
   @doc """
-  The owner's active or scheduled temporary quiet window (`until_ms > now_ms`)
-  stored on the Home Conversation, or `nil` when absent or expired.
+  Returns unexpired strong interaction receipts (`copied`, `link_opened`) for
+  `owner_id` on the Home Conversation, sorted deterministically by `first_at`.
+  """
+  def interaction_receipts(
+        conversation,
+        owner_id,
+        now_ms \\ SystemsClock.system_time(:millisecond)
+      )
+
+  def interaction_receipts(conversation, owner_id, now_ms)
+      when is_map(conversation) and is_binary(owner_id) and owner_id != "" and
+             is_integer(now_ms) do
+    cutoff = now_ms - @interaction_receipt_ttl_ms
+
+    case get_in(conversation, ["metadata", "proactive", owner_id, "interaction_receipts"]) do
+      %{} = receipts ->
+        receipts
+        |> Map.values()
+        |> Enum.filter(&valid_unexpired_receipt?(&1, cutoff))
+        |> Enum.sort_by(&{&1["first_at"], &1["message_id"], &1["action"]})
+
+      _ ->
+        []
+    end
+  end
+
+  def interaction_receipts(_conversation, _owner_id, _now_ms), do: []
+
+  @doc """
+  Idempotently records a strong interaction receipt (`copied` or `link_opened`)
+  under `metadata.proactive.<owner_id>.interaction_receipts` keyed by
+  `"\#{message_id}:\#{action}"`, preserving the original `first_at` on replay,
+  pruning entries older than 14 days, and capping retention at #{@max_interaction_receipts}.
+  """
+  def record_interaction_receipt(conversation, owner_id, params, now_ms, timestamp \\ nil)
+
+  def record_interaction_receipt(conversation, owner_id, params, now_ms, timestamp)
+      when is_map(conversation) and is_binary(owner_id) and owner_id != "" and is_map(params) and
+             is_integer(now_ms) do
+    message_id = fetch_param(params, "message_id", :message_id)
+    action = fetch_param(params, "action", :action)
+    raw_key = fetch_param(params, "key", :key)
+    raw_pool = fetch_param(params, "pool", :pool)
+
+    with true <- is_binary(message_id) and String.trim(message_id) != "",
+         true <- action in @valid_interaction_receipt_actions,
+         true <- is_binary(raw_key) and String.trim(raw_key) != "" do
+      owners = get_in(conversation, ["metadata", "proactive"]) || %{}
+
+      if map_size(owners) >= 16 and not Map.has_key?(owners, owner_id) do
+        {:error, :mail_tracking_capacity}
+      else
+        current = owners[owner_id] || %{}
+
+        existing_map =
+          if is_map(current["interaction_receipts"]),
+            do: current["interaction_receipts"],
+            else: %{}
+
+        cutoff = now_ms - @interaction_receipt_ttl_ms
+        receipt_id = "#{message_id}:#{action}"
+
+        pruned =
+          existing_map
+          |> Enum.filter(fn {id, entry} ->
+            is_binary(id) and valid_unexpired_receipt?(entry, cutoff)
+          end)
+          |> Map.new()
+
+        if Map.has_key?(pruned, receipt_id) and map_size(pruned) == map_size(existing_map) do
+          conversation
+        else
+          next_map =
+            if Map.has_key?(pruned, receipt_id) do
+              pruned
+            else
+              entry =
+                %{
+                  "message_id" => message_id,
+                  "key" => clip_interaction_receipt_key(raw_key),
+                  "action" => action,
+                  "first_at" => now_ms
+                }
+                |> then(fn map ->
+                  case raw_pool do
+                    pool when is_binary(pool) ->
+                      trimmed = String.trim(pool)
+
+                      if trimmed == "",
+                        do: map,
+                        else: Map.put(map, "pool", String.slice(trimmed, 0, 64))
+
+                    _ ->
+                      map
+                  end
+                end)
+
+              pruned
+              |> Map.put(receipt_id, entry)
+              |> cap_interaction_receipts()
+            end
+
+          preference = Map.put(current, "interaction_receipts", next_map)
+          updated = put_owner(conversation, owners, owner_id, preference)
+          if is_nil(timestamp), do: updated, else: Map.put(updated, "updated_at", timestamp)
+        end
+      end
+    else
+      _ -> {:error, :invalid_proactive_interaction}
+    end
+  end
+
+  def record_interaction_receipt(_, _, _, _, _), do: {:error, :invalid_proactive_interaction}
+
+  defp valid_unexpired_receipt?(
+         %{
+           "message_id" => msg_id,
+           "key" => key,
+           "action" => action,
+           "first_at" => first_at
+         },
+         cutoff
+       )
+       when is_binary(msg_id) and msg_id != "" and is_binary(key) and key != "" and
+              action in @valid_interaction_receipt_actions and is_integer(first_at) and
+              first_at >= cutoff,
+       do: true
+
+  defp valid_unexpired_receipt?(_entry, _cutoff), do: false
+
+  defp clip_interaction_receipt_key(key) when is_binary(key) do
+    trimmed = String.trim(key)
+
+    if byte_size(trimmed) <= @max_interaction_receipt_key_bytes do
+      trimmed
+    else
+      trimmed
+      |> String.graphemes()
+      |> Enum.reduce_while({[], 0}, fn grapheme, {acc, used} ->
+        size = byte_size(grapheme)
+
+        if used + size <= @max_interaction_receipt_key_bytes do
+          {:cont, {[grapheme | acc], used + size}}
+        else
+          {:halt, {acc, used}}
+        end
+      end)
+      |> elem(0)
+      |> Enum.reverse()
+      |> IO.iodata_to_binary()
+    end
+  end
+
+  defp cap_interaction_receipts(receipts) when map_size(receipts) <= @max_interaction_receipts,
+    do: receipts
+
+  defp cap_interaction_receipts(receipts) do
+    receipts
+    |> Enum.sort_by(fn {id, entry} -> {entry["first_at"], id} end, :desc)
+    |> Enum.take(@max_interaction_receipts)
+    |> Map.new()
+  end
+
+  @doc """
+  The owner's temporary quiet windows that have not ended (`until_ms > now_ms`),
+  earliest start first.
+  """
+  def quiet_windows(conversation, owner, now_ms \\ SystemsClock.system_time(:millisecond))
+
+  def quiet_windows(conversation, owner, now_ms)
+      when is_binary(owner) and owner != "" and is_integer(now_ms) do
+    (get_in(conversation, ["metadata", "proactive", owner]) || %{})
+    |> stored_quiet_windows()
+    |> unexpired_quiet_windows(now_ms)
+    |> Enum.map(fn qw ->
+      %{
+        "from_ms" => qw["from_ms"],
+        "until_ms" => qw["until_ms"],
+        "reason" => normalize_quiet_window_reason(qw["reason"]),
+        "updated_at" => qw["updated_at"]
+      }
+    end)
+    |> Enum.sort_by(&{&1["from_ms"], &1["until_ms"]})
+  end
+
+  def quiet_windows(_conversation, _owner, _now_ms), do: []
+
+  # `quiet_window` alone holds a single window. Several are listed in
+  # `quiet_windows`, in the order they were set, while `quiet_window` repeats
+  # the leading one. A `quiet_window` that the list does not hold was written
+  # or cleared by a release without the list, and stands alone.
+  defp stored_quiet_windows(preference) do
+    single = preference["quiet_window"]
+    list = preference["quiet_windows"]
+
+    cond do
+      not is_map(single) -> []
+      is_list(list) and single in list -> list
+      true -> [single]
+    end
+  end
+
+  defp unexpired_quiet_windows(windows, now_ms) do
+    Enum.filter(windows, fn
+      %{"from_ms" => from_ms, "until_ms" => until_ms} ->
+        is_integer(from_ms) and is_integer(until_ms) and until_ms > from_ms and until_ms > now_ms
+
+      _ ->
+        false
+    end)
+  end
+
+  # The window in effect now that ends last, else the one that starts next.
+  defp leading_quiet_window(windows, now_ms) do
+    case Enum.filter(windows, &(&1["from_ms"] <= now_ms)) do
+      [] -> Enum.min_by(windows, & &1["from_ms"], fn -> nil end)
+      active -> Enum.max_by(active, & &1["until_ms"])
+    end
+  end
+
+  @doc """
+  The owner's leading temporary quiet window on the Home Conversation: of those
+  in effect now the one that ends last, else the one that starts next, or `nil`
+  when none is left.
   """
   def upcoming_or_active_quiet_window(
         conversation,
@@ -207,27 +394,16 @@ defmodule SalixIM.MailInteraction do
 
   def upcoming_or_active_quiet_window(conversation, owner, now_ms)
       when is_binary(owner) and owner != "" and is_integer(now_ms) do
-    case get_in(conversation, ["metadata", "proactive", owner, "quiet_window"]) do
-      %{"from_ms" => from_ms, "until_ms" => until_ms} = qw
-      when is_integer(from_ms) and is_integer(until_ms) and until_ms > from_ms and
-             until_ms > now_ms ->
-        %{
-          "from_ms" => from_ms,
-          "until_ms" => until_ms,
-          "reason" => normalize_quiet_window_reason(qw["reason"]),
-          "updated_at" => qw["updated_at"]
-        }
-
-      _ ->
-        nil
-    end
+    conversation
+    |> quiet_windows(owner, now_ms)
+    |> leading_quiet_window(now_ms)
   end
 
   def upcoming_or_active_quiet_window(_conversation, _owner, _now_ms), do: nil
 
   @doc """
-  The owner's currently active temporary quiet window (`from_ms <= now_ms < until_ms`),
-  or `nil` when absent, scheduled for the future, or expired.
+  The owner's currently active temporary quiet window (`from_ms <= now_ms < until_ms`,
+  the one that ends last), or `nil` when absent, scheduled for the future, or expired.
   """
   def quiet_window(conversation, owner, now_ms \\ SystemsClock.system_time(:millisecond))
 
@@ -246,11 +422,16 @@ defmodule SalixIM.MailInteraction do
   def quiet_window(_conversation, _owner, _now_ms), do: nil
 
   @doc """
-  Configures or clears the owner's temporary quiet window on the Home Conversation.
+  Adds a temporary quiet window of the owner on the Home Conversation, or clears them.
+
+  A new window replaces the stored ones it overlaps, which is how the owner
+  shortens, extends or moves one, and leaves the others in place. Ended windows
+  are dropped, and at most #{@max_quiet_windows} are kept.
 
   Enforces `until_ms > from_ms`, `until_ms > now_ms`, `until_ms - from_ms <= 7 days`,
   and truncates `reason` to at most #{@max_quiet_window_reason_chars} characters.
-  Supports `clear: true` (or `until_ms: nil`) to remove any active or scheduled window.
+  `clear_window: %{from_ms, until_ms}` removes that one window; `clear: true` (or
+  `until_ms: nil`) removes every active or scheduled window.
   When `from_ms` is omitted or `nil`, it defaults to `now_ms`.
   """
   def configure_quiet_window(conversation, owner, params, now_ms, timestamp \\ nil)
@@ -265,94 +446,205 @@ defmodule SalixIM.MailInteraction do
     valid_request_id? =
       is_nil(request_id) or (is_binary(request_id) and byte_size(request_id) in 1..128)
 
-    same_request? = is_binary(request_id) and current["quiet_window_request_id"] == request_id
-
-    default_from_ms =
-      if same_request? and is_map(current["quiet_window"]) and
-           is_integer(current["quiet_window"]["from_ms"]),
-         do: current["quiet_window"]["from_ms"],
-         else: now_ms
+    windows = stored_quiet_windows(current)
+    requests = quiet_window_requests(current, windows)
 
     with true <- valid_request_id? || {:error, :invalid_proactive_quiet_window},
-         {:ok, next_qw} <- parse_quiet_window_params(params, now_ms, default_from_ms) do
-      cond do
-        same_request? ->
-          if same_quiet_window?(current["quiet_window"], next_qw) do
-            conversation
-          else
-            {:error, :mail_request_conflict}
-          end
+         :new <- quiet_window_request(requests, request_id, params),
+         {:ok, change} <- parse_quiet_window_params(params, now_ms),
+         {:ok, next_windows} <- change_quiet_windows(windows, change, now_ms) do
+      if map_size(owners) >= 16 and not Map.has_key?(owners, owner) do
+        {:error, :mail_tracking_capacity}
+      else
+        preference =
+          current
+          |> put_quiet_windows(next_windows, now_ms)
+          |> put_quiet_window_requests(requests, request_id, params)
+          |> Map.put("revision", (current["revision"] || 0) + 1)
 
-        map_size(owners) >= 16 and not Map.has_key?(owners, owner) ->
-          {:error, :mail_tracking_capacity}
-
-        true ->
-          base =
-            if is_nil(next_qw) do
-              Map.delete(current, "quiet_window")
-            else
-              Map.put(current, "quiet_window", next_qw)
-            end
-
-          preference =
-            base
-            |> Map.put("revision", (current["revision"] || 0) + 1)
-            |> then(fn map ->
-              if is_binary(request_id),
-                do: Map.put(map, "quiet_window_request_id", request_id),
-                else: map
-            end)
-
-          updated = put_owner(conversation, owners, owner, preference)
-          if is_nil(timestamp), do: updated, else: Map.put(updated, "updated_at", timestamp)
+        updated = put_owner(conversation, owners, owner, preference)
+        if is_nil(timestamp), do: updated, else: Map.put(updated, "updated_at", timestamp)
       end
+    else
+      :applied -> conversation
+      {:error, _reason} = error -> error
     end
   end
 
   def configure_quiet_window(_, _, _, _, _), do: {:error, :invalid_proactive_quiet_window}
 
-  defp parse_quiet_window_params(params, now_ms, default_from_ms) do
-    clear? =
-      fetch_param(params, "clear", :clear) == true or
-        ((Map.has_key?(params, "until_ms") or Map.has_key?(params, :until_ms)) and
-           is_nil(fetch_param(params, "until_ms", :until_ms)))
+  # The latest requests, each with a digest of what it asked for. A replay
+  # changes nothing, whatever later requests did and however late it comes.
+  defp quiet_window_request(_requests, nil, _params), do: :new
 
-    if clear? do
-      {:ok, nil}
+  defp quiet_window_request(requests, id, params) do
+    case Enum.find(requests, &(&1["id"] == id)) do
+      nil ->
+        :new
+
+      %{"digest" => digest} ->
+        if quiet_window_digest(quiet_window_intent(params)) in List.wrap(digest),
+          do: :applied,
+          else: {:error, :mail_request_conflict}
+    end
+  end
+
+  # A release without the list kept only the latest request's ID, whose window
+  # is the stored one (none after a clear). That request may have left out
+  # `from_ms`, so either form is a replay of it.
+  defp quiet_window_requests(preference, windows) do
+    requests = preference["quiet_window_requests"] || []
+    id = preference["quiet_window_request_id"]
+
+    if is_binary(id) and not Enum.any?(requests, &(&1["id"] == id)) do
+      intents =
+        case List.last(windows) do
+          nil ->
+            [{:clear, nil, nil}]
+
+          %{"from_ms" => from_ms, "until_ms" => until_ms} = latest ->
+            for from <- [from_ms, nil], do: {:set, from, until_ms, latest["reason"]}
+        end
+
+      [%{"id" => id, "digest" => Enum.map(intents, &quiet_window_digest/1)} | requests]
     else
-      until_ms = fetch_param(params, "until_ms", :until_ms)
-      raw_from_ms = fetch_param(params, "from_ms", :from_ms)
-      from_ms = if is_nil(raw_from_ms), do: default_from_ms, else: raw_from_ms
-      raw_reason = fetch_param(params, "reason", :reason)
+      requests
+    end
+  end
 
-      cond do
-        not is_integer(until_ms) or not is_integer(from_ms) ->
-          {:error, :invalid_proactive_quiet_window}
+  defp put_quiet_window_requests(preference, requests, id, params) do
+    requests =
+      if is_binary(id),
+        do: [
+          %{"id" => id, "digest" => quiet_window_digest(quiet_window_intent(params))} | requests
+        ],
+        else: requests
 
-        until_ms <= now_ms or until_ms <= from_ms ->
-          {:error, :invalid_proactive_quiet_window}
+    preference = Map.drop(preference, ~w(quiet_window_request_id quiet_window_requests))
 
-        from_ms < 0 or from_ms > now_ms + @max_quiet_window_future_ms ->
-          {:error, :invalid_proactive_quiet_window}
+    if requests == [],
+      do: preference,
+      else: Map.put(preference, "quiet_window_requests", Enum.take(requests, @max_quiet_windows))
+  end
 
-        until_ms - from_ms > @max_quiet_window_ms ->
-          {:error, :invalid_proactive_quiet_window}
+  defp quiet_window_digest(intent) do
+    :sha256 |> :crypto.hash(:erlang.term_to_binary(intent)) |> Base.encode16(case: :lower)
+  end
 
-        not valid_unix_ms?(from_ms) or not valid_unix_ms?(until_ms) ->
-          {:error, :invalid_proactive_quiet_window}
+  defp quiet_window_intent(params) do
+    from_ms = fetch_param(params, "from_ms", :from_ms)
+    until_ms = fetch_param(params, "until_ms", :until_ms)
+    clear_window = fetch_param(params, "clear_window", :clear_window)
 
-        not (is_nil(raw_reason) or is_binary(raw_reason)) ->
-          {:error, :invalid_proactive_quiet_window}
+    cond do
+      # Nested, so that a release that knows only `clear` refuses the request
+      # instead of clearing every window.
+      not is_nil(clear_window) ->
+        named = if is_map(clear_window), do: clear_window, else: %{}
 
-        true ->
+        {:clear, fetch_param(named, "from_ms", :from_ms) || :missing,
+         fetch_param(named, "until_ms", :until_ms) || :missing}
+
+      fetch_param(params, "clear", :clear) == true ->
+        {:clear, from_ms, until_ms}
+
+      is_nil(until_ms) and (Map.has_key?(params, "until_ms") or Map.has_key?(params, :until_ms)) ->
+        {:clear, nil, nil}
+
+      true ->
+        reason = normalize_quiet_window_reason(fetch_param(params, "reason", :reason))
+        {:set, from_ms, until_ms, reason}
+    end
+  end
+
+  defp change_quiet_windows(_windows, :clear_all, _now_ms), do: {:ok, []}
+
+  # Times read back in ISO-8601 may have lost their milliseconds. Only then,
+  # without an exact match, is the one window that matches to the second meant:
+  # times with milliseconds name a window that may be gone.
+  defp change_quiet_windows(windows, {:clear, from_ms, until_ms}, now_ms) do
+    windows = unexpired_quiet_windows(windows, now_ms)
+
+    matching = fn unit ->
+      Enum.filter(windows, fn qw ->
+        div(qw["from_ms"], unit) == div(from_ms, unit) and
+          div(qw["until_ms"], unit) == div(until_ms, unit)
+      end)
+    end
+
+    whole_seconds? = rem(from_ms, 1_000) == 0 and rem(until_ms, 1_000) == 0
+
+    named =
+      with [] <- matching.(1), do: if(whole_seconds?, do: matching.(1_000), else: [])
+
+    case named do
+      [named] -> {:ok, List.delete(windows, named)}
+      [] -> {:error, :proactive_quiet_window_not_found}
+      _several -> {:error, :proactive_quiet_window_ambiguous}
+    end
+  end
+
+  defp change_quiet_windows(windows, {:set, next}, now_ms) do
+    next_windows =
+      windows
+      |> unexpired_quiet_windows(now_ms)
+      |> Enum.reject(&(&1["from_ms"] < next["until_ms"] and next["from_ms"] < &1["until_ms"]))
+      |> Kernel.++([next])
+
+    if length(next_windows) > @max_quiet_windows,
+      do: {:error, :proactive_quiet_window_capacity},
+      else: {:ok, next_windows}
+  end
+
+  defp put_quiet_windows(preference, windows, now_ms) do
+    preference = Map.drop(preference, ~w(quiet_window quiet_windows))
+
+    case windows do
+      [] ->
+        preference
+
+      [single] ->
+        Map.put(preference, "quiet_window", single)
+
+      several ->
+        Map.merge(preference, %{
+          "quiet_window" => leading_quiet_window(several, now_ms),
+          "quiet_windows" => several
+        })
+    end
+  end
+
+  defp parse_quiet_window_params(params, now_ms) do
+    case quiet_window_intent(params) do
+      {:clear, nil, nil} ->
+        {:ok, :clear_all}
+
+      {:clear, from_ms, until_ms} when is_integer(from_ms) and is_integer(until_ms) ->
+        {:ok, {:clear, from_ms, until_ms}}
+
+      {:clear, _from_ms, _until_ms} ->
+        {:error, :invalid_proactive_quiet_window}
+
+      {:set, raw_from_ms, until_ms, reason} ->
+        from_ms = if is_nil(raw_from_ms), do: now_ms, else: raw_from_ms
+        raw_reason = fetch_param(params, "reason", :reason)
+
+        if is_integer(from_ms) and is_integer(until_ms) and until_ms > now_ms and
+             until_ms > from_ms and from_ms >= 0 and
+             from_ms <= now_ms + @max_quiet_window_future_ms and
+             until_ms - from_ms <= @max_quiet_window_ms and valid_unix_ms?(from_ms) and
+             valid_unix_ms?(until_ms) and (is_nil(raw_reason) or is_binary(raw_reason)) do
           {:ok,
-           %{
-             "from_ms" => from_ms,
-             "until_ms" => until_ms,
-             "reason" => normalize_quiet_window_reason(raw_reason),
-             "updated_at" => now_ms
-           }}
-      end
+           {:set,
+            %{
+              "from_ms" => from_ms,
+              "until_ms" => until_ms,
+              "reason" => reason,
+              "updated_at" => now_ms
+            }}}
+        else
+          {:error, :invalid_proactive_quiet_window}
+        end
     end
   end
 
@@ -371,16 +663,6 @@ defmodule SalixIM.MailInteraction do
   end
 
   defp normalize_quiet_window_reason(_), do: nil
-
-  defp same_quiet_window?(nil, nil), do: true
-
-  defp same_quiet_window?(%{} = a, %{} = b) do
-    a["from_ms"] == b["from_ms"] and
-      a["until_ms"] == b["until_ms"] and
-      a["reason"] == b["reason"]
-  end
-
-  defp same_quiet_window?(_, _), do: false
 
   defp fetch_param(params, str_key, atom_key) do
     cond do
@@ -428,122 +710,30 @@ defmodule SalixIM.MailInteraction do
   def scope_muted_or_brief_only?(_conversation, _owner, _scope_key), do: false
 
   @doc """
-  Whether the owner dismissed a desktop T/R proposal matching `root_or_url`
-  (by `thread_id`/`root_key` or normalized `source_url`) at or after `since_ms`.
+  Canonical identity key set of desktop T/R proposals dismissed by `owner` at
+  or after `since_ms` (delegating key extraction to
+  `SalixStore.ProactiveKernel.canonical_identity_keys/1`).
   """
-  def tr_dismissed_recently?(conversation, owner, root_or_url, since_ms)
-      when is_binary(owner) and owner != "" and is_binary(root_or_url) and root_or_url != "" and
-             is_integer(since_ms) do
-    norm_target = normalize_dismiss_url(root_or_url)
-
+  def tr_dismissed_canonical_keys(conversation, owner, since_ms)
+      when is_binary(owner) and owner != "" and is_integer(since_ms) do
     tr_entries(conversation)
     |> Map.values()
-    |> Enum.any?(fn entry ->
+    |> Enum.reduce(MapSet.new(), fn entry, acc ->
       dismissed_at = entry["dismissed_at"] || entry["changed_at"]
 
-      entry["owner_id"] == owner and
-        entry["state"] == "handled" and
-        entry["resolution"] == "dismissed" and
-        is_integer(dismissed_at) and
-        dismissed_at >= since_ms and
-        (entry["thread_id"] == root_or_url or
-           entry["source_url"] == root_or_url or
-           (is_binary(norm_target) and
-              normalize_dismiss_url(entry["source_url"]) == norm_target))
-    end)
-  end
-
-  def tr_dismissed_recently?(_conversation, _owner, _root_or_url, _since_ms), do: false
-
-  defp normalize_dismiss_url(url) when is_binary(url) do
-    trimmed = String.trim(url)
-
-    case URI.parse(trimmed) do
-      %URI{scheme: scheme, host: host, path: path, query: query, fragment: fragment}
-      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
-        down_host = String.downcase(host)
-        clean_path = String.trim_trailing(path || "", "/")
-
-        cond do
-          String.ends_with?(down_host, ".slack.com") ->
-            case Regex.run(~r</archives/([CGDW][A-Z0-9]{7,31})/p(\d+)>, clean_path) do
-              [_, channel, p_digits] -> "slack:#{down_host}:#{channel}:#{p_digits}"
-              _ -> nil
-            end
-
-          feishu_or_lark_host?(down_host) ->
-            params = URI.decode_query(query || "")
-            id = first_non_empty_param(params, ~w(openChatId id))
-
-            cond do
-              is_binary(id) ->
-                "feishu:#{down_host}:#{clean_path}:#{id}"
-
-              Regex.match?(
-                ~r/\A\/(?:docx|docs|wiki|sheets|base|minutes|chat)\/[A-Za-z0-9_-]{8,}\z/,
-                clean_path
-              ) ->
-                "feishu:#{down_host}:#{clean_path}"
-
-              true ->
-                nil
-            end
-
-          down_host == "mail.google.com" ->
-            frag = if is_binary(fragment), do: String.trim(fragment), else: ""
-
-            if Regex.match?(~r/\A[^\/#]+\/[A-Za-z0-9_-]{4,}\z/, frag),
-              do: "gmail:#{down_host}:#{clean_path}##{frag}",
-              else: nil
-
-          true ->
-            norm_query = normalize_non_tracking_query(query)
-
-            frag =
-              if is_binary(fragment) and String.trim(fragment) != "",
-                do: "#" <> String.trim(fragment),
-                else: ""
-
-            "#{scheme}://#{down_host}#{clean_path}#{norm_query}#{frag}"
-        end
-
-      _ ->
-        nil
-    end
-  end
-
-  defp normalize_dismiss_url(_), do: nil
-
-  defp feishu_or_lark_host?(host) do
-    host in ["applink.feishu.cn", "applink.larksuite.com"] or
-      String.ends_with?(host, ".feishu.cn") or
-      String.ends_with?(host, ".larksuite.com")
-  end
-
-  defp first_non_empty_param(params, keys) do
-    Enum.find_value(keys, fn k ->
-      case Map.get(params, k) do
-        v when is_binary(v) and v != "" -> String.trim(v)
-        _ -> nil
+      if entry["owner_id"] == owner and
+           entry["state"] == "handled" and
+           entry["resolution"] == "dismissed" and
+           is_integer(dismissed_at) and
+           dismissed_at >= since_ms do
+        MapSet.union(acc, SalixStore.ProactiveKernel.canonical_identity_keys(entry))
+      else
+        acc
       end
     end)
   end
 
-  defp normalize_non_tracking_query(nil), do: ""
-  defp normalize_non_tracking_query(""), do: ""
-
-  defp normalize_non_tracking_query(query) when is_binary(query) do
-    pairs =
-      query
-      |> URI.decode_query()
-      |> Enum.reject(fn {k, _v} -> String.starts_with?(String.downcase(k), "utm_") end)
-      |> Enum.sort()
-
-    case pairs do
-      [] -> ""
-      list -> "?" <> URI.encode_query(list)
-    end
-  end
+  def tr_dismissed_canonical_keys(_conversation, _owner, _since_ms), do: MapSet.new()
 
   @doc """
   Whether a just-dismissed automatic reminder in `scope` should emit a gentle
@@ -1078,6 +1268,10 @@ defmodule SalixIM.MailInteraction do
       command["action"] == "close_advice" and not close_advice_eligible?(current) ->
         {:error, :mail_close_advice_not_eligible}
 
+      command["action"] == "handled" and command["require_unlinked"] == true and
+          not close_advice_eligible?(current) ->
+        {:error, :mail_close_advice_not_eligible}
+
       is_map(current) and current["state"] == "handled" and command["action"] in ~w(present track) and
           command["message_id"] == current["message_id"] ->
         {:error, :mail_source_handled}
@@ -1095,7 +1289,10 @@ defmodule SalixIM.MailInteraction do
     base =
       current ||
         Map.merge(
-          Map.take(command, ~w(account_id thread_id message_id subject source_url read)),
+          Map.take(
+            command,
+            ~w(account_id thread_id message_id subject source_url read provider_ids)
+          ),
           %{
             "owner_id" => owner,
             "generation" => 0,
@@ -1246,10 +1443,20 @@ defmodule SalixIM.MailInteraction do
               do: command["reason"] || base["followup_reason"],
               else: base["followup_reason"]
             ),
+          # Why the system, not the owner, moved the recheck. It lasts as long as that snooze.
+          "snooze_cause" =>
+            if(state == "snoozed",
+              do: if(action == "snooze", do: command, else: base)["snooze_cause"]
+            ),
           "message_id" => command["message_id"] || base["message_id"],
           "subject" => command["subject"] || base["subject"],
           "source_url" => command["source_url"] || base["source_url"],
           "read" => command["read"] || base["read"],
+          "provider_ids" =>
+            if(action == "present",
+              do: compact_provider_ids(command["provider_ids"]),
+              else: compact_provider_ids(command["provider_ids"]) || base["provider_ids"]
+            ),
           "run_at" => run_at,
           "schedule_id" => schedule_id,
           # When the matter last changed, for the owner's notebook.
@@ -1321,6 +1528,7 @@ defmodule SalixIM.MailInteraction do
               true ->
                 nil
             end,
+          "advised_text" => if(action == "present", do: nil, else: base["advised_text"]),
           "resolution" =>
             cond do
               action in ~w(handled close_advice) and is_map(command["resolution"]) ->
@@ -1344,6 +1552,11 @@ defmodule SalixIM.MailInteraction do
           "pending" => %{"command" => command, "old_schedule_id" => old_schedule}
         })
         |> maybe_put_entry_field("channel", command["channel"] || base["channel"])
+        |> then(fn map ->
+          if command["direct_message"] == true or base["direct_message"] == true,
+            do: Map.put(map, "direct_message", true),
+            else: map
+        end)
         |> then(fn map ->
           if is_map(next_scope),
             do: Map.put(map, "scope", next_scope),
@@ -1660,7 +1873,15 @@ defmodule SalixIM.MailInteraction do
     |> put_or_drop("assessment", compact_assessment(entry["assessment"], assessment_mode))
     |> put_or_drop(
       "resolution",
-      if(old_detail?, do: nil, else: compact_resolution(entry["resolution"]))
+      cond do
+        not old_detail? -> compact_resolution(entry["resolution"])
+        dismissed_resolution?(entry["resolution"]) -> %{"dismissed" => true}
+        true -> nil
+      end
+    )
+    |> put_or_drop(
+      "advised_text",
+      if(old_detail?, do: nil, else: clip_text(entry["advised_text"], @max_advised_text_chars))
     )
     |> then(fn map -> if terminal?, do: Map.delete(map, "followup_reason"), else: map end)
     |> then(fn map ->
@@ -1698,6 +1919,8 @@ defmodule SalixIM.MailInteraction do
     do: true
 
   def dismissed_resolution?(_), do: false
+
+  defp compact_resolution("dismissed"), do: %{"dismissed" => true}
 
   defp compact_resolution(%{} = resolution) do
     target =
@@ -2010,11 +2233,11 @@ defmodule SalixIM.MailInteraction do
       is_nil(current) and action != "tr_observe" ->
         {:error, :mail_source_not_found}
 
-      # Night quiet is judged here, by the actor's clock at the write: the
-      # sender's deadline is when quiet starts for the owner.
+      # Night quiet (`deliver_before_ms`) and live owner `quiet_window` are
+      # judged here by the actor's clock at the write.
       action in ~w(tr_propose tr_claim tr_stage_intent) and
-        is_integer(command["deliver_before_ms"]) and
-          now >= command["deliver_before_ms"] ->
+          ((is_integer(command["deliver_before_ms"]) and now >= command["deliver_before_ms"]) or
+             quiet_window_active?(conversation, owner, now)) ->
         {:error, :tr_delivery_expired}
 
       true ->
@@ -2032,6 +2255,17 @@ defmodule SalixIM.MailInteraction do
 
   def tr_apply(_conversation, _owner, _command, _now, _timestamp),
     do: {:error, :invalid_mail_action}
+
+  defp quiet_window_active?(conversation, owner, now) do
+    case upcoming_or_active_quiet_window(conversation, owner, now) do
+      %{"from_ms" => from_ms, "until_ms" => until_ms}
+      when is_integer(from_ms) and is_integer(until_ms) and from_ms <= now and now < until_ms ->
+        true
+
+      _ ->
+        false
+    end
+  end
 
   # `proactive_tr` after writing `next` at `key`, within its bounds, or
   # `{:error, :mail_tracking_capacity}` (nothing written).
@@ -2134,6 +2368,31 @@ defmodule SalixIM.MailInteraction do
 
   defp new_intent_epoch, do: "ep_" <> SalixStore.Ids.new_message_id()
 
+  defp maybe_put_tr_provider_ids(entry, raw_pids) do
+    case compact_provider_ids(raw_pids) do
+      %{} = pids -> Map.put(entry, "provider_ids", pids)
+      nil -> entry
+    end
+  end
+
+  defp compact_provider_ids(%{} = pids) do
+    cleaned =
+      pids
+      |> Map.take(~w(threadId messageId))
+      |> Enum.reduce(%{}, fn
+        {k, v}, acc when is_binary(v) ->
+          trimmed = String.trim(v)
+          if trimmed != "", do: Map.put(acc, k, tr_clip(trimmed, 256)), else: acc
+
+        _, acc ->
+          acc
+      end)
+
+    if map_size(cleaned) > 0, do: cleaned, else: nil
+  end
+
+  defp compact_provider_ids(_), do: nil
+
   defp tr_transition(nil, owner, %{"action" => "tr_observe"} = command, _now) do
     with {:ok, root_key} <- tr_text(command["root_key"], 160),
          {:ok, _anchor} <- tr_text(command["anchor"], tr_anchor_limit(command["anchor"], 256)) do
@@ -2155,6 +2414,7 @@ defmodule SalixIM.MailInteraction do
            |> Map.put("edges", tr_edges(command["edges"]))
            |> tr_put_eval(command["eval"])
        }
+       |> maybe_put_tr_provider_ids(command["provider_ids"])
        |> maybe_put_tr_scope(command["scope"])}
     end
   end
@@ -2193,7 +2453,7 @@ defmodule SalixIM.MailInteraction do
           "tr" =>
             tr
             |> Map.drop(
-              ~w(dismissed lane draft intent delivered delivered_rev delivered_device r_failed saved drafted steered)
+              ~w(dismissed lane draft intent delivered delivered_at delivered_rev delivered_device r_failed saved drafted steered)
             )
             |> Map.put("reopens", (tr["reopens"] || 0) + if(gone?, do: 0, else: 1))
         })
@@ -2203,6 +2463,7 @@ defmodule SalixIM.MailInteraction do
 
     {:ok,
      next
+     |> maybe_put_tr_provider_ids(command["provider_ids"] || current["provider_ids"])
      |> maybe_put_tr_scope(command["scope"])
      |> Map.put("request_id", command["request_id"] || current["request_id"])}
   end
@@ -2254,7 +2515,12 @@ defmodule SalixIM.MailInteraction do
             {:error, :tr_already_delivered}
 
           true ->
-            {:ok, Map.put(current, "tr", Map.merge(tr, %{"lane" => "T", "delivered" => epoch}))}
+            {:ok,
+             Map.put(
+               current,
+               "tr",
+               Map.merge(tr, %{"lane" => "T", "delivered" => epoch, "delivered_at" => now})
+             )}
         end
 
       action == "tr_stage_intent" ->
@@ -2278,7 +2544,10 @@ defmodule SalixIM.MailInteraction do
                   Map.put(
                     current,
                     "tr",
-                    Map.drop(tr, ~w(lane intent delivered delivered_rev delivered_device))
+                    Map.drop(
+                      tr,
+                      ~w(lane intent delivered delivered_at delivered_rev delivered_device)
+                    )
                   )},
                else: {:ok, current}
 
@@ -2288,7 +2557,10 @@ defmodule SalixIM.MailInteraction do
              Map.put(
                current,
                "tr",
-               Map.drop(tr, ~w(lane draft intent delivered delivered_rev delivered_device))
+               Map.drop(
+                 tr,
+                 ~w(lane draft intent delivered delivered_at delivered_rev delivered_device)
+               )
              )}
 
           true ->
@@ -2320,6 +2592,7 @@ defmodule SalixIM.MailInteraction do
                "tr",
                Map.merge(tr, %{
                  "delivered" => epoch,
+                 "delivered_at" => now,
                  "delivered_rev" => command["draft_rev"],
                  "delivered_device" => device
                })
@@ -2400,6 +2673,7 @@ defmodule SalixIM.MailInteraction do
                "intent" => intent_handle,
                "rev" => rev,
                "delivered" => epoch,
+               "delivered_at" => now,
                "delivered_rev" => 0,
                "delivered_device" => device
              })
@@ -2656,7 +2930,7 @@ defmodule SalixIM.MailInteraction do
   def public(value) do
     base =
       value
-      |> Map.drop(~w(pending last_command display_names presented_seq))
+      |> Map.drop(~w(pending last_command display_names presented_seq advised_text))
       |> Map.put("saving", not is_nil(value["pending"]))
 
     case SalixIM.ProactiveScope.compact(base["scope"]) do
@@ -2664,6 +2938,20 @@ defmodule SalixIM.MailInteraction do
       _ -> Map.delete(base, "scope")
     end
   end
+
+  def extract_advised_text(blocks) when is_list(blocks) do
+    blocks
+    |> Enum.reject(&SalixIM.ConversationQuestion.fallback?/1)
+    |> Enum.flat_map(fn
+      %{"type" => "text", "text" => text} when is_binary(text) -> [String.trim(text)]
+      _ -> []
+    end)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n\n")
+    |> clip_text(@max_advised_text_chars)
+  end
+
+  def extract_advised_text(_blocks), do: nil
 
   defp maybe_put_entry_field(map, _key, value) when value in [nil, "", %{}], do: map
   defp maybe_put_entry_field(map, key, value), do: Map.put(map, key, value)

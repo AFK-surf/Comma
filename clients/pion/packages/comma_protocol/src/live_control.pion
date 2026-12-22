@@ -1,5 +1,6 @@
 // Live screen control (`comma.cua.v1`) protocol frames, URL derivation, and safe step labels.
 // Matches `docs/architecture/live-control-rfd.md` and `SalixVoice.LiveControl.Protocol`.
+import "ecma_string"
 import "json"
 
 pub let LIVE_CONTROL_SUBPROTOCOL : String = "comma.cua.v1"
@@ -7,9 +8,9 @@ let LC_GROUP_PREFIX : String = "/v1/agent-groups/"
 let LC_VOICE_SUFFIX : String = "/voice/sessions"
 let LC_LIVE_SUFFIX : String = "/live-control/sessions"
 
-fn lc_valid_text(s : String) -> Bool { s.length() <= 4096 && js_trim(s) != "" }
+fn lc_valid_text(s : String) -> Bool { s.length() <= 4096 && ecma_string::trim(s) != "" }
 
-fn lc_valid_cmd_id(s : String) -> Bool { s.length() <= 128 && js_trim(s) != "" }
+fn lc_valid_cmd_id(s : String) -> Bool { s.length() <= 128 && ecma_string::trim(s) != "" }
 
 fn lc_find_byte(s : String, start : Int, target : Int) -> Int {
   for i in start..<s.length() { if s.code_unit_at(i) == target { return i } }
@@ -146,7 +147,7 @@ fn lc_action_label(action : json::Json, action_type : String) -> Option[String] 
   match action_type {
     "type" => None
     "open_app" => opt_non_empty(action, "name", 128, trim=true)
-    "open_url" => match action.get_str("url") { Some(u) => lc_url_host(js_trim(u)); None => None }
+    "open_url" => match action.get_str("url") { Some(u) => lc_url_host(ecma_string::trim(u)); None => None }
     "key" => opt_non_empty(action, "key", 64, trim=true)
     _ => None
   }
@@ -243,7 +244,7 @@ fn lc_frame_value(v : json::Json) -> Option[LiveControlServerFrame] {
       let step = match lc_non_neg_int(v, "step") { Some(n) => n; None => return None }
       let detail = match v.get("detail") {
         None | Some(json::Json::Null) => None
-        Some(json::Json::Str(s)) => { let t = js_trim(s); if t == "" { None } else { Some(voice_bound_str(t, VOICE_MAX_TEXT)) } }
+        Some(json::Json::Str(s)) => { let t = ecma_string::trim(s); if t == "" { None } else { Some(voice_bound_str(t, VOICE_MAX_TEXT)) } }
         _ => return None
       }
       Some(LiveControlServerFrame::Status(state, step, detail))
@@ -294,7 +295,7 @@ fn lc_frame_value(v : json::Json) -> Option[LiveControlServerFrame] {
     }
     "transcript.partial" | "transcript.final" => {
       let cid = match v.get_str("command_id") { Some(x) if lc_valid_cmd_id(x) => x; _ => return None }
-      let txt = match v.get_str("text") { Some(x) if lc_valid_text(x) => js_trim(x); _ => return None }
+      let txt = match v.get_str("text") { Some(x) if lc_valid_text(x) => ecma_string::trim(x); _ => return None }
       Some(if kind == "transcript.partial" { LiveControlServerFrame::TranscriptPartial(cid, txt) } else { LiveControlServerFrame::TranscriptFinal(cid, txt) })
     }
     "transcript.error" => {

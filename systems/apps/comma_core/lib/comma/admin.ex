@@ -1063,6 +1063,7 @@ defmodule Comma.Admin do
   defp workspace_agent_model_payload(%Workspace{} = workspace) do
     %{
       "id" => workspace.id,
+      "billing_account_id" => workspace.billing_owner_id,
       "salix_tenant_id" => workspace.salix_tenant_id,
       "default_group_id" => workspace.salix_group_id,
       "router_agent_id" => workspace.salix_router_agent_id,

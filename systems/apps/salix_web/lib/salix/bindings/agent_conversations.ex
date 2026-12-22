@@ -712,23 +712,16 @@ defmodule Salix.Bindings.AgentConversations do
     with {:ok, station} <- requested_station(request) do
       cond do
         device_id != SalixStore.RuntimeIds.cloud_vm_device_id(scope.group_id) ->
-          device_group =
-            SalixEnv.StillfailDevices.owner_group(scope.tenant_id, scope.group_id, device_id)
+          case authorize_station_device(scope, device_id, station) do
+            {:ok, place} ->
+              {:ok, place}
 
-          with :ok <-
-                 SalixStore.ComputeStation.admit_device(
-                   scope.tenant_id,
-                   device_group,
-                   device_id
-                 ),
-               {:ok, device} <- device(scope.tenant_id, device_group, device_id),
-               :ok <- station_of_stillfail(device, station),
-               {:ok, _device} <- connected_station(device),
-               {:ok, _owner} <-
-                 SalixEnv.StationConnection.authorize(
-                   SalixStore.ComputeStation.connection(scope.tenant_id, device_group, device)
-                 ),
-               do: {:ok, station_place(device_id, station)}
+            {:error, :device_not_found} when is_nil(station) ->
+              resolve_station_by_station_id(scope, device_id)
+
+            {:error, _} = error ->
+              error
+          end
 
         is_nil(station) ->
           group_vm_station(scope, device_id)
@@ -779,6 +772,54 @@ defmodule Salix.Bindings.AgentConversations do
   end
 
   defp resolve_runs_on(_scope, _request), do: {:error, :invalid_runs_on}
+
+  defp authorize_station_device(scope, device_id, station) do
+    device_group =
+      SalixEnv.StillfailDevices.owner_group(scope.tenant_id, scope.group_id, device_id)
+
+    with :ok <-
+           SalixStore.ComputeStation.admit_device(
+             scope.tenant_id,
+             device_group,
+             device_id
+           ),
+         {:ok, device} <- device(scope.tenant_id, device_group, device_id),
+         :ok <- station_of_stillfail(device, station),
+         {:ok, _device} <- connected_station(device),
+         {:ok, _owner} <-
+           SalixEnv.StationConnection.authorize(
+             SalixStore.ComputeStation.connection(scope.tenant_id, device_group, device)
+           ),
+         do: {:ok, station_place(device_id, station)}
+  end
+
+  # Older clients may pass a station id (`st_...`) where a Connector `device_id`
+  # is expected. Resolve it within the same `(tenant_id, group_id)` scope and run
+  # the full device authorization checks on each candidate.
+  defp resolve_station_by_station_id(scope, station_id) do
+    cloud_vm_id = SalixStore.RuntimeIds.cloud_vm_device_id(scope.group_id)
+
+    candidates =
+      SalixStore.StationDeviceLookup.devices_of_station(
+        scope.tenant_id,
+        scope.group_id,
+        station_id
+      )
+      |> Enum.reject(&(&1 in [station_id, cloud_vm_id]))
+
+    Enum.reduce_while(candidates, {:error, :device_not_found}, fn candidate_id, fallback ->
+      case authorize_station_device(scope, candidate_id, nil) do
+        {:ok, place} ->
+          {:halt, {:ok, place}}
+
+        {:error, :device_not_found} ->
+          {:cont, fallback}
+
+        {:error, _} = refusal ->
+          {:cont, if(fallback == {:error, :device_not_found}, do: refusal, else: fallback)}
+      end
+    end)
+  end
 
   defp requested_station(request) when map_size(request) == 2, do: {:ok, nil}
 

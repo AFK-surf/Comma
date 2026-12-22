@@ -42,7 +42,7 @@ fn cas_done(t : ui::Tester) -> Unit {
 }
 
 fn cas_status(thread : String, state : String, issue~ : String = "", wait_tool~ : String = "", started~ : Int64 = 0L, actor_role~ : String = "", tool_name~ : String = "", tool_goal~ : String = "", tool_target~ : String = "", loop_wake~ : Bool = false) -> comma_app_state::ParticipantStatusFeed {
-  comma_app_state::ParticipantStatusFeed::{ thread, participant_id: "p-1", state, issue, trigger: "", source: "", profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake, waiting: false, wait_tool, wait_started_ms: started, working: [], actor_role, tool_name, tool_goal, tool_target }
+  comma_app_state::ParticipantStatusFeed::{ thread, participant_id: "p-1", state, issue, trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake, waiting: false, wait_tool, wait_started_ms: started, working: [], actor_role, tool_name, tool_goal, tool_target }
 }
 
 fn cas_live(m : comma_app_state::AppModel, lives : Array[comma_app_state::ChatLive]) -> Unit {
@@ -1127,5 +1127,36 @@ test "Chat Activity: Home's thinking bubble shows the Comma logo's loop 16 acros
   debug_assert(x0 >= line.0 + 12.0 && x1 <= line.0 + 13.0 + comma_tokens::space_xl + 1.0 && x1 - x0 >= comma_tokens::space_xl - 2.0, "16 across, 13 into the bubble: \{x0 - line.0} to \{x1 - line.0}")
   debug_assert(((y0 + y1) * 0.5 - line.1 - line.3 * 0.5).abs() <= 1.0, "in the bubble's middle: \{(y0 + y1) * 0.5 - line.1}")
   ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "P-338 a subscription stop refreshes its actions when only credits or profile change" {
+  let m = cas_task_model("t-run", cas_messages(3))
+  let update = fn(credits : Bool, profile_id : String) {
+    let ps = comma_app_state::ParticipantStatusFeed::{ ..cas_status("t-run", "error", issue="quota_exhausted", actor_role="worker"), credits, profile_id }
+    cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(ps), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+  }
+  update(false, "plan-1")
+  let (t, _) = cas_tester(m)
+  debug_assert(t.query(view::Role::Button, label=msg("billing_use_credits")) is None, "no credits")
+  update(true, "plan-1")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("billing_use_credits")) is Some(_), "credits offered on refreshed status")
+  update(true, "plan-2")
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("billing_use_credits"))
+  t.run_for(400.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("plan-2"), "open the latest account")
+  cas_done(t)
+}
+
+test "P-338 a worker with credits offers to switch this run" {
+  let m = cas_task_model("t-run", cas_messages(3))
+  let ps = comma_app_state::ParticipantStatusFeed::{ ..cas_status("t-run", "error", issue="quota_exhausted", actor_role="worker"), credits: true, profile_id: "plan-1" }
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(ps), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+  let (t, _) = cas_tester(m)
+  t.click(view::Role::Button, label=msg("task_run_switch"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("task_run_title")) && m.settings.get() is None, "switch this run instead of opening settings")
   cas_done(t)
 }

@@ -1,12 +1,14 @@
 import { useId, useState, type ReactNode, type Ref } from "react";
+import { Badge, type BadgeColor } from "../Badge";
 import { Button } from "../Button";
 import { Collapse, CollapseContent } from "../collapse";
+import { LoadingIndicator } from "../LoadingIndicator";
 import {
   ChevronDownIcon,
   ChevronLeftSmallIcon,
+  CircleCheckIcon,
   ExclamationTriangleIcon,
 } from "../icons";
-import { LoadingIndicator } from "../LoadingIndicator";
 import { cx } from "../utils";
 
 /** How the subject of a page stands: a dot and a word, the way a settings row reports its state. */
@@ -16,15 +18,44 @@ export interface SettingsDetailStatus {
   loading?: boolean;
 }
 
-const dotTone: Record<SettingsDetailStatus["tone"], string> = {
-  good: "bg-fg-success-primary",
-  warning: "bg-fg-warning-secondary",
-  neutral: "bg-fg-quaternary",
+const statusToneColor: Record<SettingsDetailStatus["tone"], BadgeColor> = {
+  good: "success",
+  warning: "warning",
+  neutral: "gray",
 };
 
 /**
- * A state as a coloured dot and its word. The word stays quiet unless it asks
- * something of the reader, so a page of healthy things is not a page of green.
+ * A state badge on its colour's wash: a 12px tick for a healthy/connected state,
+ * a 12px spinner while loading, or words alone on the tone's wash.
+ */
+export const SettingsStatusBadge = ({
+  status,
+  className,
+  dataSlot = "settings-status",
+}: {
+  status: { label: string; color: BadgeColor; loading?: boolean };
+  className?: string;
+  dataSlot?: string;
+}) => (
+  <Badge
+    className={cx("shrink-0", className)}
+    color={status.color}
+    data-slot={dataSlot}
+    size="sm"
+    type="pill-color"
+  >
+    {status.loading ? (
+      <LoadingIndicator iconClassName="size-3" label={status.label} />
+    ) : status.color === "success" ? (
+      <CircleCheckIcon aria-hidden className="size-3" />
+    ) : null}
+    {status.label}
+  </Badge>
+);
+
+/**
+ * A state reported in a settings list row or detail page header, rendered with
+ * the shared status wash pill badge.
  */
 export const SettingsStatusText = ({
   status,
@@ -34,24 +65,17 @@ export const SettingsStatusText = ({
   className?: string;
 }) => (
   <output
-    className={cx(
-      "inline-flex shrink-0 items-center gap-sm text-xs whitespace-nowrap",
-      // The warning badge's text: readable at 12px in both themes, where the bright warning is not.
-      status.tone === "warning" ? "text-utility-warning-700" : "text-tertiary",
-      className
-    )}
+    className={cx("inline-flex shrink-0 items-center", className)}
     data-slot="settings-status-text"
     data-tone={status.tone}
   >
-    {status.loading ? (
-      <LoadingIndicator label={status.label} />
-    ) : (
-      <span
-        aria-hidden
-        className={cx("size-sm shrink-0 rounded-full", dotTone[status.tone])}
-      />
-    )}
-    {status.label}
+    <SettingsStatusBadge
+      status={{
+        label: status.label,
+        color: statusToneColor[status.tone],
+        ...(status.loading ? { loading: true } : {}),
+      }}
+    />
   </output>
 );
 

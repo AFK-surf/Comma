@@ -85,10 +85,12 @@ fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
   }
 }
 
-fn screen_rig(sc : ScriptedScreen, task : String, screen~ : String = "display", m~ : comma_app_state::AppModel = comma_app_state::AppModel::new(tasks=[]), w~ : Double = 480.0, h~ : Double = 360.0) -> ui::Tester {
+fn screen_rig(sc : ScriptedScreen, task : String, sound~ : Option[ScreenSound] = None, quality~ : Option[ScreenQuality] = None, screen~ : String = "display", m~ : comma_app_state::AppModel = comma_app_state::AppModel::new(tasks=[]), w~ : Double = 480.0, h~ : Double = 360.0) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
-  set_screen_view(Some(sc.port()))
+  let port = sc.port()
+  set_screen_view(Some(port), quality~)
   ui::Tester::tree(fn(root : view::View) {
+    match sound { Some(a) => bind_screen_sound(root, "dev_1", port.now, a); None => () }
     let _ = root.fill()
     follow_device_prefs(root, m)
     let layer = own_layer(root, None)
@@ -883,7 +885,9 @@ test "screen device: the fitted video slot excludes every key on narrow and shor
     let pic = match sc.pic.v { Some(b) => b.rect(); None => abort("picture") }
     debug_assert(pic.2 > 0.0 && pic.3 > 0.0, "a visible picture")
     for name in ["home", "lock", "volume_up", "volume_down", "rotate", "fold", "half_fold", "unfold"] {
-      let b = t.get(view::Role::Button, label=msg("remote_screen_" + name)).rect
+      let button = t.get(view::Role::Button, label=msg("remote_screen_" + name))
+      if name.starts_with("posture_") { debug_assert(button.pressed == Some(name == "posture_tent"), "only tent selected") }
+      let b = button.rect
       debug_assert((if size.1 > 400.0 { b.0 >= pic.0 + pic.2 } else { b.1 >= pic.1 + pic.3 }) && b.0 >= 0.0 && b.0 + b.2 <= size.0 && b.1 + b.3 <= size.1, "key outside video: " + name)
     }
     sc.control.set(false)
@@ -915,4 +919,155 @@ test "screen device: the local menu skips app and display and replaces its tab" 
   debug_assert(tabs.length() == 1 && tabs[0].id() == "screen:dev_1/simulator:B", "changed in this tab")
   t.dispose()
   set_screen_view(None)
+}
+
+test "screen transport is a separate group only for a known link" {
+  for via in ["direct", "relay", "salix"] {
+    let rows = screen_stat_rows(ScreenStats::{ ..sp_stats(), via })
+    debug_assert(rows.length() == 3 && rows[1] == [(msg("remote_screen_stat_path"), screen_via(via), 0)], "path")
+  }
+  debug_assert(screen_stat_rows(ScreenStats::{ ..screen_stats_none(), via: "gone" }).length() == 0, "unknown")
+}
+
+test "screen quality menu selects a preset and stays open when the screen disconnects" {
+  let sc = scripted_screen()
+  let q = signals::signal("auto")
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, "", w=720.0, h=660.0, quality=Some(ScreenQuality::{ read: fn() { q.get() }, choose: fn(x : String) { q.set(x) } }))
+  t.tap_text(msg("remote_screen_quality_auto"))
+  t.advance(500.0)
+  t.draw()
+  t.tap_text(msg("remote_screen_quality_hd"))
+  t.advance(500.0)
+  t.draw()
+  debug_assert(q.get() == "hd", "picked HD")
+  t.tap_text(msg("remote_screen_quality_hd"))
+  t.advance(500.0)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_quality_smooth")).is_some(), "choices open")
+  sc.now.set(ScreenNow::ScreenConnecting)
+  t.draw()
+  t.advance(800.0)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_quality_smooth")).is_some(), "can still lower quality")
+  t.tap_text(msg("remote_screen_quality_smooth"))
+  t.run_for(800.0)
+  t.assert_idle()
+  t.dispose()
+  set_screen_view(None)
+}
+
+fn sp_quality_open(sc : ScriptedScreen, q : signals::Signal[String]) -> ui::Tester {
+  screen_rig(sc, "", w=720.0, h=660.0, quality=Some(ScreenQuality::{ read: fn() { q.get() }, choose: fn(x : String) { q.set(x) } }))
+}
+
+test "screen: quality can be lowered while failed or connecting" {
+  for state in [ScreenNow::ScreenFailed("bad_response"), ScreenNow::ScreenConnecting] {
+    let sc = scripted_screen()
+    let q = signals::signal("original")
+    sc.now.set(state)
+    let t = sp_quality_open(sc, q)
+    t.tap_text(msg("remote_screen_quality_original"))
+    t.run_for(500.0)
+    t.tap_text(msg("remote_screen_quality_smooth"))
+    t.run_for(500.0)
+    debug_assert(q.get() == "smooth", "lowered while offline")
+    t.dispose()
+    set_screen_view(None)
+  }
+}
+
+test "screen: the quality button is named Quality: HD" {
+  let sc = scripted_screen()
+  let q = signals::signal("hd")
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = sp_quality_open(sc, q)
+  debug_assert(t.all(view::Role::Button, label=msg("remote_screen_quality") + ": " + msg("remote_screen_quality_hd")).length() == 1, t.semantics_dump())
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen: six postures clear of the picture at every size, one pressed" {
+  for size in [(320.0, 900.0), (320.0, 640.0), (480.0, 300.0), (320.0, 300.0), (260.0, 500.0), (720.0, 560.0)] {
+    let sc = scripted_screen()
+    sc.fit = true
+    sc.control.set(true)
+    sc.now.set(ScreenNow::ScreenLive)
+    let row = comma_app_state::ScreenChoice::{ ..sp_phone("simulator:A"), poses: ["coverPortrait", "coverLandscape", "tent", "laptop", "innerLandscape", "innerPortrait"] }
+    sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [row], pose: "tent" })
+    let t = screen_rig(sc, "", screen=row.id, w=size.0, h=size.1)
+    t.run_for(400.0)
+    let pic = match sc.pic.v { Some(b) => b.rect(); None => abort("picture") }
+    for name in ["home", "lock", "volume_up", "volume_down", "rotate", "posture_cover_portrait", "posture_cover_landscape", "posture_tent", "posture_laptop", "posture_inner_landscape", "posture_inner_portrait"] {
+      let button = t.get(view::Role::Button, label=msg("remote_screen_" + name))
+      if name.starts_with("posture_") { debug_assert(button.pressed == Some(name == "posture_tent"), "only tent selected") }
+      let b = button.rect
+      let clear = b.0 >= pic.0 + pic.2 || b.1 >= pic.1 + pic.3
+      debug_assert(clear && b.0 >= 0.0 && b.0 + b.2 <= size.0 && b.1 >= 0.0 && b.1 + b.3 <= size.1, "\{name} at \{size.0}x\{size.1}: b=\{b.0},\{b.1},\{b.2},\{b.3} pic=\{pic.0},\{pic.1},\{pic.2},\{pic.3}")
+    }
+    t.dispose()
+    set_screen_view(None)
+  }
+}
+
+test "screen: live subtitle tooltip includes the transport" {
+  for via in ["direct", "relay", "salix"] {
+    let sc = scripted_screen()
+    sc.now.set(ScreenNow::ScreenLive)
+    sc.stats.set(Some(ScreenStats::{ ..sp_stats(), via }))
+    let t = screen_rig(sc, "", w=720.0, h=660.0)
+    let live = msg("remote_screen_live")
+    let (x, y) = match t.find(live) { Some(at) => at; None => abort("subtitle") }
+    t.move_to(x, y)
+    t.run_for(1200.0)
+    debug_assert(t.find(live + " · " + msg("remote_screen_via_" + via)).is_some(), t.semantics_dump())
+    t.dispose()
+    set_screen_view(None)
+  }
+}
+
+test "screen audio: only a stream with sound offers mute and unmute" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  let available = signals::signal(false)
+  let muted = signals::signal(false)
+  let t = screen_rig(sc, "", sound=Some(ScreenSound::{ available, muted, toggle: fn() { muted.set(!muted.untracked()) } }))
+  let count = fn(key : String) { t.all(view::Role::Button, label=msg(key)).length() }
+  debug_assert(count("remote_screen_mute") == 0, "silent")
+  available.set(true)
+  t.draw()
+  t.tap_by_name(msg("remote_screen_mute"))
+  t.draw()
+  debug_assert(muted.get() && count("remote_screen_unmute") == 1, t.semantics_dump())
+  t.tap_by_name(msg("remote_screen_unmute"))
+  t.draw()
+  debug_assert(!muted.get() && count("remote_screen_mute") == 1, "playing")
+  available.set(false)
+  t.draw()
+  debug_assert(count("remote_screen_mute") == 0 && count("remote_screen_unmute") == 0, "gone")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen probe I the mute tip follows the language; unbound with its slot" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  let available = signals::signal(true)
+  let muted = signals::signal(true)
+  let t = screen_rig(sc, "", sound=Some(ScreenSound::{ available, muted, toggle: fn() { muted.set(!muted.untracked()) } }))
+  t.draw()
+  set_locale(comma_i18n::Locale::En)
+  let en = msg("remote_screen_unmute")
+  t.run_for(400.0)
+  let button = t.get(view::Role::Button, label=en)
+  debug_assert(button.pressed == Some(true) && (ssa_ground_at(t, button.rect) & 0xFFL) != 0L, "muted stays pressed away from the pointer")
+  debug_assert(t.all(view::Role::Button, label=en).length() == 1, "en")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.draw()
+  let zh = msg("remote_screen_unmute")
+  debug_assert(zh != en && t.all(view::Role::Button, label=zh).length() == 1 && t.all(view::Role::Button, label=en).length() == 0, "zh")
+  set_locale(comma_i18n::Locale::En)
+  t.dispose()
+  set_screen_view(None)
+  debug_assert(screen_sounds.length() == 0, "left \{screen_sounds.length()}")
 }

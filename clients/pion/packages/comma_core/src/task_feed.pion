@@ -36,7 +36,7 @@ enum FeedReq {
   Page(String, Int, String)
   // (conversation)
   // (the Task, the instance of its conversation the accept was asked under)
-  Accept(String, Int)
+  Accept(String, Int, Int64)
   // (conversation)
   Reply(String)
 }
@@ -58,6 +58,7 @@ pub struct TaskFeedView {
   // The reader's watermark for this workspace (epoch ms; 0 none).
   pub last_seen_ms : Int64
   // Each entry's accept and reply as they go, by conversation: `sending`, `sent`, or the server's code.
+  pub accept_versions : Array[(String, Int64)]
   pub accepts : Array[(String, String)]
   pub replies : Array[(String, String)]
 }
@@ -78,6 +79,7 @@ struct TaskFeedState {
   mut more_failed : Bool
   mut tasks_seen : Int
   mut tasks_mark : String
+  accept_versions : Map[String, Int64]
   accepts : Map[String, String]
   replies : Map[String, String]
   mut ver : Int
@@ -100,6 +102,7 @@ fn new_task_feed() -> TaskFeedState {
     more_failed: false,
     tasks_seen: -1,
     tasks_mark: "",
+    accept_versions: Map::new(),
     accepts: Map::new(),
     replies: Map::new(),
     ver: 0,
@@ -188,7 +191,12 @@ pub fn Core::task_feed(self : Core) -> TaskFeedView {
     }
     out
   }
+  let versions : Array[(String, Int64)] = []
+  for id in f.accept_versions.keys() {
+    versions.push((id, f.accept_versions.get(id).unwrap_or(0L)))
+  }
   TaskFeedView::{
+    accept_versions: versions,
     workspace: f.workspace,
     entries,
     has_more: match last { Some(p) => p.has_more; None => false },
@@ -298,16 +306,17 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
     }
     TaskFeedCmd::Accept(group, conv, version) => {
       // (useTaskFeed.ts approveEntry: none without the version the server checks; one at a time)
-      if group == "" || conv == "" || version <= 0L || self.feed.accepts.get(conv) == Some("sending") {
+      if group == "" || conv == "" || version <= 0L || (self.feed.accept_versions.get(conv) == Some(version) && self.feed.accepts.get(conv) == Some("sending")) {
         return
       }
+      self.feed.accept_versions.set(conv, version)
       // (a Task its station hosts is reviewed on its station: never Salix's accept route for its id)
       if comma_protocol::is_station_hosted_task_id(conv) {
         self.feed.accepts.set(conv, "unavailable")
         self.bump_feed()
         return
       }
-      if self.feed_request("POST", comma_protocol::task_accept_path(group, conv), Some(comma_protocol::task_accept_body(version)), FeedReq::Accept(conv, self.chat_instance(conv))) {
+      if self.feed_request("POST", comma_protocol::task_accept_path(group, conv), Some(comma_protocol::task_accept_body(version)), FeedReq::Accept(conv, self.chat_instance(conv), version)) {
         self.feed.accepts.set(conv, "sending")
       } else {
         self.feed.accepts.set(conv, "signed_out")
@@ -387,7 +396,8 @@ fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, tim
         self.feed_read()
       }
     }
-    FeedReq::Accept(conv, inst) => {
+    FeedReq::Accept(conv, inst, version) => {
+      if self.feed.accept_versions.get(conv) != Some(version) { return }
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         self.feed.accepts.set(conv, "sent")
         // (the Task is done once the server took it: its entry moves to Done at once, then the feed is read again)
@@ -395,7 +405,7 @@ fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, tim
         for p in self.feed.pages {
           let es : Array[comma_protocol::TaskFeedEntry] = []
           for e in p.entries {
-            es.push(if e.conversation_id == conv { comma_protocol::TaskFeedEntry::{ ..e, task_status: "completed", bucket: comma_protocol::TaskBucket::Done, review_version: 0L } } else { e })
+            es.push(if e.conversation_id == conv && e.review_version == version { comma_protocol::TaskFeedEntry::{ ..e, task_status: "completed", bucket: comma_protocol::TaskBucket::Done, review_version: 0L } } else { e })
           }
           pages.push(comma_protocol::TaskFeedPage::{ ..p, entries: es })
         }

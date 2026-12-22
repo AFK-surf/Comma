@@ -1,0 +1,50 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+// Only a visible blank browser page or an ASC tab needs the plugin.
+// A return to either rechecks the account (sign-in may have finished elsewhere).
+fn Bridge::sync_asc(self : Bridge) -> Unit {
+  let m = self.model
+  let core = self.ports.core
+  let ws = self.workspace_seen
+  let before = m.asc.get()
+  let mut page = ""
+  let mut name = ""
+  if m.right_sidebar_open.get() && ws != "" {
+    let tabs = m.sidebar_view()
+    match tabs.panel {
+      comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SidePage(p)) if p.url == "" => page = tabs.active()
+      comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::Asc(owner, view))) if owner == ws => {
+        page = tabs.active()
+        name = view
+      }
+      _ => ()
+    }
+  }
+  if page != "" && !self.plugins_opened {
+    self.plugins_opened = true
+    (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
+  }
+  if page == "" && before.workspace == "" && self.asc_seen.0 == "" { return }
+  let installed = core.asc_installed(ws)
+  let locale = suggestions_locale()
+  let key = if installed && page != "" { (ws, page, locale) } else { ("", "", "") }
+  if self.asc_seen != key || (key.0 != "" && core.asc().workspace == "") {
+    self.asc_seen = key
+    if key.0 != "" {
+      (self.ports.dispatch)(comma_core::CoreCmd::Asc(ws, locale, "show", name))
+    }
+  }
+  if !installed && core.asc().workspace != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::Asc(ws, locale, "clear", ""))
+  }
+  let now = if installed { core.asc() } else { comma_protocol::asc_empty("") }
+  if now != before {
+    self.model_do(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::AscFeed(now)))
+    if now.task != before.task && now.task is Some(task) && page != "" {
+      self.model_do(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::AscTask(task.0, task.1, comma_app::msg("asc_connect_task_title"))))
+    }
+  }
+}

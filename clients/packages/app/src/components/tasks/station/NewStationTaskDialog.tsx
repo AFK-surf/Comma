@@ -59,7 +59,7 @@ import { StillfailProviderLogo } from "@comma/ui/components/provider-brand-logos
 import { toast } from "@comma/ui/components/toast";
 import { Tooltip, TooltipBubble } from "@comma/ui/components/tooltip";
 import { cx, isImeKeyEvent } from "@comma/ui/components/utils";
-import { useNavigate } from "@tanstack/react-router";
+import { useRouter } from "@tanstack/react-router";
 import {
   useCallback,
   useEffect,
@@ -1071,7 +1071,7 @@ export function NewStationTaskDialog({
 }) {
   const messages = useCommaMessages();
   const call = useCall();
-  const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   // Undefined while the workspace's kind is not known: nothing is chosen until workspace capabilities resolve.
   const { openSettings } = useCommaSettingsOverlay();
   const localComputers = useWorkspaceCapabilityInScope("localComputers", {
@@ -2095,12 +2095,13 @@ export function NewStationTaskDialog({
   });
   // While the Task is being made, its files are those it goes with: none is added or taken away.
   const { attach, remove, retry } = files;
-  // A request goes with its words alone: it takes no files.
+  // A request or Together task goes with its words alone: it takes no files.
+  const acceptsFiles = !request && !asking && !together;
   const attachFiles = useCallback(
     (added: Parameters<typeof attach>[0]) => {
-      if (!pending && !asking) attach(added);
+      if (!pending && acceptsFiles) attach(added);
     },
-    [asking, attach, pending]
+    [acceptsFiles, attach, pending]
   );
   const removeFile = useCallback(
     (id: string) => {
@@ -2120,7 +2121,7 @@ export function NewStationTaskDialog({
     onPasteFiles: intake.transferFiles,
   });
   const { dropActive, shellDropProps } = useFileDrop(
-    asking ? undefined : intake.transferFiles
+    acceptsFiles ? intake.transferFiles : undefined
   );
   useUploadFailureToast(
     files.attachments,
@@ -2179,7 +2180,7 @@ export function NewStationTaskDialog({
           ? !!chosenStillfail && chosenStillfail.connected
           : !!chosenRun && chosenOffered);
   // A file still uploading goes with the Task, which waits for it; a failed one holds it back.
-  const hasContent = body !== "" || files.attachments.length > 0;
+  const hasContent = body !== "" || (acceptsFiles && files.attachments.length > 0);
   const created = (
     task: { conversationId: string; groupId: string },
     closed = false
@@ -2197,7 +2198,7 @@ export function NewStationTaskDialog({
           label: messages.chat_task_open(),
           onPress: () => {
             toast.dismiss(toastId);
-            void navigate(
+            void router?.navigate(
               openTaskTarget({
                 conversationId: task.conversationId,
                 groupId: task.groupId,
@@ -2260,12 +2261,46 @@ export function NewStationTaskDialog({
   /** What a failed Task says, and whether another try is another Task. */
   const createFailure = (failure: unknown) => {
     const code = (failure as { code?: string }).code;
+    const detailReason =
+      typeof (failure as { detail?: { reason?: unknown } }).detail?.reason === "string"
+        ? (failure as { detail?: { reason?: string } }).detail?.reason
+        : undefined;
     const billingError = request
       ? taskRequestAcceptBillingFailure(failure, messages)
       : taskCreateBillingFailure(failure, messages, inSandbox ? "sandbox" : "task");
+    const runRefusedMessage = (reason: string | undefined) => {
+      switch (reason) {
+        case "device_offline":
+          return messages.task_run_refused_offline();
+        case "device_not_found":
+          return messages.station_task_create_station_not_found();
+        case "station_outdated":
+          return messages.station_task_create_station_outdated();
+        case "device_needs_access":
+        case "device_needs_station":
+          return messages.station_task_create_station_access();
+        case "cloud_vm_not_running":
+          return messages.task_run_refused_cloud_vm();
+        case "cloud_vm_disabled":
+        case "cloud_vm_retired":
+          return messages.station_task_create_cloud_vm_unavailable();
+        case "sandbox_not_running":
+          return messages.task_run_refused_sandbox();
+        case "unsupported_model":
+        case "model_not_offered":
+        case "runtime_not_offered":
+        case "no_account":
+        case "provider_not_connected":
+          return messages.station_task_create_model_unavailable();
+        default:
+          return messages.station_task_create_failed();
+      }
+    };
     const stationRejected =
       code === "refused" ||
       code === "forbidden" ||
+      code === "task_run_refused" ||
+      code === "task_request_edit_not_allowed" ||
       (code !== undefined && /^http_4\d\d$/.test(code));
     return {
       // A Task refused is not made: another try is another Task. Any other failure may have made it, so another try
@@ -2277,21 +2312,26 @@ export function NewStationTaskDialog({
         code === "conflict",
       message:
         billingError ??
-        (code === "machine_offline"
-          ? messages.station_task_machine_offline()
-          : code === "github_not_connected"
-            ? messages.coding_github_not_connected()
-            : code === "rate_limited" || code === "http_429"
-              ? messages.station_task_create_rate_limited()
-              : stationRejected
-                ? (failure as Error).message || messages.station_task_create_failed()
-                : messages.station_task_create_failed()),
+        (code === "task_run_refused"
+          ? runRefusedMessage(detailReason)
+          : code === "task_request_edit_not_allowed"
+            ? messages.task_requests_edit_not_allowed()
+            : code === "machine_offline"
+              ? messages.station_task_machine_offline()
+              : code === "github_not_connected"
+                ? messages.coding_github_not_connected()
+                : code === "rate_limited" || code === "http_429"
+                  ? messages.station_task_create_rate_limited()
+                  : stationRejected
+                    ? (failure as Error).message ||
+                      messages.station_task_create_failed()
+                    : messages.station_task_create_failed()),
     };
   };
   const create = async () => {
     if (asking) return send();
     if (together) return startTogether();
-    if (!ready || !hasContent || files.anyFailed || pending) return;
+    if (!ready || !hasContent || (acceptsFiles && files.anyFailed) || pending) return;
     setPending(true);
     setError(undefined);
     try {
@@ -2327,7 +2367,7 @@ export function NewStationTaskDialog({
             : chosenRun && chosen !== undefined
               ? {
                   kind: "station",
-                  station: chosen,
+                  station: deviceOfStation.get(chosen) ?? chosen,
                   provider: chosenRun.profile.runtimes[0]!,
                   ...(chosenRun.model ? { model: chosenRun.model } : {}),
                   ...(chosenEffort ? { effort: chosenEffort } : {}),
@@ -2337,7 +2377,6 @@ export function NewStationTaskDialog({
         const accepted = await call("taskRequests.accept", {
           workspace,
           request: request.id,
-          content: body,
           run: requestRun,
         });
         if (onAccepted && accepted.task?.group_id) {
@@ -2346,7 +2385,7 @@ export function NewStationTaskDialog({
         }
         onClose();
         if (accepted.task?.group_id)
-          await navigate(
+          await router?.navigate(
             openTaskTarget({
               conversationId: accepted.task.id,
               groupId: accepted.task.group_id,
@@ -3152,7 +3191,8 @@ export function NewStationTaskDialog({
   };
   const togetherDisabled = pending || !person || body === "";
   const sendDisabled = pending || !canSend || body === "";
-  const createDisabled = pending || !ready || !hasContent || files.anyFailed;
+  const createDisabled =
+    pending || !ready || !hasContent || (acceptsFiles && files.anyFailed);
   const submitDisabled = together
     ? togetherDisabled
     : asking
@@ -3208,11 +3248,17 @@ export function NewStationTaskDialog({
         {intake.fileInput}
         <textarea
           aria-label={messages.station_task_first_message()}
+          aria-readonly={request ? true : undefined}
           ref={messageRef}
-          className="min-h-[calc(var(--text-sm--line-height)*4)] w-full resize-none border-0 bg-transparent p-0 text-sm text-primary outline-none placeholder:text-placeholder"
-          onChange={(event) => setText(event.target.value)}
-          readOnly={pending}
-          onPaste={handlePaste}
+          className={cx(
+            "min-h-[calc(var(--text-sm--line-height)*4)] w-full resize-none border-0 bg-transparent p-0 text-sm outline-none placeholder:text-placeholder",
+            request ? "cursor-default text-disabled" : "text-primary"
+          )}
+          onChange={(event) => {
+            if (!request) setText(event.target.value);
+          }}
+          readOnly={Boolean(request) || pending}
+          onPaste={acceptsFiles ? handlePaste : undefined}
           placeholder={messages.station_task_first_message()}
           value={text}
         />
@@ -3231,7 +3277,7 @@ export function NewStationTaskDialog({
             className="flex w-full items-start gap-xs rounded-lg bg-utility-error-50 py-xs ps-md pe-xs text-left text-xs text-error-primary"
             role="alert"
           >
-            <span aria-hidden className="flex h-4xl shrink-0 items-center">
+            <span aria-hidden className="flex h-3xl shrink-0 items-center">
               <ExclamationTriangleIcon className="size-3.5" />
             </span>
             <span className="min-w-0 flex-1 py-[calc((var(--spacing-3xl)-1lh)/2)]">
@@ -3532,19 +3578,11 @@ export function NewStationTaskDialog({
         data-testid="task-request-card"
       >
         <DialogPanel
-          title={request.title}
+          title={undefined}
           titleLeading={titleLeading}
           titleTrailing={request.sender}
           variant="composer"
-          activeTabKey={
-            request
-              ? undefined
-              : together
-                ? "together"
-                : asking
-                  ? "request"
-                  : (selectedMachineValue ?? SALIX)
-          }
+          activeTabKey={undefined}
         >
           {form}
         </DialogPanel>

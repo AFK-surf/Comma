@@ -123,7 +123,8 @@ import {
   ThreadWorkerVendorContext,
 } from "../thread/threadContexts";
 import { ChatBanner } from "./ChatBanner";
-import { isStaleChatSessionError } from "../ChatProvider";
+import { isStaleChatSessionError, useChatProductLease } from "../ChatProvider";
+import { useOptionalCommaClientSettings } from "../../commaClientSettings";
 import { CreditWarningToast } from "../../billing/CreditWarningToast";
 import {
   inferExhaustionScopeFromSummary,
@@ -211,6 +212,7 @@ import type {
   ChatImagePreviewRef,
   ResolvedConversationRef,
   ChatParticipantStatus,
+  ChatWorkerSession,
   LocalFilePreview,
 } from "@comma/core/chat";
 
@@ -227,10 +229,13 @@ import { exceedsShareCardLimit, MAX_SHARE_CHARS } from "../share-image/shareText
 import { TextShareImageDialog } from "../share-image/TextShareImageDialog";
 import {
   copyTextToClipboard,
+  isExternalUrl,
   openUrlInExternalBrowser,
   resolveHttpLinkFromEventTarget,
   resolveSystemFileLinkFromEventTarget,
 } from "../thread/inline/linkActions";
+import { ProactiveReceiptContext } from "../thread/inline/proactiveReceipts";
+import { useProactiveReceipts } from "../thread/inline/useProactiveReceipts";
 import {
   composeMessageWithAttachedTexts,
   composeMessageWithQuotes,
@@ -396,6 +401,10 @@ export const ConversationView = memo(function ConversationView({
   );
   // Its actions only: the view does not show the sidebar, so the sidebar's own changes do not render it.
   const sidebar = useOptionalChatSidebarActions();
+  const productLease = useChatProductLease();
+  const sessionHistories =
+    useOptionalCommaClientSettings()?.sessionHistoryEnabled === true &&
+    Boolean(productLease);
   const router = useRouter({ warn: false });
   const { openSettings } = useCommaSettingsOverlay();
   const routeRef = useRef<HTMLElement | null>(null);
@@ -597,6 +606,7 @@ export const ConversationView = memo(function ConversationView({
   }>();
   const linkMenuUrlRef = useRef<string | null>(null);
   const linkMenuMessageTextRef = useRef<string>("");
+  const linkMenuMessageIdRef = useRef<string | undefined>(undefined);
   const copyMenuTextRef = useRef<string>("");
   const replyMenuTargetRef = useRef<ReplyThreadSelection | null>(null);
   const shareMenuPayloadRef = useRef<ChatSelectionSharePayload | null>(null);
@@ -1900,11 +1910,20 @@ export const ConversationView = memo(function ConversationView({
     };
   }, [replyThreadOpen, replyThreadTouched]);
 
+  const { record: recordProactiveInteraction, recordLinkClick } = useProactiveReceipts({
+    conversationId: state.conversation?.id ?? conversationId,
+    groupId: threadGroupId,
+    live,
+    messages: state.messages,
+  });
+
   const longPress = useTouchLongPressMenu();
   const handleClickCapture = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
       longPress.onClickCapture(event);
-      if (event.defaultPrevented || !onOpenInCommaBrowser) return;
+      if (event.defaultPrevented) return;
+      recordLinkClick(event);
+      if (!onOpenInCommaBrowser) return;
       const systemFileUrl = resolveSystemFileLinkFromEventTarget(
         event.target,
         event.currentTarget
@@ -1924,7 +1943,7 @@ export const ConversationView = memo(function ConversationView({
       event.preventDefault();
       onOpenInCommaBrowser(url);
     },
-    [longPress, onOpenInCommaBrowser]
+    [longPress, onOpenInCommaBrowser, recordLinkClick]
   );
 
   const handleContextMenuCapture = useCallback(
@@ -1953,6 +1972,7 @@ export const ConversationView = memo(function ConversationView({
         }
         event.preventDefault();
         linkMenuUrlRef.current = url;
+        linkMenuMessageIdRef.current = article.dataset.messageId;
         linkMenuMessageTextRef.current = resolveChatMessageText(
           article,
           state.messages,
@@ -2014,6 +2034,7 @@ export const ConversationView = memo(function ConversationView({
       const article = resolveChatMessageArticleFromEventTarget(frame, route);
       if (!article) return;
       linkMenuUrlRef.current = url;
+      linkMenuMessageIdRef.current = article.dataset.messageId;
       linkMenuMessageTextRef.current = resolveChatMessageText(
         article,
         state.messages,
@@ -2039,6 +2060,14 @@ export const ConversationView = memo(function ConversationView({
       }
       if (!url) return;
 
+      const messageId = linkMenuMessageIdRef.current;
+      if (
+        messageId &&
+        isExternalUrl(url) &&
+        (action === "open-external-browser" ||
+          (action === "open-in-comma" && onOpenInCommaBrowser))
+      )
+        recordProactiveInteraction(messageId, "link_opened");
       if (action === "open-external-browser") {
         void openUrlInExternalBrowser(url);
         return;
@@ -2049,7 +2078,7 @@ export const ConversationView = memo(function ConversationView({
       }
       void copyWithFeedback(() => copyTextToClipboard(url), messages);
     },
-    [onOpenInCommaBrowser, messages]
+    [onOpenInCommaBrowser, messages, recordProactiveInteraction]
   );
 
   const handleCopyMenuAction = useCallback(
@@ -2091,6 +2120,7 @@ export const ConversationView = memo(function ConversationView({
       if (!open && changed) {
         linkMenuUrlRef.current = null;
         linkMenuMessageTextRef.current = "";
+        linkMenuMessageIdRef.current = undefined;
       }
     },
     [setLinkMenuOpen]
@@ -2476,6 +2506,30 @@ export const ConversationView = memo(function ConversationView({
         : undefined,
     [hasCanonicalConversation, sidebar, taskConversationId, threadGroupId, workspaceId]
   );
+  // A Worker session's history opens as the participants' over the thread do, on the devices that show histories.
+  const openWorkerSession = useMemo(
+    () =>
+      sidebar && sessionHistories && workspaceId && threadGroupId && taskConversationId
+        ? (session: ChatWorkerSession) =>
+            sidebar.openSessionHistory(
+              sidebar.getActiveHost() ?? {
+                workspaceId,
+                groupId: threadGroupId,
+                conversationId: taskConversationId,
+              },
+              {
+                groupId: threadGroupId,
+                participant: {
+                  conversationId: taskConversationId,
+                  participantId: session.participantId,
+                  actorRole: "worker",
+                  name: session.label,
+                },
+              }
+            )
+        : undefined,
+    [sessionHistories, sidebar, taskConversationId, threadGroupId, workspaceId]
+  );
   // A document an Agent sends while the reader is in its chat opens beside the chat: its tab comes to the front
   // when the document is new there, and a tab that already shows an earlier version of it takes this one, as it
   // takes a version the reader sends. Only a
@@ -2640,6 +2694,7 @@ export const ConversationView = memo(function ConversationView({
           loop: taskLoop,
           run: state.taskRun,
           workerSessions: state.workerSessions,
+          onOpenWorkerSession: openWorkerSession,
           // A coding Task's panel reads its changes and record from its sandbox, and acts on it.
           coding: codingTarget,
           onSwitchRun: openRunSwitch,
@@ -3047,119 +3102,129 @@ export const ConversationView = memo(function ConversationView({
             <MarkdownStreamLinkDecoratorContext.Provider value={linkDecorator}>
               <InlineTaskLinkAdapterProvider adapter={resolvedInlineTaskLinkAdapter}>
                 <ChatTaskCardsContext.Provider value={taskCards}>
-                  <DynamicUiLinkContext.Provider value={onOpenInCommaBrowser}>
-                    <DynamicUiLinkMenuContext.Provider value={handleDynamicUiLinkMenu}>
-                      <DynamicUiDraftContext.Provider value={replyFromDynamicUi}>
-                        <QuestionCardActionsContext.Provider
-                          value={questionCardActions}
-                        >
-                          <QuestionCardAttachmentsContext.Provider
-                            value={questionAttachments}
+                  <ProactiveReceiptContext.Provider value={recordProactiveInteraction}>
+                    <DynamicUiLinkContext.Provider value={onOpenInCommaBrowser}>
+                      <DynamicUiLinkMenuContext.Provider
+                        value={handleDynamicUiLinkMenu}
+                      >
+                        <DynamicUiDraftContext.Provider value={replyFromDynamicUi}>
+                          <QuestionCardActionsContext.Provider
+                            value={questionCardActions}
                           >
-                            <ThreadWorkerVendorContext.Provider value={workerVendor}>
-                              <ThreadWorkerSessionsContext.Provider
-                                value={threadWorkerSessions}
-                              >
-                                {/* In a Task together everyone calls its Worker by @Comma: its replies are signed so. */}
-                                <ThreadWorkerNameContext.Provider
-                                  value={
-                                    togetherRole
-                                      ? messages.people_together_worker_name()
-                                      : undefined
-                                  }
+                            <QuestionCardAttachmentsContext.Provider
+                              value={questionAttachments}
+                            >
+                              <ThreadWorkerVendorContext.Provider value={workerVendor}>
+                                <ThreadWorkerSessionsContext.Provider
+                                  value={threadWorkerSessions}
                                 >
-                                  <TaskRunSwitchContext.Provider value={taskRunSwitch}>
-                                    <TaskTurnFailureContext.Provider
-                                      value={taskTurnFailure}
+                                  {/* In a Task together everyone calls its Worker by @Comma: its replies are signed so. */}
+                                  <ThreadWorkerNameContext.Provider
+                                    value={
+                                      togetherRole
+                                        ? messages.people_together_worker_name()
+                                        : undefined
+                                    }
+                                  >
+                                    <TaskRunSwitchContext.Provider
+                                      value={taskRunSwitch}
                                     >
-                                      <AgentRequestCardsContext.Provider
-                                        value={requestCards}
+                                      <TaskTurnFailureContext.Provider
+                                        value={taskTurnFailure}
                                       >
-                                        <MiniAppTaskContext.Provider
-                                          value={miniAppTask}
+                                        <AgentRequestCardsContext.Provider
+                                          value={requestCards}
                                         >
-                                          <MiniAppDraftContext.Provider
-                                            value={draftFromMiniApp}
+                                          <MiniAppTaskContext.Provider
+                                            value={miniAppTask}
                                           >
-                                            <RouterThreadBarContext.Provider
-                                              value={threadBar}
+                                            <MiniAppDraftContext.Provider
+                                              value={draftFromMiniApp}
                                             >
-                                              <ConversationThread
-                                                live={live}
-                                                routerOnboarding={
-                                                  routerOnboardingConfig
-                                                }
-                                                assistantDraft={visibleAssistantDraft}
-                                                assistantResponseSlotId={
-                                                  state.conversation?.id ??
-                                                  "conversation"
-                                                }
-                                                conversationId={state.conversation?.id}
-                                                conversationKind={
-                                                  isTask ? "agent_task" : "user_chat"
-                                                }
-                                                defaultAssistantActorRole={
-                                                  isTask ? undefined : "router"
-                                                }
-                                                groupId={threadGroupId}
-                                                afterMessages={transcriptTail}
-                                                anchoredTails={anchoredTails}
-                                                responseFeedback={
-                                                  isTask ? undefined : responseFeedback
-                                                }
-                                                messages={state.messages}
-                                                originConversationId={
-                                                  state.originConversationId
-                                                }
-                                                originMessages={state.originMessages}
-                                                hasEarlier={
-                                                  state.history?.hasOlder === true
-                                                }
-                                                loadingEarlier={
-                                                  state.history?.loadingOlder === true
-                                                }
-                                                onLoadEarlier={actions.older}
-                                                onOpenConversationRef={
-                                                  onOpenConversationRef
-                                                }
-                                                onOutgoingAnimationComplete={
-                                                  finishOutgoingLaunch
-                                                }
-                                                onPreviewLocalFile={
-                                                  actions.previewLocalFile
-                                                }
-                                                onDiscard={actionsMemo.discard}
-                                                onExitReplyThread={closeReplyThread}
-                                                onRetry={actionsMemo.retry}
-                                                outgoingLaunches={outgoingLaunches}
-                                                replyThread={replyThread}
-                                                revealMessageHandle={
-                                                  revealMessageHandleRef
-                                                }
-                                                revealTurnHandle={revealTurnHandleRef}
-                                                workspaceId={threadWorkspaceId}
-                                              />
-                                            </RouterThreadBarContext.Provider>
-                                            {threadHost?.kind === "home" ? (
-                                              <HomeRouterThreadSidebar
-                                                onRevealRoot={revealThreadRoot}
-                                                rowProps={threadRowProps}
-                                                surfaceActive={surfaceActive}
-                                              />
-                                            ) : null}
-                                          </MiniAppDraftContext.Provider>
-                                        </MiniAppTaskContext.Provider>
-                                      </AgentRequestCardsContext.Provider>
-                                    </TaskTurnFailureContext.Provider>
-                                  </TaskRunSwitchContext.Provider>
-                                </ThreadWorkerNameContext.Provider>
-                              </ThreadWorkerSessionsContext.Provider>
-                            </ThreadWorkerVendorContext.Provider>
-                          </QuestionCardAttachmentsContext.Provider>
-                        </QuestionCardActionsContext.Provider>
-                      </DynamicUiDraftContext.Provider>
-                    </DynamicUiLinkMenuContext.Provider>
-                  </DynamicUiLinkContext.Provider>
+                                              <RouterThreadBarContext.Provider
+                                                value={threadBar}
+                                              >
+                                                <ConversationThread
+                                                  live={live}
+                                                  routerOnboarding={
+                                                    routerOnboardingConfig
+                                                  }
+                                                  assistantDraft={visibleAssistantDraft}
+                                                  assistantResponseSlotId={
+                                                    state.conversation?.id ??
+                                                    "conversation"
+                                                  }
+                                                  conversationId={
+                                                    state.conversation?.id
+                                                  }
+                                                  conversationKind={
+                                                    isTask ? "agent_task" : "user_chat"
+                                                  }
+                                                  defaultAssistantActorRole={
+                                                    isTask ? undefined : "router"
+                                                  }
+                                                  groupId={threadGroupId}
+                                                  afterMessages={transcriptTail}
+                                                  anchoredTails={anchoredTails}
+                                                  responseFeedback={
+                                                    isTask
+                                                      ? undefined
+                                                      : responseFeedback
+                                                  }
+                                                  messages={state.messages}
+                                                  originConversationId={
+                                                    state.originConversationId
+                                                  }
+                                                  originMessages={state.originMessages}
+                                                  hasEarlier={
+                                                    state.history?.hasOlder === true
+                                                  }
+                                                  loadingEarlier={
+                                                    state.history?.loadingOlder === true
+                                                  }
+                                                  onLoadEarlier={actions.older}
+                                                  onOpenConversationRef={
+                                                    onOpenConversationRef
+                                                  }
+                                                  onOutgoingAnimationComplete={
+                                                    finishOutgoingLaunch
+                                                  }
+                                                  onPreviewLocalFile={
+                                                    actions.previewLocalFile
+                                                  }
+                                                  onDiscard={actionsMemo.discard}
+                                                  onExitReplyThread={closeReplyThread}
+                                                  onRetry={actionsMemo.retry}
+                                                  outgoingLaunches={outgoingLaunches}
+                                                  replyThread={replyThread}
+                                                  revealMessageHandle={
+                                                    revealMessageHandleRef
+                                                  }
+                                                  revealTurnHandle={revealTurnHandleRef}
+                                                  workspaceId={threadWorkspaceId}
+                                                />
+                                              </RouterThreadBarContext.Provider>
+                                              {threadHost?.kind === "home" ? (
+                                                <HomeRouterThreadSidebar
+                                                  onRevealRoot={revealThreadRoot}
+                                                  rowProps={threadRowProps}
+                                                  surfaceActive={surfaceActive}
+                                                />
+                                              ) : null}
+                                            </MiniAppDraftContext.Provider>
+                                          </MiniAppTaskContext.Provider>
+                                        </AgentRequestCardsContext.Provider>
+                                      </TaskTurnFailureContext.Provider>
+                                    </TaskRunSwitchContext.Provider>
+                                  </ThreadWorkerNameContext.Provider>
+                                </ThreadWorkerSessionsContext.Provider>
+                              </ThreadWorkerVendorContext.Provider>
+                            </QuestionCardAttachmentsContext.Provider>
+                          </QuestionCardActionsContext.Provider>
+                        </DynamicUiDraftContext.Provider>
+                      </DynamicUiLinkMenuContext.Provider>
+                    </DynamicUiLinkContext.Provider>
+                  </ProactiveReceiptContext.Provider>
                 </ChatTaskCardsContext.Provider>
               </InlineTaskLinkAdapterProvider>
             </MarkdownStreamLinkDecoratorContext.Provider>

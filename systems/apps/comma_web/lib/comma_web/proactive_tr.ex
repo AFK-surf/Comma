@@ -191,37 +191,159 @@ defmodule CommaWeb.ProactiveTr do
              :document_edge_only
            ),
          {:ok, scope} <- Drafts.scope(c, ports),
-         {:ok, root} <- resolve_root(scope, anchor) do
-      entry = Home.entry(scope, root.mail_key)
+         conv_scope = attach_conversation(scope),
+         {:ok, root} <- resolve_root(conv_scope, anchor) do
+      case awake(conv_scope, ports) do
+        {:skip, reason} ->
+          skipped(reason, root)
 
-      if Home.scope_suppressed?(scope, anchor, entry) do
-        skipped(:scope_muted, root)
-      else
-        view = MailInteraction.tr_view(entry)
-        ready = view && ready_draft(scope, view, ports)
+        {:ok, deliver_before_ms} ->
+          entry = Home.entry(conv_scope, root.mail_key)
 
-        cond do
-          view && view["accepted"] ->
-            skipped(:already_accepted, root)
+          cond do
+            Home.scope_suppressed?(conv_scope, anchor, entry) ->
+              skipped(:scope_muted, root)
 
-          ready != nil and
-              (mode == :claim or req["breakpoint_kind"] in ["idle_pause", "selection_pause"]) ->
-            deliver_claim(scope, root, view, ready, req["device_id"], ports, opts)
+            true ->
+              view = MailInteraction.tr_view(entry)
+              ready = view && ready_draft(scope, view, ports)
 
-          ready != nil ->
-            pending(root)
+              cond do
+                view && view["accepted"] ->
+                  skipped(:already_accepted, root)
 
-          mode == :claim ->
-            skipped(:abstain, root)
+                ready != nil and
+                    (mode == :claim or req["breakpoint_kind"] in ["idle_pause", "selection_pause"]) ->
+                  deliver_claim(
+                    scope,
+                    root,
+                    view,
+                    ready,
+                    req["device_id"],
+                    deliver_before_ms,
+                    ports,
+                    opts
+                  )
 
-          true ->
-            evaluate(scope, root, entry, view, req, ports, opts)
-        end
+                ready != nil ->
+                  pending(root)
+
+                mode == :claim ->
+                  skipped(:abstain, root)
+
+                true ->
+                  evaluate(
+                    scope,
+                    root,
+                    entry,
+                    view,
+                    req,
+                    ports,
+                    opts
+                  )
+              end
+          end
       end
     else
       {status, reason} when status in [:skip, :error] -> skipped(reason, nil)
     end
   end
+
+  defp attach_conversation(scope) do
+    case SalixIM.Conversations.get_group_conversation_record(scope.group, scope.home) do
+      {:ok, %{} = record} -> Map.put(scope, :conversation, record)
+      _ -> Map.delete(scope, :conversation)
+    end
+  end
+
+  defp home_matter_status(nil, _owner_id, _root, _read), do: :none
+
+  defp home_matter_status(%{} = conv, owner_id, root, read) when is_binary(owner_id) do
+    root_keys =
+      if is_map(read) do
+        read
+        |> Map.put("anchor", root.anchor)
+        |> Map.put("anchor_type", root.anchor_type)
+        |> ProactiveKernel.canonical_identity_keys()
+      else
+        ProactiveKernel.canonical_identity_keys(root.anchor)
+      end
+
+    if MapSet.size(root_keys) == 0 do
+      :none
+    else
+      latest =
+        conv
+        |> MailInteraction.entries()
+        |> Map.values()
+        |> Enum.filter(fn entry ->
+          entry["owner_id"] == owner_id and
+            ProactiveKernel.canonical_identity_match?(root_keys, entry)
+        end)
+        |> Enum.max_by(
+          &{&1["changed_at"] || 0, if(home_entry_active?(&1), do: 1, else: 0)},
+          fn -> nil end
+        )
+
+      cond do
+        is_nil(latest) -> :none
+        home_entry_handled?(latest) -> {:handled, latest["changed_at"]}
+        home_entry_active?(latest) -> :active
+        true -> :none
+      end
+    end
+  end
+
+  defp home_matter_status(_conv, _owner_id, _root, _read), do: :none
+
+  defp home_entry_handled?(entry) do
+    entry["state"] in ~w(handled quiet) or
+      entry["resolution"] in ~w(dismissed resolved) or
+      (is_binary(entry["task_id"]) and entry["task_id"] != "")
+  end
+
+  defp home_entry_active?(entry) do
+    entry["state"] in ~w(active routed) and not home_entry_handled?(entry)
+  end
+
+  # A handled Home matter suppresses T/R only when every message in `read` has at
+  # least one timestamp and every present timestamp is parseable and <= handled_at.
+  # Missing `handled_at`, empty messages, or any message missing/failing timestamp
+  # parsing fails open so newer activity is never silently suppressed.
+  defp home_handled_stale?({:handled, handled_at}, read)
+       when is_integer(handled_at) and is_map(read) do
+    messages = for msg <- List.wrap(read["messages"]), is_map(msg), do: msg
+
+    messages != [] and
+      Enum.all?(messages, fn msg ->
+        raw_ts =
+          [msg["edited_ts"], msg["updated_at"], msg["ts"]]
+          |> Enum.reject(&(&1 in [nil, ""]))
+
+        msg_ts = Enum.map(raw_ts, &parse_message_ts_ms/1)
+        msg_ts != [] and Enum.all?(msg_ts, &(is_integer(&1) and &1 <= handled_at))
+      end)
+  end
+
+  defp home_handled_stale?(_status, _read), do: false
+
+  defp parse_message_ts_ms(ms) when is_integer(ms), do: ms
+
+  defp parse_message_ts_ms(ts) when is_binary(ts) do
+    case DateTime.from_iso8601(ts) do
+      {:ok, dt, _offset} ->
+        DateTime.to_unix(dt, :millisecond)
+
+      _ ->
+        case Float.parse(ts) do
+          {ms, ""} when ms >= 1_000_000_000_000 -> trunc(ms)
+          {secs, ""} when secs > 1_000_000_000 -> trunc(secs * 1_000)
+          _ -> nil
+        end
+    end
+  end
+
+  defp parse_message_ts_ms(_), do: nil
 
   defp local_writing_req?(%{"local_writing" => %{}}), do: true
   defp local_writing_req?(_), do: false
@@ -311,6 +433,11 @@ defmodule CommaWeb.ProactiveTr do
     closed? = view != nil and (view["dismissed"] or gone?)
 
     with {:ok, read} <- read_root(scope, root, req, ports),
+         fresh_scope = attach_conversation(scope),
+         home_status =
+           home_matter_status(Map.get(fresh_scope, :conversation), scope.owner_id, root, read),
+         :ok <- check(not home_handled_stale?(home_status, read), :home_handled),
+         {:ok, deliver_before_ms} <- awake(fresh_scope, ports),
          true <- is_binary(read["evidence_rev"]) || {:skip, :abstain},
          false <- absorbed?(scope, root, ports),
          read = Map.merge(read, Map.take(req, ["local_docs"])),
@@ -325,6 +452,8 @@ defmodule CommaWeb.ProactiveTr do
         scores,
         gone?,
         at_anchor?,
+        deliver_before_ms,
+        home_status == :active,
         req,
         ports,
         opts
@@ -335,6 +464,24 @@ defmodule CommaWeb.ProactiveTr do
       {:skip, :seen} -> skipped(:quiet, root)
       {:skip, reason} -> skipped(reason, root)
       {:error, _} -> skipped(:abstain, root)
+    end
+  end
+
+  def owner_background(scope, ports) do
+    case Map.get(ports, :owner_background) do
+      fun when is_function(fun, 0) ->
+        fun.()
+
+      %{} = bg ->
+        bg
+
+      _ ->
+        CommaWeb.ProactiveOwnerContext.tr_owner_background(
+          scope.workspace,
+          scope.ctx,
+          scope.profile,
+          Drafts.now(ports)
+        )
     end
   end
 
@@ -362,22 +509,35 @@ defmodule CommaWeb.ProactiveTr do
         key = root.root_key
 
         admit = fn ->
-          with :ok <- Availability.check_lane_tr(owner) do
+          with {:ok, _deliver_before_ms} <- awake(attach_conversation(scope), ports),
+               :ok <- Availability.check_lane_tr(owner) do
             Usage.admit_evaluation(owner, workspace, key, rev, Drafts.now(ports))
+          else
+            {:skip, reason} -> {:error, reason}
+            other -> other
           end
         end
 
         quiet = fn -> Usage.note_quiet(owner, workspace, key, rev, Drafts.now(ports)) end
 
-        context = %{
-          dismissed: closed?,
-          image_enabled?: match?({:ok, _}, Drafts.image_cfg(scope, ports)),
-          demo_enabled?: Availability.demo_enabled_for?(owner),
-          admit: admit,
-          quiet: quiet
-        }
+        bg = owner_background(scope, ports)
 
-        Pipeline.run_tr(read, context, ports)
+        case awake(attach_conversation(scope), ports) do
+          {:skip, reason} ->
+            {:skip, reason}
+
+          {:ok, _deliver_before_ms} ->
+            context = %{
+              dismissed: closed?,
+              image_enabled?: match?({:ok, _}, Drafts.image_cfg(scope, ports)),
+              demo_enabled?: Availability.demo_enabled_for?(owner),
+              owner_background: bg,
+              admit: admit,
+              quiet: quiet
+            }
+
+            Pipeline.run_tr(read, context, ports)
+        end
     end
   end
 
@@ -441,6 +601,8 @@ defmodule CommaWeb.ProactiveTr do
          scores,
          gone?,
          at_anchor?,
+         deliver_before_ms,
+         suppress_t?,
          req,
          ports,
          opts
@@ -489,7 +651,7 @@ defmodule CommaWeb.ProactiveTr do
           intent_epoch: view && view["intent_epoch"],
           accepted?: view != nil and view["accepted"],
           r?: r_kind != nil,
-          t?: not local_writing? and scores.t_bp >= @bars.t,
+          t?: not local_writing? and not suppress_t? and scores.t_bp >= @bars.t,
           owner_responsible?: owner_responsible?(read),
           complete?: read["complete"],
           at_anchor?: at_anchor?
@@ -500,7 +662,7 @@ defmodule CommaWeb.ProactiveTr do
           skipped(:already_handled, root)
 
         {_, {:lane, "R"}, true} when on_demand? ->
-          stage_intent(scope, root, read, r_kind, req["device_id"], ports)
+          stage_intent(scope, root, read, r_kind, req["device_id"], deliver_before_ms, ports)
 
         {_, {:lane, "R"}, _} ->
           if is_map(get_in(entry || %{}, ["tr", "intent"])) do
@@ -513,11 +675,11 @@ defmodule CommaWeb.ProactiveTr do
           skipped(:abstain, root)
 
         {_, {:lane, "T"}, _} ->
-          propose_t(scope, root, read, false, ports)
+          propose_t(scope, root, read, false, deliver_before_ms, ports)
 
         # T in place of a failed R: only at the anchor, and the client checks again.
         {_, {:lane, "T", :fallback}, _} ->
-          propose_t(scope, root, read, true, ports)
+          propose_t(scope, root, read, true, deliver_before_ms, ports)
 
         {_, {:skip, reason}, _} ->
           skipped(reason, root)
@@ -555,9 +717,8 @@ defmodule CommaWeb.ProactiveTr do
     end
   end
 
-  defp stage_intent(scope, root, read, artifact_kind, device_id, ports) do
-    with {:ok, deliver_before_ms} <- awake(scope, ports),
-         {:ok, value} <- observe(scope, root, read, false, false),
+  defp stage_intent(scope, root, read, artifact_kind, device_id, deliver_before_ms, ports) do
+    with {:ok, value} <- observe(scope, root, read, false, false),
          {:ok, intent, next_value} <-
            Drafts.stage_intent_draft(
              scope,
@@ -582,6 +743,8 @@ defmodule CommaWeb.ProactiveTr do
   end
 
   defp queue_draft(scope, root, read, artifact_kind, ports) do
+    # Persist `tr.eval` first (matching `propose_t`) so a quiet-hours abort right
+    # before enqueue can reuse the cached evaluation after quiet hours end.
     with {:ok, value} <- observe(scope, root, read, false, false) do
       if is_map(get_in(value, ["tr", "intent"])) do
         skipped(:already_delivered, root)
@@ -627,38 +790,50 @@ defmodule CommaWeb.ProactiveTr do
         if local_writing? and not is_binary(args["context_token"]) do
           skipped(:abstain, root)
         else
-          job = CommaWeb.ProactiveDraftWorker.new(args)
-
-          case ports.enqueue.(job) do
-            {:ok, %{conflict?: true}} ->
+          # Final live quiet-hours recheck right before Oban enqueue.
+          case awake(attach_conversation(scope), ports) do
+            {:skip, reason} ->
               ProactiveLocalDocs.delete_staged(
                 if(local_writing?, do: :writing, else: :docs),
                 args
               )
 
-              pending(root)
+              skipped(reason, root)
 
-            {:ok, _} ->
-              pending(root)
+            {:ok, _deliver_before_ms} ->
+              job = CommaWeb.ProactiveDraftWorker.new(args)
 
-            _ ->
-              ProactiveLocalDocs.delete_staged(
-                if(local_writing?, do: :writing, else: :docs),
-                args
-              )
+              case ports.enqueue.(job) do
+                {:ok, %{conflict?: true}} ->
+                  ProactiveLocalDocs.delete_staged(
+                    if(local_writing?, do: :writing, else: :docs),
+                    args
+                  )
 
-              skipped(:abstain, root)
+                  pending(root)
+
+                {:ok, _} ->
+                  pending(root)
+
+                _ ->
+                  ProactiveLocalDocs.delete_staged(
+                    if(local_writing?, do: :writing, else: :docs),
+                    args
+                  )
+
+                  skipped(:abstain, root)
+              end
           end
         end
       end
     else
+      {:skip, reason} -> skipped(reason, root)
       {:error, reason} -> skipped(mail_skip(reason), root)
     end
   end
 
-  defp propose_t(scope, root, read, require_at_anchor?, ports) do
+  defp propose_t(scope, root, read, require_at_anchor?, deliver_before_ms, ports) do
     with {:ok, value} <- observe(scope, root, read, false, false),
-         {:ok, deliver_before_ms} <- awake(scope, ports),
          {:ok, value} <-
            Home.mail_tr(scope, %{
              "action" => "tr_propose",
@@ -747,8 +922,32 @@ defmodule CommaWeb.ProactiveTr do
         nil -> cmd
       end
 
+    cmd =
+      case observe_provider_ids(root, read) do
+        pids when map_size(pids) > 0 -> Map.put(cmd, "provider_ids", pids)
+        _ -> cmd
+      end
+
     Home.mail_tr(scope, cmd)
   end
+
+  defp observe_provider_ids(%{anchor_type: type}, %{} = read)
+       when type in ~w(gmail outlook feishu lark) do
+    [
+      {"threadId", read["thread_id"]},
+      {"messageId", read["message_id"]}
+    ]
+    |> Enum.reduce(%{}, fn
+      {k, v}, acc when is_binary(v) ->
+        trimmed = String.trim(v)
+        if trimmed != "", do: Map.put(acc, k, trimmed), else: acc
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp observe_provider_ids(_root, _read), do: %{}
 
   defp observe_scope(%{anchor: %{"type" => "desktop_note", "site_host" => host}})
        when is_binary(host) do
@@ -768,7 +967,16 @@ defmodule CommaWeb.ProactiveTr do
   defp observe_scope(_root), do: nil
 
   # Claim once, then compare the live evidence before issuing the Home command.
-  defp deliver_claim(scope, root, view, ready_row, device_id, ports, opts) do
+  defp deliver_claim(
+         scope,
+         root,
+         view,
+         ready_row,
+         device_id,
+         deliver_before_ms,
+         ports,
+         opts
+       ) do
     tr = view["tr"]
     handle = tr["draft"]
 
@@ -780,10 +988,26 @@ defmodule CommaWeb.ProactiveTr do
                     tr["delivered_rev"] == ready_row.draft_rev),
              :already_handled
            ),
-         {:ok, deliver_before_ms} <- awake(scope, ports),
          {:ok, row} <-
            claim_row(scope, handle, device_id, ports),
          {:ok, read} <- reread(scope, Drafts.with_companions(root, row), row, ports),
+         :ok <-
+           if(is_map(read),
+             do:
+               check(
+                 not home_handled_stale?(
+                   home_matter_status(
+                     Map.get(attach_conversation(scope), :conversation),
+                     scope.owner_id,
+                     root,
+                     read
+                   ),
+                   read
+                 ),
+                 :home_handled
+               ),
+             else: :ok
+           ),
          :ok <- deliverable(scope, root, row, read),
          :ok <- Availability.check_lane_tr(scope.owner_id),
          {:ok, {locked, value}} <-
@@ -849,12 +1073,17 @@ defmodule CommaWeb.ProactiveTr do
     if Drafts.local_writing_row?(row) do
       {:ok, :local_writing}
     else
-      case ProactiveAnchorRead.read(scope, root, :reserved, ports) do
+      case ProactiveAnchorRead.read(scope, root, :reserved, with_quiet_edge_guard(scope, ports)) do
         {:ok, read} -> {:ok, read}
+        {:error, reason} when reason in [:quiet_hours, :quiet_window] -> {:skip, reason}
         {:error, :stale_subject} -> {:skip, :stale_subject}
         {:error, _} -> {:skip, :read_failed}
       end
     end
+  end
+
+  defp with_quiet_edge_guard(scope, ports) do
+    Map.put(ports, :before_edge_read, fn -> awake(attach_conversation(scope), ports) end)
   end
 
   defp deliverable(_scope, _root, _row, :local_writing), do: :ok
@@ -944,12 +1173,19 @@ defmodule CommaWeb.ProactiveTr do
        do: {:skip, :abstain}
 
   defp read_root(scope, root, _req, ports) do
-    case ProactiveAnchorRead.read(scope, root, :trigger, ports) do
+    case ProactiveAnchorRead.read(scope, root, :trigger, with_quiet_edge_guard(scope, ports)) do
       {:ok, _} = result ->
         result
 
       {:error, reason}
-      when reason in [:cooldown, :rate_limited, :daily_budget_exhausted, :stale_subject] ->
+      when reason in [
+             :cooldown,
+             :rate_limited,
+             :daily_budget_exhausted,
+             :stale_subject,
+             :quiet_hours,
+             :quiet_window
+           ] ->
         {:skip, reason}
 
       {:error, :denied} ->

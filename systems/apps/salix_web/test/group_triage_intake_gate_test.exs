@@ -198,7 +198,12 @@ defmodule SalixWeb.GroupTriageIntakeGateTest do
     assert_received {:jev_wire_request, "/v1/systemone", ["Bearer test-jev-key"], body}
     assert body["model"] == "jev-1.13.0"
     assert :ok = Decide.validate(Map.delete(body, "model"))
-    assert Map.keys(body["questions"]) |> Enum.sort() == ["target_class", "wake_assistant"]
+
+    assert Map.keys(body["questions"]) |> Enum.sort() == [
+             "durable_memory",
+             "target_class",
+             "wake_assistant"
+           ]
 
     state = body["state"]
     refute Map.has_key?(state, "team_context")
@@ -449,7 +454,284 @@ defmodule SalixWeb.GroupTriageIntakeGateTest do
     args = GroupTriageIntakeGate.build_decide_args(request)
     assert byte_size(Jason.encode!(args)) <= 12 * 1024
     assert :ok = Decide.validate(args)
+
+    assert Map.keys(args["questions"]) |> Enum.sort() == [
+             "durable_memory",
+             "target_class",
+             "wake_assistant"
+           ]
+
     assert args["state"]["target_message"]["text"] == "Is the release pipeline blocked?"
+  end
+
+  test "durable_memory?: false trims oversized prior_context against the 2-question budget without over-trimming for durable_memory" do
+    # JSON-escaped quotes double byte size on the wire, so 8 prior_context items
+    # plus a 2-message target_message push even the 2-question payload past 12 KiB.
+    # Because durable_memory adds ~950 B, 2-question mode must trim less context
+    # than 3-question mode while both stay strictly <= 12 KiB.
+    max_context =
+      for idx <- 1..8 do
+        %{
+          "sender_name" => String.duplicate("\"", 100) <> "#{idx}",
+          "text" => String.duplicate("\"", 400)
+        }
+      end
+
+    request = %{
+      "provider" => "slack",
+      "messages" => [
+        %{
+          "sender_id" => "U0LIN",
+          "sender_name" => "Lin",
+          "text" => String.duplicate("\"", 1_100)
+        },
+        %{
+          "sender_id" => "U0MEI",
+          "sender_name" => "Mei",
+          "text" => String.duplicate("\"", 1_100)
+        }
+      ],
+      "recent_context" => max_context
+    }
+
+    three_q = GroupTriageIntakeGate.build_decide_args(request)
+    two_q = GroupTriageIntakeGate.build_decide_args(request, durable_memory?: false)
+
+    assert byte_size(Jason.encode!(three_q)) <= 12 * 1024
+    assert byte_size(Jason.encode!(two_q)) <= 12 * 1024
+    assert :ok = Decide.validate(three_q)
+    assert :ok = Decide.validate(two_q)
+
+    assert Map.keys(three_q["questions"]) |> Enum.sort() == [
+             "durable_memory",
+             "target_class",
+             "wake_assistant"
+           ]
+
+    assert Map.keys(two_q["questions"]) |> Enum.sort() == ["target_class", "wake_assistant"]
+
+    three_q_ctx = Map.get(three_q["state"], "prior_context", [])
+    two_q_ctx = Map.get(two_q["state"], "prior_context", [])
+
+    # Both modes had to trim from 8 items, and 2-question mode retains strictly more context.
+    assert length(two_q_ctx) < 8
+    assert length(two_q_ctx) > length(three_q_ctx)
+  end
+
+  test "durable_memory third question matrix: capture, sub-threshold, missing fail-open, and operator 2-question mode" do
+    peer_probs = %{
+      "ambient_chatter" => 0.02,
+      "peer_coordination" => 0.90,
+      "other_bot_exchange" => 0.03,
+      "actionable_signal" => 0.05
+    }
+
+    no_wake_probs = %{"no_wake" => 0.92, "wake" => 0.08}
+
+    # 1. peer_coordination + no_wake + durable_memory: "capture" -> :investigate
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :gate_jev_response,
+      jev_triple_response(
+        "peer_coordination",
+        peer_probs,
+        "no_wake",
+        no_wake_probs,
+        "capture",
+        %{"none" => 0.12, "capture" => 0.88}
+      )
+    )
+
+    assert :investigate ==
+             GroupTriageIntakeGate.evaluate(base_request("slack"), identity("gtb_mem_cap"),
+               groups_mod: FakeGroups
+             )
+
+    # 2. durable_memory: "none" below threshold (0.79 < 0.80) -> :investigate
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :gate_jev_response,
+      jev_triple_response(
+        "peer_coordination",
+        peer_probs,
+        "no_wake",
+        no_wake_probs,
+        "none",
+        %{"none" => 0.79, "capture" => 0.21}
+      )
+    )
+
+    assert :investigate ==
+             GroupTriageIntakeGate.evaluate(base_request("slack"), identity("gtb_mem_low"),
+               groups_mod: FakeGroups
+             )
+
+    # 3. Missing durable_memory answer on non-operator -> fail-open :investigate
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :gate_jev_response,
+      jev_dual_response_only("peer_coordination", peer_probs, "no_wake", no_wake_probs)
+    )
+
+    assert :investigate ==
+             GroupTriageIntakeGate.evaluate(base_request("slack"), identity("gtb_mem_miss"),
+               groups_mod: FakeGroups
+             )
+
+    # 4. durable_memory?: false sends only the original 2 questions and silences without durable_memory
+    assert {:silence, "no_useful_addition"} ==
+             GroupTriageIntakeGate.evaluate(base_request("slack"), identity("gtb_op_2q"),
+               groups_mod: FakeGroups,
+               durable_memory?: false
+             )
+
+    assert_received {:jev_wire_request, "/v1/systemone", _, _}
+    assert_received {:jev_wire_request, "/v1/systemone", _, _}
+    assert_received {:jev_wire_request, "/v1/systemone", _, _}
+    assert_received {:jev_wire_request, "/v1/systemone", _, op_body}
+    assert Map.keys(op_body["questions"]) |> Enum.sort() == ["target_class", "wake_assistant"]
+    assert :ok = Decide.validate(Map.delete(op_body, "model"))
+  end
+
+  test "thread intake gate preserves root plus newest 7 replies and trims oldest non-root first under 12 KiB budget" do
+    root_ts = "1700000000.000100"
+
+    root_msg = %{
+      "message_id" => root_ts,
+      "sender_name" => "Alice",
+      "text" => "ROOT_INCIDENT: prod checkout 502 spike " <> String.duplicate("r", 300)
+    }
+
+    replies =
+      for idx <- 1..12 do
+        %{
+          "message_id" => "170000000#{idx}.000100",
+          "sender_name" => "User#{idx}",
+          "text" => "reply-#{idx} " <> String.duplicate("context-body-", 30)
+        }
+      end
+
+    request = %{
+      "provider" => "slack",
+      "in_thread" => true,
+      "thread_key" => root_ts,
+      "messages" => [
+        %{"sender_id" => "U_ALICE", "sender_name" => "Alice", "text" => "any update?"}
+      ],
+      "recent_context" => [root_msg | replies]
+    }
+
+    payload = GroupTriageIntakeGate.build_payload(request)
+    prior = payload["prior_context"]
+    assert length(prior) == 8
+    assert hd(prior)["text"] =~ "ROOT_INCIDENT"
+    assert List.last(prior)["text"] =~ "reply-12"
+    assert Enum.at(prior, 1)["text"] =~ "reply-6"
+
+    # Under 12 KiB budget trimming: oldest non-root messages are dropped before root.
+    big_attachments =
+      for a <- 1..4 do
+        %{"name" => "artifact-#{a}-" <> String.duplicate("a", 110), "kind" => "text"}
+      end
+
+    huge_target_request =
+      put_in(
+        request,
+        ["messages"],
+        [
+          %{
+            "sender_id" => "U_ALICE",
+            "sender_name" => "Alice",
+            "text" => "BIG_TARGET_1 " <> String.duplicate("\"", 800),
+            "file_attachments" => big_attachments
+          },
+          %{
+            "sender_id" => "U_BOB",
+            "sender_name" => "Bob",
+            "text" => "BIG_TARGET_2 " <> String.duplicate("\"", 800)
+          }
+        ]
+      )
+      |> Map.put(
+        "recent_context",
+        [
+          %{
+            root_msg
+            | "text" => "ROOT_INCIDENT " <> String.duplicate("\"", 260)
+          }
+          |> Map.put("file_attachments", big_attachments)
+          | for idx <- 1..12 do
+              %{
+                "message_id" => "170000000#{idx}.000100",
+                "sender_name" => "User#{idx}",
+                "text" => "reply-#{idx} " <> String.duplicate("\"", 260),
+                "file_attachments" => big_attachments
+              }
+            end
+        ]
+      )
+
+    args = GroupTriageIntakeGate.build_decide_args(huge_target_request)
+    assert byte_size(Jason.encode!(args)) <= 12 * 1024
+    assert :ok = Decide.validate(args)
+
+    assert Map.keys(args["questions"]) |> Enum.sort() == [
+             "durable_memory",
+             "target_class",
+             "wake_assistant"
+           ]
+
+    trimmed_prior = args["state"]["prior_context"]
+    assert length(trimmed_prior) < 8
+    assert hd(trimmed_prior)["text"] =~ "ROOT_INCIDENT"
+    assert List.last(trimmed_prior)["text"] =~ "reply-12"
+
+    # Operator 2-question mode also preserves root and fits strictly within 12 KiB.
+    op_args = GroupTriageIntakeGate.build_decide_args(huge_target_request, durable_memory?: false)
+    assert byte_size(Jason.encode!(op_args)) <= 12 * 1024
+    assert :ok = Decide.validate(op_args)
+    assert Map.keys(op_args["questions"]) |> Enum.sort() == ["target_class", "wake_assistant"]
+    op_prior = op_args["state"]["prior_context"]
+    assert hd(op_prior)["text"] =~ "ROOT_INCIDENT"
+    assert List.last(op_prior)["text"] =~ "reply-12"
+    assert length(op_prior) >= length(trimmed_prior)
+
+    # Trimming a self_bot/other_bot message from prior_context recomputes conversation_signals.
+    trimmed_bot_request =
+      Map.put(
+        huge_target_request,
+        "recent_context",
+        [
+          %{
+            root_msg
+            | "text" => "ROOT_INCIDENT " <> String.duplicate("\"", 380)
+          }
+          |> Map.put("file_attachments", big_attachments),
+          %{
+            "message_id" => "1700000001.000100",
+            "sender_name" => "Comma",
+            "speaker_role" => "self_bot",
+            "text" => "old-self-bot " <> String.duplicate("\"", 380),
+            "file_attachments" => big_attachments
+          }
+          | for idx <- 2..7 do
+              %{
+                "message_id" => "170000000#{idx}.000100",
+                "sender_name" => "User#{idx}",
+                "speaker_role" => "human",
+                "text" => "reply-#{idx} " <> String.duplicate("\"", 380),
+                "file_attachments" => big_attachments
+              }
+            end
+        ]
+      )
+
+    synced_args = GroupTriageIntakeGate.build_decide_args(trimmed_bot_request)
+    assert byte_size(Jason.encode!(synced_args)) <= 12 * 1024
+    synced_prior = synced_args["state"]["prior_context"]
+    refute Enum.any?(synced_prior, &(&1["speaker_role"] == "self_bot"))
+    assert synced_args["state"]["conversation_signals"]["self_bot_in_context"] == false
+    assert synced_args["state"]["conversation_signals"]["last_prior_speaker_role"] == "human"
   end
 
   test "fails open on missing config, missing identity, HTTP error, or exception" do
@@ -508,6 +790,37 @@ defmodule SalixWeb.GroupTriageIntakeGateTest do
   end
 
   defp jev_dual_response(class_choice, class_probs, wake_choice, wake_probs) do
+    jev_triple_response(
+      class_choice,
+      class_probs,
+      wake_choice,
+      wake_probs,
+      "none",
+      %{"none" => 0.93, "capture" => 0.07}
+    )
+  end
+
+  defp jev_triple_response(
+         class_choice,
+         class_probs,
+         wake_choice,
+         wake_probs,
+         memory_choice,
+         memory_probs
+       ) do
+    put_in(
+      jev_dual_response_only(class_choice, class_probs, wake_choice, wake_probs),
+      ["answers", "durable_memory"],
+      %{
+        "type" => "choice",
+        "choice" => memory_choice,
+        "probabilities" => memory_probs,
+        "confidence" => Map.get(memory_probs, memory_choice, 0.9)
+      }
+    )
+  end
+
+  defp jev_dual_response_only(class_choice, class_probs, wake_choice, wake_probs) do
     %{
       "model" => "jev-1.13.0",
       "usage" => %{"input_tokens" => 120, "output_tokens" => 12},

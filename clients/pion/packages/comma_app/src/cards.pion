@@ -18,9 +18,26 @@ import "view"
 
 // (agent-card.css `.comma-agent-card`: `width: container-md`, `radius-2xl`, `bg-popup-secondary`, a 1px border-primary
 // ring and shadow-sm, text-sm primary)
-fn agent_card_face(v : view::View) -> Unit {
-  let _ = v.width(view::Live::Is(Some(comma_tokens::width_md))).max_width(view::Live::Is(Some(comma_tokens::width_md)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-  comma_ui::face(v, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+struct AgentMorph {
+  body : view::View
+  ghost : () -> Double
+  icon : () -> Double
+  ground : () -> Int64
+  words : () -> Double
+}
+
+let agent_exit_ms : Double = 130.0
+
+// Invar removes the leaving subtree from hit testing and focus immediately.
+// The old content keeps its top edge as the measured receipt takes its place.
+fn AgentMorph::panel(self : AgentMorph, open : () -> Bool, make : (view::View) -> Unit) -> Unit {
+  self.body.show(open, fn(v : view::View) {
+    let _ = v.points(view::Live::By(open))
+    .over(view::Live::By(fn() { !open() }), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+    .group_alpha(view::Live::By(self.ghost))
+    .scale(view::Live::By(fn() { 0.985 + 0.015 * (self.ghost)() }), about=view::Pivot::At(0.5, 0.0))
+    make(v)
+  }, leave=if signals::untracked(ui::reduced_motion) { 0.0 } else { agent_exit_ms }, at_once=true)
 }
 
 // (cardStyles.ts `.wc-card`: `max-width: container-md`, `padding xl`, `radius-2xl`, `bg-popup-secondary`, the 1px
@@ -44,17 +61,23 @@ fn wc_head(v : view::View, title : String, meta : String) -> Unit {
 // (the receipt a card closes into (`.comma-agent-receipt`): `max-width container-md`, `gap-lg`, `padding lg xl lg lg`,
 // `radius-xl`, bg-secondary, a 1px border-secondary ring; its 20 brand disc with the 12 `icon` (muted: bg-tertiary and
 // fg-tertiary), the prompt `text-xs text-tertiary` (two lines at most) over the answer `font-medium text-primary`)
-fn receipt_node(parent : view::View, prompt : String, answer : String, muted : Bool, icon~ : String = "", note~ : String = "") -> view::View {
+fn receipt_node(parent : view::View, morph : AgentMorph, prompt : String, answer : String, muted : Bool, icon~ : String = "", note~ : String = "") -> view::View {
   let glyph = if icon != "" { icon } else if muted { "ArrowRightIcon" } else { "CheckIcon" }
   parent.box(fn(r : view::View) -> Unit {
+    // Cover the outgoing prompt across the full receipt, including the icon column.
+    let _ = r.radius(view::Live::Is(comma_tokens::radius_xl))
+    .ground(view::Live::By(fn() { if (morph.words)() > 0.0 && (morph.ghost)() > 0.0 { (morph.ground)() } else { 0L } }))
     let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).max_width(view::Live::Is(Some(comma_tokens::width_md)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-    comma_ui::face(r, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
     let _ = r.box(fn(i : view::View) -> Unit {
+      let _ = i.group_alpha(view::Live::By(fn() { let p = (morph.icon)(); if p > 1.0 { 1.0 } else { p } }))
+      .scale(view::Live::By(fn() { 0.6 + 0.4 * (morph.icon)() }))
       let _ = i.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       .ground(view::Live::By(fn() { let c = comma_ui::colors(); if muted { c.bg_tertiary } else { c.bg_brand_solid } }))
       let _ = comma_ui::icon_node(i, ic(glyph), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if muted { c.fg_tertiary } else { c.text_white } })
     })
     let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.group_alpha(view::Live::By(morph.words))
+      .offset(view::Live::By(fn() { (0.0, comma_tokens::space_xs * (1.0 - (morph.words)())) }))
       let _ = t.gap(view::Live::Is(comma_tokens::space_xxs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
       let _ = words_node(t, fn() { prompt }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true, max_lines=2)
       if note == "" {
@@ -479,9 +502,9 @@ pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : com
         submit()
       }
     }, at_start=false)
-    let slot = agent_morph(slot, open)
-    slot.show(open, fn(card : view::View) -> Unit {
-      agent_card_face(card)
+    let morph = agent_morph(slot, open)
+    let slot = morph.body
+    morph.panel(open, fn(card : view::View) -> Unit {
       let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=prompt))))
       // (⌘↵ answers while the keyboard is on the card alone: never from the composer or another card)
       let _ = card.on_focused_key(fn(k : view::Key) -> Bool {
@@ -692,11 +715,11 @@ pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : com
       // (QuestionCard.tsx:622-667: a question nobody answered on its card folds to one muted line: a newer question
       // replaced it (the reload mark), or the person answered in the chat (the bubble))
       if s.answer == comma_app_state::CardAnswer::Replaced {
-        let _ = receipt_node(r, prompt, msg("chat_question_replaced"), true, icon="ReloadIcon")
+        let _ = receipt_node(r, morph, prompt, msg("chat_question_replaced"), true, icon="ReloadIcon")
         return
       }
       if s.answer == comma_app_state::CardAnswer::Replied {
-        let _ = receipt_node(r, prompt, msg("chat_question_replied"), true, icon="ChatBubbleIcon")
+        let _ = receipt_node(r, morph, prompt, msg("chat_question_replied"), true, icon="ChatBubbleIcon")
         return
       }
       let skipped = s.answer == comma_app_state::CardAnswer::Skipped
@@ -706,8 +729,8 @@ pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : com
         // (QuestionCard.tsx `answerLabel`: joined with "、" in every locale)
         comma_app_state::question_answer_words(c, s, "、")
       }
-      let _ = receipt_node(r, prompt, words, skipped, icon=if skipped { "ChevronDoubleRightIcon" } else { "CheckIcon" })
-    })
+      let _ = receipt_node(r, morph, prompt, words, skipped, icon=if skipped { "ChevronDoubleRightIcon" } else { "CheckIcon" })
+    }, at_once=true)
   })
 }
 
@@ -1020,9 +1043,9 @@ pub fn request_card(parent : view::View, m : comma_app_state::AppModel, c : comm
   let open = fn() { state().answer == comma_app_state::CardAnswer::Open }
   parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
-    let slot = agent_morph(slot, open)
-    slot.show(open, fn(card : view::View) -> Unit {
-      agent_card_face(card)
+    let morph = agent_morph(slot, open)
+    let slot = morph.body
+    morph.panel(open, fn(card : view::View) -> Unit {
       let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
       let _ = card.box(fn(h : view::View) -> Unit {
         let _ = h.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0)))
@@ -1102,8 +1125,8 @@ pub fn request_card(parent : view::View, m : comma_app_state::AppModel, c : comm
     })
     slot.show(fn() { !open() }, fn(r : view::View) -> Unit {
       let sent = state().answer == comma_app_state::CardAnswer::Sent
-      let _ = receipt_node(r, title, if sent { msg("quick_chat_sent") } else { msg("agent_request_phone_denied") }, !sent)
-    })
+      let _ = receipt_node(r, morph, title, if sent { msg("quick_chat_sent") } else { msg("agent_request_phone_denied") }, !sent)
+    }, at_once=true)
   })
 }
 
@@ -1208,10 +1231,10 @@ fn ask_link(parent : view::View, m : comma_app_state::AppModel, words : String, 
 // words text-secondary)
 fn ask_status(lead : view::View, words : String) -> Unit {
   let _ = lead.box(fn(st : view::View) -> Unit {
-    let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Status))))
+    let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_tokens::space_lg))).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Status))))
     let icon = comma_ui::icon_node(st, ic("LoadingCircleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_tertiary })
     ui::cycle_spin(icon, 1000.0)
-    let _ = words_node(st, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary })
+    let _ = words_node(st, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
   })
 }
 
@@ -1234,7 +1257,7 @@ fn ask_foot(card : view::View, lead : (view::View) -> Unit, actions : (view::Vie
   let _ = card.box(fn(f : view::View) -> Unit {
     let _ = f.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md)))
     let _ = f.box(fn(l : view::View) -> Unit {
-      let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
       lead(l)
     })
     let _ = f.box(fn(acts : view::View) -> Unit {
@@ -1383,24 +1406,9 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
       if a.status == "pending" && seconds.get() == 0 { comma_app_state::AskEnd::AskExpired } else { a.end(0L) }
     }
     let open = fn() { end() == comma_app_state::AskEnd::AskOpen }
-    let slot = agent_morph(slot, open)
-    slot.show(fn() { !open() }, fn(r : view::View) -> Unit {
-      let (words, note, icon, muted) = ask_receipt_words(a, signals::untracked(end))
-      match a.kind {
-        // (a New task card's receipt is about its title, else its prompt; its choices let go of the window's draft)
-        comma_app_state::AskKind::AskTaskCreate(_, _, _) => {
-          let _ = receipt_node(r, if a.name != "" { a.name } else { a.title }, words, muted, icon~, note~)
-          let _ = r.reacts(fn() { m.new_task_for.get() == a.id }, fn(held : Bool) {
-            if held {
-              m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskTaskRelease(a.id)))
-            }
-          })
-        }
-        _ => { let _ = receipt_node(r, a.title, words, muted, icon~, note~) }
-      }
-    })
-    slot.show(open, fn(card : view::View) -> Unit {
-      agent_card_face(card)
+    let morph = agent_morph(slot, open)
+    let slot = morph.body
+    morph.panel(open, fn(card : view::View) -> Unit {
       let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=a.title))))
       let decline = fn(f : view::View, hierarchy : comma_ui::Hierarchy, words : String) {
         let _ = comma_ui::button_node(f, fn() { words }, fn() { ask(comma_app_state::AskAct::AskDecline(a)) }, hierarchy~, size=comma_ui::Size::Small, disabled=fn() { a.busy })
@@ -1571,6 +1579,21 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
         }
       }
     })
+    slot.show(fn() { !open() }, fn(r : view::View) -> Unit {
+      let (words, note, icon, muted) = ask_receipt_words(a, signals::untracked(end))
+      match a.kind {
+        // (a New task card's receipt is about its title, else its prompt; its choices let go of the window's draft)
+        comma_app_state::AskKind::AskTaskCreate(_, _, _) => {
+          let _ = receipt_node(r, morph, if a.name != "" { a.name } else { a.title }, words, muted, icon~, note~)
+          let _ = r.reacts(fn() { m.new_task_for.get() == a.id }, fn(held : Bool) {
+            if held {
+              m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskTaskRelease(a.id)))
+            }
+          })
+        }
+        _ => { let _ = receipt_node(r, morph, a.title, words, muted, icon~, note~) }
+      }
+    }, at_once=true)
   })
 }
 
@@ -2783,7 +2806,7 @@ fn cut_chars(text : String, n : Int) -> String {
 
 let share_open : signals::Signal[Bool] = signals::signal(false)
 
-let share_for : signals::Signal[(String, String, String)] = signals::signal(("", "", ""))
+let share_for : signals::Signal[(String, String, String, Option[(String, Int)])] = signals::signal(("", "", "", None))
 
 // (Create public link pressed for this (task, file), its link not here yet: copied once it is)
 let share_creating : signals::Ref[(String, String)] = signals::ref_new(("", ""))
@@ -2800,17 +2823,22 @@ fn copy_share(m : comma_app_state::AppModel, url : String) -> Unit {
 }
 
 ///|
-/// Whether the workspace is a team workspace, whose Tasks stay in its organization: no public link to read or make
+/// Whether this workspace disallows public links.
 /// (TaskShareButton.tsx `publicShares`; Workspaces.Capabilities: a team workspace lacks `public_shares`).
 pub fn shares_unavailable(m : comma_app_state::AppModel) -> Bool {
-  m.workspace_team.get() || m.settings_feed.get().team
+  if m.workspace_team.get() || m.settings_feed.get().team { return true }
+  let ws = m.ui.workspace_id.get()
+  for w in m.ui.workspaces.get() {
+    if w.id == ws { return !comma_workspace::workspace_grants(w.kind).public_shares }
+  }
+  false
 }
 
 ///|
 /// The link dialog opened for `task` (titled `title`; a document of it: `file`). A team workspace's Task has no link
 /// to read: nothing is asked of the server.
-pub fn open_share(m : comma_app_state::AppModel, task : String, title : String, file~ : String = "") -> Unit {
-  share_for.set((task, file, title))
+pub fn open_share(m : comma_app_state::AppModel, task : String, title : String, file~ : String = "", version~ : Option[(String, Int)] = None) -> Unit {
+  share_for.set((task, file, title, version))
   share_creating.v = ("", "")
   share_copied.set("")
   comma_ui::cause(fn() { share_open.set(true) })
@@ -2829,7 +2857,9 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
   // (the link's menu floats in a layer of its own inside the modal dialog, as Settings' menus do: the modal holds the
   // presses, so a menu in the window's layer could not be reached)
   let menus = comma_ui::Layer::new()
-  comma_ui::dialog_node(layer, share_open, fn() { msg("task_share_title", args=[("title", share_for.get().2)]) }, description=fn() { if share_for.get().1 == "" { msg("task_share_intro") } else { msg("document_share_intro") } }, width=comma_tokens::dialog_width_preview, body=fn(b : view::View) {
+  comma_ui::dialog_node(layer, share_open, fn() { msg("task_share_title", args=[("title", share_for.get().2)]) }, description=fn() { if share_for.get().1 == "" { msg("task_share_intro") } else { msg("document_share_intro") } }, width_on_open=fn() {
+    if share_for.get().1 == "" { comma_tokens::dialog_width_preview } else { comma_tokens::dialog_width_default }
+  }, body=fn(b : view::View) {
     // (Close, dialogCloseButton: a tertiary-gray md icon button, `absolute top-md right-md` of the panel, its xl padding
     // in from the body's corner)
     let _ = b.box(fn(cb : view::View) -> Unit {
@@ -2840,7 +2870,7 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
       let _ = slot.gap(view::Live::Is(comma_tokens::space_xl)).min_width(view::Live::Is(Some(0.0)))
       // (the preview, `h-[min(container-xxs, 100vh - container-xs)]`: TaskConversationPreview `rounded-xl shadow-none`,
       // `border-0.5 border-primary bg-popup-secondary`, no title; it opens at the thread's foot)
-      let _ = slot.box(fn(pv : view::View) -> Unit {
+      slot.show(fn() { share_for.get().1 == "" }, fn(pv : view::View) -> Unit {
         let _ = pv.height(view::Live::Is(Some(comma_tokens::width_xxs))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
         comma_ui::face(pv, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary })
         pv.switch_by(fn() { m.thread_messages(share_for.get().0) }, fn(tv : view::View, msgs : Array[comma_app_state::Message]) -> Unit {
@@ -2864,15 +2894,15 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
         })
       })
       // (a link Create public link made goes to the clipboard as it comes, to be pasted: TaskShareButton.tsx `create`)
-      slot.reacts(fn() { let (t, f, _) = share_for.get(); m.share_of(t, file=f) }, fn(row : Option[comma_app_state::ShareRow]) {
-        let (t, f, _) = signals::untracked(fn() { share_for.get() })
+      slot.reacts(fn() { let (t, f, _, _) = share_for.get(); m.share_of(t, file=f) }, fn(row : Option[comma_app_state::ShareRow]) {
+        let (t, f, _, _) = signals::untracked(fn() { share_for.get() })
         if share_creating.v != (t, f) {
           return
         }
         match row {
           Some(r) =>
             match r.state {
-              comma_app_state::LinkState::LinkShared(url, _, _) => {
+              comma_app_state::LinkState::LinkShared(url, _, _) | comma_app_state::LinkState::LinkDocument(url, _, _) => {
                 share_creating.v = ("", "")
                 copy_share(m, url)
               }
@@ -2884,9 +2914,18 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
       }, at_start=false)
       slot.show(fn() { !shares_unavailable(m) }, fn(links : view::View) -> Unit {
         let _ = links.gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
-        links.switch_by(fn() { let (t, f, _) = share_for.get(); m.share_of(t, file=f) }, fn(l : view::View, row : Option[comma_app_state::ShareRow]) -> Unit {
+        links.switch_by(fn() {
+          let (t, f, _, version) = share_for.get()
+          (t, f, version, m.share_of(t, file=f))
+        }, fn(l : view::View, target : (String, String, Option[(String, Int)], Option[comma_app_state::ShareRow])) -> Unit {
           let _ = l.gap(view::Live::Is(comma_tokens::space_md))
-          let (t, f, _) = signals::untracked(fn() { share_for.get() })
+          let (t, f, version, row) = target
+          let publish = fn() {
+            match version {
+              Some((message, index)) => more(comma_app_state::MoreCmd::PublishDocument(t, f, message, index))
+              None => more(comma_app_state::MoreCmd::PublishShare(t, f))
+            }
+          }
           let busy = match row { Some(r) => r.busy; None => false }
           let state = match row { Some(r) => r.state; None => comma_app_state::LinkState::LinkReading }
           // (a row `flex min-h-4xl items-center justify-between gap-md`: its words, text-sm, then its button, sm `h-8 px-3`)
@@ -2911,23 +2950,28 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
               link_row(fn() { msg("task_share_unshared") }, fn() { comma_ui::colors().text_tertiary }, fn(r : view::View) {
                 let _ = comma_ui::button_node(r, fn() { msg("task_share_create") }, fn() {
                   share_creating.v = (t, f)
-                  more(comma_app_state::MoreCmd::PublishShare(t, f))
+                  publish()
                 }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("ChainLinkIcon"), disabled=fn() { busy })
               })
             }
-            comma_app_state::LinkState::LinkShared(url, _, newer) => {
+            comma_app_state::LinkState::LinkShared(url, _, _) | comma_app_state::LinkState::LinkDocument(url, _, _) => {
+              let different = match state {
+                comma_app_state::LinkState::LinkShared(_, _, changed) => changed
+                comma_app_state::LinkState::LinkDocument(_, message, index) => version != Some((message, index))
+                _ => false
+              }
               // (the Task went on: `flex items-center gap-md rounded-lg bg-tertiary py-xs pr-xs pl-md`, its info icon
               // `size-4 text-fg-quaternary`, the words `text-sm text-secondary`, and Update link (secondary-gray sm):
               // `taskShare.publish`, the same link moved to the Task's tail, never a new one)
-              if newer {
+              if different {
                 let _ = l.box(fn(r : view::View) -> Unit {
                   let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary })).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
                   let _ = comma_ui::icon_node(r, ic("CircleInfoIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
                   let _ = r.box(fn(w : view::View) -> Unit {
                     let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                    let _ = words_node(w, fn() { msg("task_share_newer") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+                    let _ = words_node(w, fn() { if f == "" { msg("task_share_newer") } else { msg("document_share_other_version") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
                   })
-                  let _ = comma_ui::button_node(r, fn() { msg("task_share_update") }, fn() { more(comma_app_state::MoreCmd::PublishShare(t, f)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { busy })
+                  let _ = comma_ui::button_node(r, fn() { msg("task_share_update") }, publish, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { busy })
                 })
               }
               // (`flex items-center gap-sm`: the link, the link's less frequent actions one press away in its menu, and
@@ -3048,14 +3092,34 @@ fn forward_people_picker(parent : view::View, layer : comma_ui::Layer, m : comma
 
 // AgentCard.tsx: measure the new shape independently of the clipping viewport.
 // Swap the text in one tree; a receipt never paints over a live question.
-fn agent_morph(slot : view::View, open : () -> Bool) -> view::View {
+fn agent_morph(slot : view::View, open : () -> Bool) -> AgentMorph {
+  let surface = comma_ui::eased_by(slot, open, 240.0, comma_tokens::Bezier::{ x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0 })
+  let share = fn() { if ui::reduced_motion() { if open() { 1.0 } else { 0.0 } } else { surface.shown(slot) } }
+  let _ = slot.width(view::Live::Is(Some(comma_tokens::width_md))).max_width(view::Live::Is(Some(comma_tokens::width_md)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  let ground = fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_popup_secondary, share(), c.bg_secondary) }
+  comma_ui::face(slot, fn() { comma_tokens::radius_xl + (comma_tokens::radius_2xl - comma_tokens::radius_xl) * share() },
+    ground,
+    edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_default, comma_ui::mix(c.border_primary, share(), c.border_secondary)) },
+    shadow=fn() {
+      let layers : Array[comma_tokens::ShadowLayer] = []
+      let p = share()
+      if p > 0.0 {
+        for l in comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) {
+          layers.push(comma_tokens::ShadowLayer::{ ..l, color: comma_ui::alpha(l.color, p) })
+        }
+      }
+      layers
+    })
+
   let body = slot.box(fn(_v : view::View) { () })
   let _ = body.shrink(view::Live::Is(0.0))
   let last = signals::ref_new(0.0)
   let pending = signals::ref_new(false)
   let moving = signals::signal(false)
   let height = signals::ref_new(comma_ui::Eased::new(0.0))
-  let fade = signals::ref_new(comma_ui::Eased::new(1.0))
+  let ghost = signals::ref_new(comma_ui::Eased::new(1.0))
+  let icon = signals::ref_new(comma_ui::Eased::new(1.0))
+  let words = signals::ref_new(comma_ui::Eased::new(1.0))
   let changes = signals::signal(0)
   let cancel = signals::ref_new(fn() { () })
   slot.owns(fn() { (cancel.v)() })
@@ -3086,30 +3150,34 @@ fn agent_morph(slot : view::View, open : () -> Bool) -> view::View {
       if signals::untracked(fn() { changes.get() }) == gen { moving.set(false) }
     })
   })
-  slot.reacts(open, fn(_now : Bool) {
+  slot.reacts(open, fn(now : Bool) {
     (cancel.v)()
     let gen = signals::untracked(fn() { changes.get() }) + 1
     pending.v = !ui::reduced_motion()
-    if !pending.v {
-      moving.set(false)
-      fade.v = comma_ui::Eased::new(1.0)
-      changes.set(gen)
-      return
+    // Equal heights need no measurement callback. Do not let a later resize
+    // consume this change after the surface has settled.
+    if pending.v {
+      cancel.v = slot.at_moment(surface.end(), fn() { pending.v = false })
     }
-    // Equal-sized shapes may never report a changed size. Expire the pending
-    // measurement when the incoming content starts to appear (AgentCard.tsx).
-    cancel.v = slot.at_moment(slot.cause_at() + 35.0, fn() {
-      if signals::untracked(fn() { changes.get() }) == gen && pending.v {
-        pending.v = false
-        moving.set(false)
-      }
-    })
-    fade.v = comma_ui::Eased::new(0.0)
-    comma_ui::cause(fn() {
-      fade.v.go(slot, 1.0, 205.0, comma_tokens::Bezier::{ x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 }, delay=35.0)
-      changes.set(gen)
-    })
+    ghost.v = comma_ui::Eased::new(1.0)
+    if !pending.v || now {
+      if !pending.v { moving.set(false) }
+      icon.v = comma_ui::Eased::new(1.0)
+      words.v = comma_ui::Eased::new(1.0)
+    } else {
+      icon.v = comma_ui::Eased::new(0.0)
+      words.v = comma_ui::Eased::new(0.0)
+      comma_ui::cause(fn() {
+        ghost.v.go(slot, 0.0, agent_exit_ms, comma_tokens::Bezier::{ x1: 0.4, y1: 0.0, x2: 1.0, y2: 1.0 })
+        icon.v.go(slot, 1.0, 205.0, comma_tokens::Bezier::{ x1: 0.25, y1: 0.3, x2: 0.25, y2: 1.32 }, delay=35.0)
+        words.v.go(slot, 1.0, 205.0, comma_tokens::Bezier::{ x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 }, delay=35.0)
+      })
+    }
+    changes.set(gen)
   }, at_start=false)
-  let _ = body.group_alpha(view::Live::By(fn() { let _ = changes.get(); fade.v.shown(slot) }))
-  body
+  let sample = fn(e : signals::Ref[comma_ui::Eased]) {
+    let _ = changes.get()
+    if ui::reduced_motion() { 1.0 } else { e.v.shown(slot) }
+  }
+  AgentMorph::{ body, ground, ghost: fn() { sample(ghost) }, icon: fn() { sample(icon) }, words: fn() { sample(words) } }
 }

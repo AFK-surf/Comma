@@ -1192,6 +1192,95 @@ defmodule SalixWeb.RuntimeTaskPlacementTest do
              )
   end
 
+  test "runs_on resolves a station_id to its authorized Connector device_id via StationDeviceLookup",
+       %{scope: scope} do
+    {device, _run_id} = physical(scope, "station-lookup", "lin")
+    station = Base.encode16(:crypto.hash(:sha256, device), case: :lower)
+
+    assert {:ok, %{"kind" => "station", "device_id" => ^device}} =
+             Salix.Bindings.AgentConversations.runs_on(scope, %{
+               "kind" => "station",
+               "device_id" => station
+             })
+
+    # Cross-group isolation: another group's station_id is never resolved.
+    {:ok, other_group} =
+      Salix.Control.Groups.create(%{"name" => "Other runtime placement"}, scope.tenant_id)
+
+    other_scope = %{scope | group_id: other_group["group_id"]}
+
+    assert {:error, :device_not_found} =
+             Salix.Bindings.AgentConversations.runs_on(other_scope, %{
+               "kind" => "station",
+               "device_id" => station
+             })
+
+    # Offline candidate via station_id surfaces :device_offline (not masked as :device_not_found).
+    {offline_dev, offline_run} = physical(scope, "station-offline", "lin")
+    offline_station = Base.encode16(:crypto.hash(:sha256, offline_dev), case: :lower)
+    {:ok, _} = Registry.mark_disconnected(offline_run)
+
+    assert {:error, :device_offline} =
+             Salix.Bindings.AgentConversations.runs_on(scope, %{
+               "kind" => "station",
+               "device_id" => offline_station
+             })
+
+    # Multi-candidate: when the same station_id maps to an offline device and a connected
+    # authorized device in the same group, the fallback skips the offline one and resolves
+    # the connected device.
+    {live_dev, _live_run} = physical(scope, "station-live", "lin")
+
+    :ok =
+      StationDeviceLookup.record(
+        scope.tenant_id,
+        scope.group_id,
+        live_dev,
+        offline_station,
+        "lin"
+      )
+
+    assert {:ok, %{"kind" => "station", "device_id" => ^live_dev}} =
+             Salix.Bindings.AgentConversations.runs_on(scope, %{
+               "kind" => "station",
+               "device_id" => offline_station
+             })
+
+    # Unauthorized / non-station device mapped to a station_id is refused by full device checks.
+    unauth_dev = "device-unauth-" <> scope.group_id
+    unauth_station = Base.encode16(:crypto.hash(:sha256, unauth_dev), case: :lower)
+
+    {:ok, _, _} =
+      Registry.connect(
+        to_string(node()),
+        %{
+          "tenant_id" => scope.tenant_id,
+          "group_id" => scope.group_id,
+          "device_id" => unauth_dev,
+          "connector_id" => "connector-" <> unauth_dev,
+          "owner_user_id" => "lin",
+          "station_id" => unauth_station,
+          "capabilities" => %{}
+        },
+        transport_id: "transport-unauth-" <> SystemsRuntime.Proc.uuid()
+      )
+
+    :ok =
+      StationDeviceLookup.record(
+        scope.tenant_id,
+        scope.group_id,
+        unauth_dev,
+        unauth_station,
+        "lin"
+      )
+
+    assert {:error, {:device_needs_station, _}} =
+             Salix.Bindings.AgentConversations.runs_on(scope, %{
+               "kind" => "station",
+               "device_id" => unauth_station
+             })
+  end
+
   # An enabled subscription account, which a sandbox's station is lent.
   defp lend(scope, id, source) do
     {:ok, _account} =

@@ -699,14 +699,6 @@ defmodule SalixIM.ConversationServer do
   def configure_proactive(group_id, conversation_id, owner_id, enabled, request_id),
     do: call(group_id, conversation_id, {:configure_proactive, owner_id, enabled, request_id})
 
-  def configure_stillfail_notifications(group_id, conversation_id, owner_id, level, request_id),
-    do:
-      call(
-        group_id,
-        conversation_id,
-        {:configure_stillfail_notifications, owner_id, level, request_id}
-      )
-
   def configure_proactive_scope_rule(
         group_id,
         conversation_id,
@@ -729,6 +721,17 @@ defmodule SalixIM.ConversationServer do
     command = %{
       :internal_quiet_window => true,
       "action" => "configure_quiet_window",
+      "params" => params
+    }
+
+    call(group_id, conversation_id, {:mail_interaction, owner_id, nil, command})
+  end
+
+  def record_proactive_interaction_receipt(group_id, conversation_id, owner_id, params)
+      when is_map(params) do
+    command = %{
+      :internal_interaction_receipt => true,
+      "action" => "record_interaction_receipt",
       "params" => params
     }
 

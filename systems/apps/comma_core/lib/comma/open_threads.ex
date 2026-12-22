@@ -253,7 +253,18 @@ defmodule Comma.OpenThreads do
   defp normalize_closures(_closed), do: %{}
 
   defp parse_closure(id) when is_binary(id) and id != "",
-    do: %{id: id, url: nil, quote: nil, evidence_at: nil, checked_ts: nil}
+    do: %{
+      id: id,
+      url: nil,
+      quote: nil,
+      evidence_at: nil,
+      checked_ts: nil,
+      evidence_source_id: nil,
+      evidence_item_id: nil,
+      evidence_fingerprint: nil,
+      expected_thread_evidence_at: nil,
+      expected_thread_changed_at: nil
+    }
 
   defp parse_closure(%{} = map) do
     id = map[:id] || map["id"]
@@ -283,7 +294,48 @@ defmodule Comma.OpenThreads do
           _ -> nil
         end
 
-      %{id: id, url: url, quote: quote_text, evidence_at: evidence_at, checked_ts: checked_ts}
+      evidence_source_id =
+        case map[:evidence_source_id] || map["evidence_source_id"] do
+          s when is_binary(s) and s != "" -> s
+          _ -> nil
+        end
+
+      evidence_item_id =
+        case map[:evidence_item_id] || map["evidence_item_id"] do
+          s when is_binary(s) and s != "" -> s
+          _ -> nil
+        end
+
+      evidence_fingerprint =
+        case map[:evidence_fingerprint] || map["evidence_fingerprint"] do
+          s when is_binary(s) and s != "" -> s
+          _ -> nil
+        end
+
+      expected_thread_evidence_at =
+        case map[:expected_thread_evidence_at] || map["expected_thread_evidence_at"] do
+          %DateTime{} = dt -> dt
+          _ -> nil
+        end
+
+      expected_thread_changed_at =
+        case map[:expected_thread_changed_at] || map["expected_thread_changed_at"] do
+          %DateTime{} = dt -> dt
+          _ -> nil
+        end
+
+      %{
+        id: id,
+        url: url,
+        quote: quote_text,
+        evidence_at: evidence_at,
+        checked_ts: checked_ts,
+        evidence_source_id: evidence_source_id,
+        evidence_item_id: evidence_item_id,
+        evidence_fingerprint: evidence_fingerprint,
+        expected_thread_evidence_at: expected_thread_evidence_at,
+        expected_thread_changed_at: expected_thread_changed_at
+      }
     end
   end
 
@@ -306,7 +358,14 @@ defmodule Comma.OpenThreads do
       url: primary.url || fallback.url,
       quote: primary.quote || fallback.quote,
       evidence_at: later_datetime(a.evidence_at, b.evidence_at),
-      checked_ts: later_ts(a.checked_ts, b.checked_ts)
+      checked_ts: later_ts(a.checked_ts, b.checked_ts),
+      evidence_source_id: primary.evidence_source_id || fallback.evidence_source_id,
+      evidence_item_id: primary.evidence_item_id || fallback.evidence_item_id,
+      evidence_fingerprint: primary.evidence_fingerprint || fallback.evidence_fingerprint,
+      expected_thread_evidence_at:
+        primary.expected_thread_evidence_at || fallback.expected_thread_evidence_at,
+      expected_thread_changed_at:
+        primary.expected_thread_changed_at || fallback.expected_thread_changed_at
     }
   end
 
@@ -605,6 +664,214 @@ defmodule Comma.OpenThreads do
 
   def resolve_by_url(_profile_id, _url, _opts), do: {:ok, 0}
 
+  @doc """
+  Resolves uncorrected open threads for `profile_id` identified by `closures`
+  (maps carrying `:id`/`"id"` and a required `%DateTime{}` `:evidence_at`/`"evidence_at"`;
+  entries without a valid `evidence_at` or bare UUID strings are skipped).
+  Holds the profile `FOR UPDATE` lock and re-verifies enabled-source ownership,
+  optional expected thread snapshot timestamps (`expected_thread_evidence_at`,
+  `expected_thread_changed_at`), live pool evidence item eligibility, and
+  monotonic `evidence_at` (`>= thread.evidence_at`). Advances `evidence_at` and
+  never sets `corrected_at` so owner manual correction semantics stay intact.
+  Returns `{:ok, resolved_ids}`.
+  """
+  def resolve_by_ids(profile_id, closures, opts \\ [])
+
+  def resolve_by_ids(profile_id, closures, opts)
+      when is_binary(profile_id) and is_list(closures) and is_list(opts) do
+    now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
+    normalized = normalize_closures(closures)
+
+    valid_closures =
+      Enum.reduce(normalized, %{}, fn {id, meta}, acc ->
+        with {:ok, uuid} <- Ecto.UUID.cast(id),
+             %DateTime{} <- meta.evidence_at do
+          Map.put(acc, uuid, %{meta | id: uuid})
+        else
+          _ -> acc
+        end
+      end)
+
+    if map_size(valid_closures) == 0 do
+      {:ok, []}
+    else
+      Repo.transaction(fn ->
+        case Repo.one(
+               from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
+             ) do
+          %RecommendationProfile{} = profile ->
+            enabled_ids = Comma.MemberSourceItems.enabled_source_ids(profile)
+            enabled_set = MapSet.new(enabled_ids)
+
+            if enabled_ids == [] do
+              []
+            else
+              valid_evidence_items =
+                load_valid_evidence_items(profile_id, valid_closures, enabled_ids)
+
+              from(t in OpenThread,
+                where:
+                  t.profile_id == ^profile_id and
+                    t.id in ^Map.keys(valid_closures) and
+                    t.source_id in ^enabled_ids and
+                    t.status == "open" and
+                    is_nil(t.corrected_at)
+              )
+              |> Repo.all()
+              |> Enum.reduce([], fn thread, acc ->
+                meta = Map.fetch!(valid_closures, thread.id)
+
+                evidence_source_ok? =
+                  is_nil(meta.evidence_source_id) or
+                    MapSet.member?(enabled_set, meta.evidence_source_id)
+
+                evidence_item_ok? =
+                  case meta.evidence_item_id do
+                    nil ->
+                      true
+
+                    item_id ->
+                      case Map.get(valid_evidence_items, item_id) do
+                        %{fingerprint: fp, source_id: sid, activity_at: %DateTime{} = live_at} ->
+                          (is_nil(meta.evidence_fingerprint) or fp == meta.evidence_fingerprint) and
+                            (is_nil(meta.evidence_source_id) or sid == meta.evidence_source_id) and
+                            DateTime.compare(live_at, thread.evidence_at) != :lt and
+                            DateTime.compare(live_at, now) != :gt
+
+                        _ ->
+                          false
+                      end
+                  end
+
+                thread_snapshot_ok? =
+                  (is_nil(meta.expected_thread_evidence_at) or
+                     DateTime.compare(thread.evidence_at, meta.expected_thread_evidence_at) == :eq) and
+                    (is_nil(meta.expected_thread_changed_at) or
+                       (is_struct(thread.changed_at, DateTime) and
+                          DateTime.compare(thread.changed_at, meta.expected_thread_changed_at) ==
+                            :eq))
+
+                evidence_time_ok? =
+                  DateTime.compare(meta.evidence_at, thread.evidence_at) != :lt
+
+                if evidence_source_ok? and evidence_item_ok? and thread_snapshot_ok? and
+                     evidence_time_ok? do
+                  next_evidence_at =
+                    if(DateTime.compare(meta.evidence_at, thread.evidence_at) == :gt,
+                      do: meta.evidence_at,
+                      else: thread.evidence_at
+                    )
+                    |> ensure_usec_precision()
+
+                  thread
+                  |> Ecto.Changeset.change(%{
+                    status: "resolved",
+                    evidence_at: next_evidence_at,
+                    changed_at: ensure_usec_precision(now)
+                  })
+                  |> Repo.update!()
+
+                  [thread.id | acc]
+                else
+                  acc
+                end
+              end)
+              |> Enum.reverse()
+            end
+
+          nil ->
+            []
+        end
+      end)
+    end
+  end
+
+  def resolve_by_ids(_profile_id, _closures, _opts), do: {:ok, []}
+
+  defp load_valid_evidence_items(profile_id, valid_closures, enabled_ids) do
+    item_ids =
+      valid_closures
+      |> Map.values()
+      |> Enum.map(& &1.evidence_item_id)
+      |> Enum.filter(&is_binary/1)
+      |> Enum.uniq()
+
+    if item_ids == [] do
+      %{}
+    else
+      from(i in Comma.Data.MemberSourceItem,
+        join: s in Comma.Data.MemberSourceState,
+        on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+        where:
+          i.profile_id == ^profile_id and
+            i.id in ^item_ids and
+            i.source_id in ^enabled_ids and
+            not i.baseline and
+            i.toolkit not in ["googlecalendar", "outlookcalendar", "calendar"] and
+            not is_nil(s.collected_at) and
+            (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+            (is_nil(i.facts) or
+               (fragment("coalesce(?->>'kind', '') != 'event'", i.facts) and
+                  fragment("coalesce(?->>'draft', 'false') != 'true'", i.facts) and
+                  fragment("coalesce(?->>'isDraft', 'false') != 'true'", i.facts) and
+                  fragment("coalesce(?->>'state', '') != 'draft'", i.facts) and
+                  fragment("coalesce(?->>'status', '') != 'draft'", i.facts))) and
+            (is_nil(i.attention) or
+               (fragment(
+                  "coalesce(?->>'outcome', '') NOT IN ('deferred', 'retry', 'ignored', 'dismissed')",
+                  i.attention
+                ) and
+                  fragment(
+                    "coalesce(?->'assessment'->>'code', 'false') != 'true'",
+                    i.attention
+                  ) and
+                  fragment(
+                    "coalesce(?->'assessment'->>'junk', 'false') != 'true'",
+                    i.attention
+                  ) and
+                  fragment(
+                    "coalesce(?->'assessment'->>'role', '') != 'junk'",
+                    i.attention
+                  ))),
+        lock: "FOR SHARE",
+        select: {i.id, %{fingerprint: i.fingerprint, source_id: i.source_id, facts: i.facts}}
+      )
+      |> Repo.all()
+      |> Enum.reduce(%{}, fn {id, info}, acc ->
+        case evidence_activity_at(info.facts) do
+          %DateTime{} = at_dt ->
+            Map.put(acc, id, %{
+              fingerprint: info.fingerprint,
+              source_id: info.source_id,
+              activity_at: at_dt
+            })
+
+          nil ->
+            acc
+        end
+      end)
+    end
+  end
+
+  defp evidence_activity_at(facts) when is_map(facts) do
+    raw =
+      facts["messageTimestamp"] || facts["occurredAt"] || facts["updated_at"] ||
+        facts["updatedAt"]
+
+    case raw do
+      iso when is_binary(iso) and iso != "" ->
+        case DateTime.from_iso8601(iso) do
+          {:ok, dt, _offset} -> DateTime.shift_zone!(dt, "Etc/UTC")
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp evidence_activity_at(_facts), do: nil
+
   defp open_query(profile_id),
     do: from(t in OpenThread, where: t.profile_id == ^profile_id and t.status == "open")
 
@@ -649,4 +916,7 @@ defmodule Comma.OpenThreads do
     from(t in OpenThread, where: t.profile_id == ^profile_id) |> Repo.delete_all()
     :ok
   end
+
+  defp ensure_usec_precision(%DateTime{microsecond: {us, _}} = dt),
+    do: %{dt | microsecond: {us, 6}}
 end

@@ -9048,6 +9048,38 @@
         "postgres.table/comma_proactive_v2_notes=absent",
         "postgres.column/comma_recommendation_profiles.proactive_v2_revocation_generation=absent"
       ]
+    },
+    {
+      "id": "comma-20261222090000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261222090000,
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261222090000_create_comma_restricted_email_domains.exs",
+      "checksum": "sha256:cb8bb819f629ec2de45ec47b3a6f04d9603ac59974885819d0ecdd2ee9bd9a2a",
+      "postconditions": [
+        "comma_core.migration-ledger/20261222090000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "salix-20261222140000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261222140000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261222140000_add_slack_router_thread_handoff.exs",
+      "checksum": "sha256:0ba8e821b479585b20d40af1acd4810a37206bae2cd483e920fed7e79acd0754",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/slack_router_thread_participations.pending_recipient_id=present",
+        "postgres.column/slack_router_thread_participations.address_ts_us=present",
+        "postgres.column/slack_router_thread_participations.status_ts_us=present",
+        "postgres.constraint/slack_router_thread_participations_valid_status=allows-yielded"
+      ],
+      "repair": "rerun_step"
     }
   ],
   "orderingConstraints": [

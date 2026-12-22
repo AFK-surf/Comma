@@ -15,6 +15,8 @@ pnpm-lock.yaml
 packages/ui/src/styles/theme.css
 packages/i18n/project.inlang/
 packages/i18n/src/paraglide/
+packages/native-bridge/src/generated/native-capability-artifacts.ts
+apps/electron/src/main/generated/native-capability-main-artifacts.ts
 apps/android/.gradle/
 apps/android/.kotlin/
 apps/android/**/build/

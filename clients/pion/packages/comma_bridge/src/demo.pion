@@ -250,7 +250,7 @@ pub struct DemoApp {
 ///|
 /// `more_tasks` Tasks the API lists beside the demo's own (`demo_task`); `router_history` the Router chat's messages,
 /// each who said it (`user` or `agent`) and its Markdown (none: the chat starts empty).
-pub fn DemoApp::new(info : comma_core::HostInfo, on_settings : (comma_core::Settings) -> Unit, more_tasks~ : Array[String] = [], router_history~ : Array[(String, String)] = []) -> DemoApp {
+pub fn DemoApp::new(info : comma_core::HostInfo, on_settings : (comma_core::Settings) -> Unit, more_tasks~ : Array[String] = [], empty_tasks~ : Bool = false, router_history~ : Array[(String, String)] = []) -> DemoApp {
   let h = comma_core::FakeHost::new(info)
   DemoApp::{
     host: h,
@@ -264,7 +264,7 @@ pub fn DemoApp::new(info : comma_core::HostInfo, on_settings : (comma_core::Sett
     auth_page: "",
     router_quiet: false,
     after_step: fn() { () },
-    tasks_json: demo_tasks(more_tasks),
+    tasks_json: if empty_tasks { "{\"data\":[]}" } else { demo_tasks(more_tasks) },
     router_json: router_json(router_history),
     mini_store: Map([("a-standup/notes", ("[{\"by\":\"Kai\",\"text\":\"Shipped the Inbox's next page\"},{\"by\":\"Mia\",\"text\":\"Checked release/1.4 on staging\"}]", 1L))]),
     extra: DemoExtra::new(),
@@ -326,6 +326,10 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
   while moved && rounds < 64 {
     rounds = rounds + 1
     moved = false
+    // The Router fixture's participant has a ready browser. Discovery precedes the workspace prefix.
+    if h.respond("GET", ws + "/browsers?conversation_id=r-demo&participant_id=p_1", 200, "{\"browsers\":[{\"agent_id\":\"another-agent\",\"session_id\":\"another-session\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:00:00Z\"}]}") {
+      moved = true
+    }
     // (Mini Apps first: the workspaces' list below answers any path under it)
     if self.settle_mini() {
       moved = true

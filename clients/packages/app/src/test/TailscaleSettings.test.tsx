@@ -3,22 +3,19 @@ import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { jsonResponse, WebSettings } from "./settingsHarness";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { useTailscaleCategory } from "../components/tailscale/useTailscaleCategory";
+import { SettingsCategory } from "./settingsHarness";
 
 const workspaceId = "wsp_tailnet";
 const loginUrl = "https://login.tailscale.com/a/abc123";
 
 beforeEach(() => {
   installNativeBridgeMock({ platform: "web" });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => jsonResponse({ data: [] }))
-  );
 });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 const setting = (id: string) =>
@@ -58,6 +55,10 @@ const value = (
   busy: false,
 });
 
+function TailscalePage() {
+  return <SettingsCategory category={useTailscaleCategory(true)} />;
+}
+
 /** Settings › Tailscale over a core whose tailnet is `shown`; the calls it gets are noted. */
 async function tailscale(shown: TailnetValue) {
   const calls: [string, unknown][] = [];
@@ -72,8 +73,7 @@ async function tailscale(shown: TailnetValue) {
     },
   });
   const user = userEvent.setup();
-  render(<WebSettings core={core} />);
-  await user.click(await screen.findByRole("button", { name: "Tailscale" }));
+  render(core.wrap(<TailscalePage />));
   await waitFor(() => expect(setting("tailscale.connection")).not.toBeNull());
   const named = (name: string) => calls.filter(([n]) => n === name).map(([, p]) => p);
   return { core, user, named };

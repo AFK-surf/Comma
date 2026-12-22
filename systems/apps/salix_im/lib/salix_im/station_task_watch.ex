@@ -1869,9 +1869,24 @@ defmodule SalixIM.StationTaskWatch do
 
   defp begin_review(%{review: %{result_seq: result_seq}} = state, result_seq, _at), do: state
 
+  @self_review_grace_ms 2_000
+
+  defp begin_review(%{self_review?: true} = state, result_seq, at) do
+    review = %{result_seq: result_seq, at: at, timer: nil, token: nil, attempts: 0}
+    arm_review(%{end_review(state) | review: review}, self_review_grace_ms())
+  end
+
   defp begin_review(state, result_seq, at) do
     review = %{result_seq: result_seq, at: at, timer: nil, token: nil, attempts: 0}
     arm_review(%{end_review(state) | review: review}, TaskWorkerWatch.grace_ms())
+  end
+
+  defp self_review_grace_ms, do: min(@self_review_grace_ms, TaskWorkerWatch.grace_ms())
+
+  defp arm_self_review_backoff(%{review: review} = state) do
+    attempts = Map.get(review, :attempts, 0)
+    delay = min(pending_review_backoff_ms(attempts), config()[:recheck_ms])
+    arm_review(%{state | review: %{review | attempts: attempts + 1}}, delay)
   end
 
   defp end_review(%{review: %{timer: timer}} = state) when is_reference(timer) do
@@ -1966,7 +1981,7 @@ defmodule SalixIM.StationTaskWatch do
                 fail_task_on_station_interrupted(state, outcome, tail, expected_seq)
 
               :running ->
-                arm_review(state, config()[:recheck_ms])
+                arm_self_review_backoff(state)
             end
 
           {other_seq, other_at} ->
@@ -1987,7 +2002,9 @@ defmodule SalixIM.StationTaskWatch do
 
       case worker_settled(state, review) do
         :running ->
-          arm_review(state, config()[:recheck_ms])
+          if state.self_review?,
+            do: arm_self_review_backoff(state),
+            else: arm_review(state, config()[:recheck_ms])
 
         {:interrupted, outcome} when state.self_review? ->
           fail_task_on_station_interrupted(state, outcome, tail_seq(messages), result_seq)

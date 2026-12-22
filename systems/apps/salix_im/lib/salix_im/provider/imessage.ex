@@ -86,8 +86,12 @@ defmodule SalixIM.Provider.IMessage do
         chat = connect["managed_chat_id"]
 
         case PhotonIMessage.get_message(target) do
-          {:ok, %{"space" => %{"id" => ^chat}}} ->
-            {:ok, target}
+          {:ok, %{"space" => %{"id" => ^chat}} = target_message} ->
+            if api != "imessage.react" and
+                 (non_imessage_transport?(target_message) or
+                    non_imessage_transport_value?(origin_message_transport(connect))),
+               do: {:ok, nil},
+               else: {:ok, target}
 
           {:ok, _other_space} ->
             {:error, "The message to reply to or react to must be in this chat"}
@@ -122,7 +126,8 @@ defmodule SalixIM.Provider.IMessage do
         chat_id = context["chat_id"]
 
         if connect_id == connect["connect_id"] and
-             (is_nil(chat_id) or chat_id == connect["managed_chat_id"]) do
+             (is_nil(chat_id) or chat_id == connect["managed_chat_id"]) and
+             not non_imessage_transport_value?(context["message_transport"]) do
           message_id
         end
 
@@ -130,6 +135,29 @@ defmodule SalixIM.Provider.IMessage do
         nil
     end
   end
+
+  defp origin_message_transport(connect) do
+    case SalixIM.Provider.reply_origin() do
+      %{"provider" => "imessage", "provider_context" => %{} = context} ->
+        if context["connect_id"] == connect["connect_id"], do: context["message_transport"]
+
+      _ ->
+        nil
+    end
+  end
+
+  defp non_imessage_transport?(message),
+    do: non_imessage_transport_value?(get_in(message, ["metadata", "transport"]))
+
+  defp non_imessage_transport_value?(transport) when is_binary(transport) do
+    case transport |> String.trim() |> String.downcase() do
+      "" -> false
+      "imessage" -> false
+      _other -> true
+    end
+  end
+
+  defp non_imessage_transport_value?(_transport), do: false
 
   defp put_reply_target_result({:ok, %{} = sent}, parent_id)
        when is_binary(parent_id) and parent_id != "" do

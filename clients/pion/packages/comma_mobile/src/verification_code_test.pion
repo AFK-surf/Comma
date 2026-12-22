@@ -1,0 +1,144 @@
+// A code and a link in the router's words on the phone (comma_app's verification_code.pion): each does its one thing
+// under a finger, in prose and in a table, and what it did is told once.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+let mvc_href : String = "https://mail.example.com/1"
+
+// (the reply `words`, whose code is `code`, as the phone draws it)
+fn mvc_reply(words : String, code : String) -> (ui::Tester, Array[comma_app_state::Effect]) {
+  set_dark(Some(false))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let base = comma_app_state::AppModel::new()
+  let one = comma_app_state::MessageCode::{ code, written: [code], superseded: false }
+  let mark = comma_app_state::ProactiveMark::{ codes: [one], receipt: true }
+  let said = comma_app_state::Message::{ id: "a-1", from: "delegator", at_ms: 0L, parts: [comma_app_state::Part::Proactive(mark), comma_app_state::Part::Markdown(words)] }
+  let fx : Array[comma_app_state::Effect] = []
+  base.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.padding(view::Live::Is((16.0, 80.0, 16.0, 16.0)))
+    let _ = agent_message(root, said, base, fn(_id : String) { () })
+  }, w=393.0, h=852.0, theme=comma_ui::ui_theme, platform=1)
+  ui::set_pointing(Some(ui::Pointing::Finger))
+  t.run_for(300.0)
+  (t, fx)
+}
+
+fn mvc_count(fx : Array[comma_app_state::Effect], e : comma_app_state::Effect) -> Int {
+  let mut n = 0
+  for x in fx {
+    if x == e {
+      n += 1
+    }
+  }
+  n
+}
+
+fn mvc_used(fx : Array[comma_app_state::Effect], action : String) -> Int {
+  mvc_count(fx, comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ProactiveUsed("a-1", action))))
+}
+
+fn mvc_opened(fx : Array[comma_app_state::Effect]) -> Int {
+  mvc_count(fx, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(mvc_href)))
+}
+
+fn mvc_chip(t : ui::Tester) -> view::Drawn {
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().fg_senary && d.radius == comma_tokens::radius_sm && d.alpha > 0.9 {
+      return d
+    }
+  }
+  abort("no code on its ground")
+}
+
+test "a code and a link in prose and in a table: tapped, one is copied and one opened, each told once" {
+  let table = "| Code | Mail |\n|---|---|\n| 482910 | [Original email](" + mvc_href + ") |"
+  for words in ["Acme Cloud sign-in code 482910, valid for 10 minutes. [Original email](" + mvc_href + ")", table] {
+    let (t, fx) = mvc_reply(words, "482910")
+    let c = mvc_chip(t)
+    t.tap(c.x + c.w / 2.0, c.y + c.h / 2.0)
+    t.run_for(300.0)
+    debug_assert(t.clipboard() == "482910" && t.clipboard_writes() == 1, "copied: \{t.clipboard()}")
+    debug_assert(mvc_used(fx, "copied") == 1 && mvc_used(fx, "link_opened") == 0 && mvc_opened(fx) == 0, "told once")
+    t.tap_run("Original email")
+    t.run_for(300.0)
+    debug_assert(mvc_opened(fx) == 1 && mvc_used(fx, "link_opened") == 1, "\{mvc_opened(fx)} opened, \{mvc_used(fx, "link_opened")} told")
+    debug_assert(mvc_used(fx, "copied") == 1 && t.clipboard_writes() == 1, "and nothing copied by it")
+    ui::set_pointing(None)
+    t.dispose()
+  }
+}
+
+test "a code's word on the phone: as tall as its line, Copied within a short one, pressed 6 and 11 past its edges" {
+  let (t, fx) = mvc_reply("Your code is 4829 for now.", "4829")
+  let c = mvc_chip(t)
+  debug_assert(c.h == type_body.line + 2.0, "\{c.h} tall")
+  let (mx, my) = (c.x + c.w / 2.0, c.y + c.h / 2.0)
+  let mut n = 0
+  for p in [(c.x - 5.5, my, true), (c.x + c.w + 5.5, my, true), (mx, c.y - 10.5, true), (mx, c.y + c.h + 10.5, true),
+    (c.x - 6.5, my, false), (c.x + c.w + 6.5, my, false), (mx, c.y - 11.5, false), (mx, c.y + c.h + 11.5, false)] {
+    t.tap(p.0, p.1)
+    t.run_for(300.0)
+    if p.2 {
+      n += 1
+      let copied = comma_app::msg("common_copied")
+      let mut seen = false
+      for d in t.drawn() {
+        if d.words == copied && d.alpha > 0.9 {
+          seen = true
+          debug_assert(d.x >= c.x + comma_tokens::space_sm - 0.6 && d.x + d.w <= c.x + c.w - comma_tokens::space_sm + 0.6, "\{d.x}+\{d.w} in \{c.x}+\{c.w}")
+        }
+      }
+      debug_assert(seen, "it says Copied")
+    }
+    t.run_for(1500.0)
+    debug_assert(t.clipboard_writes() == n && mvc_used(fx, "copied") == n, "\{t.clipboard_writes()} copied, not \{n}, at \{p.0}, \{p.1}")
+  }
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "a link under a code on the phone is opened where it is drawn, the code's reach past it stays the code's" {
+  let (t, fx) = mvc_reply("482910  \n[Go](" + mvc_href + ")", "482910")
+  let c = mvc_chip(t)
+  let r = t.run_rects("Go")[0]
+  debug_assert(r.1 < c.y + c.h + 11.0, "in the code's reach")
+  t.tap(r.0 + r.2 / 2.0, r.1 + 0.6)
+  t.run_for(200.0)
+  debug_assert(mvc_opened(fx) == 1 && t.clipboard_writes() == 0, "\{mvc_opened(fx)} opened, \{t.clipboard_writes()} copied")
+  t.tap(c.x + c.w - 4.0, c.y + c.h + 8.0)
+  t.run_for(200.0)
+  debug_assert(mvc_opened(fx) == 1 && t.clipboard_writes() == 1, "\{mvc_opened(fx)} opened, \{t.clipboard_writes()} copied")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "a hardware keyboard's ring round a code on the phone is in the colour of the theme as it is now" {
+  let (t, _) = mvc_reply("Your code is 482910 for now.", "482910")
+  let c = mvc_chip(t)
+  let ring = fn() {
+    for d in t.drawn() {
+      if d.ring.0 > 0.0 {
+        return Some((d.x, d.y, d.w, d.h, d.ring.2))
+      }
+    }
+    None
+  }
+  t.key(ui::key_tab)
+  t.run_for(200.0)
+  let light = comma_ui::colors().text_tertiary
+  debug_assert(ring() == Some((c.x, c.y, c.w, c.h, light)), "round the word")
+  set_dark(Some(true))
+  t.run_for(400.0)
+  let dark = comma_ui::colors().text_tertiary
+  debug_assert(dark != light && ring() == Some((c.x, c.y, c.w, c.h, dark)), "the ring follows the theme")
+  set_dark(Some(false))
+  ui::set_pointing(None)
+  t.dispose()
+}

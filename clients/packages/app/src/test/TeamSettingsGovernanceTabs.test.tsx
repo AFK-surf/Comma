@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { TeamAdminOverview, TeamAdminValue } from "@comma/core-client";
 import { flush } from "@comma/test-utils/fake-clock";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
@@ -12,7 +13,9 @@ import {
   policyProblems,
   togglePaid,
 } from "../components/team-settings/teamModelPolicyDraft";
-import { jsonResponse, WebSettings } from "./settingsHarness";
+import { teamCategoryIds } from "../components/team-settings/teamSettingsPrimitives";
+import { useTeamWorkspaceSettingsGroup } from "../components/team-settings/useTeamWorkspaceSettings";
+import { SettingsGroups } from "./settingsHarness";
 import {
   catalogOption,
   modelsValue,
@@ -22,14 +25,10 @@ import {
 
 beforeEach(() => {
   installNativeBridgeMock({ platform: "web" });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => jsonResponse({ data: [] }))
-  );
 });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 const opus = catalogOption("claude-opus-5", "Claude Opus 5");
@@ -45,6 +44,23 @@ const hasSetting = (id: string) =>
   document.querySelector(`[data-setting-id="${id}"]`) !== null;
 const sidebar = () => screen.getByRole("complementary", { name: "Settings sections" });
 const saveButton = () => screen.getByRole("button", { name: "Save" });
+
+function TeamGovernanceHarness() {
+  const [activeCategoryId, setActiveCategoryId] = useState<string>(
+    teamCategoryIds.general
+  );
+  const group = useTeamWorkspaceSettingsGroup({
+    activeCategoryId,
+    openCategory: setActiveCategoryId,
+  });
+  return (
+    <SettingsGroups
+      activeCategoryId={activeCategoryId}
+      groups={group ? [group] : []}
+      onActiveCategoryChange={setActiveCategoryId}
+    />
+  );
+}
 
 async function openTab(
   overview: TeamAdminOverview,
@@ -79,13 +95,10 @@ async function openTab(
       }
     },
     onSubscribe: (topic) => subscribed.push(topic),
-    calls: (name, params) =>
-      name === "systemFiles.instructions"
-        ? { content: "", hash: "h0" }
-        : calls(name, params),
+    calls,
   });
   const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-  render(<WebSettings core={core} />);
+  render(core.wrap(<TeamGovernanceHarness />));
   await flush();
   const orgGroup = within(sidebar()).getByText("Organization (Acme)").parentElement;
   expect(orgGroup).not.toBeNull();

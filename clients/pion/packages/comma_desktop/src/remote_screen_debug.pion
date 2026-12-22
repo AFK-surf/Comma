@@ -30,6 +30,7 @@ let screen_debug_part : Int = 1048576
 /// mark, a piece, ended: named whole, or let go); a screenshot written to be dragged out (its thumbnail, the write's
 /// number, the temporary folder, its name, its PNG) and one let go of (its folder and file).
 pub enum ScreenFileCmd {
+  Playback(ScreenPlayback)
   ReadPart(Int, String, Int64, Int, Int64)
   SaveBegin(Int, String, AtomicInt)
   SaveWrite(Int, ImmBytes)
@@ -54,14 +55,16 @@ pub enum ScreenFileEv {
 ///|
 /// The recordings being written on the disk's thread, by ticket: the file, where it is, its name, its give-up mark.
 pub struct ScreenSaving {
+  audio : ScreenAudioOut
+  speakers : Map[Int, (Int, Int)]
   files : Map[Int, (fs::File, String, String, AtomicInt)]
   shots : Map[String, String]
 }
 
 ///|
 /// None yet.
-pub fn ScreenSaving::new() -> ScreenSaving {
-  ScreenSaving::{ files: Map::new(), shots: Map::new() }
+pub fn ScreenSaving::new(audio~ : ScreenAudioOut = screen_speaker()) -> ScreenSaving {
+  ScreenSaving::{ audio, speakers: Map::new(), files: Map::new(), shots: Map::new() }
 }
 
 // (a recording let go: its file closed and gone)
@@ -82,6 +85,7 @@ fn screen_save_drop(w : World, saving : ScreenSaving, t : Int) -> Unit {
 /// it is named, it is never named.
 pub fn screen_file_step(w : World, saving : ScreenSaving, cmd : ScreenFileCmd, emit : (ScreenFileEv) -> Unit, dir~ : () -> String = canonical_downloads_dir) -> Unit {
   match cmd {
+    ScreenFileCmd::Playback(play) => saving.play(play)
     ScreenFileCmd::ShotWrite(t, id, seq, temp, name, png) => {
       let (folder, path, written) = shot_write(w, temp, name, png.to_bytes())
       if folder != "" {
@@ -193,9 +197,13 @@ pub fn screen_save_claim(gone : AtomicInt) -> Bool {
 ///|
 /// The disk's thread for debugging: what it is asked, taken in turn until its worker is closed (the app ending); then
 /// what was being written and not named whole goes.
-pub fn screen_files_run(w : World, ctx : ui::WorkerCtx[ScreenFileCmd, ScreenFileEv], dir~ : () -> String = canonical_downloads_dir) -> Unit {
-  let saving = ScreenSaving::new()
+pub fn screen_files_run(w : World, ctx : ui::WorkerCtx[ScreenFileCmd, ScreenFileEv], dir~ : () -> String = canonical_downloads_dir, speaker~ : Option[ScreenAudioOut] = None) -> Unit {
+  let out = screen_speaker()
+  let saving = ScreenSaving::new(audio=speaker.unwrap_or(if env_get(w, "COMMA_AUDIO_NONE").unwrap_or("") == "" { out } else { ScreenAudioOut::{ ..out, open: fn(_, _) { -1 } } }))
   ctx.run_loop(fn(cmd : ScreenFileCmd, emit : (ScreenFileEv) -> Unit) { screen_file_step(w, saving, cmd, emit, dir~) })
+  let speakers : Array[Int] = []
+  for id in saving.speakers.keys() { speakers.push(id) }
+  for id in speakers { saving.play(ScreenPlayback::Flush(id, true)) }
   let left : Array[Int] = []
   for t in saving.files.keys() {
     left.push(t)

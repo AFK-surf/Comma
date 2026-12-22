@@ -710,3 +710,15 @@ test "read loop: content in doubt stays in doubt when the session refuses the st
   debug_assert(h.stream_accept(NT_HOME_EVENTS, 409, "{\"error\":{\"code\":\"session_changed\"}}"), "refused by the session")
   debug_assert(rl_view(h, "r_1").sync_warning == "suspect-empty", "still in doubt")
 }
+
+test "Only a missing member stream refreshes a joined Task's memberships" {
+  let memberships = "/v1/comma/collaborations?workspace_id=ws_1"
+  for status in [403, 503, 404] {
+    let h = fu_host()
+    h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+    debug_assert(h.respond("GET", memberships, 200, TW_MEMBERSHIPS), "joined")
+    debug_assert(h.respond("GET", NT_TASK_DETAIL, 200, nt_detail([])), "detail")
+    debug_assert(h.stream_accept(NT_TASK_EVENTS, status, "{}"), "member stream")
+    debug_assert(h.has_request("GET", memberships) == (status == 404), "member stream status " + status.to_string())
+  }
+}

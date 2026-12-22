@@ -71,6 +71,16 @@ defmodule SalixIM.WeChatAPITest do
                })
     end
 
+    respond("application/octet-stream", ~s({"ret":-2,"errmsg":"prepare failed"}))
+
+    assert {:error, error} =
+             SalixIM.Provider.WeChat.call("test-agent", connect, "wechat.reply_text", %{
+               "text" => "hello"
+             })
+
+    assert error =~ "errcode=-2"
+    assert error =~ "prepare failed"
+
     respond("application/octet-stream", ~s({"ret":0}))
 
     assert {:ok, %{"message_id" => id}} =

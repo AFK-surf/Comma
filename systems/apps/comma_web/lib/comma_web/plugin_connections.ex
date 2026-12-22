@@ -2635,27 +2635,7 @@ defmodule CommaWeb.PluginConnections do
   def stillfail_stations(user, session, workspace_id, plugin_id) do
     with {:ok, workspace} <- stillfail_workspace(user, session, workspace_id, plugin_id),
          {:ok, stations} <- SalixEnv.StillfailDevices.list(workspace["default_group_id"]) do
-      level =
-        CommaWeb.Proactive.stillfail_notification_level(workspace["default_group_id"], user["id"])
-
-      {:ok, %{"stations" => stations, "notification_level" => level}}
-    end
-  end
-
-  @doc """
-  Sets the owner's proactive notification level for connected still.fail chats
-  and returns the refreshed still.fail plugin station payload.
-  """
-  def set_stillfail_notification_level(user, session, workspace_id, plugin_id, level) do
-    with {:ok, workspace} <- stillfail_workspace(user, session, workspace_id, plugin_id),
-         {:ok, _saved} <-
-           CommaWeb.Proactive.set_stillfail_notification_level(
-             user,
-             session,
-             workspace["default_group_id"],
-             level
-           ) do
-      stillfail_stations(user, session, workspace_id, plugin_id)
+      {:ok, %{"stations" => stations}}
     end
   end
 

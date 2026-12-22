@@ -6,6 +6,8 @@ defmodule SalixIM.ProactiveScope do
 
   Supported scopes:
     * `slack_channel:<channel_id>` — Slack group/public/private channels (`C*` / `G*`, never `D*` DMs)
+    * `feishu_chat:<open_chat_id>` — Feishu group chats (`oc_*` with verified `chatType == "group"`, never `p2p` DMs)
+    * `lark_chat:<open_chat_id>` — Lark group chats (`oc_*` with verified `chatType == "group"`, never `p2p` DMs)
     * `github_repo:<owner>/<repo>` — GitHub repositories (lowercase)
     * `mail_sender:<email>` — single untruncated RFC 5322 email sender (`< 160` chars)
     * `site_host:<host>` — normalized lowercase web host (e.g. `notion.so`, `docs.google.com`)
@@ -15,6 +17,12 @@ defmodule SalixIM.ProactiveScope do
   @slack_group_channel_re ~r</archives/([CG][A-Z0-9]{7,31})/p\d+(?:$|[/?#])>
   @slack_channel_id_re ~r/^[CG][A-Z0-9]{7,31}$/
   @raw_slack_id_re ~r/^[CDGWU][A-Z0-9]{7,31}$/
+  @feishu_lark_chat_id_re ~r/^oc_[A-Za-z0-9]+$/
+  @feishu_lark_chat_url_hosts %{
+    "applink.feishu.cn" => "feishu",
+    "applink.larksuite.com" => "lark"
+  }
+  @raw_feishu_id_re ~r/^(?:oc|ou|om|omt)_[A-Za-z0-9]+$/i
   @github_repo_re ~r/^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/(?:issues|pull|discussions|actions|commit|releases)(?:\/|$)|$)/i
   @angle_mailbox_re ~r/^(?:"(?:[^"\\]|\\.)*"|[^<>,"]*)\s*<([A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>\s*$/u
   @bare_mailbox_re ~r/^\s*([A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*$/
@@ -22,7 +30,7 @@ defmodule SalixIM.ProactiveScope do
   @doc_site_hosts MapSet.new(~w(notion.so docs.google.com drive.google.com))
   @feishu_lark_doc_path_re ~r/\A\/(?:docx|docs|wiki|sheets|base|minutes|mindnotes)(?:\/|$)/i
   @feishu_lark_non_doc_path_re ~r/\A\/(?:messenger|mail|client\/chat|client\/message)(?:\/|$)/i
-  @valid_key_re ~r/\A(?:slack_channel:[CG][A-Z0-9]{7,31}|github_repo:[a-z0-9_.-]+\/[a-z0-9_.-]+|mail_sender:[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}|site_host:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\z/
+  @valid_key_re ~r/\A(?:slack_channel:[CG][A-Z0-9]{7,31}|feishu_chat:oc_[A-Za-z0-9]+|lark_chat:oc_[A-Za-z0-9]+|github_repo:[a-z0-9_.-]+\/[a-z0-9_.-]+|mail_sender:[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}|site_host:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\z/
   @sender_display_slice_limit 160
 
   @doc "Whether `key` is a valid canonical proactive scope key."
@@ -41,6 +49,24 @@ defmodule SalixIM.ProactiveScope do
   def compact(%{"key" => "slack_channel:" <> chan_id = key, "label" => label}) do
     with true <- valid_key?(key),
          clean when is_binary(clean) <- human_slack_channel_label(label, chan_id) do
+      %{"key" => key, "label" => clean}
+    else
+      _ -> nil
+    end
+  end
+
+  def compact(%{"key" => "feishu_chat:" <> chat_id = key, "label" => label}) do
+    with true <- valid_key?(key),
+         clean when is_binary(clean) <- human_lark_chat_label(label, chat_id) do
+      %{"key" => key, "label" => clean}
+    else
+      _ -> nil
+    end
+  end
+
+  def compact(%{"key" => "lark_chat:" <> chat_id = key, "label" => label}) do
+    with true <- valid_key?(key),
+         clean when is_binary(clean) <- human_lark_chat_label(label, chat_id) do
       %{"key" => key, "label" => clean}
     else
       _ -> nil
@@ -74,6 +100,17 @@ defmodule SalixIM.ProactiveScope do
         case human_slack_channel_label(facts["channelName"], slack_channel) do
           label when is_binary(label) ->
             %{"key" => "slack_channel:" <> slack_channel, "label" => label}
+
+          _ ->
+            nil
+        end
+
+      lark_chat = parse_lark_group_chat(url, facts) ->
+        {provider, chat_id} = lark_chat
+
+        case human_lark_chat_label(facts["channelName"], chat_id) do
+          label when is_binary(label) ->
+            %{"key" => "#{provider}_chat:#{chat_id}", "label" => label}
 
           _ ->
             nil
@@ -117,6 +154,10 @@ defmodule SalixIM.ProactiveScope do
     cond do
       slack_channel = parse_slack_channel(url) ->
         "slack_channel:" <> slack_channel
+
+      lark_chat = parse_lark_group_chat(url, facts) ->
+        {provider, chat_id} = lark_chat
+        "#{provider}_chat:#{chat_id}"
 
       repo = parse_github_repo(url) ->
         key = "github_repo:" <> String.downcase(repo)
@@ -165,6 +206,17 @@ defmodule SalixIM.ProactiveScope do
                 nil
             end
 
+          lark_chat = parse_lark_group_chat(url, entry_facts(entry)) ->
+            {provider, chat_id} = lark_chat
+
+            case human_lark_chat_label(entry["channel"], chat_id) do
+              label when is_binary(label) ->
+                %{"key" => "#{provider}_chat:#{chat_id}", "label" => label}
+
+              _ ->
+                nil
+            end
+
           repo = parse_github_repo(url) ->
             compact(%{"key" => "github_repo:" <> String.downcase(repo), "label" => repo})
 
@@ -195,6 +247,10 @@ defmodule SalixIM.ProactiveScope do
         cond do
           slack_channel = parse_slack_channel(url) ->
             "slack_channel:" <> slack_channel
+
+          lark_chat = parse_lark_group_chat(url, entry_facts(entry)) ->
+            {provider, chat_id} = lark_chat
+            "#{provider}_chat:#{chat_id}"
 
           repo = parse_github_repo(url) ->
             key = "github_repo:" <> String.downcase(repo)
@@ -516,6 +572,51 @@ defmodule SalixIM.ProactiveScope do
   end
 
   defp human_slack_channel_label(_, _), do: nil
+
+  defp entry_facts(entry) when is_map(entry) do
+    facts = if is_map(entry["facts"]), do: entry["facts"], else: %{}
+    chat_type = entry["chat_type"] || facts["chatType"]
+    if is_binary(chat_type), do: %{"chatType" => chat_type}, else: %{}
+  end
+
+  defp parse_lark_group_chat(url, %{"chatType" => "group"}) when is_binary(url) do
+    uri = URI.parse(String.trim(url))
+
+    with "https" <- uri.scheme,
+         nil <- uri.userinfo,
+         host when is_binary(host) <- uri.host,
+         provider when is_binary(provider) <-
+           Map.get(@feishu_lark_chat_url_hosts, String.downcase(host)),
+         "/client/chat/open" <- uri.path,
+         query when is_binary(query) <- uri.query,
+         %{"openChatId" => chat_id} <- URI.decode_query(query),
+         true <- is_binary(chat_id) and Regex.match?(@feishu_lark_chat_id_re, chat_id) do
+      {provider, chat_id}
+    else
+      _ -> nil
+    end
+  end
+
+  defp parse_lark_group_chat(_url, _facts), do: nil
+
+  defp human_lark_chat_label(name, chat_id) when is_binary(name) do
+    trimmed =
+      name
+      |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
+      |> String.trim()
+
+    down = String.downcase(trimmed)
+
+    cond do
+      trimmed == "" -> nil
+      is_binary(chat_id) and String.contains?(down, String.downcase(chat_id)) -> nil
+      Regex.match?(@raw_feishu_id_re, trimmed) -> nil
+      String.length(trimmed) > 48 -> String.slice(trimmed, 0, 48)
+      true -> trimmed
+    end
+  end
+
+  defp human_lark_chat_label(_, _), do: nil
 
   defp parse_github_repo(url) when is_binary(url) do
     uri = URI.parse(url)

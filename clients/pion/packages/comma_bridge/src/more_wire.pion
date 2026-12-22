@@ -153,8 +153,8 @@ struct MoreWire {
   // The Task Feed as last fed, and the core's feed version it was read at (task_feed.pion).
   mut task_feed_ver : Int
   mut task_feed_seen : comma_app_state::TaskFeedData
-  // The open Task's details as last fed, and what they were read at: (Task, its details' version, the chats' version).
-  mut task_detail_at : (String, Int, Int)
+  // The open Task's details as last fed, and what they were read at: (Task, the detail, chat and membership versions).
+  mut task_detail_at : (String, Int, Int, Int)
   mut pending_close_collabs : Array[(String, Bool, Int)]
   mut task_detail_seen : Option[comma_app_state::TaskDetail]
   // Drive files named in a composer's `@` menu, read before they are attached: (thread, file id, name).
@@ -263,7 +263,7 @@ fn MoreWire::new() -> MoreWire {
     task_orders_seen: [],
     task_feed_ver: -1,
     task_feed_seen: comma_app_state::task_feed_none,
-    task_detail_at: ("", -1, -1),
+    task_detail_at: ("", -1, -1, -1),
     pending_close_collabs: [],
     task_detail_seen: None,
     drive_attach: [],
@@ -367,7 +367,7 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.task_orders_seen = []
   self.task_feed_ver = -1
   self.task_feed_seen = comma_app_state::task_feed_none
-  self.task_detail_at = ("", -1, -1)
+  self.task_detail_at = ("", -1, -1, -1)
   self.pending_close_collabs = []
   self.task_detail_seen = None
 }
@@ -483,6 +483,10 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       let g = self.group_of(t)
       if f == "" { team(comma_core::TeamCmd::ReadTaskShare(g, t)) } else { team(comma_core::TeamCmd::ReadDocumentShare(g, t, f)) }
     }
+    comma_app_state::MoreCmd::PublishDocument(t, f, message, index) => {
+      x.note_share(t, f)
+      team(comma_core::TeamCmd::PublishDocumentShare(self.group_of(t), t, f, message, index))
+    }
     comma_app_state::MoreCmd::PublishShare(t, f) => {
       x.note_share(t, f)
       let g = self.group_of(t)
@@ -546,7 +550,10 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       x.slug = s
       team(comma_core::TeamCmd::CheckTeamSlug(s))
     }
-    comma_app_state::MoreCmd::CreateTeam(name, slug) => team(comma_core::TeamCmd::CreateTeam(name, slug))
+    comma_app_state::MoreCmd::CreateTeam(name, slug) => {
+      x.slug = slug
+      team(comma_core::TeamCmd::CreateTeam(name, slug))
+    }
     comma_app_state::MoreCmd::OpenTeam(q) => {
       x.team_open = ws
       team(comma_core::TeamCmd::OpenTeamAdmin(ws, 50, 0, q))
@@ -615,6 +622,14 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       team(comma_core::TeamCmd::CreateSystemFile(p))
     }
     comma_app_state::MoreCmd::DeleteSystemFile(p, hash) => team(comma_core::TeamCmd::DeleteSystemFile(p, hash))
+    comma_app_state::MoreCmd::CancelStationPreview(key) => {
+      if self.media_source(key) is Some(src) {
+        chat(comma_core::ChatMoreCmd::CancelStationPreview(src))
+        let held = x.media.copy()
+        x.media.clear()
+        for m in held { if m.0 != key || m.1 != comma_app_state::MediaState::MediaAsked { x.media.push(m) } }
+      }
+    }
     comma_app_state::MoreCmd::LoadMedia(key) =>
       match self.media_source(key) {
         Some(src) =>
@@ -928,9 +943,12 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       (self.ports.dispatch)(comma_core::CoreCmd::SendAfterUploads(thread, words, held.to_imm()))
     }
     comma_app_state::MoreCmd::UploadCarried(thread, files) => {
+      let station = self.attachment_station(thread)
       let ws = self.upload_workspace_for(thread)
       for f in files {
-        if ws != "" {
+        if station != "" {
+          (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, "", f.2.length().to_int64(), to_imm(f.2)))
+        } else if ws != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(f.0, ws, f.1, to_imm(f.2)))
         } else {
           (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(f.0, f.1, to_imm(f.2)))
@@ -1080,6 +1098,13 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::SetTaskRun(task, pick) =>
     (self.ports.dispatch)(comma_core::CoreCmd::SetTaskRun(task, comma_protocol::TaskRunChoice::{ place: pick.place, device_id: pick.device_id, model_kind: pick.model_kind, model: pick.model, provider: pick.provider, effort: "" }))
     // (what a switch may choose: the cloud's models and the still.fail devices' stations, as the New task window reads them)
+    comma_app_state::MoreCmd::RequestStationRuns(station) => {
+      if station == "" {
+        (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskMachines)
+      } else {
+        (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles("", station))
+      }
+    }
     comma_app_state::MoreCmd::ReadTaskRunChoices => {
       (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
       (self.ports.dispatch)(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
@@ -1339,7 +1364,8 @@ fn Bridge::chat_file_download_failed(self : Bridge, name : String, why : String)
   self.model.say("", said="file_download_failed_title", detail=comma_app::msg(said, args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeFailed, key=FILE_DOWNLOAD_NOTICE)
 }
 
-fn Bridge::media_source(self : Bridge, key : String) -> Option[comma_protocol::FileSource] {
+fn Bridge::media_source(self : Bridge, input : String) -> Option[comma_protocol::FileSource] {
+  let key = comma_app_state::original_key(input)
   // (a picture an Agent's Markdown names by its web address: read from there, without credentials)
   match comma_app::web_picture_address(key) {
     Some(url) => return Some(comma_protocol::FileSource::WebImage(url))
@@ -1971,14 +1997,11 @@ fn Bridge::channels_from_core(self : Bridge) -> Unit {
   }
 }
 
-fn link_state[T](l : comma_core::ShareLink[T], url : (T) -> (String, Int, Bool)) -> comma_app_state::LinkState {
+fn link_state[T](l : comma_core::ShareLink[T], linked : (T) -> comma_app_state::LinkState) -> comma_app_state::LinkState {
   match l {
     comma_core::ShareLink::LinkReading => comma_app_state::LinkState::LinkReading
     comma_core::ShareLink::NoLink => comma_app_state::LinkState::LinkNone
-    comma_core::ShareLink::Linked(v) => {
-      let (u, n, newer) = url(v)
-      comma_app_state::LinkState::LinkShared(u, n, newer)
-    }
+    comma_core::ShareLink::Linked(v) => linked(v)
     comma_core::ShareLink::LinkFailed(e) => comma_app_state::LinkState::LinkRefused(e)
   }
 }
@@ -2082,12 +2105,12 @@ fn Bridge::team_from_core(self : Bridge) -> Unit {
     let g = self.group_of(s.task)
     let (state, key) = if s.file == "" {
       (match core.task_share(g, s.task) {
-        Some(l) => link_state(l, fn(t : comma_protocol::TaskShare) { (t.url, t.message_count.to_int(), t.has_newer_messages) })
+        Some(l) => link_state(l, fn(t : comma_protocol::TaskShare) { comma_app_state::LinkState::LinkShared(t.url, t.message_count.to_int(), t.has_newer_messages) })
         None => s.state
       }, "task-share:" + g + "/" + s.task)
     } else {
       (match core.document_share(g, s.task, s.file) {
-        Some(l) => link_state(l, fn(d : comma_protocol::DocumentShare) { (d.url, 0, false) })
+        Some(l) => link_state(l, fn(d : comma_protocol::DocumentShare) { comma_app_state::LinkState::LinkDocument(d.url, d.message_id, d.index.to_int()) })
         None => s.state
       }, "doc-share:" + g + "/" + s.task + "/" + s.file)
     }
@@ -2397,7 +2420,8 @@ fn Bridge::team_from_core(self : Bridge) -> Unit {
   if core.team_change("leave:" + ws) == Some(comma_core::SendState::Sending) && !tf_busy.contains("team:leave") {
     tf_busy.push("team:leave")
   }
-  let tf2 = comma_app_state::TeamFeed::{ ..tf, busy: tf_busy, slug_check, created, failed, leave_failed }
+  if core.team_change("create-team") == Some(comma_core::SendState::Sending) { tf_busy.push("team:create") }
+  let tf2 = comma_app_state::TeamFeed::{ ..tf, busy: tf_busy, slug_failed: core.failed_slug(), slug_check, created, failed, leave_failed }
   if tf2 != x.team || self.waiting_on(["team:"]) {
     x.team = tf2
     self.fed(comma_app_state::MoreFeed::Team(tf2))
@@ -2587,7 +2611,7 @@ fn block_size_of(block : json::Json) -> Int64 {
 fn chat_files_of_view(v : comma_core::ChatView) -> Array[comma_app_state::ChatFile] {
   let out : Array[comma_app_state::ChatFile] = []
   // (a station-hosted Task's files are its station's: `comma_protocol::attachment_owner`)
-  let hosted = comma_protocol::attachment_owner(v.conversation_id) != comma_protocol::AttachmentOwner::CommaServer
+  let hosted = v.hosted
   for r in v.rows {
     match r {
       comma_core::ChatRow::Message(msg) => {
@@ -2754,6 +2778,8 @@ fn status_feed(thread : String, ps : Option[comma_protocol::ParticipantStatus]) 
         issue: ps.issue,
         trigger: ps.issue_trigger,
         source: ps.issue_source,
+        profile_id: ps.issue_profile_id,
+        credits: ps.issue_credits,
         profile_name: ps.issue_profile_name,
         reset_at_ms: ps.issue_reset_at_ms,
         updated_ms: ps.updated_at,
@@ -3152,8 +3178,11 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
   for k in keys {
     match self.media_source(k) {
       Some(src) => {
-        let st = match core.media(src) {
-          comma_core::MediaRead::MediaReady(span) => comma_app_state::MediaState::MediaHere(span.bytes, span.media_type)
+        let st = match core.media(src, thumb=comma_app_state::is_thumbnail(k)) {
+          comma_core::MediaRead::MediaReady(span) =>
+            if span.is_thumbnail == comma_app_state::is_thumbnail(k) {
+              comma_app_state::MediaState::MediaHere(span.bytes, span.media_type)
+            } else { comma_app_state::MediaState::MediaRefused("invalid") }
           // (an avatar's refusal keeps the HTTP status it came with, its code alone may be the server's own)
           comma_core::MediaRead::MediaFailed(why) if comma_app_state::avatar_media_key(k) => comma_app_state::MediaState::MediaRefused(comma_app_state::avatar_refusal(why, core.media_refused_status(src)))
           comma_core::MediaRead::MediaFailed(why) => comma_app_state::MediaState::MediaRefused(why)
@@ -3906,11 +3935,11 @@ fn Bridge::wire_reads(self : Bridge) -> Unit {
     None => ()
     Some((_, _, v)) => {
     let keys : Array[String] = []
-    // (the pictures, read whole; a video plays a part at a time as its player asks (`MoreCmd::ReadMediaSpan`), never
+    // (station pictures use thumbnails, others are read whole; a video plays a part at a time as its player asks (`MoreCmd::ReadMediaSpan`), never
     // read whole first)
     for f in x.files {
       if comma_app_state::chat_file_previews_as_image(f) {
-        keys.push(comma_app_state::chat_file_key(f))
+        keys.push(comma_app_state::picture_key(f))
       }
     }
     for r in v.rows {
@@ -3925,7 +3954,8 @@ fn Bridge::wire_reads(self : Bridge) -> Unit {
           Some(src) => {
             x.media_said(k, comma_app_state::MediaState::MediaAsked)
             self.fed(comma_app_state::MoreFeed::Media(k, comma_app_state::MediaState::MediaAsked))
-            (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::LoadMedia(src)))
+            let load = if comma_app_state::is_thumbnail(k) { comma_core::ChatMoreCmd::LoadThumbnail(src) } else { comma_core::ChatMoreCmd::LoadMedia(src) }
+            (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(load))
           }
           None => ()
         }
@@ -4204,7 +4234,14 @@ fn Bridge::task_previews_from_core(self : Bridge) -> Unit {
     match entry.1 {
       // (only those whose Messages are still kept: a Ready one past the latest 16 is read again as it is next previewed,
       // never shown as empty)
-      comma_app_state::TaskPreviewState::PreviewReady(_) => if core.task_preview_kept(entry.0) { threads.push((entry.0, preview_thread_of(core.task_preview_messages(entry.0)))) }
+      comma_app_state::TaskPreviewState::PreviewReady(_) => if core.task_preview_kept(entry.0) {
+        let messages = core.task_preview_messages(entry.0)
+        let preview = preview_thread_of(messages)
+        let refs : Array[comma_core::ChatRow] = []
+        for message in messages { refs.push(comma_core::ChatRow::Message(message)) }
+        self.record_task_refs(self.group_of(entry.0), refs, preview)
+        threads.push((entry.0, preview))
+      }
       _ => ()
     }
   }
@@ -4318,7 +4355,7 @@ fn Bridge::detail_of_task(self : Bridge, task : String) -> comma_app_state::Task
   }
   let workers : Array[comma_app_state::TaskWorkerRow] = []
   for w in e.workers {
-    workers.push(comma_app_state::TaskWorkerRow::{ label: w.label, model: w.model, runtime: w.runtime, primary: w.primary, state: w.state, status: w.status })
+    workers.push(comma_app_state::TaskWorkerRow::{ participant: w.participant_id, slot: w.slot, label: w.label, model: w.model, runtime: w.runtime, primary: w.primary, state: w.state, status: w.status, live: w.live })
   }
   let (activity_groups, live_milestone) = core.task_activity_and_live(task)
   let activity : Array[comma_app_state::TaskActivityRow] = []
@@ -4362,11 +4399,15 @@ fn Bridge::task_detail_from_core(self : Bridge) -> Unit {
     comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::InboxOpen(id) => id
     _ => ""
   }
-  let at = (open, core.version_task_edits(), core.version_chats())
+  let at = (open, core.version_task_edits(), core.version_chats(), core.version_task_work())
   if at == x.task_detail_at {
     return
   }
   x.task_detail_at = at
+  let review = core.task_review(open)
+  if review != self.model.more.task_review.untracked() {
+    self.fed(comma_app_state::MoreFeed::TaskReview(review))
+  }
   let detail = if open == "" { None } else { Some(self.detail_of_task(open)) }
   if detail != x.task_detail_seen {
     x.task_detail_seen = detail

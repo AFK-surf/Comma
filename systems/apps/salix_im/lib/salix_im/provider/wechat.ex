@@ -1,6 +1,8 @@
 defmodule SalixIM.Provider.WeChat do
   @moduledoc false
 
+  require Logger
+
   import SalixIM.Provider.Util
 
   alias SalixIM.ProviderConnects
@@ -16,6 +18,7 @@ defmodule SalixIM.Provider.WeChat do
   @wechat_upload_media_type_video 2
   @wechat_upload_media_type_file 3
   @wechat_session_expired_errcode -14
+  @wechat_context_expired_errcode -2
   @wechat_api_timeout_ms 15_000
   # Connection-level failures (a stale pooled socket, a reset, a refused
   # connect) are retried with the same request body, so a replayed
@@ -23,6 +26,9 @@ defmodule SalixIM.Provider.WeChat do
   # provider may already have accepted the message.
   @wechat_retryable_transport_reasons [:closed, :econnreset, :econnrefused]
   @wechat_max_retries 2
+  @wechat_logged_errmsg_max 80
+  @wechat_scanned_errmsg_max 256
+  @wechat_logged_keys ~w(base_resp err_msg errcode errmsg message message_id msg ret upload_full_url upload_param)
 
   # ---- WeChat dispatch ----
 
@@ -33,7 +39,7 @@ defmodule SalixIM.Provider.WeChat do
       if text == "" do
         {:error, "text is required"}
       else
-        wechat_deliver(connect, fn ->
+        wechat_deliver(connect, ctx, fn ->
           wechat_send_text(
             connect["base_url"],
             connect["token"],
@@ -105,7 +111,7 @@ defmodule SalixIM.Provider.WeChat do
             end
         end
 
-      case wechat_deliver(connect, send_fun) do
+      case wechat_deliver(connect, ctx, send_fun) do
         {:ok, result} -> {:ok, Map.put(result, "filename", upload.filename)}
         other -> other
       end
@@ -122,7 +128,7 @@ defmodule SalixIM.Provider.WeChat do
     end
   end
 
-  defp wechat_deliver(connect, fun) do
+  defp wechat_deliver(connect, context_token, fun) do
     case fun.() do
       {:ok, message_id} ->
         {:ok, %{"message_id" => message_id}}
@@ -135,19 +141,31 @@ defmodule SalixIM.Provider.WeChat do
          }}
 
       {:error, reason} ->
-        maybe_mark_wechat_error(connect, reason)
+        maybe_handle_wechat_error(connect, context_token, reason)
         {:error, wechat_error_message(reason)}
     end
   end
 
-  defp maybe_mark_wechat_error(connect, reason) do
-    if wechat_session_expired_error?(reason) do
-      _ =
-        ProviderConnects.mark_im_connect_error(
-          connect["group_id"],
-          connect["connect_id"],
-          wechat_error_message(reason)
-        )
+  defp maybe_handle_wechat_error(connect, context_token, reason) do
+    cond do
+      wechat_session_expired_error?(reason) ->
+        _ =
+          ProviderConnects.mark_im_connect_error(
+            connect["group_id"],
+            connect["connect_id"],
+            wechat_error_message(reason)
+          )
+
+      wechat_context_expired_error?(reason) ->
+        _ =
+          ProviderConnects.clear_wechat_im_context(
+            connect["group_id"],
+            connect["connect_id"],
+            context_token
+          )
+
+      true ->
+        :ok
     end
 
     :ok
@@ -365,6 +383,7 @@ defmodule SalixIM.Provider.WeChat do
              [
                body: ciphertext,
                headers: [{"content-type", "application/octet-stream"}],
+               decode_body: false,
                receive_timeout: 30_000
              ] ++ wechat_retry_options()
            ) do
@@ -392,12 +411,14 @@ defmodule SalixIM.Provider.WeChat do
              json: payload,
              headers: wechat_api_headers(token),
              redirect: false,
+             # Check the status before decoding, so a bad error body keeps its status.
+             decode_body: false,
              receive_timeout: @wechat_api_timeout_ms
            ] ++ wechat_retry_options()
          ) do
       {:ok, %{status: status, body: body}} when status in 200..299 ->
         with {:ok, body} <- SalixIM.WeChatAPI.decode_body(body) do
-          wechat_check_api_error(endpoint, body)
+          wechat_check_api_error(endpoint, body, payload, token)
         end
 
       {:ok, %{status: status, body: body}} ->
@@ -408,13 +429,14 @@ defmodule SalixIM.Provider.WeChat do
     end
   end
 
-  defp wechat_check_api_error(endpoint, body) when is_map(body) do
+  defp wechat_check_api_error(endpoint, body, payload, token) when is_map(body) do
     ret = int_or_zero(body["ret"])
     errcode = int_or_zero(body["errcode"])
 
     if ret == 0 and errcode == 0 do
       {:ok, body}
     else
+      log_wechat_api_error(endpoint, body, payload, token)
       code = if errcode != 0, do: errcode, else: ret
 
       {:error,
@@ -422,6 +444,118 @@ defmodule SalixIM.Provider.WeChat do
         to_string(body["errmsg"] || "")}}
     end
   end
+
+  # A bounded diagnostic for refused calls, and the only log line that carries
+  # provider text. Redaction is best effort: it removes known request values and
+  # common address and id shapes, truncates the text, and stops it from adding log
+  # fields. It does not prove that the text holds nothing private.
+  defp log_wechat_api_error(endpoint, body, payload, token) do
+    base_resp = if is_map(body["base_resp"]), do: body["base_resp"], else: %{}
+
+    errmsg =
+      Enum.find(
+        [
+          body["errmsg"],
+          body["err_msg"],
+          body["msg"],
+          body["message"],
+          base_resp["err_msg"],
+          base_resp["errmsg"]
+        ],
+        "",
+        &(is_binary(&1) and String.trim(&1) != "")
+      )
+
+    extra_keys = map_size(Map.drop(body, @wechat_logged_keys))
+
+    fields =
+      [
+        "endpoint=#{short_wechat_endpoint(endpoint)}",
+        "ret=#{wechat_log_int(body["ret"])}",
+        "errcode=#{wechat_log_int(body["errcode"])}",
+        if(Map.has_key?(base_resp, "ret"),
+          do: "base_resp_ret=#{wechat_log_int(base_resp["ret"])}"
+        ),
+        "body_keys=#{wechat_log_keys(body)}",
+        if(extra_keys > 0, do: "extra_keys=#{extra_keys}"),
+        "errmsg_len=#{byte_size(errmsg)}",
+        "errmsg=#{wechat_log_errmsg(errmsg, wechat_request_values(payload, token))}"
+      ]
+
+    Logger.warning("wechat_api_error " <> (fields |> Enum.reject(&is_nil/1) |> Enum.join(" ")))
+  rescue
+    # The diagnostic must not change the result of the call.
+    _ -> :ok
+  end
+
+  # Only an integer selects an error path (`int_or_zero/1`), so show no other value.
+  defp wechat_log_int(nil), do: "nil"
+  defp wechat_log_int(value) when is_integer(value), do: Integer.to_string(value)
+  defp wechat_log_int(_value), do: "non_int"
+
+  defp wechat_log_keys(body) do
+    case Enum.filter(@wechat_logged_keys, &Map.has_key?(body, &1)) do
+      [] -> "none"
+      keys -> Enum.join(keys, ",")
+    end
+  end
+
+  # Request values go first: a cut through an echoed message would hide it from
+  # the exact match. The cut then bounds the work of the patterns.
+  defp wechat_log_errmsg(errmsg, request_values) do
+    errmsg
+    |> redact_wechat_values(request_values)
+    |> String.slice(0, @wechat_scanned_errmsg_max)
+    |> redact_wechat_patterns()
+    |> String.replace(~r/[\p{C}"']/u, " ")
+    |> String.replace("=", ":")
+    |> String.trim()
+    |> String.replace(~r/[\s\p{Z}]+/u, "_")
+    |> String.slice(0, @wechat_logged_errmsg_max)
+    |> case do
+      "" -> "empty"
+      text -> text
+    end
+  end
+
+  defp redact_wechat_values(text, []), do: text
+  defp redact_wechat_values(text, values), do: String.replace(text, values, "[redacted]")
+
+  defp redact_wechat_patterns(text) do
+    text
+    |> String.replace(~r/[a-z][a-z0-9+.-]*:\/\/\S+/iu, "[redacted]")
+    |> String.replace(~r/[^\s@]+@[^\s@]+\.[^\s@]+/u, "[redacted]")
+    # A long run with a digit is an id or a credential, not a word.
+    |> String.replace(
+      ~r/(?<![A-Za-z0-9_+\/-])(?=[A-Za-z_+\/-]*\d)[A-Za-z0-9_+\/-]{10,}/,
+      "[redacted]"
+    )
+  end
+
+  # Credentials and the recipient count at any length. Other strings, such as the
+  # message and each of its lines, need 4 characters, or they hide ordinary words.
+  defp wechat_request_values(payload, token) do
+    msg = payload["msg"] || %{}
+    identities = [token, msg["context_token"], msg["to_user_id"], payload["to_user_id"]]
+
+    content =
+      payload
+      |> Map.delete("base_info")
+      |> wechat_strings()
+      |> Enum.flat_map(&[&1 | String.split(&1, "\n")])
+      |> Enum.filter(&(String.length(String.trim(&1)) >= 4))
+
+    (Enum.filter(identities, &is_binary/1) ++ content)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+    |> Enum.sort_by(&byte_size/1, :desc)
+  end
+
+  defp wechat_strings(value) when is_binary(value), do: [value]
+  defp wechat_strings(value) when is_list(value), do: Enum.flat_map(value, &wechat_strings/1)
+  defp wechat_strings(value) when is_map(value), do: value |> Map.values() |> wechat_strings()
+  defp wechat_strings(_value), do: []
 
   defp wechat_retry_options do
     [
@@ -457,6 +591,18 @@ defmodule SalixIM.Provider.WeChat do
 
   defp wechat_session_expired_error?(_), do: false
 
+  defp wechat_context_expired_error?(
+         {:clawbot_api_error, "sendmessage", @wechat_context_expired_errcode, msg}
+       )
+       when is_binary(msg) do
+    msg
+    |> String.trim()
+    |> String.downcase()
+    |> String.replace(~r/[\s_]+/, "_") == "prepare_failed"
+  end
+
+  defp wechat_context_expired_error?(_), do: false
+
   defp wechat_error_message({:clawbot_api_error, endpoint, code, msg}),
     do: "clawbot #{endpoint} api error: errcode=#{code} errmsg=#{inspect(msg)}"
 
@@ -469,8 +615,10 @@ defmodule SalixIM.Provider.WeChat do
   defp wechat_error_message(%Req.TransportError{}),
     do: "WeChat is temporarily unreachable. Try again later."
 
+  defp wechat_error_message(:wechat_unavailable), do: "clawbot invalid response"
   defp wechat_error_message(reason) when is_binary(reason), do: reason
-  defp wechat_error_message(reason), do: inspect(reason)
+  # An unexpected reason can hold the response body. Do not show it.
+  defp wechat_error_message(_reason), do: "clawbot unexpected error"
 
   # Match Tencent's filename-based video MIME routing; this does not inspect codecs.
   defp wechat_video_path?(path) do

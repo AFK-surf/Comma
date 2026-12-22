@@ -525,6 +525,14 @@ fn Core::requests_read_lists(self : Core, r : ReqRead) -> Unit {
     return
   }
   let ws = r.target.unwrap_or("")
+  // The two visible lists can be shown independently of live grants, links and targets.
+  if ws != "" && !t.shown.contains(r.prefer) && self.snapshot(snapshot_key(ws, "requests", "")) is Some(v) &&
+    v.get("incoming") is Some(a) && v.get("sent") is Some(b) &&
+    comma_protocol::decode_incoming_task_page(a, "$") is Ok((rows, _)) &&
+    comma_protocol::decode_sent_task_requests(b, "$") is Ok(sent) {
+    t.shown.set(r.prefer, RequestsPage::{ ..requests_page_empty, workspace: Some(ws), received: Some(rows), sent: Some(sent) })
+    self.bump_extra()
+  }
   let swarm = r.target is Some(_) && swarm_kind(r.kind)
   let off = match t.swarm_off_at.get(ws) {
     Some(at) => self.now_ms() - at < SWARM_OFF_RECHECK_MS
@@ -597,7 +605,15 @@ fn Core::requests_part_answered(self : Core, id : Int, part : String, r : HttpRe
     }
     return
   }
-  self.on_product_alive(mark, r, timed_out, fn(v : json::Json) { self.requests_part(id, part, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.requests_part(id, part, Err(e.code)) })
+  self.on_product_alive(mark, r, timed_out, fn(v : json::Json) { self.requests_part(id, part, Ok(v)) }, fn(e : comma_protocol::ApiError) {
+    if (part == "incoming" || part == "sent") && access_lost(e) && self.treq.reads.get(id) is Some(rd) && self.treq.seq.get(rd.prefer) == Some(rd.seq) && rd.target is Some(ws) {
+      self.save_snapshot(snapshot_key(ws, "requests", ""), None)
+      self.treq.extras.remove(ws)
+      self.treq.shown.remove(rd.prefer)
+      self.bump_extra()
+    }
+    self.requests_part(id, part, Err(e.code))
+  })
 }
 
 // One list of a read answered.
@@ -711,6 +727,9 @@ fn Core::requests_part_came(self : Core, r : ReqRead) -> Unit {
       Some(all)
     }
     None => was.received
+  }
+  if ws is Some(w) && incoming.is_some() && sent.is_some() && r.got.get("incoming") is Some(Ok(a)) && r.got.get("sent") is Some(Ok(b)) {
+    self.save_snapshot(snapshot_key(w, "requests", ""), Some(comma_protocol::jobj([("incoming", a), ("sent", b)])))
   }
   let shown_grants = if grants is Some(_) { grants } else { was.grants }
   let shown_sent = if sent is Some(_) { sent } else { was.sent }
@@ -1050,10 +1069,40 @@ fn request_refusal_code(req : ExtraReq, e : comma_protocol::ApiError, r : HttpRe
         let said = match body { Some(b) => (b.get_str("reason").unwrap_or(""), b.get_str("exhaustion_scope").unwrap_or("")); None => ("", "") }
         let reason = if e.code == "budget_exhausted" { "insufficient_credits" } else { said.0 }
         "billing:" + reason + ":" + said.1
+      } else if e.code == "task_run_refused" {
+        let body = match r { HttpResult::Answered(_, _, b) => comma_protocol::parse_body(b); _ => None }
+        match body {
+          Some(v) => {
+            let d = v.get("detail").unwrap_or(v)
+            "task_run_refused:" + d.get_str("reason").unwrap_or("") + ":" + d.get_str("message").unwrap_or(v.get_str("message").unwrap_or(""))
+          }
+          None => e.code
+        }
       } else {
         e.code
       }
     _ => e.code
+  }
+}
+
+// Use the page's load sequence as its mutation fence. A load coalesced with the
+// old one still runs when that read ends, but none of its older rows can publish.
+fn Core::commit_request(self : Core, ws : String, id : String, value : Option[json::Json], outgoing~ : Bool = false) -> Unit {
+  let t = self.treq
+  for p in t.reading.keys() {
+    if t.reading.get(p) is Some(rd) && rd.target == Some(ws) { let _ = self.requests_bump_seq(p) }
+  }
+  let key = snapshot_key(ws, "requests", "")
+  if self.snapshot(key, touch=false) is Some(v) && v.get("incoming") is Some(incoming) && v.get("sent") is Some(sent) {
+    let page = if outgoing { sent } else { incoming }
+    let rows = match page.get("data") { Some(json::Json::Array(xs)) => xs; _ => return }
+    let next : Array[json::Json] = []
+    for row in rows {
+      if row.get_str("id") != Some(id) { next.push(row) } else if value is Some(updated) { next.push(updated) }
+    }
+    let changed = comma_protocol::jobj([("data", json::Json::Array(next)), ("next_cursor", page.get("next_cursor").unwrap_or(json::Json::Null))])
+    let (a, b) = if outgoing { (incoming, changed) } else { (changed, sent) }
+    self.save_snapshot(key, Some(comma_protocol::jobj([("incoming", a), ("sent", b)])))
   }
 }
 
@@ -1080,36 +1129,36 @@ fn Core::requests_call_result(self : Core, c : ReqCall, r : Result[json::Json, S
     }
     ExtraReq::TaskRequestAccepted(ws, _key, req_id) =>
       match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
-        Ok(row) =>
+        Ok(row) => {
+          if r is Ok(raw) { self.commit_request(ws, row.id, Some(raw)) }
+          // The accepted task opens after the page refresh. Keep the page's
+          // prior result on a session change, but never restore it on restart.
           self.requests_call_done(id, None, fn() {
-            if self.requests_extra(ws, row.id) {
-              self.requests_update_incoming(ws, [row], None)
-            }
+            if self.requests_extra(ws, row.id) { self.requests_update_incoming(ws, [row], None) }
             match (row.task_id, row.task_group_id) {
               (Some(task), Some(group)) if ws == self.extra.workspace => c.accepted = Some((req_id, group, task))
               _ => ()
             }
           })
+        }
         Err(e) => self.requests_call_settled(id, Some(e))
       }
     ExtraReq::TaskRequestAction(ws, _) =>
       match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
-        Ok(row) =>
-          self.requests_call_done(id, None, fn() {
-            if self.requests_extra(ws, row.id) {
-              self.requests_update_incoming(ws, [row], None)
-            }
-          })
+        Ok(row) => {
+          if r is Ok(raw) { self.commit_request(ws, row.id, Some(raw)) }
+          self.requests_update_incoming(ws, [row], None)
+          self.requests_call_done(id, None, fn() { () })
+        }
         Err(e) => self.requests_call_settled(id, Some(e))
       }
     ExtraReq::TaskRequestAnswered(ws, _, req_id) =>
       match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
-        Ok(row) =>
-          self.requests_call_done(id, None, fn() {
-            if self.requests_extra(ws, row.id) {
-              self.requests_update_incoming(ws, [row], None)
-            }
-          })
+        Ok(row) => {
+          if r is Ok(raw) { self.commit_request(ws, row.id, Some(raw)) }
+          self.requests_update_incoming(ws, [row], None)
+          self.requests_call_done(id, None, fn() { () })
+        }
         // (refused: an extra row read again by itself, any other the pages; then the refusal)
         Err(e) =>
           if self.requests_extra(ws, req_id) {
@@ -1141,6 +1190,7 @@ fn Core::requests_call_result(self : Core, c : ReqCall, r : Result[json::Json, S
       match err_of(r) {
         Some(e) => self.requests_call_settled(id, Some(e))
         None => {
+          self.commit_request(ws, req_id, None)
           self.requests_drop_extra(ws, req_id)
           self.requests_reread_for(id, fn() { self.requests_call_settled(id, None) })
         }
@@ -1196,7 +1246,19 @@ fn Core::requests_call_result(self : Core, c : ReqCall, r : Result[json::Json, S
         Ok(_) => self.requests_call_done(id, None, fn() { () })
         Err(e) => self.requests_call_settled(id, Some(e))
       }
-    // (the others: grants, blocks, a request sent, the sent requests, the linked accounts: no answer read)
+    ExtraReq::SentRequestChange(ws, key) => {
+      // A hide or withdrawal may return no replacement row. Do not restore its old state.
+      if r is Ok(raw) {
+        let rid = key.slice("sent_request:".length(), key.length()).to_string()
+        let value = match comma_protocol::decode_sent_task_request(raw, "$") {
+          Ok(row) if row.id == rid => Some(raw)
+          _ => None
+        }
+        self.commit_request(ws, rid, value, outgoing=true)
+      }
+      self.requests_call_done(id, err_of(r), fn() { () })
+    }
+    // (the others: grants, blocks, a request sent, the linked accounts: no answer read)
     _ => self.requests_call_done(id, err_of(r), fn() { () })
   }
 }

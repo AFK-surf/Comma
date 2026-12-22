@@ -118,3 +118,63 @@ test("Electron Shell waits for the install and reports the mesh probe independen
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Workflow Checks runs each assigned script suite once", async (t) => {
+  const root = join(lanes, "../../..");
+  const temp = mkdtempSync(join(tmpdir(), "workflow-checks-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const { stdout: script } = await run("ruby", [
+    "-ryaml", "-e",
+    `steps = YAML.safe_load(File.read(ARGV.first), aliases: true).fetch("jobs").fetch("workflow-checks").fetch("steps")
+     print steps.find { |s| s["id"] == "workflow-tests" }.fetch("run")`,
+    join(root, ".github/workflows/client-checks.yml"),
+  ]);
+  // Capture the actual runner inputs after Bash has expanded the arguments.
+  const { stdout } = await run("bash", ["-eo", "pipefail", "-c", `
+    node() {
+      test "$PWD" = "$REPO/clients"
+      test "$1" = --import
+      test "$2" = ../scripts/test-network-guard.mjs
+      test "$3" = --test
+      shift 3
+      for file in "$@"; do
+        case "$file" in --test-concurrency=*) continue ;; esac
+        echo "node $file"
+      done
+    }
+    python3() {
+      if [[ "$3" == discover ]]; then
+        compgen -G "$5/\${7:-test*.py}" >/dev/null
+        echo "python $5/\${7:-test*.py}"
+      else
+        test -f "\${!#}"
+        echo "python \${!#}"
+      fi
+    }
+    ${script}
+  `], { cwd: root, env: { PATH: process.env.PATH, REPO: root, RUNNER_TEMP: temp } });
+
+  const inputs = (prefix) => stdout.split("\n").filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length));
+  const elsewhere = [
+    "../scripts/generate-model-catalog.test.mjs", // profiles.yml
+    "../scripts/publish-runtime-bundles.test.mjs", // systems-docker.yml
+    "../scripts/wait-pion-ci.test.mjs", // comma-pion-desktop-staging.yml
+    "../scripts/prompt-ab-compare.test.mjs", // standalone prompt-ab-compare.mjs
+  ];
+  const files = readdirSync(join(root, "scripts")).filter((name) => name.endsWith(".test.mjs"));
+  assert.deepEqual([...inputs("node "), ...elsewhere].sort(), files.map((name) => `../scripts/${name}`).sort());
+  assert.deepEqual(inputs("python ").sort(), [
+    ".github/scripts/test_android*.py",
+    ".github/scripts/test_public_mirror.py",
+    ".github/scripts/test_fetch_prebuilt_pion.py",
+    ".github/scripts/test_prune_actions_caches.py",
+    ".github/scripts/test_write_gke_kubeconfig.py",
+    ".github/scripts/test_queue_changes.py",
+    ".github/scripts/test_queue_ci_reuse.py",
+    ".github/scripts/test_selfhost_prepare.py",
+    ".github/scripts/test_systems_e2e_gate.py",
+    "clients/apps/electron/scripts/test_configure_macos_signing.py",
+    ".github/actions/r2-artifact/test_transfer.py",
+    ".github/actions/setup-macos-cache/test*.py",
+  ].sort());
+});

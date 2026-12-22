@@ -65,7 +65,7 @@ let WX_NO_CATALOG : comma_protocol::LabelCatalog = comma_protocol::LabelCatalog:
 
 let WX_NO_SUMMARY : comma_protocol::BillingSummary = comma_protocol::BillingSummary::{ billing_account_id: "", current_credits: -1L, non_llm_credits: 0L, non_llm_expires_at: "", workspace_kind: None, org_name: None, managed_by_org: false, team_pool_status: "", team_pool_remaining: None, team_member_remaining: None, team_pool: None, subscription: None, grants: [] }
 
-let WX_NO_BRIEFING : comma_protocol::BriefingSettings = comma_protocol::BriefingSettings::{ member_mode: false, auto_sources: false, schedule_on: false, hour: -1, minute: -1, timezone: "", sources: [] }
+let WX_NO_BRIEFING : comma_protocol::BriefingSettings = comma_protocol::BriefingSettings::{ sources_checked: false, member_mode: false, auto_sources: false, schedule_on: false, hour: -1, minute: -1, timezone: "", sources: [] }
 
 fn wx(c : ExtraCmd) -> CoreCmd {
   CoreCmd::Extra(c)
@@ -312,6 +312,9 @@ test "settings e2e: Voice preferences, custom voice, preview, 2-step SMS verify,
   debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/integrations/voice/numbers/verify-start") == "{\"e164\":\"+14155550199\",\"line\":\"+14155550100\"}", "verify start passes line")
   debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/integrations/voice/numbers/verify-start", 200, "{\"e164\":\"+14155550199\",\"status\":\"pending\"}"), "verify start ok")
   debug_assert(h.core.extra().voice_verify_sent == "+14155550199", "verify sent recorded")
+  h.cmd(wx(ExtraCmd::VoiceVerifyStart("+14155550199", "+14155550100")))
+  debug_assert(h.core.extra().voice_verify_sent == "+14155550199", "P-339 resend keeps the code step while pending")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/integrations/voice/numbers/verify-start", 400, "{}") && h.core.extra().voice_verify_sent == "+14155550199", "failed resend keeps the code step")
   h.cmd(wx(ExtraCmd::ClearVoiceVerify))
   debug_assert(h.core.extra().voice_verify_sent == "", "ClearVoiceVerify resets step 2 state")
   h.cmd(wx(ExtraCmd::VoiceVerifyStart("+14155550199", "+14155550100")))
@@ -334,4 +337,22 @@ test "settings e2e: Voice preferences, custom voice, preview, 2-step SMS verify,
   h.cmd(wx(ExtraCmd::VoiceSetKeyActive("vk_new", false)))
   debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/voice-api-keys/vk_new") == "{\"status\":\"disabled\"}", "disable key body")
   debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/voice-api-keys/vk_new", 200, "{\"key_id\":\"vk_new\",\"name\":\"Studio\",\"prefix\":\"cvk_\",\"status\":\"disabled\"}"), "disable key ok")
+}
+
+test "P-336 only clear the confirmed workspace and report busy, failure and success" {
+  let h = wx_host()
+  let path = "/v1/comma/workspaces/ws_1/browsers/clear-storage"
+  h.cmd(wx(ExtraCmd::ClearBrowserStorage("ws_other", false)))
+  debug_assert(!h.core.extra().busy.contains("browser:clear"), "stale confirmation ignored")
+  h.cmd(wx(ExtraCmd::ClearBrowserStorage("ws_1", false)))
+  debug_assert(wx_body(h, "POST", path) == "{}", "workspace scoped POST")
+  debug_assert(h.respond("POST", path, 409, "{\"error\":\"browser_shared_profile_in_use\"}"), "busy response")
+  debug_assert(h.core.extra().browser_clear == Some(("ws_1", "busy")), "active browser")
+  h.cmd(wx(ExtraCmd::ClearBrowserStorage("ws_1", false)))
+  debug_assert(h.respond("POST", path, 400, "{}") && h.core.extra().browser_clear == Some(("ws_1", "failed")), "failure")
+  h.cmd(wx(ExtraCmd::ClearBrowserStorage("ws_1", false)))
+  debug_assert(h.respond("POST", path, 200, "{\"cleared\":false}") && h.core.extra().browser_clear == Some(("ws_1", "failed")), "no local clear without positive confirmation")
+  h.cmd(wx(ExtraCmd::ClearBrowserStorage("ws_1", false)))
+  debug_assert(h.core.take_browser_partition_clear() == None, "no local work for busy or failed responses")
+  debug_assert(h.respond("POST", path, 200, "{\"cleared\":true}") && h.core.extra().browser_clear == Some(("ws_1", "cleared")), "success")
 }

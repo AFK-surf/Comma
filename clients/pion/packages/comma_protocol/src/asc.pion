@@ -1,0 +1,159 @@
+// app-store-connect.ts and contract.ts. The order here is the launch checklist's phase order.
+import "json"
+
+pub let asc_views : Array[String] = ["xcode-cloud", "testflight", "app-info", "iap", "app-clips", "app-review", "aso", "sales-reports"]
+
+#derive(Eq)
+pub struct AscApp {
+  id : String
+  name : String
+  bundle_id : String
+  sku : Option[String]
+  primary_locale : Option[String]
+  icon_url : Option[String]
+}
+
+#derive(Eq)
+pub struct AscStatus {
+  plugin_enabled : Bool
+  connected : Bool
+  needs_reauthorization : Bool
+  has_vendor_number : Bool
+  default_app_id : Option[String]
+  default_app_name : Option[String]
+  default_bundle_id : Option[String]
+  default_app_icon_url : Option[String]
+  apps : Array[AscApp]
+}
+
+#derive(Eq)
+pub enum AscProblem {
+  Disabled
+  NotConnected
+  Reauthorize
+  LoadFailed
+}
+
+#derive(Eq)
+pub enum AscConnectResult {
+  Connected
+  TaskStarted(String, String)
+}
+
+#derive(Eq)
+pub struct AscSummaryItem {
+  view : String
+  text : String
+  tone : String
+}
+
+#derive(Eq)
+pub struct AscSummary {
+  app_id : String
+  cached : Bool
+  generated_at : Option[String]
+  items : Array[AscSummaryItem]
+}
+
+pub fn AscStatus::app(self : AscStatus) -> Option[AscApp] {
+  for a in self.apps {
+    if Some(a.id) == self.default_app_id { return Some(a) }
+  }
+  if self.apps.length() > 0 { Some(self.apps[0]) } else { None }
+}
+
+pub fn AscStatus::problem(self : AscStatus) -> Option[AscProblem] {
+  if !self.plugin_enabled { Some(AscProblem::Disabled) }
+  else if self.needs_reauthorization { Some(AscProblem::Reauthorize) }
+  else if !self.connected { Some(AscProblem::NotConnected) }
+  else if self.app() is None { Some(AscProblem::LoadFailed) }
+  else { None }
+}
+
+pub fn asc_problem(code : String) -> AscProblem {
+  match code {
+    "plugin_disabled" => AscProblem::Disabled
+    "not_connected" => AscProblem::NotConnected
+    "reauthorization_required" => AscProblem::Reauthorize
+    _ => AscProblem::LoadFailed
+  }
+}
+
+pub fn decode_asc_status(v : json::Json) -> Result[AscStatus, DecodeError] {
+  let apps : Array[AscApp] = []
+  for i, a in req_array(v, "apps", "$")? {
+    let p = "$.apps[" + i.to_string() + "]"
+    apps.push(AscApp::{
+      id: req_str(a, "id", p)?, name: req_str(a, "name", p)?, bundle_id: req_str(a, "bundle_id", p)?,
+      sku: nullish_str(a, "sku", p)?, primary_locale: nullish_str(a, "primary_locale", p)?, icon_url: nullish_str(a, "icon_url", p)?,
+    })
+  }
+  for key in ["default_app_id", "default_app_name", "default_bundle_id"] {
+    if v.get(key) is None { return Err(DecodeError::new("$." + key, "missing field")) }
+  }
+  Ok(AscStatus::{
+    plugin_enabled: req_bool(v, "plugin_enabled", "$")?, connected: req_bool(v, "connected", "$")?,
+    needs_reauthorization: req_bool(v, "needs_reauthorization", "$")?, has_vendor_number: req_bool(v, "has_vendor_number", "$")?,
+    default_app_id: nullish_str(v, "default_app_id", "$")?, default_app_name: nullish_str(v, "default_app_name", "$")?,
+    default_bundle_id: nullish_str(v, "default_bundle_id", "$")?, default_app_icon_url: nullish_str(v, "default_app_icon_url", "$")?,
+    apps,
+  })
+}
+
+pub fn decode_asc_summary(v : json::Json) -> Result[AscSummary, DecodeError] {
+  let items : Array[AscSummaryItem] = []
+  for i, row in req_array(v, "items", "$")? {
+    let p = "$.items[" + i.to_string() + "]"
+    let view = req_str(row, "view", p)?
+    let tone = req_str(row, "tone", p)?
+    if !asc_views.contains(view) || !["attention", "progress", "neutral"].contains(tone) {
+      return Err(DecodeError::new(p, "unknown view or tone"))
+    }
+    items.push(AscSummaryItem::{ view, tone, text: req_str(row, "text", p)? })
+  }
+  Ok(AscSummary::{ app_id: req_str(v, "app_id", "$")?, cached: req_bool(v, "cached", "$")?, generated_at: nullish_str(v, "generated_at", "$")?, items })
+}
+
+pub fn decode_asc_connect(v : json::Json) -> Result[AscConnectResult, DecodeError] {
+  let status = req_str(v, "status", "$")?
+  let group = nullish_str(v, "group_id", "$")?.unwrap_or("")
+  let conv = nullish_str(v, "conversation_id", "$")?.unwrap_or("")
+  if status == "task_started" && group != "" && conv != "" {
+    Ok(AscConnectResult::TaskStarted(group, conv))
+  } else {
+    Ok(AscConnectResult::Connected)
+  }
+}
+
+pub fn asc_path(ws : String, op : String, app : String, locale : String, fresh : Bool) -> String {
+  let path = plugin_path(ws, "app-store-connect") + "/" + op
+  if app == "" { return path }
+  path + "?app_id=" + enc(app) + match op {
+    "summary" => "&locale=" + enc(if locale == "" { "en" } else { locale }) + (if fresh { "&refresh=1" } else { "" })
+    "aso" => "&country=us"
+    "sales-reports" => "&days=30"
+    "app-review" => "&platform=IOS"
+    _ => ""
+  }
+}
+
+// Only the displayed account and panel cross the bridge. View payloads stay in Core.
+#derive(Eq)
+pub struct AscSnapshot {
+  workspace : String
+  status : Option[AscStatus]
+  summary : Option[AscSummary]
+  problem : Option[AscProblem]
+  task : Option[(String, String)]
+  reading : Bool
+  acting : String
+  failed_action : String
+  stale : Bool
+  view : String
+  read_at : Option[Int64]
+}
+
+pub fn asc_empty(ws : String) -> AscSnapshot {
+  AscSnapshot::{ workspace: ws, status: None, summary: None, problem: None, task: None, reading: false,
+    acting: "", failed_action: "", stale: false, view: "", read_at: None }
+}

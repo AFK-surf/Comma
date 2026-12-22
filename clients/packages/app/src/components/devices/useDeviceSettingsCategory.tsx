@@ -8,7 +8,7 @@ import {
   useScreenDevicesEnabled,
   useScreenListing,
 } from "../remote-screen/useScreenListing";
-import { useNavigate } from "@tanstack/react-router";
+import { useRouter } from "@tanstack/react-router";
 import { spacedMessage } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge } from "@comma/native-bridge";
@@ -136,7 +136,7 @@ export function useDeviceSettingsCategory(
 ): SettingsCategoryDefinition {
   const m = useCommaMessages();
   const locale = useCommaLocale();
-  const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const registry = useOptionalChatActionRegistry();
   const overlay = useCommaSettingsOverlay();
   const routerFloating = useOptionalRouterChatFloatingActions();
@@ -257,7 +257,7 @@ export function useDeviceSettingsCategory(
   const showOnHome = (screen: PendingScreen) => {
     requestScreenOnHome(screen);
     overlay.closeSettings();
-    void navigate({ to: "/" });
+    void router?.navigate({ to: "/" });
   };
   const changeAccess = async (
     device: ShownDevice | undefined,
@@ -715,7 +715,7 @@ export function useDeviceSettingsCategory(
         if (routerFloating?.enabled) {
           routerFloating.open({ focus: true });
         } else {
-          await navigate({ to: "/" });
+          await router?.navigate({ to: "/" });
         }
         uiClock.frame(() => {
           findActiveRouterComposerEditor()?.focus();

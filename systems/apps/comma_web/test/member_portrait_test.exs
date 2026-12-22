@@ -511,7 +511,7 @@ defmodule CommaWeb.MemberPortraitTest do
     assert entry["watch"] == ["term:河昱雅颂府", "term:同华玥府"]
   end
 
-  test "with_targets applies past minute 15, targets reserves slots for interest terms, and router_quiet requires Jev verification" do
+  test "with_targets applies past minute 15, targets keeps all work terms alongside interest terms, and router_quiet requires Jev verification" do
     statements = [
       %{
         "text" =>
@@ -526,7 +526,8 @@ defmodule CommaWeb.MemberPortraitTest do
     targets = MemberPortrait.targets(statements)
     assert "Live2D" in targets["terms"]
     assert "NanoBanana" in targets["terms"]
-    assert length(targets["terms"]) == 5
+    assert length(targets["work_terms"]) == 5
+    assert length(targets["terms"]) == 7
 
     # Minute 42 (outside the old <15 minute window) must still attach memberTargets.
     late_in_hour = ~U[2026-12-10 09:42:00Z]
@@ -554,6 +555,29 @@ defmodule CommaWeb.MemberPortraitTest do
     refute Enum.any?(filtered_with_ctx, &(&1["signal"] == "router_quiet"))
   end
 
+  test "targets retains all 14 work terms without truncation or displacement by interest terms" do
+    work_watch = Enum.map_join(1..14, ", ", &"term:WorkTerm#{&1}")
+
+    statements = [
+      %{"text" => "About you · duty: owns core services · 2026-12-01 · watch: #{work_watch}"},
+      %{
+        "text" =>
+          "About you · interest: hardware hobbies · 2026-12-01 · watch: term:InterestOne, term:InterestTwo"
+      },
+      %{
+        "text" => "About you · exclusion: muted promo · 2026-12-01 · watch: term:ExcludedTerm"
+      }
+    ]
+
+    targets = MemberPortrait.targets(statements)
+    expected_work = for i <- 1..14, do: "WorkTerm#{i}"
+
+    assert targets["work_terms"] == expected_work
+    assert targets["terms"] == expected_work ++ ["InterestOne", "InterestTwo"]
+    refute "InterestOne" in targets["work_terms"]
+    refute "ExcludedTerm" in targets["terms"]
+  end
+
   test "feedback_signals protects direct work obligation links from Home-silence ignored_automatic muting" do
     now_ms = 10 * 24 * 60 * 60 * 1000
     old_ms = now_ms - 72 * 60 * 60 * 1000
@@ -565,6 +589,7 @@ defmodule CommaWeb.MemberPortraitTest do
            "automatic" => true,
            "account_id" => "ca-gh",
            "state" => "active",
+           "home_message_id" => "msg-#{prefix}-#{i}",
            "subject" => "Review PR ##{i}",
            "source_url" => "https://github.com/AFK-surf/#{prefix}/pull/#{i}",
            "decision" => %{"decision" => "notify"},
@@ -746,5 +771,1354 @@ defmodule CommaWeb.MemberPortraitTest do
     assert Enum.sum(Enum.map(viewed, &byte_size/1)) <= 9_216
 
     assert MemberPortrait.timeout(%Oban.Job{}) == 150_000
+  end
+
+  test "delivery_engagement separates OTP from regular buckets, counts strong engagement receipts, and excludes quiet/agent/expired entries" do
+    now_ms = 20 * 86_400_000
+    old_72h = now_ms - 72 * 3_600_000
+    recent_2h = now_ms - 2 * 3_600_000
+    expired_15d = now_ms - 15 * 86_400_000
+
+    interactions = %{
+      "otp-copied" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gmail",
+        "pool" => "code",
+        "state" => "active",
+        "home_message_id" => "msg-otp-1",
+        "subject" => "Login code 123456",
+        "source_url" => "https://mail.google.com/mail/u/0/#inbox/otp1",
+        "decision" => %{"decision" => "notify"},
+        "assessment" => %{"code" => true, "link" => "account"},
+        "changed_at" => recent_2h
+      },
+      "otp-unacted" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gmail",
+        "pool" => "code",
+        "state" => "active",
+        "home_message_id" => "msg-otp-2",
+        "subject" => "Security code 654321",
+        "source_url" => "https://mail.google.com/mail/u/0/#inbox/otp2",
+        "decision" => %{"decision" => "notify"},
+        "assessment" => %{"code" => true, "link" => "account"},
+        "changed_at" => old_72h
+      },
+      "gh-link-opened" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-gh-1",
+        "subject" => "Build failed #1",
+        "source_url" => "https://github.com/AFK-surf/alpha/pull/1",
+        "decision" => %{"decision" => "notify"},
+        "assessment" => %{"link" => "authored"},
+        "changed_at" => old_72h
+      },
+      "gh-home-replied" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-gh-2",
+        "subject" => "Build failed #2",
+        "source_url" => "https://github.com/AFK-surf/alpha/pull/2",
+        "decision" => %{"decision" => "notify"},
+        "assessment" => %{"link" => "authored"},
+        "changed_at" => old_72h
+      },
+      "gh-handled" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "handled",
+        "resolution" => %{"summary" => "Done"},
+        "subject" => "Build failed #3",
+        "source_url" => "https://github.com/AFK-surf/alpha/pull/3",
+        "decision" => %{"decision" => "notify"},
+        "assessment" => %{"link" => "authored"},
+        "changed_at" => old_72h
+      },
+      "gh-dismissed" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "handled",
+        "resolution" => "dismissed",
+        "subject" => "Build failed #4",
+        "source_url" => "https://github.com/AFK-surf/alpha/pull/4",
+        "decision" => %{"decision" => "notify"},
+        "assessment" => %{"link" => "authored"},
+        "changed_at" => old_72h
+      },
+      "gh-unengaged" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-gh-unengaged",
+        "subject" => "Build failed #5",
+        "source_url" => "https://github.com/AFK-surf/alpha/pull/5",
+        "decision" => %{"decision" => "notify"},
+        "assessment" => %{"link" => "authored"},
+        "changed_at" => old_72h
+      },
+      "gh-quiet-excluded" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "quiet",
+        "subject" => "Quiet item",
+        "source_url" => "https://github.com/AFK-surf/alpha/pull/6",
+        "changed_at" => old_72h
+      },
+      "gh-expired-excluded" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "subject" => "Old item",
+        "source_url" => "https://github.com/AFK-surf/alpha/pull/7",
+        "decision" => %{"decision" => "notify"},
+        "changed_at" => expired_15d
+      },
+      "task-excluded" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "task",
+        "state" => "active",
+        "subject" => "Task stop",
+        "source_url" => "https://github.com/AFK-surf/alpha/pull/8",
+        "decision" => %{"decision" => "notify"},
+        "changed_at" => old_72h
+      }
+    }
+
+    receipts = [
+      %{
+        "message_id" => "msg-otp-1",
+        "key" => "otp-copied",
+        "action" => "copied",
+        "first_at" => recent_2h
+      },
+      %{
+        "message_id" => "msg-gh-1",
+        "key" => "gh-link-opened",
+        "action" => "link_opened",
+        "first_at" => old_72h + 1000
+      }
+    ]
+
+    home_messages = [
+      %{
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => "u1",
+        "reply_to_message_id" => "msg-gh-2",
+        "content" => [%{"type" => "text", "text" => "Checking this now"}],
+        "metadata" => %{}
+      }
+    ]
+
+    profile = %Comma.Data.RecommendationProfile{user_id: "u1"}
+
+    result =
+      MemberPortrait.delivery_engagement(
+        profile,
+        [],
+        interactions,
+        receipts,
+        home_messages,
+        now_ms
+      )
+
+    assert result["otp"] == %{"sent" => 2, "copied" => 1}
+    assert [bucket] = result["buckets"]
+    assert bucket["bucket"] == "repo:AFK-surf/alpha"
+    assert bucket["sent"] == 5
+    assert bucket["engaged"] == 3
+    assert bucket["dismissed"] == 1
+    assert bucket["unengaged"] == 1
+  end
+
+  test "feedback_signals admits high-frequency zero-engagement authored/assigned/account buckets while protecting redlines and engaged buckets" do
+    now_ms = 20 * 86_400_000
+    old_ms = now_ms - 72 * 3_600_000
+
+    build_n = fn prefix, n, link, extra ->
+      Map.new(1..n, fn i ->
+        {"#{prefix}-#{i}",
+         Map.merge(
+           %{
+             "automatic" => true,
+             "account_id" => "ca-gh",
+             "state" => "active",
+             "home_message_id" => "msg-#{prefix}-#{i}",
+             "subject" => "Routine PR update ##{i}",
+             "source_url" => "https://github.com/AFK-surf/#{prefix}/pull/#{i}",
+             "decision" => %{"decision" => "notify"},
+             "assessment" => %{"link" => link, "role" => "act"},
+             "changed_at" => old_ms
+           },
+           extra
+         )}
+      end)
+    end
+
+    interactions =
+      build_n.("authored-4", 4, "authored", %{})
+      |> Map.merge(build_n.("account-4", 4, "account", %{}))
+      |> Map.merge(build_n.("authored-engaged", 5, "authored", %{}))
+      |> Map.merge(build_n.("named-5", 5, "named", %{}))
+      |> Map.merge(build_n.("dm-5", 5, "authored", %{"channel" => "DM with Alice"}))
+      |> Map.merge(
+        build_n.("due-5", 5, "authored", %{
+          "assessment" => %{"link" => "authored", "due" => "2026-12-30T18:00:00Z"}
+        })
+      )
+      |> Map.merge(
+        build_n.("irrev-5", 5, "authored", %{
+          "assessment" => %{"link" => "authored", "reversible" => false}
+        })
+      )
+
+    receipts = [
+      %{
+        "message_id" => "msg-authored-engaged-1",
+        "key" => "authored-engaged-1",
+        "action" => "link_opened",
+        "first_at" => old_ms + 500
+      }
+    ]
+
+    signals =
+      MemberPortrait.feedback_signals(nil, [], interactions, [], now_ms,
+        interaction_receipts: receipts
+      )
+
+    by_bucket = Map.new(signals, &{&1["bucket"], &1})
+
+    assert by_bucket["repo:AFK-surf/authored-4"]["signal"] == "ignored_automatic"
+    assert by_bucket["repo:AFK-surf/authored-4"]["sent"] == 4
+    assert by_bucket["repo:AFK-surf/authored-4"]["engaged"] == 0
+    assert by_bucket["repo:AFK-surf/account-4"]["signal"] == "ignored_automatic"
+
+    refute Map.has_key?(by_bucket, "repo:AFK-surf/authored-engaged")
+    refute Map.has_key?(by_bucket, "repo:AFK-surf/named-5")
+    refute Map.has_key?(by_bucket, "DM with Alice")
+    refute Map.has_key?(by_bucket, "repo:AFK-surf/due-5")
+    refute Map.has_key?(by_bucket, "repo:AFK-surf/irrev-5")
+  end
+
+  test "borderline_noise_candidates filters scope_rules, 30-day reflection cooldown, OTP, and redlines" do
+    now_ms = 40 * 86_400_000
+    old_72h = now_ms - 72 * 3_600_000
+
+    build_entries = fn prefix, count, url_base, extra ->
+      Map.new(1..count, fn i ->
+        {"#{prefix}-#{i}",
+         Map.merge(
+           %{
+             "owner_id" => "u1",
+             "automatic" => true,
+             "account_id" => "src_gh",
+             "state" => "active",
+             "home_message_id" => "msg-#{prefix}-#{i}",
+             "subject" => "Bot digest ##{i}",
+             "source_url" => "#{url_base}/#{i}",
+             "decision" => %{"decision" => "notify"},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_72h
+           },
+           extra
+         )}
+      end)
+    end
+
+    entries =
+      build_entries.("covered", 4, "https://github.com/AFK-surf/covered/pull", %{})
+      |> Map.merge(build_entries.("asked", 4, "https://github.com/AFK-surf/asked/pull", %{}))
+      |> Map.merge(
+        build_entries.("named", 4, "https://github.com/AFK-surf/named/pull", %{
+          "assessment" => %{"link" => "named"}
+        })
+      )
+      |> Map.merge(
+        build_entries.("otp", 4, "https://mail.google.com/mail/u/0/#inbox", %{
+          "pool" => "code",
+          "assessment" => %{"code" => true}
+        })
+      )
+      |> Map.merge(
+        build_entries.("eligible", 3, "https://github.com/AFK-surf/eligible/pull", %{})
+      )
+
+    conv = %{
+      "metadata" => %{
+        "mail_interactions" => entries,
+        "proactive" => %{
+          "u1" => %{
+            "scope_rules" => %{
+              "github_repo:afk-surf/covered" => %{
+                "mode" => "brief_only",
+                "label" => "AFK-surf/covered"
+              }
+            }
+          }
+        }
+      }
+    }
+
+    home_messages = [
+      %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "created_at" => now_ms - 10 * 86_400_000,
+        "metadata" => %{
+          "proactive_morning_brief" => true,
+          "proactive_owner" => "u1",
+          "proactive_reflection_bucket" =>
+            MemberPortrait.reflection_dedupe_token("github_repo:afk-surf/asked")
+        }
+      }
+    ]
+
+    assert [candidate] =
+             MemberPortrait.borderline_noise_candidates(conv, "u1", [], home_messages, now_ms)
+
+    assert candidate.bucket ==
+             MemberPortrait.reflection_dedupe_token("github_repo:afk-surf/eligible")
+
+    assert candidate.label == "AFK-surf/eligible"
+    assert candidate.sent == 3
+    assert candidate.unengaged == 3
+    assert candidate.source_ids == ["src_gh"]
+
+    # After 30 days cooldown expires, the previously asked bucket (higher unengaged=4) becomes eligible again.
+    old_brief_messages = [
+      %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "created_at" => now_ms - 31 * 86_400_000,
+        "metadata" => %{
+          "proactive_morning_brief" => true,
+          "proactive_owner" => "u1",
+          "proactive_reflection_bucket" =>
+            MemberPortrait.reflection_dedupe_token("github_repo:afk-surf/asked")
+        }
+      }
+    ]
+
+    assert [reeligible] =
+             MemberPortrait.borderline_noise_candidates(
+               conv,
+               "u1",
+               [],
+               old_brief_messages,
+               now_ms
+             )
+
+    assert reeligible.bucket ==
+             MemberPortrait.reflection_dedupe_token("github_repo:afk-surf/asked")
+  end
+
+  test "build prioritizes top 5 active ongoing entries ahead of duty and keeps deliveryEngagement read-only while feedbackSignals grounds preference/exclusion" do
+    today = ~D[2026-12-22]
+
+    input =
+      MemberPortrait.input(
+        [],
+        [],
+        [%{"text" => "Existing fact"}],
+        "lin",
+        [],
+        %{
+          "feedbackSignals" => [
+            %{
+              "signal" => "ignored_automatic",
+              "bucket" => "#deploy-bot",
+              "channel" => "#deploy-bot",
+              "count" => 5,
+              "sent" => 5,
+              "engaged" => 0,
+              "samples" => ["Deploy succeeded #1"]
+            }
+          ],
+          "deliveryEngagement" => %{
+            "buckets" => [
+              %{
+                "bucket" => "#deploy-bot",
+                "channel" => "#deploy-bot",
+                "sent" => 5,
+                "engaged" => 0,
+                "dismissed" => 0,
+                "unengaged" => 5
+              }
+            ]
+          }
+        }
+      )
+
+    answer = %{
+      "entries" => [
+        %{"kind" => "duty", "text" => "Maintains platform infra", "evidence" => ["facts"]},
+        %{
+          "kind" => "ongoing",
+          "text" => "Ship Wave 2 proactive rollout",
+          "evidence" => ["facts"]
+        },
+        %{"kind" => "ongoing", "text" => "Cut Q4 mobile release", "evidence" => ["facts"]},
+        %{
+          "kind" => "preference",
+          "text" => "Roll #deploy-bot pings into morning brief",
+          "evidence" => ["feedbackSignals"],
+          "watch" => ["#deploy-bot"]
+        },
+        # feedbackSignals MUST NOT authorize substring-matched #deploy when only #deploy-bot is confirmed
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #deploy alerts",
+          "evidence" => ["feedbackSignals"],
+          "watch" => ["#deploy"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #deploy alerts without watch",
+          "evidence" => ["feedbackSignals"]
+        },
+        # deliveryEngagement is read-only context and MUST NEVER ground any entry
+        %{
+          "kind" => "preference",
+          "text" => "Roll #deploy-bot pings via read-only engagement",
+          "evidence" => ["deliveryEngagement"],
+          "watch" => ["#deploy-bot"]
+        },
+        %{
+          "kind" => "duty",
+          "text" => "Owns deploy bot",
+          "evidence" => ["deliveryEngagement"]
+        },
+        %{
+          "kind" => "interest",
+          "text" => "Follows deploy bot",
+          "evidence" => ["deliveryEngagement"]
+        }
+      ]
+    }
+
+    assert {:ok, built} = MemberPortrait.build(answer, input, today)
+    texts = Enum.map(built, & &1["text"])
+
+    assert "Roll #deploy-bot pings into morning brief" in texts
+    refute "Mute #deploy alerts" in texts
+    refute "Mute #deploy alerts without watch" in texts
+    refute "Roll #deploy-bot pings via read-only engagement" in texts
+    refute "Owns deploy bot" in texts
+    refute "Follows deploy bot" in texts
+
+    # Preference/guard first, then top ongoing entries ahead of duty.
+    assert Enum.find_index(texts, &(&1 == "Ship Wave 2 proactive rollout")) <
+             Enum.find_index(texts, &(&1 == "Maintains platform infra"))
+
+    assert Enum.find_index(texts, &(&1 == "Cut Q4 mobile release")) <
+             Enum.find_index(texts, &(&1 == "Maintains platform infra"))
+  end
+
+  test "delivery_engagement enforces strict home_message_id receipt matching, OTP copied-only, strict owner_id, and excludes future/non-notify/hard-protected" do
+    now_ms = 20 * 86_400_000
+    old_72h = now_ms - 72 * 3_600_000
+
+    interactions = %{
+      # Same thread key as receipt, but DIFFERENT home_message_id -> must NOT count as engaged
+      "gh-cross-msg" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-new-gen",
+        "source_url" => "https://github.com/AFK-surf/strict/pull/1",
+        "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+        "assessment" => %{"link" => "portrait"},
+        "changed_at" => old_72h
+      },
+      # Owner reply with nil user_id -> must NOT count as engaged
+      "gh-nil-user" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-nil-user",
+        "source_url" => "https://github.com/AFK-surf/strict/pull/2",
+        "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+        "assessment" => %{"link" => "portrait"},
+        "changed_at" => old_72h
+      },
+      # Future timestamp -> must be excluded entirely
+      "gh-future" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-future",
+        "source_url" => "https://github.com/AFK-surf/strict/pull/3",
+        "decision" => %{"decision" => "notify", "decided_at" => now_ms + 3_600_000},
+        "assessment" => %{"link" => "portrait"},
+        "changed_at" => now_ms + 3_600_000
+      },
+      # Non-notify (failed) -> must be excluded entirely
+      "gh-failed" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-failed",
+        "source_url" => "https://github.com/AFK-surf/strict/pull/4",
+        "decision" => %{"decision" => "failed", "decided_at" => old_72h},
+        "assessment" => %{"link" => "portrait"},
+        "changed_at" => old_72h
+      },
+      # Hard-protected (named) -> must NOT increment unengaged
+      "gh-named" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-named",
+        "source_url" => "https://github.com/AFK-surf/strict/pull/5",
+        "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+        "assessment" => %{"link" => "named"},
+        "changed_at" => old_72h
+      },
+      # OTP with Home text reply only (no copied receipt) -> copied must remain 0
+      "otp-replied" => %{
+        "owner_id" => "u1",
+        "automatic" => true,
+        "account_id" => "ca-mail",
+        "pool" => "code",
+        "state" => "active",
+        "home_message_id" => "msg-otp-reply",
+        "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+        "assessment" => %{"code" => true},
+        "changed_at" => old_72h
+      }
+    }
+
+    receipts = [
+      # Matches key "gh-cross-msg" but belongs to an older home_message_id -> must NOT match
+      %{
+        "message_id" => "msg-old-gen",
+        "key" => "gh-cross-msg",
+        "action" => "link_opened",
+        "first_at" => old_72h + 100
+      }
+    ]
+
+    home_messages = [
+      %{
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => nil,
+        "reply_to_message_id" => "msg-nil-user",
+        "content" => [%{"type" => "text", "text" => "anonymous reply"}],
+        "metadata" => %{}
+      },
+      %{
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => "u1",
+        "reply_to_message_id" => "msg-otp-reply",
+        "content" => [%{"type" => "text", "text" => "thanks"}],
+        "metadata" => %{}
+      }
+    ]
+
+    profile = %Comma.Data.RecommendationProfile{user_id: "u1"}
+
+    result =
+      MemberPortrait.delivery_engagement(
+        profile,
+        [],
+        interactions,
+        receipts,
+        home_messages,
+        now_ms
+      )
+
+    assert result["otp"] == %{"sent" => 1, "copied" => 0}
+    assert [bucket] = result["buckets"]
+    assert bucket["bucket"] == "repo:AFK-surf/strict"
+    # Only gh-cross-msg, gh-nil-user, gh-named counted in sent (future & failed excluded)
+    assert bucket["sent"] == 3
+    assert bucket["engaged"] == 0
+    # gh-named is hard-protected so unengaged is 2, not 3
+    assert bucket["unengaged"] == 2
+  end
+
+  test "build rejects deliveryEngagement as standalone or mixed evidence and never leaks its buckets into watch" do
+    today = ~D[2026-12-22]
+
+    input =
+      MemberPortrait.input(
+        [],
+        [],
+        [%{"text" => "Existing fact"}],
+        "lin",
+        [],
+        %{
+          "deliveryEngagement" => %{
+            "otp" => %{"sent" => 4, "copied" => 0},
+            "buckets" => [
+              %{
+                "bucket" => "#build-bot",
+                "channel" => "#build-bot",
+                "sent" => 6,
+                "engaged" => 0,
+                "dismissed" => 0,
+                "unengaged" => 6
+              },
+              %{
+                "bucket" => "#build",
+                "channel" => "#build",
+                "sent" => 5,
+                "engaged" => 0,
+                "dismissed" => 0,
+                "unengaged" => 5
+              }
+            ]
+          }
+        }
+      )
+
+    # deliveryEngagement alone is not portrait evidence (has_evidence? false when no other evidence)
+    assert MemberPortrait.has_evidence?(%{"deliveryEngagement" => input["deliveryEngagement"]}) ==
+             false
+
+    answer = %{
+      "entries" => [
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #build-bot",
+          "evidence" => ["deliveryEngagement"],
+          "watch" => ["#build-bot"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #build via mixed evidence",
+          "evidence" => ["deliveryEngagement", "facts"],
+          "watch" => ["#build"]
+        },
+        %{
+          "kind" => "duty",
+          "text" => "Valid entry grounded only by facts",
+          "evidence" => ["facts"]
+        }
+      ]
+    }
+
+    assert {:ok, built} = MemberPortrait.build(answer, input, today)
+    # Any entry citing deliveryEngagement (standalone or mixed) is rejected completely
+    refute Enum.any?(built, &(&1["text"] == "Mute #build-bot"))
+    refute Enum.any?(built, &(&1["text"] == "Mute #build via mixed evidence"))
+    # Valid entry grounded solely by facts still passes
+    assert Enum.any?(built, &(&1["text"] == "Valid entry grounded only by facts"))
+  end
+
+  test "structured feedbackSignals stay strictly exact-matched when mixed with unstructured dismissed mail or unrelated facts, and allow trailing sentence periods" do
+    today = ~D[2026-12-22]
+
+    # Case A: #deploy-bot (structured) + unstructured dismissed mail (no bucket/channel)
+    input_with_mail =
+      MemberPortrait.input(
+        [],
+        [],
+        [%{"text" => "Existing fact"}],
+        "lin",
+        [],
+        %{
+          "feedbackSignals" => [
+            %{
+              "signal" => "ignored_automatic",
+              "bucket" => "#deploy-bot",
+              "channel" => "#deploy-bot",
+              "count" => 5,
+              "samples" => ["Deploy succeeded #1"]
+            },
+            %{
+              "signal" => "dismissed",
+              "title" => "Unrelated marketing digest",
+              "url" => "https://mail.google.com/mail/u/0/#inbox/m-dismissed"
+            }
+          ]
+        }
+      )
+      |> Map.put("activeChannels", [%{"channel" => "#deploy"}])
+
+    answer_with_mail = %{
+      "entries" => [
+        %{
+          "kind" => "duty",
+          "text" => "Owns production rollouts in #deploy",
+          "evidence" => ["activeChannels"],
+          "watch" => ["#deploy"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #deploy alerts",
+          "evidence" => ["feedbackSignals"],
+          "watch" => ["#deploy"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #deploy alerts without watch",
+          "evidence" => ["feedbackSignals"]
+        },
+        %{
+          "kind" => "preference",
+          "text" => "Roll alerts into the brief for #deploy-bot.",
+          "evidence" => ["feedbackSignals"],
+          "watch" => ["#deploy-bot"]
+        }
+      ]
+    }
+
+    assert {:ok, built_a} = MemberPortrait.build(answer_with_mail, input_with_mail, today)
+    texts_a = Enum.map(built_a, & &1["text"])
+    refute "Mute #deploy alerts" in texts_a
+    refute "Mute #deploy alerts without watch" in texts_a
+    assert "Roll alerts into the brief for #deploy-bot." in texts_a
+
+    stmts_a = MemberPortrait.render_note(nil, built_a, today) |> MemberPortrait.statements()
+    assert "deploy" in MemberPortrait.targets(stmts_a)["channels"]
+
+    # Case B: no dismissed mail, mixed evidence ["feedbackSignals", "facts"] with unrelated fact
+    input_mixed_facts =
+      MemberPortrait.input(
+        [],
+        [],
+        [%{"text" => "Existing fact"}],
+        "lin",
+        [],
+        %{
+          "feedbackSignals" => [
+            %{
+              "signal" => "ignored_automatic",
+              "bucket" => "#deploy-bot",
+              "channel" => "#deploy-bot",
+              "count" => 5,
+              "samples" => ["Deploy succeeded #1"]
+            }
+          ]
+        }
+      )
+      |> Map.put("activeChannels", [%{"channel" => "#deploy"}])
+
+    answer_mixed_facts = %{
+      "entries" => [
+        %{
+          "kind" => "duty",
+          "text" => "Owns production rollouts in #deploy",
+          "evidence" => ["activeChannels"],
+          "watch" => ["#deploy"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #deploy alerts via mixed facts",
+          "evidence" => ["feedbackSignals", "facts"],
+          "watch" => ["#deploy"]
+        }
+      ]
+    }
+
+    assert {:ok, built_b} = MemberPortrait.build(answer_mixed_facts, input_mixed_facts, today)
+    refute Enum.any?(built_b, &(&1["text"] == "Mute #deploy alerts via mixed facts"))
+
+    stmts_b = MemberPortrait.render_note(nil, built_b, today) |> MemberPortrait.statements()
+    assert "deploy" in MemberPortrait.targets(stmts_b)["channels"]
+
+    # Case C: dotted channel names + trailing sentence periods (#ops.v2 allowed, #ops.v1 / #ops rejected)
+    input_dotted =
+      MemberPortrait.input(
+        [],
+        [],
+        [],
+        "lin",
+        [],
+        %{
+          "feedbackSignals" => [
+            %{
+              "signal" => "ignored_automatic",
+              "bucket" => "#ops.v2",
+              "channel" => "#ops.v2",
+              "count" => 5,
+              "samples" => ["Ops v2 heartbeat"]
+            }
+          ]
+        }
+      )
+
+    answer_dotted = %{
+      "entries" => [
+        %{
+          "kind" => "preference",
+          "text" => "Roll alerts for #ops.v2.",
+          "evidence" => ["feedbackSignals"],
+          "watch" => ["#ops.v2"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #ops.v1.",
+          "evidence" => ["feedbackSignals"],
+          "watch" => ["#ops.v1"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "Mute #ops.",
+          "evidence" => ["feedbackSignals"]
+        }
+      ]
+    }
+
+    assert {:ok, built_c} = MemberPortrait.build(answer_dotted, input_dotted, today)
+    texts_c = Enum.map(built_c, & &1["text"])
+    assert texts_c == ["Roll alerts for #ops.v2."]
+    assert hd(built_c)["watch"] == ["#ops.v2"]
+  end
+
+  test "real Slack D* DM URLs and direct_message: true (Feishu p2p) never enter feedback_signals or borderline_noise_candidates" do
+    now_ms = 20 * 86_400_000
+    old_ms = now_ms - 72 * 3_600_000
+
+    entries =
+      Map.new(1..5, fn i ->
+        {"slack-dm-#{i}",
+         %{
+           "owner_id" => "u1",
+           "automatic" => true,
+           "account_id" => "src_slack",
+           "channel" => "slack",
+           "state" => "active",
+           "subject" => "Ping ##{i}",
+           "source_url" => "https://acme.slack.com/archives/D0987654321/p179500000000000#{i}",
+           "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+           "assessment" => %{"link" => "portrait"},
+           "changed_at" => old_ms
+         }}
+      end)
+      |> Map.merge(
+        Map.new(1..5, fn i ->
+          {"feishu-p2p-#{i}",
+           %{
+             "owner_id" => "u1",
+             "automatic" => true,
+             "account_id" => "src_feishu",
+             "channel" => "feishu",
+             "direct_message" => true,
+             "state" => "active",
+             "subject" => "Direct chat ##{i}",
+             "source_url" => "https://open.feishu.cn/open-apis/im/v1/messages/m#{i}",
+             "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_ms
+           }}
+        end)
+      )
+
+    assert MemberPortrait.feedback_signals(nil, [], entries, [], now_ms) == []
+
+    conv = %{"metadata" => %{"mail_interactions" => entries}}
+    assert MemberPortrait.borderline_noise_candidates(conv, "u1", [], [], now_ms) == []
+  end
+
+  test "mixed bucket strips soft-protected authored rows from count and samples when engaged > 0" do
+    now_ms = 20 * 86_400_000
+    old_ms = now_ms - 72 * 3_600_000
+
+    interactions = %{
+      "mix-engaged" => %{
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "handled",
+        "home_message_id" => "msg-mix-engaged",
+        "subject" => "Handled PR",
+        "source_url" => "https://github.com/AFK-surf/mixed/pull/1",
+        "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+        "assessment" => %{"link" => "portrait"},
+        "changed_at" => old_ms
+      },
+      "mix-authored" => %{
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-mix-authored",
+        "subject" => "Authored PR must be stripped",
+        "source_url" => "https://github.com/AFK-surf/mixed/pull/2",
+        "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+        "assessment" => %{"link" => "authored"},
+        "changed_at" => old_ms
+      },
+      "mix-ord-1" => %{
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-mix-ord-1",
+        "subject" => "Ordinary 1",
+        "source_url" => "https://github.com/AFK-surf/mixed/pull/3",
+        "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+        "assessment" => %{"link" => "portrait"},
+        "changed_at" => old_ms
+      },
+      "mix-ord-2" => %{
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-mix-ord-2",
+        "subject" => "Ordinary 2",
+        "source_url" => "https://github.com/AFK-surf/mixed/pull/4",
+        "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+        "assessment" => %{"link" => "portrait"},
+        "changed_at" => old_ms
+      },
+      "mix-ord-3" => %{
+        "automatic" => true,
+        "account_id" => "ca-gh",
+        "state" => "active",
+        "home_message_id" => "msg-mix-ord-3",
+        "subject" => "Ordinary 3",
+        "source_url" => "https://github.com/AFK-surf/mixed/pull/5",
+        "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+        "assessment" => %{"link" => "portrait"},
+        "changed_at" => old_ms
+      }
+    }
+
+    signals = MemberPortrait.feedback_signals(nil, [], interactions, [], now_ms)
+    assert [sig] = signals
+    assert sig["bucket"] == "repo:AFK-surf/mixed"
+    # Only the 3 ordinary rows count; the authored row is stripped from both count and samples.
+    assert sig["count"] == 3
+    refute "Authored PR must be stripped" in sig["samples"]
+  end
+
+  test "borderline_noise_candidates rejects unsafe raw labels (sensitive after char 48 or Feishu oc_/ou_ IDs), isolates dual workspaces, and respects prompted_until_ms" do
+    now_ms = 40 * 86_400_000
+    old_ms = now_ms - 72 * 3_600_000
+
+    build_ch = fn prefix, src, ch, extra ->
+      Map.new(1..4, fn i ->
+        {"#{prefix}-#{i}",
+         Map.merge(
+           %{
+             "owner_id" => "u1",
+             "automatic" => true,
+             "account_id" => src,
+             "channel" => ch,
+             "state" => "active",
+             "home_message_id" => "msg-#{prefix}-#{i}",
+             "subject" => "Alert ##{i}",
+             "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_ms
+           },
+           extra
+         )}
+      end)
+    end
+
+    # 1) Unsafe label: sensitive word appears AFTER char 48, and another with Feishu oc_ ID
+    unsafe_entries =
+      build_ch.("sens", "src_a", String.duplicate("a", 50) <> " password", %{})
+      |> Map.merge(build_ch.("feishu", "src_a", "oc_1234567890abcdef", %{}))
+
+    assert MemberPortrait.borderline_noise_candidates(
+             %{"metadata" => %{"mail_interactions" => unsafe_entries}},
+             "u1",
+             [],
+             [],
+             now_ms,
+             enabled_source_ids: MapSet.new(["src_a"])
+           ) == []
+
+    # 2) Dual-workspace same #build channel: src_disabled is disabled, src_enabled is enabled -> src_enabled still eligible!
+    dual_entries =
+      build_ch.("ws-a", "src_disabled", "#build", %{
+        "source_url" => "https://wsa.slack.com/archives/C111111111/p1"
+      })
+      |> Map.merge(
+        build_ch.("ws-b", "src_enabled", "#build", %{
+          "source_url" => "https://wsb.slack.com/archives/C222222222/p1"
+        })
+      )
+
+    conv_dual = %{"metadata" => %{"mail_interactions" => dual_entries}}
+
+    assert [cand] =
+             MemberPortrait.borderline_noise_candidates(
+               conv_dual,
+               "u1",
+               [],
+               [],
+               now_ms,
+               enabled_source_ids: MapSet.new(["src_enabled"])
+             )
+
+    assert cand.source_ids == ["src_enabled"]
+    assert cand.label == "#build"
+
+    # 3) scope_rules with active prompted_until_ms suppresses candidate
+    conv_prompted = %{
+      "metadata" => %{
+        "mail_interactions" => dual_entries,
+        "proactive" => %{
+          "u1" => %{
+            "scope_rules" => %{
+              "slack_channel:C222222222" => %{
+                "mode" => "normal",
+                "prompted_until_ms" => now_ms + 86_400_000
+              }
+            }
+          }
+        }
+      }
+    }
+
+    assert MemberPortrait.borderline_noise_candidates(
+             conv_prompted,
+             "u1",
+             [],
+             [],
+             now_ms,
+             enabled_source_ids: MapSet.new(["src_enabled"])
+           ) == []
+  end
+
+  test "build and select_for_pregate preserve model importance order for top 5 active ongoing ahead of 12 duties and yesterday's #1" do
+    today = ~D[2026-12-22]
+    yesterday = ~D[2026-12-21]
+
+    input =
+      MemberPortrait.input([], [], [%{"text" => "Existing fact"}], "lin", [], %{})
+      |> Map.put("previous", [
+        %{
+          "kind" => "ongoing",
+          "text" => "Top priority launch blocker from yesterday",
+          "seen" => Date.to_iso8601(yesterday)
+        }
+      ])
+
+    duties =
+      for i <- 1..12 do
+        %{"kind" => "duty", "text" => "Owns service #{i}", "evidence" => ["facts"]}
+      end
+
+    minor_ongoing =
+      for i <- 1..6 do
+        %{"kind" => "ongoing", "text" => "Minor task #{i}", "evidence" => ["facts"]}
+      end
+
+    answer = %{
+      "entries" =>
+        duties ++
+          [
+            %{
+              "kind" => "ongoing",
+              "text" => "Top priority launch blocker from yesterday",
+              "evidence" => ["previous"]
+            }
+          ] ++ minor_ongoing
+    }
+
+    assert {:ok, built} = MemberPortrait.build(answer, input, today)
+    texts = Enum.map(built, & &1["text"])
+
+    assert Enum.find_index(texts, &(&1 == "Top priority launch blocker from yesterday")) <
+             Enum.find_index(texts, &(&1 == "Minor task 1"))
+
+    assert Enum.find_index(texts, &(&1 == "Top priority launch blocker from yesterday")) <
+             Enum.find_index(texts, &(&1 == "Owns service 1"))
+
+    # select_for_pregate also keeps top 5 ongoing ahead of 12 duties inside the 12-line pregate budget
+    statements =
+      MemberPortrait.render_note(nil, built, today)
+      |> MemberPortrait.statements()
+
+    pregate = MemberPortrait.select_for_pregate(statements, %{})
+    assert length(pregate) == 12
+    assert Enum.at(pregate, 0) =~ "Top priority launch blocker from yesterday"
+
+    assert Enum.find_index(pregate, &(&1 =~ "Minor task 4")) <
+             Enum.find_index(pregate, &(&1 =~ "Owns service"))
+  end
+
+  test "covered_home_ids excludes truncated/uncovered targets from unengaged and close-action card answers are not positive engagement" do
+    now_ms = 30 * 86_400_000
+    old_ms = now_ms - 72 * 3_600_000
+
+    interactions =
+      Map.new(1..4, fn i ->
+        {"uncov-#{i}",
+         %{
+           "owner_id" => "u1",
+           "automatic" => true,
+           "account_id" => "src_gh",
+           "state" => "active",
+           "home_message_id" => "msg-uncov-#{i}",
+           "subject" => "CI Digest ##{i}",
+           "source_url" => "https://github.com/AFK-surf/truncated-repo/pull/#{i}",
+           "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+           "assessment" => %{"link" => "portrait"},
+           "changed_at" => old_ms
+         }}
+      end)
+
+    # 1) When covered_home_ids is empty (e.g. truncated past 500 msgs / 100 targets or PG error),
+    # none of the targets may be judged unengaged, ignored_automatic, or borderline noise.
+    eng_uncovered =
+      MemberPortrait.delivery_engagement(
+        %Comma.Data.RecommendationProfile{user_id: "u1"},
+        [],
+        interactions,
+        [],
+        [],
+        now_ms,
+        covered_home_ids: MapSet.new()
+      )
+
+    assert hd(eng_uncovered["buckets"])["unengaged"] == 0
+
+    assert MemberPortrait.feedback_signals(
+             %Comma.Data.RecommendationProfile{user_id: "u1"},
+             [],
+             interactions,
+             [],
+             now_ms,
+             covered_home_ids: MapSet.new()
+           ) == []
+
+    assert MemberPortrait.borderline_noise_candidates(
+             %{"metadata" => %{"mail_interactions" => interactions}},
+             "u1",
+             [],
+             [],
+             now_ms,
+             covered_home_ids: MapSet.new()
+           ) == []
+
+    # 2) Card answer selecting only a close-action choice (choice_ids: ["later"], action: "close", no other text)
+    # must NOT count as positive engagement.
+    close_card_messages = [
+      %{
+        "message_id" => "msg-uncov-1",
+        "kind" => "message",
+        "actor_type" => "agent",
+        "content" => [
+          %{
+            "type" => "question",
+            "choices" => [
+              %{"id" => "later", "label" => "Later", "action" => "close"},
+              %{"id" => "open", "label" => "Handle now", "action" => "reply"}
+            ]
+          }
+        ]
+      },
+      %{
+        "message_id" => "msg-close-reply-1",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => "u1",
+        "metadata" => %{"message_type" => "text"},
+        "content" => [
+          %{
+            "type" => "question_answer",
+            "question_message_id" => "msg-uncov-1",
+            "choice_ids" => ["later"],
+            "other" => ""
+          }
+        ]
+      }
+    ]
+
+    all_covered = MapSet.new(["msg-uncov-1", "msg-uncov-2", "msg-uncov-3", "msg-uncov-4"])
+
+    eng_close =
+      MemberPortrait.delivery_engagement(
+        %Comma.Data.RecommendationProfile{user_id: "u1"},
+        [],
+        interactions,
+        [],
+        [],
+        now_ms,
+        extra_home_messages: close_card_messages,
+        covered_home_ids: all_covered
+      )
+
+    assert hd(eng_close["buckets"])["engaged"] == 0
+    assert hd(eng_close["buckets"])["unengaged"] == 4
+  end
+
+  test "router deliveries without home_message_id and pending entries are never counted as unengaged or ignored_automatic, and unsafe #1 falls back to #2 before take(1)" do
+    now_ms = 30 * 86_400_000
+    old_ms = now_ms - 72 * 3_600_000
+
+    # 1) Router deliveries (home_message_id == nil) + pending entries must have unengaged == 0
+    router_and_pending =
+      Map.new(1..4, fn i ->
+        {"router-#{i}",
+         %{
+           "owner_id" => "u1",
+           "automatic" => true,
+           "account_id" => "src_gh",
+           "state" => "active",
+           "home_message_id" => nil,
+           "subject" => "Router update ##{i}",
+           "source_url" => "https://github.com/AFK-surf/router-only/pull/#{i}",
+           "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+           "assessment" => %{"link" => "portrait"},
+           "changed_at" => old_ms
+         }}
+      end)
+      |> Map.merge(
+        Map.new(1..4, fn i ->
+          {"pending-#{i}",
+           %{
+             "owner_id" => "u1",
+             "automatic" => true,
+             "account_id" => "src_gh",
+             "state" => "active",
+             "home_message_id" => "msg-pend-#{i}",
+             "pending" => %{"command" => %{"action" => "present"}},
+             "subject" => "Pending update ##{i}",
+             "source_url" => "https://github.com/AFK-surf/pending-only/pull/#{i}",
+             "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_ms
+           }}
+        end)
+      )
+
+    profile = %Comma.Data.RecommendationProfile{user_id: "u1"}
+    eng = MemberPortrait.delivery_engagement(profile, [], router_and_pending, [], [], now_ms)
+
+    router_bucket =
+      Enum.find(eng["buckets"] || [], &(&1["bucket"] == "repo:AFK-surf/router-only"))
+
+    assert router_bucket["sent"] == 4
+    assert router_bucket["unengaged"] == 0
+    refute Enum.any?(eng["buckets"] || [], &(&1["bucket"] == "repo:AFK-surf/pending-only"))
+    assert MemberPortrait.feedback_signals(profile, [], router_and_pending, [], now_ms) == []
+
+    assert MemberPortrait.borderline_noise_candidates(
+             %{"metadata" => %{"mail_interactions" => router_and_pending}},
+             "u1",
+             [],
+             [],
+             now_ms
+           ) == []
+
+    # 2) Unsafe #1 (higher unengaged=5, label has oc_ ID) is filtered BEFORE take(1), falling back to #2 (unengaged=3)
+    fallback_entries =
+      Map.new(1..5, fn i ->
+        {"unsafe-#{i}",
+         %{
+           "owner_id" => "u1",
+           "automatic" => true,
+           "account_id" => "src_feishu",
+           "channel" => "oc_1234567890abcdef",
+           "state" => "active",
+           "home_message_id" => "msg-unsafe-#{i}",
+           "subject" => "Alert ##{i}",
+           "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+           "assessment" => %{"link" => "portrait"},
+           "changed_at" => old_ms
+         }}
+      end)
+      |> Map.merge(
+        Map.new(1..3, fn i ->
+          {"safe-#{i}",
+           %{
+             "owner_id" => "u1",
+             "automatic" => true,
+             "account_id" => "src_feishu",
+             "channel" => "Build Alerts",
+             "scope" => %{"key" => "feishu_chat:oc_abcdef12", "label" => "Build Alerts"},
+             "state" => "active",
+             "home_message_id" => "msg-safe-#{i}",
+             "subject" => "Build ##{i}",
+             "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_ms
+           }}
+        end)
+      )
+
+    assert [cand] =
+             MemberPortrait.borderline_noise_candidates(
+               %{"metadata" => %{"mail_interactions" => fallback_entries}},
+               "u1",
+               [],
+               [],
+               now_ms
+             )
+
+    assert cand.label == "Build Alerts"
+    assert cand.bucket == MemberPortrait.reflection_dedupe_token("feishu_chat:oc_abcdef12")
+    refute cand.bucket =~ "oc_"
+  end
+
+  test "known source_id never falls back to another source's pool item on shared URL, and ProactiveCheck.Delivery flags Slack D* and Feishu p2p as direct_message" do
+    now_ms = 20 * 86_400_000
+    old_ms = now_ms - 72 * 3_600_000
+    shared_url = "https://mail.google.com/mail/u/0/#inbox/shared1"
+
+    pool_items = [
+      %Comma.Data.MemberSourceItem{
+        source_id: "src_b_disabled",
+        url: shared_url,
+        facts: %{"from" => "alerts@other-source.example.com"}
+      }
+    ]
+
+    entries =
+      Map.new(1..3, fn i ->
+        {"mail-#{i}",
+         %{
+           "owner_id" => "u1",
+           "automatic" => true,
+           "account_id" => "src_a_enabled",
+           "state" => "active",
+           "home_message_id" => "msg-mail-#{i}",
+           "subject" => "Digest ##{i}",
+           "source_url" => shared_url,
+           "decision" => %{"decision" => "notify", "decided_at" => old_ms},
+           "assessment" => %{"link" => "portrait"},
+           "changed_at" => old_ms
+         }}
+      end)
+
+    # src_a_enabled has no sender in entry or its own pool items -> must NOT borrow sender from src_b_disabled!
+    assert MemberPortrait.borderline_noise_candidates(
+             %{"metadata" => %{"mail_interactions" => entries}},
+             "u1",
+             pool_items,
+             [],
+             now_ms,
+             enabled_source_ids: MapSet.new(["src_a_enabled"])
+           ) == []
+
+    # Production Delivery DM classifier
+    assert CommaWeb.ProactiveCheck.Delivery.direct_message_item?(%{
+             "url" => "https://acme.slack.com/archives/D0987654321/p1795000000000001"
+           })
+
+    assert CommaWeb.ProactiveCheck.Delivery.direct_message_item?(%{
+             "facts" => %{"chatType" => "p2p"}
+           })
+
+    refute CommaWeb.ProactiveCheck.Delivery.direct_message_item?(%{
+             "url" => "https://acme.slack.com/archives/C0987654321/p1795000000000001",
+             "facts" => %{"chatType" => "group"}
+           })
   end
 end

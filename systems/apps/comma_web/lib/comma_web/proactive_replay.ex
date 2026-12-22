@@ -38,18 +38,346 @@ defmodule CommaWeb.ProactiveReplay do
   @doc """
   Runs every scenario of `kase` with `judge`, a function from the attention
   messages to `{:ok, text}` or `{:error, reason}`. Returns one report per
-  scenario.
+  scenario. When `kase` defines `"turns"`, executes them sequentially via
+  `run_turns/3`, forwarding each turn's routed Home conclusion and owner
+  actions into subsequent turns' `home` and `matters`.
   """
-  def run(kase, judge, opts \\ []) do
-    scenarios = kase["scenarios"] || [%{"name" => "as_is"}]
-    Enum.map(scenarios, &run_scenario(kase, &1, judge, opts))
+  def run(kase, judge, opts \\ [])
+
+  def run(%{"moments" => moments} = kase, judge, opts) when is_map(moments) do
+    moments
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.flat_map(fn {moment_name, moment_kase} ->
+      merged = merge_suite_defaults(kase, moment_kase)
+
+      merged
+      |> run(judge, opts)
+      |> Enum.map(fn report ->
+        scenario_name = report["scenario"] || "as_is"
+
+        report
+        |> Map.put("moment", moment_name)
+        |> Map.put("scenario", "#{moment_name}/#{scenario_name}")
+      end)
+    end)
+  end
+
+  def run(kase, judge, opts) do
+    cond do
+      cross_space_case?(kase) ->
+        kase
+        |> run_cross_space()
+        |> Enum.map(&normalize_cross_space_report/1)
+
+      is_list(kase["turns"]) ->
+        run_turns(kase, judge, opts)
+
+      true ->
+        scenarios = kase["scenarios"] || [%{"name" => "as_is"}]
+        Enum.map(scenarios, &run_scenario(kase, &1, judge, opts))
+    end
+  end
+
+  defp cross_space_case?(%{"scenarios" => [%{"anchor" => _, "objects" => _} | _]}), do: true
+  defp cross_space_case?(_), do: false
+
+  defp normalize_cross_space_report(%{"checks" => checks} = report) when is_list(checks) do
+    normalized =
+      Enum.map(checks, fn
+        %{"name" => name, "ok" => ok} -> %{"check" => name, "pass" => ok}
+        other -> other
+      end)
+
+    Map.put(report, "checks", normalized)
+  end
+
+  defp normalize_cross_space_report(report), do: report
+
+  defp merge_suite_defaults(suite, moment_kase) when is_map(moment_kase) do
+    Enum.reduce(~w(owner timezone locale), moment_kase, fn key, acc ->
+      case Map.get(suite, key) do
+        nil -> acc
+        val -> Map.put_new(acc, key, val)
+      end
+    end)
+  end
+
+  @doc """
+  Runs `kase["turns"]` sequentially, carrying routed Home messages and matters
+  (plus any optional `after_turn` owner actions/messages) into subsequent turns'
+  `home` and `matters`.
+  """
+  def run_turns(kase, judge, opts \\ []) do
+    turns = kase["turns"] || []
+    init_home = kase["home"] || []
+    init_matters = kase["matters"] || []
+    labels_by_name = kase["labels"] || %{}
+
+    {reports_rev, _state} =
+      Enum.reduce(turns, {[], %{home: init_home, matters: init_matters}}, fn turn, {acc, state} ->
+        turn_home =
+          case turn["home"] do
+            list when is_list(list) -> list
+            _ -> state.home ++ (turn["home_append"] || [])
+          end
+
+        turn_matters =
+          case turn["matters"] do
+            list when is_list(list) -> list
+            _ -> state.matters ++ (turn["matters_append"] || [])
+          end
+
+        turn_kase =
+          kase
+          |> Map.put("home", turn_home)
+          |> Map.put("matters", turn_matters)
+          |> maybe_override_turn_field(turn, "pending_since")
+          |> maybe_override_turn_field(turn, "standing_memory")
+          |> maybe_override_turn_field(turn, "locale")
+          |> maybe_override_turn_field(turn, "slack")
+          |> maybe_override_turn_field(turn, "outlook")
+          |> maybe_override_turn_field(turn, "outlook_junk")
+          |> maybe_override_turn_field(turn, "calendar")
+          |> maybe_override_turn_field(turn, "http")
+          |> maybe_override_turn_field(turn, "web")
+          |> maybe_override_turn_field(turn, "research")
+
+        turn_opts =
+          case turn["research_deadline_ms"] do
+            nil -> opts
+            budget -> Keyword.put(opts, :research_deadline_ms, budget)
+          end
+
+        {report, routed_reports} = run_scenario_internal(turn_kase, turn, judge, turn_opts)
+
+        next_state =
+          advance_turn_state(
+            state,
+            turn_home,
+            turn_matters,
+            turn,
+            routed_reports,
+            labels_by_name,
+            kase
+          )
+
+        {[report | acc], next_state}
+      end)
+
+    Enum.reverse(reports_rev)
+  end
+
+  defp maybe_override_turn_field(kase, turn, key) do
+    case Map.fetch(turn, key) do
+      {:ok, value} when not is_nil(value) -> Map.put(kase, key, value)
+      _ -> kase
+    end
+  end
+
+  defp advance_turn_state(
+         _prev_state,
+         turn_home,
+         turn_matters,
+         turn,
+         routed_reports,
+         labels_by_name,
+         kase
+       ) do
+    after_turn = turn["after_turn"] || %{}
+    turn_now = turn["now"] || kase["now"]
+    labels_by_url = Map.new(labels_by_name, fn {label, url} -> {url, label} end)
+
+    {home_with_routed, new_matters_rev} =
+      Enum.reduce(routed_reports, {turn_home, []}, fn item, {home_acc, matters_acc} ->
+        msg_text = item["message"] || ""
+        label_or_url = Map.get(labels_by_url, item["url"], item["url"])
+
+        next_home =
+          if msg_text != "" do
+            home_acc ++ [%{"from" => "agent", "text" => msg_text, "created_at" => turn_now}]
+          else
+            home_acc
+          end
+
+        subject =
+          if length(routed_reports) == 1 do
+            turn["matter_subject"] || label_or_url || turn["name"] || "matter"
+          else
+            label_or_url || turn["matter_subject"] || turn["name"] || "matter"
+          end
+
+        delivery_mode =
+          item["delivery_mode"] || after_turn["delivery_mode"] || turn["delivery_mode"] ||
+            "direct_home"
+
+        advised_text =
+          if delivery_mode == "router" or item["pool"] == "code" do
+            nil
+          else
+            case String.trim(msg_text) do
+              "" -> nil
+              trimmed -> Comma.ProactiveText.slice_utf8(trimmed, 300)
+            end
+          end
+
+        matter =
+          %{
+            "key" => item["key"],
+            "subject" => subject,
+            "state" => "active",
+            "urgency" => item["urgency"] || "high",
+            "decision" => "notify",
+            "reason" => item["reason"],
+            "priorAdvice" => advised_text,
+            "sourceUrl" => item["url"],
+            "changedAt" => turn_now,
+            "cost" => get_in(item, ["assessment", "cost"]),
+            "due" => get_in(item, ["assessment", "due"]),
+            "continues" => item["continues"],
+            "_replay_keys" =>
+              [label_or_url, item["url"], subject]
+              |> Enum.filter(&is_binary/1)
+              |> Enum.uniq()
+          }
+          |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+          |> Map.new()
+
+        {next_home, [matter | matters_acc]}
+      end)
+
+    new_matters = Enum.reverse(new_matters_rev)
+
+    matters_with_routed =
+      apply_after_turn_actions(new_matters, turn_matters, after_turn, turn_now)
+
+    final_home =
+      case after_turn["owner_message"] do
+        text when is_binary(text) and text != "" ->
+          home_with_routed ++
+            [
+              %{
+                "from" => "user",
+                "text" => text,
+                "created_at" => after_turn["created_at"] || turn_now
+              }
+            ]
+
+        _ ->
+          home_with_routed
+      end
+
+    final_matters =
+      case after_turn["extra_matters"] do
+        list when is_list(list) -> list ++ matters_with_routed
+        _ -> matters_with_routed
+      end
+
+    %{home: final_home, matters: final_matters}
+  end
+
+  defp apply_after_turn_actions(new_matters, prior_matters, after_turn, turn_now) do
+    action_at = after_turn["created_at"] || turn_now
+
+    {updated_new, updated_prior} =
+      case after_turn["owner_action"] do
+        action when action in ~w(dismiss handled) ->
+          targets = action_targets(after_turn)
+
+          if targets == :all do
+            {Enum.map(new_matters, &apply_single_action(&1, action, after_turn, action_at)),
+             prior_matters}
+          else
+            {apply_targeted_action(new_matters, targets, action, after_turn, action_at),
+             apply_targeted_action(prior_matters, targets, action, after_turn, action_at)}
+          end
+
+        _ ->
+          {new_matters, prior_matters}
+      end
+
+    combined = updated_new ++ updated_prior
+
+    Enum.reduce(after_turn["actions"] || [], combined, fn entry, acc ->
+      action = entry["action"] || entry["owner_action"]
+      targets = action_targets(entry)
+      at = entry["created_at"] || action_at
+
+      if action in ~w(dismiss handled) do
+        apply_targeted_action(acc, targets, action, entry, at)
+      else
+        acc
+      end
+    end)
+  end
+
+  defp action_targets(%{"targets" => list}) when is_list(list) and list != [],
+    do: MapSet.new(list)
+
+  defp action_targets(%{"target" => target}) when is_binary(target) and target != "",
+    do: MapSet.new([target])
+
+  defp action_targets(_), do: :all
+
+  defp apply_targeted_action(matters, :all, action, spec, action_at) do
+    Enum.map(matters, &apply_single_action(&1, action, spec, action_at))
+  end
+
+  defp apply_targeted_action(matters, %MapSet{} = targets, action, spec, action_at) do
+    Enum.map(matters, fn matter ->
+      if matter_matches_target?(matter, targets) do
+        apply_single_action(matter, action, spec, action_at)
+      else
+        matter
+      end
+    end)
+  end
+
+  defp matter_matches_target?(matter, targets) do
+    keys =
+      [matter["subject"], matter["url"] | List.wrap(matter["_replay_keys"])]
+      |> Enum.filter(&is_binary/1)
+
+    Enum.any?(keys, &MapSet.member?(targets, &1))
+  end
+
+  defp apply_single_action(matter, "dismiss", spec, action_at) do
+    summary = spec["summary"] || "Owner dismissed this matter."
+
+    matter
+    |> Map.put("state", "handled")
+    |> Map.put("changedAt", action_at)
+    |> Map.put("resolution", %{
+      "title" => "Dismissed",
+      "summary" => summary,
+      "dismissed" => true
+    })
+  end
+
+  defp apply_single_action(matter, "handled", spec, action_at) do
+    summary = spec["summary"] || "Owner marked this matter handled."
+
+    matter
+    |> Map.put("state", "handled")
+    |> Map.put("changedAt", action_at)
+    |> Map.put("resolution", %{
+      "title" => "Handled",
+      "summary" => summary
+    })
   end
 
   defp run_scenario(kase, scenario, judge, opts) do
+    {report, _routed} = run_scenario_internal(kase, scenario, judge, opts)
+    report
+  end
+
+  defp run_scenario_internal(kase, scenario, judge, opts) do
     kase =
       kase
       |> Map.put("matters", scenario["matters"] || kase["matters"])
       |> Map.put("notebook", scenario["notebook"] || kase["notebook"])
+      |> Map.put("standing_memory", scenario["standing_memory"] || kase["standing_memory"])
+      |> Map.put("home", scenario["home"] || kase["home"])
+      |> Map.put("locale", scenario["locale"] || kase["locale"])
 
     {:ok, now, _} = DateTime.from_iso8601(scenario["now"] || kase["now"])
     {:ok, since, _} = DateTime.from_iso8601(kase["pending_since"])
@@ -65,7 +393,7 @@ defmodule CommaWeb.ProactiveReplay do
 
     case collected do
       {:error, reason} ->
-        %{"scenario" => scenario["name"], "error" => inspect(reason)}
+        {%{"scenario" => scenario["name"], "error" => inspect(reason)}, []}
 
       items ->
         items = items ++ injected(kase, scenario, items, now)
@@ -76,11 +404,11 @@ defmodule CommaWeb.ProactiveReplay do
         views =
           (pending
            |> Enum.with_index(1)
-           |> Enum.map(&view/1)
+           |> Enum.map(&view(&1, DateTime.to_unix(now, :millisecond)))
            |> CommaWeb.ProactiveMatters.group()) ++ synthetic
 
         collected_urls = Enum.map(items, & &1["url"]) ++ Enum.map(synthetic, & &1["url"])
-        judgment = judge_items(kase, views, portrait, now, judge, opts)
+        {judgment, routed_reports} = judge_items(kase, views, portrait, now, judge, opts)
 
         report =
           %{
@@ -99,7 +427,9 @@ defmodule CommaWeb.ProactiveReplay do
           |> Map.reject(fn {_key, value} -> is_nil(value) end)
 
         Agent.stop(requests)
-        Map.put(report, "checks", checks(kase["expect"] || %{}, scenario, report))
+
+        {Map.put(report, "checks", checks(kase["expect"] || %{}, scenario, report)),
+         routed_reports}
     end
   end
 
@@ -299,28 +629,81 @@ defmodule CommaWeb.ProactiveReplay do
 
   # A scenario's injected messages enter as the member source would admit
   # them, with the owner's identity and no relationship to the owner.
-  defp injected(kase, %{"inject" => labels} = scenario, items, now) when is_list(labels) do
+  defp injected(kase, %{"inject" => entries} = scenario, items, now) when is_list(entries) do
     urls = MapSet.new(items, & &1["url"])
-    wanted = MapSet.new(labels, &kase["labels"][&1])
+    {inline_maps, labels} = Enum.split_with(entries, &is_map/1)
 
-    matches =
-      for search <- kase["slack"]["search"] || [],
-          match <- search["matches"],
-          MapSet.member?(wanted, match["permalink"]),
-          not MapSet.member?(urls, match["permalink"]),
-          uniq: true,
-          do: Map.put(match, "memberRelation", scenario["relation"] || "injected")
+    slack_injected =
+      if labels == [] do
+        []
+      else
+        wanted = MapSet.new(labels, &kase["labels"][&1])
 
-    subject = %{
-      "provider_user_id" => kase["owner"]["user"],
-      "provider_workspace_id" => kase["owner"]["team"]
-    }
+        matches =
+          for search <- kase["slack"]["search"] || [],
+              match <- search["matches"],
+              MapSet.member?(wanted, match["permalink"]),
+              not MapSet.member?(urls, match["permalink"]),
+              uniq: true,
+              do: Map.put(match, "memberRelation", scenario["relation"] || "injected")
 
-    pool_items(
-      %{"messages" => %{"matches" => matches}, "memberRelation" => "injected"},
-      subject,
-      now
-    )
+        subject = %{
+          "provider_user_id" => kase["owner"]["user"],
+          "provider_workspace_id" => kase["owner"]["team"]
+        }
+
+        pool_items(
+          %{"messages" => %{"matches" => matches}, "memberRelation" => "injected"},
+          subject,
+          now
+        )
+      end
+
+    inline_injected =
+      inline_maps
+      |> Enum.reject(&MapSet.member?(urls, &1["url"]))
+      |> Enum.map(fn entry ->
+        ts_unix =
+          case entry["ts"] do
+            n when is_integer(n) ->
+              n
+
+            iso when is_binary(iso) ->
+              case DateTime.from_iso8601(iso) do
+                {:ok, dt, _} -> DateTime.to_unix(dt)
+                _ -> DateTime.to_unix(now)
+              end
+
+            _ ->
+              DateTime.to_unix(now)
+          end
+
+        facts =
+          (entry["facts"] || %{})
+          |> Map.put_new("sender", entry["sender"])
+          |> Map.put_new("messageTimestamp", entry["ts"])
+          |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+          |> Map.new()
+
+        %{
+          "source_id" => entry["sourceId"] || entry["source_id"],
+          "toolkit" => entry["toolkit"] || "slack",
+          "app" => entry["app"] || "Slack",
+          "url" => entry["url"],
+          "title" => entry["title"] || "",
+          "excerpt" => entry["excerpt"] || "",
+          "context" => entry["context"],
+          "prompt_context" => entry["prompt_context"],
+          "relationship" => entry["relationship"] || "injected",
+          "recipient" => entry["recipient"] || get_in(kase, ["owner", "user"]),
+          "facts" => facts,
+          "provider_ids" => entry["provider_ids"] || %{},
+          "attention" => entry["attention"],
+          "ts" => ts_unix
+        }
+      end)
+
+    slack_injected ++ inline_injected
   end
 
   defp injected(_kase, _scenario, _items, _now), do: []
@@ -341,11 +724,15 @@ defmodule CommaWeb.ProactiveReplay do
   defp pending?(%{"ts" => ts}, since) when is_integer(ts), do: ts >= DateTime.to_unix(since)
   defp pending?(_item, _since), do: false
 
-  defp view({item, index}) do
+  defp view({item, index}, now_ms) do
     record =
       struct!(MemberSourceItem, %{
         id: index,
-        source_id: if(item["toolkit"] == "outlook", do: @outlook, else: @source)["connectionId"],
+        source_id:
+          case item["source_id"] do
+            id when is_binary(id) and id != "" -> id
+            _ -> if(item["toolkit"] == "outlook", do: @outlook, else: @source)["connectionId"]
+          end,
         toolkit: item["toolkit"],
         url: item["url"],
         app: item["app"],
@@ -357,11 +744,12 @@ defmodule CommaWeb.ProactiveReplay do
         recipient: item["recipient"],
         facts: item["facts"],
         provider_ids: item["provider_ids"],
+        attention: item["attention"],
         # The replay sees an item when its message was posted.
         first_seen_at: item["ts"] && DateTime.from_unix!(item["ts"])
       })
 
-    ProactiveCheck.view(record)
+    ProactiveCheck.view(record, now_ms)
   end
 
   # A scenario's memory file statements: the case's `user_md`, with the
@@ -418,10 +806,10 @@ defmodule CommaWeb.ProactiveReplay do
   # read before the screening. The report shows the matter handed over first
   # (earliest due), or the first screened matter when none is, and every
   # matter's decision.
-  defp judge_items(_kase, [], _portrait, _now, _judge, _opts), do: %{"outcome" => "idle"}
+  defp judge_items(_kase, [], _portrait, _now, _judge, _opts), do: {%{"outcome" => "idle"}, []}
 
   defp judge_items(kase, views, portrait, now, judge, opts) do
-    matters = matters(kase)
+    matters = matters(kase, now)
     screened = Enum.map(views, &screen(kase, &1, portrait, now, judge, matters, opts))
     bytes = Enum.reduce(screened, 0, &(&2 + &1.bytes))
 
@@ -432,38 +820,59 @@ defmodule CommaWeb.ProactiveReplay do
         {if(report["outcome"] == "routed", do: 0, else: 1), report["due_ms"] || :infinity}
       end)
 
-    case reports do
-      [first | _] ->
-        first
-        |> Map.delete("due_ms")
-        |> Map.put(
-          "screened",
-          Enum.map(reports, &Map.take(&1, ~w(url decision outcome)))
-        )
-        |> Map.put("prompt_bytes", bytes)
+    routed_reports = Enum.filter(reports, &(&1["outcome"] == "routed"))
 
-      [] ->
-        %{"outcome" => "idle", "prompt_bytes" => bytes}
-    end
+    judgment =
+      case reports do
+        [first | _] ->
+          first
+          |> Map.delete("due_ms")
+          |> Map.put(
+            "screened",
+            Enum.map(reports, &Map.take(&1, ~w(url decision outcome)))
+          )
+          |> Map.put("prompt_bytes", bytes)
+
+        [] ->
+          %{"outcome" => "idle", "prompt_bytes" => bytes}
+      end
+
+    {judgment, routed_reports}
   end
 
   defp screen(kase, view, portrait, now, judge, matters, opts) do
     {:ok, tracker} = Agent.start_link(fn -> %{bytes: 0, last_messages: []} end)
     now_ms = DateTime.to_unix(now, :millisecond)
+    history = home(kase)
+
+    effective_locale =
+      CommaWeb.ProactiveOwnerContext.effective_locale(history, kase["locale"] || "en")
+
+    monotonic_ms =
+      Keyword.get(opts, :monotonic_ms, fn -> SystemsClock.monotonic_time(:millisecond) end)
+
+    research_deadline_ms =
+      case Keyword.get(opts, :research_deadline_ms, :infinity) do
+        :infinity -> :infinity
+        budget_ms when is_integer(budget_ms) -> monotonic_ms.() + budget_ms
+        other -> other
+      end
 
     pipeline_ctx = %{
-      locale: kase["locale"] || "en",
-      history: home(kase),
+      locale: effective_locale,
+      timezone: kase["timezone"] || "UTC",
+      history: history,
       statements: portrait,
+      standing_memory: kase["standing_memory"] || [],
       known: matters,
       notebook: kase["notebook"],
       identity: member_identity(kase)
     }
 
     ports = %{
-      clock: %{now_ms: now_ms, at: now},
+      clock: %{now_ms: now_ms, at: now, monotonic_ms: monotonic_ms},
       decide: Keyword.get(opts, :decide, :skip),
-      research_deadline_ms: :infinity,
+      research_deadline_ms: research_deadline_ms,
       sources: %{
         with_evidence: fn matter ->
           linked =
@@ -491,7 +900,7 @@ defmodule CommaWeb.ProactiveReplay do
         messages =
           RecommendationRenderer.attention_messages(
             round_input,
-            kase["locale"] || "en",
+            effective_locale,
             kase["timezone"] || "UTC",
             now,
             attention_opts
@@ -576,10 +985,17 @@ defmodule CommaWeb.ProactiveReplay do
         {_, [{matter, {:ok, {:handoff, item, message}}} | _]} ->
           pool = ProactiveCheck.pool_for(item, now)
 
+          item_key =
+            if is_binary(item["sourceId"]) and item["sourceId"] != "",
+              do: CommaWeb.ProactiveCheck.Closure.item_key(item),
+              else: nil
+
           %{
             "outcome" => "routed",
+            "key" => item_key,
             "url" => item["url"],
             "decision" => item["decision"],
+            "reason" => item["reason"],
             "urgency" => item["urgency"],
             "role" => item["role"],
             "pool" => pool,
@@ -612,15 +1028,48 @@ defmodule CommaWeb.ProactiveReplay do
          else: (_ -> nil)
   end
 
+  @matters_days 60
+  @matters_limit 20
+
   # A case's Home matters, in the shape the judgment reads them
-  # (`ProactiveCheck.matters/3`).
-  defp matters(kase) do
+  # (`ProactiveCheck.matters/3`): within 60 days, newest first, capped at 20.
+  defp matters(kase, %DateTime{} = now) do
+    cutoff_ms = DateTime.to_unix(now, :millisecond) - @matters_days * 86_400_000
+
     (kase["matters"] || [])
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {matter, idx} ->
+      case matter_changed_at_ms(matter) do
+        ms when is_integer(ms) and ms >= cutoff_ms -> [{matter, ms, idx}]
+        _ -> []
+      end
+    end)
+    |> Enum.sort_by(fn {_matter, ms, idx} -> {-ms, idx} end)
+    |> Enum.take(@matters_limit)
     |> Enum.with_index(1)
-    |> Enum.map(fn {matter, index} ->
-      matter |> Map.put("id", "m#{index}") |> Map.put("key", "replay-matter-#{index}")
+    |> Enum.map(fn {{matter, _ms, _orig_idx}, index} ->
+      existing_key =
+        case matter["key"] do
+          k when is_binary(k) and k != "" -> k
+          _ -> "replay-matter-#{index}"
+        end
+
+      matter
+      |> Map.delete("_replay_keys")
+      |> Map.put("id", "m#{index}")
+      |> Map.put("key", existing_key)
     end)
   end
+
+  defp matter_changed_at_ms(%{"changedAt" => iso}) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, dt, _offset} -> DateTime.to_unix(dt, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp matter_changed_at_ms(%{"changed_at" => ms}) when is_integer(ms), do: ms
+  defp matter_changed_at_ms(_), do: nil
 
   # Recorded provider API responses by URL, and recorded web pages for `:web`.
   defp http(kase, :web, url) do

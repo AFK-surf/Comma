@@ -2,7 +2,7 @@
 // presentation), built here byte for byte: the PNG with Invar's `pixels::png`, the OOXML packages with `zip`'s
 // writer. Nothing of a person's is in them.
 
-import "ooxml_zip"
+import "zip"
 import "pixels"
 
 ///|
@@ -76,7 +76,7 @@ pub fn sample_portrait(ground : Int, skin : Int, hair : Int, shirt : Int) -> Byt
 }
 
 fn package(parts : Array[(String, String)]) -> Bytes {
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   for p in parts {
     match z.add_file(p.0, p.1.to_bytes()) {
       Ok(_) => ()

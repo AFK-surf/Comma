@@ -956,14 +956,12 @@ pub fn palette_move(active : Int, delta : Int, count : Int) -> Int {
 // ---- Chat Sidebar
 
 ///|
-/// What the Chat Sidebar has chosen to show (sidebar.pion has its tabs): the Task's context, a file previewed (its files
-/// where none is), the workers running, a participant's session history, a browser page, or another of its tabs
-/// (`SideTab`: a Task, an app, a screen, a branch's changes, a link).
+/// The kind of tab the Chat Sidebar has chosen to show (sidebar.pion has its tabs): a file previewed, a participant's
+/// session history, a browser page, or another of its tabs (`SideTab`: a Task, an app, a screen, a branch's changes, a
+/// link).
 #derive(Eq)
 pub enum SidebarTab {
-  Context
   Files
-  Workers
   History
   Browser
   Tabs

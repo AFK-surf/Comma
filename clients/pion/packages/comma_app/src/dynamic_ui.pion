@@ -202,6 +202,8 @@ pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : co
     // (the words the page proposed, and Add to chat putting them in the thread's composer (DynamicUiWidget.tsx:741))
     n.switch_by(fn() { proposal.get() }, fn(pv : view::View, words : String) -> Unit {
       if words == "" {
+        // (nothing proposed: nothing there, nor the gap over it)
+        let _ = pv.laid_nowhere(view::Live::Is(true))
         return
       }
       let _ = pv.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Start)))

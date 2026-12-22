@@ -4,11 +4,18 @@
  */
 import { alphaDark, base } from "./base";
 import { brand, error, warning } from "./brand";
-import { tooltip } from "./components";
 import { grayDarkMode, grayLightMode } from "./grays";
 import { utilityFlatDark } from "./utility-dark";
 
-export { tooltip };
+/** Above every other floating surface, since a tooltip also opens over menus and dialogs. */
+export const tooltip = {
+  bg: grayDarkMode[700],
+  border: grayDarkMode[600],
+  text: grayDarkMode[50],
+  supportingText: grayDarkMode[300],
+  shortcutBg: grayDarkMode[600],
+  shortcutText: grayDarkMode[300],
+} as const;
 
 export const toast = {
   textPrimary: grayLightMode[50],
@@ -43,13 +50,13 @@ export const buttonSecondaryColor = {
 export const buttonTertiary = {
   fg: grayDarkMode[400],
   fgHover: grayDarkMode[200],
-  bgHover: grayDarkMode[800],
+  bgHover: grayDarkMode[750],
 } as const;
 
 export const buttonTertiaryColor = {
   fg: grayDarkMode[300],
   fgHover: grayDarkMode[100],
-  bgHover: grayDarkMode[800],
+  bgHover: grayDarkMode[750],
 } as const;
 
 export const buttonPrimaryError = {

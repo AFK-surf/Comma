@@ -4,7 +4,7 @@
 //   them (its preferences, `AppAction`s, the core's language), each answered with what holds after and a `revision`
 //   raised by every change of them, whoever made it (followed as they change). An input the schema refuses (comma_app_state's
 //   `global_settings_patch_ok`, `client_settings_patch_ok`: strict, at least one key; `systemNotifications`,
-//   `onboardingCompletedUserIds`, `routerProfileNoticeSeen` and `usageAnalyticsEnabled` stay the person's) is a 400
+//   `onboardingCompletedUserIds`, `routerProfileNoticeSeen`, `usageAnalyticsEnabled` and `quickControlComputerUnrestricted` stay the person's) is a 400
 //   `Invalid API input.`, as for every API here. Document folders can only be taken away here: a patch naming one not
 //   already allowed (or one twice) is refused whole, a 500, as the Electron app's `update` throws (only Settings'
 //   folder picker grants one).
@@ -428,7 +428,7 @@ fn cc_client_body(b : comma_bridge::Bridge) -> json::Json {
       ("localePreference", json::Json::str(cc_locale(b))),
       ("defaultHomeView", json::Json::str(m.pref("defaultHomeView", "home"))),
     ]
-    for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "slashNewTaskRemember", "routerProfileNoticeSeen"] {
+    for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", comma_app_state::quick_cua_unrestricted_pref, "meetingHideRecorder", "slashNewTaskRemember", "routerProfileNoticeSeen"] {
       pairs.push((k, flag(k, false)))
     }
     for k in ["meetingSmartSummary", "requestSound", comma_app_state::usage_analytics_pref] {

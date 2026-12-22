@@ -78,15 +78,20 @@ defmodule SalixIM.GroupTriage.LarkSuite do
          true <-
            not left_thread?(provider, connect, chat_id, thread_id, text(message["root_id"])) do
       {sent_at_ms, sent_at_verified} = sent_at(message)
+      {display_text, query_text} = message_texts(message)
 
-      GroupTriage.store_ambient(provider, tenant_id, connect_id, chat_id, thread_id, %{
-        message_id: message_id,
-        sender_id: text(get_in(sender, ["sender_id", "open_id"])),
-        sender_name: "",
-        text: message_text(message),
-        sent_at_ms: sent_at_ms,
-        sent_at_verified: sent_at_verified
-      })
+      ambient =
+        %{
+          message_id: message_id,
+          sender_id: text(get_in(sender, ["sender_id", "open_id"])),
+          sender_name: "",
+          text: display_text,
+          sent_at_ms: sent_at_ms,
+          sent_at_verified: sent_at_verified
+        }
+        |> then(&if(is_binary(query_text), do: Map.put(&1, :query_text, query_text), else: &1))
+
+      GroupTriage.store_ambient(provider, tenant_id, connect_id, chat_id, thread_id, ambient)
     else
       _not_watched -> :ok
     end
@@ -173,6 +178,11 @@ defmodule SalixIM.GroupTriage.LarkSuite do
   # content, mention keys replaced by the mentioned names; any other message
   # type is named by its type.
   def message_text(message) do
+    {display_text, _query_text} = message_texts(message)
+    display_text
+  end
+
+  defp message_texts(message) do
     mentions =
       for mention <- List.wrap(message["mentions"]),
           is_map(mention),
@@ -186,16 +196,19 @@ defmodule SalixIM.GroupTriage.LarkSuite do
         _invalid -> %{}
       end
 
-    body =
+    {raw_body, synthetic?} =
       case text(message["message_type"] || message["msg_type"]) do
-        "text" -> text(content["text"])
-        "post" -> post_text(content)
-        "interactive" -> interactive_text(content)
-        "" -> text(content["text"])
-        type -> "[#{type}]"
+        "text" -> {text(content["text"]), false}
+        "post" -> {post_text(content), false}
+        "interactive" -> {interactive_text(content), false}
+        "" -> {text(content["text"]), false}
+        type -> {"[#{type}]", true}
       end
 
-    Enum.reduce(mentions, body, fn {key, name}, acc -> String.replace(acc, key, name) end)
+    display =
+      Enum.reduce(mentions, raw_body, fn {key, name}, acc -> String.replace(acc, key, name) end)
+
+    {display, if(synthetic?, do: "", else: nil)}
   end
 
   defp interactive_text(content) when is_map(content) do

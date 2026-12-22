@@ -1,26 +1,18 @@
 defmodule BridgeForTeams.ProjectKnowledgeTest do
   use BridgeForTeams.DataCase, async: false
-  use SalixAgent.TestSupport.Settle, scope: ["Elixir.BridgeForTeams"]
 
   alias BridgeForTeams.{Accounts, Memberships, Orgs, ProjectKnowledge, Projects, Repo}
+  alias BridgeForTeams.TestSupport.KnowledgeFixtures
   alias BridgeForTeams.Schema.{Agent, ProjectKnowledgeAssertion}
 
   defmodule UsageClient do
     use BridgeForTeams.TestSupport.CanonicalAgentClient
 
-    def list_project_knowledge_uses(agent_id, opts) do
-      if pid = SystemsRuntime.get_env(:bridge_for_teams_core, :project_knowledge_usage_test_pid) do
-        SystemsRuntime.Proc.send(pid, {:project_knowledge_usage_called, agent_id, opts})
-      end
-
+    def list_project_knowledge_uses(_agent_id, _opts) do
       SystemsRuntime.fetch_env!(:bridge_for_teams_core, :project_knowledge_usage_result)
     end
 
     def triage_knowledge_context(_project_id, _group_id, _agent_id, _opts) do
-      if pid = SystemsRuntime.get_env(:bridge_for_teams_core, :project_knowledge_usage_test_pid) do
-        SystemsRuntime.Proc.send(pid, :triage_knowledge_context_called)
-      end
-
       SystemsRuntime.get_env(
         :bridge_for_teams_core,
         :project_knowledge_triage_result,
@@ -73,54 +65,19 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
     end
   end
 
-  test "an Agent retrieves only fully grounded facts with their durable source", ctx do
-    source = %{type: :slack_receipt, ref: "s3://triage/receipts/atlas-decision.json"}
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(ctx.project.id, {:person, ctx.lin.id}, "Lin", source)
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(
-               ctx.project.id,
-               {:project, ctx.project.id},
-               "Atlas",
-               source
-             )
-
-    assert {:ok, assertion} =
-             ProjectKnowledge.append_assertion(
-               ctx.project.id,
-               :decision,
-               "Lin owns the Atlas launch checklist.",
-               [{:person, ctx.lin.id}, {:project, ctx.project.id}],
-               source
-             )
-
-    assert {:ok,
-            %{
-              status: :resolved,
-              entities: entities,
-              facts: [fact]
-            }} = ProjectKnowledge.ground_for_agent(ctx.agent.id, "What does Lin own in Atlas?")
-
-    assert MapSet.new(entities, &{&1.kind, &1.id}) ==
-             MapSet.new([{:person, ctx.lin.id}, {:project, ctx.project.id}])
-
-    assert fact.id == assertion.id
-    assert fact.kind == :decision
-    assert fact.content == "Lin owns the Atlas launch checklist."
-    assert fact.about == [{:person, ctx.lin.id}, {:project, ctx.project.id}]
-    assert fact.source_refs == [%{type: "slack_receipt", ref: source.ref}]
-  end
-
   test "the project read model joins product identities, sources, and accepted Agent use", ctx do
     source = %{type: :slack_receipt, ref: "s3://triage/receipts/read-model.json"}
 
     assert {:ok, _} =
-             ProjectKnowledge.register_alias(ctx.project.id, {:person, ctx.lin.id}, "Lin", source)
+             KnowledgeFixtures.register_alias(
+               ctx.project.id,
+               {:person, ctx.lin.id},
+               "Lin",
+               source
+             )
 
     assert {:ok, assertion} =
-             ProjectKnowledge.append_assertion(
+             KnowledgeFixtures.append_assertion(
                ctx.project.id,
                :decision,
                "Lin owns the release review.",
@@ -241,192 +198,9 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
     assert result.retained_context_complete
   end
 
-  test "the production Salix adapter turns PostgreSQL knowledge into the exact runtime payload",
-       ctx do
-    source = %{type: :slack_receipt, ref: "s3://triage/receipts/runtime.json"}
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(ctx.project.id, {:person, ctx.lin.id}, "Lin", source)
-
-    assert {:ok, assertion} =
-             ProjectKnowledge.append_assertion(
-               ctx.project.id,
-               :decision,
-               "Lin owns the incident follow-up.",
-               [{:person, ctx.lin.id}],
-               source
-             )
-
-    previous = SystemsRuntime.get_env(:salix_agent, :project_knowledge_provider_mod)
-
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :project_knowledge_provider_mod,
-      BridgeForTeams.ProjectKnowledge.AgentProvider
-    )
-
-    on_exit(fn ->
-      if previous,
-        do: SystemsRuntime.put_env(:salix_agent, :project_knowledge_provider_mod, previous),
-        else: SystemsRuntime.delete_env(:salix_agent, :project_knowledge_provider_mod)
-    end)
-
-    session = %{messages: [%{id: 1, role: "user", content: "What does Lin own?"}]}
-
-    assert {:messages, [payload]} =
-             SalixAgent.ProjectKnowledgeContext.prepare(
-               ctx.agent.salix_agent_id,
-               "session-runtime",
-               session
-             )
-
-    assert payload["runtime_message_type"] == "project_knowledge"
-
-    assert get_in(payload, ["source_refs", "assertions"]) == [
-             %{
-               "id" => assertion.id,
-               "sources" => [%{"type" => "slack_receipt", "ref" => source.ref}]
-             }
-           ]
-  end
-
-  test "a named member gets assertions, never retained Triage context", ctx do
-    source = %{type: :slack_receipt, ref: "s3://triage/receipts/lin.json"}
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(ctx.project.id, {:person, ctx.lin.id}, "Lin", source)
-
-    assert {:ok, _} =
-             ProjectKnowledge.append_assertion(
-               ctx.project.id,
-               :decision,
-               "Lin owns the incident follow-up.",
-               [{:person, ctx.lin.id}],
-               source
-             )
-
-    use_retained_context([
-      retained_item("incident-room", "Incident room", "Lin runs the incident room"),
-      retained_item("incident-review", "Incident review", "Lin reviews incidents on Friday")
-    ])
-
-    assert {:messages, [payload]} =
-             SalixAgent.ProjectKnowledgeContext.prepare(
-               ctx.agent.salix_agent_id,
-               "session-resolved",
-               %{messages: [%{id: 1, role: "user", content: "What incident work does Lin own?"}]}
-             )
-
-    content = Jason.decode!(payload["content"])
-    assert Enum.map(content["facts"], & &1["content"]) == ["Lin owns the incident follow-up."]
-    refute_received :triage_knowledge_context_called
-
-    rule = "Explicit team rules take precedence over conflicting personal preferences."
-    assert content["contract"] =~ rule
-    assert length(String.split(payload["content"], rule)) == 2
-  end
-
-  test "an assertion is hidden until every subject is resolved", ctx do
-    source = %{type: :slack_receipt, ref: "s3://triage/receipts/partial.json"}
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(ctx.project.id, {:person, ctx.lin.id}, "Lin", source)
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(
-               ctx.project.id,
-               {:project, ctx.project.id},
-               "Atlas",
-               source
-             )
-
-    assert {:ok, _} =
-             ProjectKnowledge.append_assertion(
-               ctx.project.id,
-               :fact,
-               "Lin is coordinating Atlas.",
-               [{:person, ctx.lin.id}, {:project, ctx.project.id}],
-               source
-             )
-
-    assert {:ok, %{status: :resolved, facts: []}} =
-             ProjectKnowledge.ground_for_agent(ctx.agent.id, "What is Lin coordinating?")
-  end
-
-  test "an alias collision fails closed without facts", ctx do
-    {:ok, second_user} =
-      Accounts.create_user(%{
-        "email" => "second-lin-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.test",
-        "name" => "Second Lin"
-      })
-
-    {:ok, _} = Memberships.put_org_member(ctx.org.id, second_user.id, "member")
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(
-               ctx.project.id,
-               {:person, ctx.lin.id},
-               "Lin",
-               %{type: :manual, ref: "manual://alias/lin-1"}
-             )
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(
-               ctx.project.id,
-               {:person, second_user.id},
-               "Lin",
-               %{type: :manual, ref: "manual://alias/lin-2"}
-             )
-
-    assert {:ok, %{status: :ambiguous, entities: [], facts: []}} =
-             ProjectKnowledge.ground_for_agent(ctx.agent.id, "Ask Lin about the launch")
-  end
-
-  test "a Han alias matches inside a Chinese sentence without spaces", ctx do
-    source = %{type: :manual, ref: "manual://alias/xiaolin"}
-
-    assert {:ok, _} =
-             ProjectKnowledge.register_alias(
-               ctx.project.id,
-               {:person, ctx.lin.id},
-               "小林",
-               source
-             )
-
-    assert {:ok, _} =
-             ProjectKnowledge.append_assertion(
-               ctx.project.id,
-               :fact,
-               "小林负责发布清单。",
-               [{:person, ctx.lin.id}],
-               source
-             )
-
-    assert {:ok, %{status: :resolved, facts: [_fact]}} =
-             ProjectKnowledge.ground_for_agent(ctx.agent.id, "请问小林负责什么？")
-  end
-
-  test "entities outside the project organization cannot be registered", ctx do
-    suffix = SystemsRuntime.Proc.unique_integer([:positive])
-    {:ok, other_org} = Orgs.create_org(%{"name" => "Other", "slug" => "other-#{suffix}"})
-
-    {:ok, outsider} =
-      Accounts.create_user(%{"email" => "outsider-#{suffix}@example.test", "name" => "Outsider"})
-
-    {:ok, _} = Memberships.put_org_member(other_org.id, outsider.id, "member")
-
-    assert {:error, :person_outside_project_org} =
-             ProjectKnowledge.register_alias(
-               ctx.project.id,
-               {:person, outsider.id},
-               "Outsider",
-               %{type: :manual, ref: "manual://outsider"}
-             )
-  end
-
   test "knowledge assertions are append-only at the database boundary", ctx do
     assert {:ok, assertion} =
-             ProjectKnowledge.append_assertion(
+             KnowledgeFixtures.append_assertion(
                ctx.project.id,
                :decision,
                "Ship after review.",
@@ -440,55 +214,6 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
 
     assert %ProjectKnowledgeAssertion{id: id} = assertion
     assert is_binary(id)
-  end
-
-  defp use_retained_context(items) do
-    previous_client = SystemsRuntime.get_env(:bridge_for_teams_core, :salix_client)
-
-    previous_triage =
-      SystemsRuntime.get_env(:bridge_for_teams_core, :project_knowledge_triage_result)
-
-    previous_provider = SystemsRuntime.get_env(:salix_agent, :project_knowledge_provider_mod)
-
-    SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, UsageClient)
-    SystemsRuntime.put_env(:bridge_for_teams_core, :project_knowledge_usage_test_pid, self())
-
-    SystemsRuntime.put_env(
-      :bridge_for_teams_core,
-      :project_knowledge_triage_result,
-      {:ok, %{items: items, complete: true}}
-    )
-
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :project_knowledge_provider_mod,
-      BridgeForTeams.ProjectKnowledge.AgentProvider
-    )
-
-    on_exit(fn ->
-      restore_env(:salix_client, previous_client)
-      restore_env(:project_knowledge_triage_result, previous_triage)
-      SystemsRuntime.delete_env(:bridge_for_teams_core, :project_knowledge_usage_test_pid)
-
-      if previous_provider,
-        do:
-          SystemsRuntime.put_env(:salix_agent, :project_knowledge_provider_mod, previous_provider),
-        else: SystemsRuntime.delete_env(:salix_agent, :project_knowledge_provider_mod)
-    end)
-  end
-
-  defp retained_item(ref, subject, value) do
-    %{
-      context_ref: ref,
-      source_ref: "triage-context://#{ref}",
-      kind: "project_fact",
-      state: :active,
-      subject: subject,
-      value: value,
-      confidence: "explicit",
-      source_count: 1,
-      updated_at_ms: 1_788_300_001_000
-    }
   end
 
   defp restore_env(key, nil), do: SystemsRuntime.delete_env(:bridge_for_teams_core, key)

@@ -376,20 +376,20 @@ defmodule CommaWeb.TaskRequestEndpoints do
        when reason in [:task_request_daily_limit, :task_request_pending_limit],
        do: json(conn, 429, %{error: Atom.to_string(reason)})
 
-  # The place or model the owner chose for the Task cannot be used.
-  defp error(conn, {kind, _reason, _source} = refusal) when kind == :runs_on,
+  defp error(conn, :task_request_edit_not_allowed),
     do:
       json(conn, 422, %{
-        error: "task_run_refused",
-        message: SalixIM.TaskPlacement.message(refusal)
+        error: "task_request_edit_not_allowed",
+        code: "task_request_edit_not_allowed",
+        message: "Request title and content cannot be edited before accepting."
       })
 
+  # The place or model the owner chose for the Task cannot be used.
+  defp error(conn, {kind, _reason, _source} = refusal) when kind == :runs_on,
+    do: json(conn, 422, task_run_refused_body(refusal))
+
   defp error(conn, {:model, _reason} = refusal),
-    do:
-      json(conn, 422, %{
-        error: "task_run_refused",
-        message: SalixIM.TaskPlacement.message(refusal)
-      })
+    do: json(conn, 422, task_run_refused_body(refusal))
 
   defp error(conn, reason) when reason in [:not_found, :workspace_not_found],
     do: json(conn, 404, %{error: "not_found"})
@@ -405,6 +405,33 @@ defmodule CommaWeb.TaskRequestEndpoints do
   end
 
   defp error(conn, _reason), do: json(conn, 503, %{error: "task_requests_unavailable"})
+
+  defp task_run_refused_body(refusal) do
+    base = %{
+      error: "task_run_refused",
+      code: "task_run_refused",
+      message: SalixIM.TaskPlacement.message(refusal)
+    }
+
+    case refusal_reason(refusal) do
+      nil -> base
+      reason -> Map.put(base, :reason, reason)
+    end
+  end
+
+  defp refusal_reason({:runs_on, {reason, _info}, _source}) when is_atom(reason),
+    do: Atom.to_string(reason)
+
+  defp refusal_reason({:runs_on, reason, _source}) when is_atom(reason),
+    do: Atom.to_string(reason)
+
+  defp refusal_reason({:model, {reason, _info}}) when is_atom(reason),
+    do: Atom.to_string(reason)
+
+  defp refusal_reason({:model, reason}) when is_atom(reason),
+    do: Atom.to_string(reason)
+
+  defp refusal_reason(_refusal), do: nil
 
   defp body(conn) do
     case conn.body_params do

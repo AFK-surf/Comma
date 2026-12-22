@@ -3,7 +3,7 @@
 // scrolls across; a workbook of one sheet has no tabs.
 
 import "comma_ui"
-import "ooxml_zip"
+import "zip"
 import "signals"
 import "ui"
 import "view"
@@ -25,7 +25,7 @@ fn st_workbook(names : Array[String], rows~ : Int = 1) -> Bytes {
   }
   parts.push(("xl/workbook.xml", ct_head + "<workbook " + ns + "><sheets>" + sheets.to_string() + "</sheets></workbook>"))
   parts.push(("xl/_rels/workbook.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" + rels.to_string() + "</Relationships>"))
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   for p in parts {
     match z.add_file_stored(p.0, p.1.to_bytes()) {
       Ok(_) => ()

@@ -69,6 +69,20 @@ test("local Photon mock serves dedicated mode, records outbound replies, and pus
   assert.equal(hook.headers["webhook-signature"], expectedSig);
 
   const spaceId = inbound.message.space.id;
+  const typingRes = await fetch(`${baseUrl}/v1/projects/pho_prj_test_1/messages`, {
+    method: "POST",
+    headers: {
+      authorization: "Bearer pho_sk_test_1",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      senderId: "pho_usr_local_agent",
+      spaceId,
+      content: { type: "typing", active: true },
+    }),
+  });
+  assert.equal(typingRes.status, 202);
+
   const sendRes = await fetch(`${baseUrl}/v1/projects/pho_prj_test_1/messages`, {
     method: "POST",
     headers: {

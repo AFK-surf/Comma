@@ -248,7 +248,10 @@ fn Core::delete_inbox_items(self : Core, ids : Array[String]) -> Unit {
   let entries : Array[(String, Double)] = []
   for id in ids {
     match self.inbox_row(id) {
-      Some(t) => entries.push((id, t.updated_at.unwrap_or(0.0)))
+      Some(t) => {
+        entries.push((id, t.updated_at.unwrap_or(0.0)))
+        self.forget_task_snapshot(t.group_id, t.id)
+      }
       None => ()
     }
   }

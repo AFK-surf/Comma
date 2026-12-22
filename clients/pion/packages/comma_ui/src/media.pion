@@ -11,8 +11,7 @@
 // (280 ms) and back as it closes (260 ms); the strip sliding from one picture to the next (image-filmstrip) as one
 // rigid band behind a window that takes each picture's width; a video's bar sliding up into its frame under the
 // pointer. With motion reduced each is where it goes at once (the strip fades through its change, as React's does).
-// The one way into picture in picture is the bar's button (React opens it as a playing video scrolls out of view,
-// which the player cannot see here).
+// A playing video can also float when its frame leaves the thread viewport.
 
 import "comma_icons"
 import "comma_tokens"
@@ -1495,6 +1494,46 @@ fn media_download_control(b : view::View, layer : Layer, noun : String, video : 
 }
 
 ///|
+pub struct PipLabels {
+  title : String
+  expand : String
+  back : String
+  close : String
+  playing : String
+  here : String
+}
+
+struct PipOwner {
+  close : () -> Unit
+}
+
+let active_pip : signals::Ref[Option[PipOwner]] = signals::ref_new(None)
+
+// Install the successor first. The old window's cleanup must never revoke it.
+fn own_pip(root : view::View, pip : signals::Signal[Bool], close : () -> Unit) -> Unit {
+  let owner = PipOwner::{ close }
+  let release = fn() {
+    match active_pip.v {
+      Some(old) if physical_equal(old, owner) => active_pip.v = None
+      _ => ()
+    }
+  }
+  root.reacts(fn() { pip.get() }, fn(open : Bool) {
+    if open {
+      let previous = active_pip.v
+      active_pip.v = Some(owner)
+      match previous {
+        Some(old) if !physical_equal(old, owner) => (old.close)()
+        _ => ()
+      }
+    } else {
+      release()
+    }
+  })
+  let _ = root.owns(fn() { release(); pip.set(false) })
+}
+
+///|
 /// Comma's player in `parent` over `media` (ChatPanelMediaPlayer.tsx, chat-panel-media.css). For audio the card
 /// (`.chat-panel-audio`: as wide as it is given up to 744, `rounded-xl bg-popup-secondary`, a `border-0-5`
 /// `border-primary` ring inside and `shadow-sm`) holding the bar (`min-h-[44px]`). For video its frame (`rounded-xl
@@ -1524,7 +1563,11 @@ pub fn media_player_node(
   download? : () -> Unit,
   download_state~ : () -> MediaDownloadState = fn() { MediaDownloadState::Idle },
   return_to? : () -> Unit,
-  return_label~ : String = "Back to video",
+  return_label? : String,
+  seen~ : () -> Bool = fn() { true },
+  attached~ : () -> Bool = fn() { true },
+  returning~ : signals::Signal[Bool] = signals::signal(false),
+  labels~ : () -> PipLabels = fn() { PipLabels::{ title: "Picture in picture", expand: "Full window", back: "Back to video", close: "Close", playing: "Playing in picture in picture", here: "Play here" } },
   inline~ : Bool = false,
 ) -> view::View {
   let in_pip = match pip {
@@ -1554,6 +1597,27 @@ pub fn media_player_node(
     }
   }
   let full = signals::signal(false)
+  // Native pause is asynchronous. Suppress automatic reopening until the host acknowledges it.
+  let pausing = signals::signal(false)
+  let close_pip = fn() {
+    pausing.set(status().playing)
+    media.pause()
+    in_pip.set(false)
+  }
+  let play_here = fn() {
+    returning.set(true)
+    in_pip.set(false)
+  }
+  let go_back = fn(expand : Bool) {
+    cause(fn() {
+      if expand { full.set(true) }
+      play_here()
+    })
+    match return_to {
+      Some(f) => f()
+      None => ()
+    }
+  }
   let vol_open = signals::signal(false)
   let rate_open = signals::signal(false)
   let pinned = fn() { vol_open.get() || rate_open.get() }
@@ -1669,8 +1733,8 @@ pub fn media_player_node(
         None => ()
       }
       if video && !in_window {
-        let ex = media_control(b, [comma_icons::filled_expand_simple], fn() { 0 }, fn() { "Full window" }, fn() { cause(fn() { full.set(true) }) }, video~)
-        media_tip(layer, ex, fn() { "Full window" }, keys=if ui::platform() == 0 { ["⌘", "Click"] } else { ["Ctrl", "Click"] })
+        let ex = media_control(b, [comma_icons::filled_expand_simple], fn() { 0 }, fn() { labels().expand }, fn() { cause(fn() { full.set(true) }) }, video~)
+        media_tip(layer, ex, fn() { labels().expand }, keys=if ui::platform() == 0 { ["⌘", "Click"] } else { ["Ctrl", "Click"] })
         let pp = media_control(b, [comma_icons::outlined_picture_in_picture], fn() { 0 }, fn() { "Picture in picture" }, fn() { cause(fn() { in_pip.set(true) }) }, video~)
         media_tip(layer, pp, fn() { "Picture in picture" })
       }
@@ -1804,13 +1868,13 @@ pub fn media_player_node(
               let _ = ph.over(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md))
               let _ = icon_node(ph, comma_icons::outlined_picture_in_picture, comma_tokens::space_3xl, fn() { colors().markdown_sound_video_text_primary })
               let _ = ph.box(fn(w : view::View) -> Unit {
-                let _ = w.words(view::Live::Is("Playing in picture in picture"), look=words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { colors().markdown_sound_video_text_primary }))
+                let _ = w.words(view::Live::By(fn() { labels().playing }), look=words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { colors().markdown_sound_video_text_primary }))
               })
-              let _ = headless::button(ph, fn() { "Play here" }, fn(_v : view::View) { cause(fn() { in_pip.set(false) }) }, fn(b : view::View, _h : headless::Button) -> Unit {
+              let _ = headless::button(ph, fn() { labels().here }, fn(_v : view::View) { cause(play_here) }, fn(b : view::View, _h : headless::Button) -> Unit {
                 let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
                 let _ = b.height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).ground(view::Live::By(fn() { alpha(colors().markdown_sound_video_bg_hover, hand.shown(b)) })).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().markdown_sound_video_bar_border) }))
                 let _ = b.box(fn(w : view::View) -> Unit {
-                  let _ = w.words(view::Live::Is("Play here"), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().markdown_sound_video_text_primary }))
+                  let _ = w.words(view::Live::By(fn() { labels().here }), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().markdown_sound_video_text_primary }))
                 })
                 ring_node(b, ink=focus_ink_gray())
               })
@@ -1822,28 +1886,39 @@ pub fn media_player_node(
             })
           })
         })
-        // (the picture-in-picture window, in a holder of the layer's that lives with the player)
-        let h = layer.holder(root)
-        let _ = h.points(view::Live::Is(false))
-        h.show(fn() { in_pip.get() }, leave=comma_tokens::ms_picture_in_picture_exit, fn(win : view::View) -> Unit {
-          pip_window(win, layer, fn() { in_pip.get() }, size, fn(at : view::View) { picture(at, fn() { in_pip.get() && !full.get() }, comma_tokens::radius_xl) }, fn(at : view::View) { video_bar(at, at, true) }, fn() {
-            // (Full window: the picture over the window, the window closed)
-            cause(fn() { full.set(true); in_pip.set(false) })
-          }, fn() {
-            cause(fn() { in_pip.set(false) })
-            match play_button.v {
-              Some(p) => { let _ = p.ask_focus(visible=false) }
-              None => ()
+        // Register both the controller and show inside the window node's owner.
+        // A parked page freezes effects registered in its own construction scope.
+        let _ = layer.node().box(fn(h : view::View) -> Unit {
+          let _ = h.over(view::Live::Is(true)).points(view::Live::Is(false))
+          h.reacts(attached, fn(live : Bool) {
+            if !live {
+              in_pip.set(false)
+              full.set(false)
+              media.close()
             }
-            match return_to {
-              Some(f) => f()
-              None => ()
+          })
+          own_pip(h, in_pip, close_pip)
+          h.reacts(fn() { (attached(), status().playing, seen(), full.get(), returning.get(), pausing.get(), in_pip.get()) }, fn(state : (Bool, Bool, Bool, Bool, Bool, Bool, Bool)) {
+            let (live, playing, visible, expanded, coming, stopping, floating) = state
+            if visible && coming { returning.set(false) }
+            if !playing && stopping { pausing.set(false) }
+            if live && playing && !visible && !expanded && !coming && !stopping && !floating {
+              in_pip.set(true)
             }
-          }, fn() {
-            media.pause()
-            cause(fn() { in_pip.set(false) })
-          }, return_label)
-        })
+          })
+          h.show(fn() { in_pip.get() }, leave=comma_tokens::ms_picture_in_picture_exit, fn(win : view::View) -> Unit {
+            pip_window(win, layer, fn() { in_pip.get() }, size, fn(at : view::View) { picture(at, fn() { in_pip.get() && !full.get() }, comma_tokens::radius_xl) }, fn(at : view::View) { video_bar(at, at, true) }, fn() {
+              // (Full window: the picture over the window, the window closed)
+              go_back(true)
+            }, fn() {
+              go_back(false)
+              match play_button.v {
+                Some(p) => { let _ = p.ask_focus(visible=false) }
+                None => ()
+              }
+            }, fn() { cause(close_pip) }, fn() { match return_label { Some(v) => v; None => labels().back } }, labels)
+          })
+        }).lives_with(root)
         // (Full window: ChatPanelMediaPreview's default variant over the window)
         let fh = layer.holder(root)
         fh.show(fn() { full.get() }, leave=comma_tokens::ms_state_change, fn(s : view::View) -> Unit {
@@ -1870,7 +1945,8 @@ fn pip_window(
   expand : () -> Unit,
   back : () -> Unit,
   close : () -> Unit,
-  back_label : String,
+  back_label : () -> String,
+  labels : () -> PipLabels,
 ) -> Unit {
   let e = opening(win, open, comma_tokens::ms_picture_in_picture_enter, comma_tokens::ms_picture_in_picture_exit, out_ease=comma_tokens::ease_smooth_out)
   let dims = fn() { let (w, h) = size(); video_pip_size(w, h) }
@@ -1904,7 +1980,7 @@ fn pip_window(
     (x + if right { w * k / 2.0 } else { -w * k / 2.0 }, y + if foot { h * k / 2.0 } else { -h * k / 2.0 })
   }))
   .cursor(view::Live::By(fn() { Some(if held.get() is Some(_) { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
-  .says(view::Live::Is(Some(view::said(view::Role::Region, label="Picture in picture"))))
+  .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=labels().title)) }))
   .alpha(view::Live::By(fn() { seen_at(scale()) }))
   .scale(view::Live::By(scale))
   .on_drag(fn(d : view::Drag) {
@@ -1961,12 +2037,12 @@ fn pip_window(
       }
     })
     let _ = acts.alpha(view::Live::By(fn() { clamp01(shown.shown(acts)) })).offset(view::Live::By(fn() { (0.0, -comma_tokens::space_lg * (1.0 - shown.shown(acts))) })).presses(view::Live::By(fn() { shown.shown(acts) > 0.5 }))
-    let ex = media_control(acts, [comma_icons::outlined_expand_45], fn() { 0 }, fn() { "Full window" }, expand, video=true)
-    media_tip(layer, ex, fn() { "Full window" }, side=view::Side::Bottom)
-    let bk = media_control(acts, [comma_icons::outlined_square_arrow_bottom_left_corner], fn() { 0 }, fn() { back_label }, back, video=true)
-    media_tip(layer, bk, fn() { back_label }, side=view::Side::Bottom)
-    let cl = media_control(acts, [comma_icons::outlined_cross_large], fn() { 0 }, fn() { "Close" }, close, video=true)
-    media_tip(layer, cl, fn() { "Close" }, side=view::Side::Bottom)
+    let ex = media_control(acts, [comma_icons::outlined_expand_45], fn() { 0 }, fn() { labels().expand }, expand, video=true)
+    media_tip(layer, ex, fn() { labels().expand }, side=view::Side::Bottom)
+    let bk = media_control(acts, [comma_icons::outlined_square_arrow_bottom_left_corner], fn() { 0 }, back_label, back, video=true)
+    media_tip(layer, bk, back_label, side=view::Side::Bottom)
+    let cl = media_control(acts, [comma_icons::outlined_cross_large], fn() { 0 }, fn() { labels().close }, close, video=true)
+    media_tip(layer, cl, fn() { labels().close }, side=view::Side::Bottom)
   })
   bar(win)
 }

@@ -13,6 +13,7 @@
 ///|
 /// The attachments' thread of the New task window's files.
 pub let new_task_thread : String = "new-task"
+pub let station_file_limit : Int64 = 1073741824L
 
 ///|
 /// A model a cloud Task can run on (`CloudTaskModel`): a catalog model's id ("" Comma's built-in one), its name, its
@@ -363,12 +364,14 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
     }
     return [Effect::SendTaskRequest(d.key, d.recipient, words)]
   }
-  if d.collaborator_id != "" {
+  if d.collaborators.length() > 0 {
     if words == "" {
       return none
     }
     self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
-    return [Effect::StartCollaboration(d.key, d.collaborator_workspace, [d.collaborator_id], words)]
+    let people : Array[String] = []
+    for pair in d.collaborators { people.push(pair.0) }
+    return [Effect::StartCollaboration(d.key, d.collaborator_workspace, people, words)]
   }
   // (its files go with it, listed after its words; one still uploading or failed holds it back)
   let (files, waiting) = signals::untracked(fn() { self.new_task_files() })
@@ -428,7 +431,7 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
       match signals::untracked(fn() { self.new_task_computer_run_now(station) }) {
         Some(r) => {
           self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
-          [Effect::StartComputerTask(d.key, sent, station, r.runtime, r.profile, r.model)]
+          [Effect::StartComputerTask(d.key, words, station, r.runtime, r.profile, r.model)]
         }
         None => none
       }
@@ -541,7 +544,7 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
       match draft {
         Some(d) =>
           if editing {
-            let back = NewTaskDraft::{ ..d, asking: false, collaborator_id: "", collaborator_name: "", collaborator_workspace: "", stage: NewTaskStage::NewTaskEditing }
+            let back = NewTaskDraft::{ ..d, asking: false, collaborators: [], collaborator_workspace: "", stage: NewTaskStage::NewTaskEditing }
             // (a Task together takes its person next: `NewTaskPerson`)
             self.new_task.set(Some(if kind == "request" { NewTaskDraft::{ ..back, asking: true } } else { back }))
             if kind != "request" {
@@ -568,7 +571,16 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
       match draft {
         Some(d) =>
           if editing && id != "" {
-            self.new_task.set(Some(NewTaskDraft::{ ..d, asking: false, collaborator_id: id, collaborator_name: name, stage: NewTaskStage::NewTaskEditing }))
+            let collaborators : Array[(String, String)] = []
+            for person in d.collaborators {
+              if person.0 != id { collaborators.push(person) }
+            }
+            if collaborators.length() == d.collaborators.length() {
+              collaborators.push((id, name))
+            } else if collaborators.length() == 0 {
+              return none
+            }
+            self.new_task.set(Some(NewTaskDraft::{ ..d, asking: false, collaborators, stage: NewTaskStage::NewTaskEditing }))
             none
           } else {
             none
@@ -634,7 +646,7 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
       match draft {
         Some(d) =>
           if editing {
-            if d.collaborator_id != "" || d.asking {
+            if d.collaborators.length() > 0 || d.asking {
               self.new_task_remembered_place_holds_for.set(d.key)
               return none
             }
@@ -836,12 +848,17 @@ fn AppModel::restore_slash_choice(self : AppModel) -> Unit {
   for x in signals::untracked(fn() { self.pref(slash_new_task_choice_pref, "") }).split("\n") {
     lines.push(x.to_string())
   }
-  if lines.length() == 5 {
+  if lines.length() >= 5 && lines.length() % 2 == 1 {
     if lines[0] == "request" && lines[1] != "" {
       let _ = self.new_task_act(AppAction::NewTaskKind("request"))
       let _ = self.new_task_act(AppAction::NewTaskRecipient(lines[1], lines[2]))
     } else if lines[0] == "together" && lines[3] != "" {
-      let _ = self.new_task_act(AppAction::NewTaskPerson(lines[3], lines[4]))
+      // The original five lines encode one person. Further pairs keep the selection order.
+      let mut i = 3
+      while i + 1 < lines.length() {
+        let _ = self.new_task_act(AppAction::NewTaskPerson(lines[i], lines[i + 1]))
+        i = i + 2
+      }
     }
   }
 }
@@ -849,8 +866,18 @@ fn AppModel::restore_slash_choice(self : AppModel) -> Unit {
 // (what `/new-task` remembers of the draft `d`: what it makes and for whom (`updateNewTaskChoice`'s `slashKind`,
 // `slashTargetGrantId`, `slashPersonId`))
 fn AppModel::remember_slash_choice(self : AppModel, d : NewTaskDraft) -> Array[Effect] {
-  let kind = if d.collaborator_id != "" { "together" } else if d.asking { "request" } else { "task" }
-  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(slash_new_task_choice_pref, [kind, d.recipient, d.recipient_name, d.collaborator_id, d.collaborator_name].join("\n"))))
+  let kind = if d.collaborators.length() > 0 { "together" } else if d.asking { "request" } else { "task" }
+  let lines = [kind, d.recipient, d.recipient_name.replace("\n", " ")]
+  for pair in d.collaborators {
+    let (id, name) = pair
+    lines.push(id)
+    lines.push(name.replace("\n", " "))
+  }
+  if d.collaborators.length() == 0 {
+    lines.push("")
+    lines.push("")
+  }
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(slash_new_task_choice_pref, lines.join("\n"))))
 }
 
 ///|
@@ -909,7 +936,7 @@ fn AppModel::create_from_card(self : AppModel, a : AgentAsk, target : String, mo
     Some(d) => d
     None => return none
   }
-  let kind = if d.collaborator_id != "" { "together" } else if d.asking { "request" } else { "task" }
+  let kind = if d.collaborators.length() > 0 { "together" } else if d.asking { "request" } else { "task" }
   let rest : Array[(String, String, String, String, String)] = []
   for x in self.new_task_asks {
     if x.0 != d.key {

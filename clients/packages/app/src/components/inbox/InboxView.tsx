@@ -16,7 +16,9 @@ import { Button } from "@comma/ui/components/Button";
 import { ContentHeader } from "@comma/ui/components/content-header";
 import { ScrollArea, ScrollAreaLoadMore } from "@comma/ui/components/scroll-area";
 import { InboxMarkUnreadIcon, XIcon } from "@comma/ui/components/icons";
+import { taskToolbarIconButtonClassName } from "@comma/ui/components/task-workspace";
 import { Tooltip } from "@comma/ui/components/tooltip";
+import { cx } from "@comma/ui/components/utils";
 import { ToggleButton } from "react-aria-components";
 import type { ChatThreadSummary } from "@comma/chat-contract";
 import { toast } from "@comma/ui/components/toast";
@@ -387,36 +389,56 @@ export function InboxView({
 
   // Unread only is one toggle for every section; the filter is the section's own.
   const unreadOnly = filters.unreadOnly === true;
-  const listControls = (
-    <>
-      <Tooltip content={messages.inbox_threads_unread_only()} placement="bottom">
-        <ToggleButton
-          aria-label={messages.inbox_threads_unread_only()}
-          className="comma-inbox-icon-button"
-          data-testid="inbox-unread-toggle"
-          isSelected={unreadOnly}
-          onChange={(next) =>
-            setFilters((current) => ({ ...current, unreadOnly: next || undefined }))
-          }
-        >
-          <InboxMarkUnreadIcon />
-        </ToggleButton>
-      </Tooltip>
-      {section === "threads" && threads ? (
-        threads.filterMenu
-      ) : (
-        <InboxFilterMenu
-          filters={filters}
-          onFiltersChange={setFilters}
-          platformCounts={platformCounts}
-          requestCounts={requestCounts}
-          scheduleCounts={scheduleCounts}
-          ruleSection={ruleSection}
-          statusCounts={statusCounts}
-          triggerClassName="comma-inbox-icon-button"
-        />
-      )}
-    </>
+  const unreadToggle = (
+    <Tooltip content={messages.inbox_threads_unread_only()} placement="bottom">
+      <ToggleButton
+        aria-label={messages.inbox_threads_unread_only()}
+        className={
+          threads
+            ? "comma-inbox-icon-button"
+            : cx(
+                taskToolbarIconButtonClassName,
+                unreadOnly && "bg-tertiary text-primary"
+              )
+        }
+        data-testid="inbox-unread-toggle"
+        isSelected={unreadOnly}
+        onChange={(next) =>
+          setFilters((current) => ({ ...current, unreadOnly: next || undefined }))
+        }
+      >
+        <InboxMarkUnreadIcon />
+      </ToggleButton>
+    </Tooltip>
+  );
+  const actionsMenu = (
+    <InboxActionsMenu
+      canDeleteAll={visibleItems.length + decidedSentRows.length > 0}
+      canDeleteRead={readItems.length + decidedSentRows.length > 0}
+      canMarkAllRead={
+        (showsTasks && unreadItems.length > 0) || (showsThreads && threads.unread)
+      }
+      deletable={showsTasks}
+      onDeleteAll={() => deleteItems([...visibleItems, ...decidedSentRows])}
+      onDeleteRead={() => deleteItems([...readItems, ...decidedSentRows])}
+      onMarkAllRead={() => {
+        if (showsTasks) markActions.markRead(unreadItems);
+        if (showsThreads && threads.unread) threads.onMarkAllRead();
+      }}
+      triggerClassName={threads ? "comma-inbox-icon-button" : undefined}
+    />
+  );
+  const filterMenu = (
+    <InboxFilterMenu
+      filters={filters}
+      onFiltersChange={setFilters}
+      platformCounts={platformCounts}
+      requestCounts={requestCounts}
+      scheduleCounts={scheduleCounts}
+      ruleSection={ruleSection}
+      statusCounts={statusCounts}
+      triggerClassName={threads ? "comma-inbox-icon-button" : undefined}
+    />
   );
 
   return (
@@ -436,25 +458,21 @@ export function InboxView({
         testId="inbox-rail-resize"
         width={railWidth}
       />
-      <ContentHeader className="comma-inbox-rail-header">
+      <ContentHeader
+        className={cx("comma-inbox-rail-header", !threads && "justify-between")}
+      >
         <h1 className="m-0 truncate text-sm font-medium leading-5 tracking-[-0.14px] text-primary">
           {messages.inbox_title()}
         </h1>
-        <InboxActionsMenu
-          canDeleteAll={visibleItems.length + decidedSentRows.length > 0}
-          canDeleteRead={readItems.length + decidedSentRows.length > 0}
-          canMarkAllRead={
-            (showsTasks && unreadItems.length > 0) || (showsThreads && threads.unread)
-          }
-          deletable={showsTasks}
-          onDeleteAll={() => deleteItems([...visibleItems, ...decidedSentRows])}
-          onDeleteRead={() => deleteItems([...readItems, ...decidedSentRows])}
-          onMarkAllRead={() => {
-            if (showsTasks) markActions.markRead(unreadItems);
-            if (showsThreads && threads.unread) threads.onMarkAllRead();
-          }}
-          triggerClassName="comma-inbox-icon-button"
-        />
+        {threads ? (
+          actionsMenu
+        ) : (
+          <div className="flex shrink-0 items-center gap-xs">
+            {actionsMenu}
+            {unreadToggle}
+            {filterMenu}
+          </div>
+        )}
       </ContentHeader>
       {threads ? (
         <InboxSectionTabs
@@ -465,13 +483,10 @@ export function InboxView({
             threads: threads.unread,
           }}
         >
-          {listControls}
+          {unreadToggle}
+          {section === "threads" ? threads.filterMenu : filterMenu}
         </InboxSectionTabs>
-      ) : (
-        <div className="comma-inbox-section-bar justify-end">
-          <div className="comma-inbox-section-controls">{listControls}</div>
-        </div>
-      )}
+      ) : null}
       {result && showsTasks ? (
         <span
           className="app-sr-only"

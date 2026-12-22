@@ -1172,7 +1172,7 @@ pub fn Attachments::new() -> Attachments {
 ///|
 /// Pasted bytes or dropped files (key, name, size each) added: each one at most 10 MB and not empty, all of them at most
 /// 10; what would pass the bound is refused and said. Answers the keys to upload now.
-pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool) -> (Attachments, Array[String]) {
+pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES) -> (Attachments, Array[String]) {
   let items = self.items.copy()
   let start : Array[String] = []
   let mut refused : Option[String] = None
@@ -1190,7 +1190,7 @@ pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64
       refused = Some("empty")
       continue
     }
-    if f.2 > ATTACHMENT_MAX_BYTES {
+    if f.2 > max_bytes {
       refused = Some("too_large")
       continue
     }

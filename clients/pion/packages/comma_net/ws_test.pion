@@ -174,7 +174,7 @@ test "ws: RFC 6455 strict conformance (minimal length, close codes, UTF-8 text a
   debug_assert(p_nm64.step() is Err((1002, _)), "non-minimal 64-bit length rejected with 1002")
 
   // Close codes: valid (1000, 1001, 1012, 4000) vs invalid wire codes (999, 1004, 1005, 1006, 1015, 2000, 5000)
-  debug_assert(ws_is_valid_close_code(1000) && ws_is_valid_close_code(1001) && ws_is_valid_close_code(1012) && ws_is_valid_close_code(4000), "valid close codes")
+  debug_assert(websocket::is_valid_close_code(1000) && websocket::is_valid_close_code(1001) && websocket::is_valid_close_code(1012) && websocket::is_valid_close_code(4000), "valid close codes")
   for bad_code in [999, 1004, 1005, 1006, 1015, 2000, 5000] {
     let cb = Bytes::new(2)
     cb[0] = ((bad_code >> 8) & 0xFF).to_byte()

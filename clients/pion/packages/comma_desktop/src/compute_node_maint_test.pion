@@ -529,7 +529,7 @@ test "run: a state showing another request's success (an obsolete one's) never r
   debug_assert(run.settled_maint == "", "not followed: " + run.settled_maint)
 }
 
-test "maint: a record that cannot be written keeps the request's bundle and says so; a lock that cannot be had is no wait" {
+test "maint: a record that cannot be written keeps the request's bundle and says so; a lock that cannot be had is no wait" (w : World) {
   let r = mt_rig()
   r.settles("succeeded")
   r.write_fails = ".lifecycle-helper"
@@ -540,7 +540,8 @@ test "maint: a record that cannot be written keeps the request's bundle and says
   debug_assert(q.maint().maintain("update", "preserve").is_err() && q.mono == 0L, "no wait")
   let path = comma_store::temp_dir() + "/p34a-not-a-db-" + compute_uuid() + ".sqlite"
   debug_assert(fs_write_atomic(path, "this is not a SQLite database: it is only words, long enough that SQLite reads its header and refuses it"), "written")
-  debug_assert(compute_sqlite_lock(path) is Err(_), "a file that is no database is said at once")
+  let locks = ComputeSqliteLocks::new()
+  debug_assert(locks.lock(w, path) is Err(_), "a file that is no database is said at once")
   let _ = ls_fs_remove(path)
 }
 
@@ -566,13 +567,14 @@ test "recovery: an ask the session changed under reads the session cleanly first
   debug_assert(match g.said[n - 2] { ComputeEv::State(_, x, _, _, _, _, _, _) => x == e + 1; _ => false }, "the new epoch said first")
 }
 
-test "lock: Electron's SQLite write lock excludes a second holder until let go" {
+test "lock: Electron's SQLite write lock excludes a second holder until let go" (w : World) {
+  let locks = ComputeSqliteLocks::new()
   let path = comma_store::temp_dir() + "/p34a-maint-lock-" + compute_uuid() + ".sqlite"
-  let a = cn_some(cn_ok(compute_sqlite_lock(path)))
-  debug_assert(compute_sqlite_lock(path) == Ok(None), "held")
-  compute_sqlite_unlock(a)
-  let b = cn_some(cn_ok(compute_sqlite_lock(path)))
-  compute_sqlite_unlock(b)
+  let a = cn_some(cn_ok(locks.lock(w, path)))
+  debug_assert(locks.lock(w, path) == Ok(None), "held")
+  locks.unlock(a)
+  let b = cn_some(cn_ok(locks.lock(w, path)))
+  locks.unlock(b)
 }
 
 test "page: the desktop host offers Force recovery" {

@@ -574,20 +574,25 @@ pub fn name_length(s : String) -> Int {
 // a button to the system's settings; a system without them (`unsupported`) a disabled switch saying so), Router
 // messages under it, Notification sound under both, the request sound on its own; each sound with its sample to hear
 // while its switch is off too)
-fn notifications_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+fn notifications_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let ask_desktop = desktop_app_prompt_dialog(c, f.layer, m)
+  let web = fn() { m.can(comma_app_state::web_sign_in) }
   // (the four switches and the system's answer, read once for the page)
   let now = signals::computed(fn(_was : Option[(String, Bool, Bool, Bool, Bool)]) {
     (m.pref("notificationPermission", ""), m.pref_on("systemNotifications", true), m.pref_on("routerNotifications", true), m.pref_on("notificationSound", true), m.pref_on("requestSound", true))
   })
   let status = fn() { now.get().0 }
-  let system_on = fn() { now.get().1 && status() != "denied" && status() != "unsupported" }
+  let system_on = fn() { !web() && now.get().1 && status() != "denied" && status() != "unsupported" }
   let on_of = fn(key : String) -> Bool {
     let n = now.get()
-    if key == "systemNotifications" { n.1 } else if key == "routerNotifications" { n.2 } else if key == "notificationSound" { n.3 } else { n.4 }
+    if key == "systemNotifications" { system_on() } else if key == "routerNotifications" { n.2 } else if key == "notificationSound" { n.3 } else { n.4 }
   }
   let switch = fn(x : view::View, key : String, label : String, off : () -> Bool) {
     let _ = comma_ui::toggle_node(x, fn() { on_of(key) && !off() }, fn(on : Bool) {
-      if !signals::untracked(off) {
+      if key == "systemNotifications" && signals::untracked(web) {
+        ask_desktop("notifications")
+      } else if !signals::untracked(off) {
         act_do(m, comma_app_state::SettingsCmd::SetPref(key, if on { "true" } else { "false" }))
       }
     }, fn() { label }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=off)
@@ -597,11 +602,11 @@ fn notifications_category(c : view::View, m : comma_app_state::AppModel) -> Unit
   }
   section(c, "", fn(card : view::View) {
     row_by(card, msg("settings_system_notifications"), fn() { if status() == "unsupported" { msg("settings_system_notifications_unsupported_description") } else { msg("settings_system_notifications_description") } }, fn(x : view::View) {
-      x.switch_by(fn() { status() == "denied" }, fn(b : view::View, denied : Bool) -> Unit {
+      x.switch_by(fn() { !web() && status() == "denied" }, fn(b : view::View, denied : Bool) -> Unit {
         if denied {
           row_button(b, fn() { msg("settings_permission_open_settings") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenNotificationSettings) })
         } else {
-          switch(b, "systemNotifications", msg("settings_system_notifications"), fn() { status() == "unsupported" })
+          switch(b, "systemNotifications", msg("settings_system_notifications"), fn() { !web() && status() == "unsupported" })
         }
       })
     })
@@ -1547,8 +1552,8 @@ fn two(n : Int) -> String {
 fn briefing_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
   let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.briefing, x.briefing_failed, x.failed, x.proactive) }, fn(s : view::View, k : (Option[comma_app_state::BriefingView], String, Option[(String, String)], String)) -> Unit {
-      let (b, failed, _last_failed, proactive) = k
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.briefing, x.briefing_failed, x.failed, x.proactive, x.briefing_sources_checked) }, fn(s : view::View, k : (Option[comma_app_state::BriefingView], String, Option[(String, String)], String, Bool)) -> Unit {
+      let (b, failed, _last_failed, proactive, checked) = k
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       match b {
         None =>
@@ -1614,9 +1619,6 @@ fn briefing_category(c : view::View, f : Frame) -> Unit {
             row(card, msg("settings_recommendations_auto_sources"), msg("settings_recommendations_auto_sources_description"), fn(x : view::View) {
               model_toggle(x, fn() { now().auto_sources }, fn(on : Bool) { set("auto_sources", on) }, msg("settings_recommendations_auto_sources"))
             }, last=v.sources.length() == 0)
-            if v.sources.length() == 0 {
-              ()
-            }
             for i, src in v.sources {
               let id = src.0
               row(card, src.1, "", fn(x : view::View) {
@@ -1625,7 +1627,10 @@ fn briefing_category(c : view::View, f : Frame) -> Unit {
             }
           })
           if v.sources.length() == 0 {
-            section(s, "", fn(card : view::View) { note_row(card, msg("settings_recommendations_no_sources")) })
+            let words = if failed != "" { msg("settings_recommendations_load_failed") }
+              else if !checked { msg("settings_recommendations_discovering_sources") }
+              else { msg("settings_recommendations_no_sources") }
+            section(s, "", fn(card : view::View) { note_row(card, words) })
           }
         }
       }
@@ -1686,12 +1691,10 @@ pub fn integration_row(
           let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
           let _ = words_node(t, fn() { title }, comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
           let _ = t.box(fn(st : view::View) -> Unit {
-            let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-            st.show(fn() { status().1 != comma_ui::Tone::Gray }, fn(d : view::View) -> Unit {
-              let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { tone_ink(status().1) }))
+            let _ = st.shrink(view::Live::Is(0.0))
+            st.switch_by(fn() { (status().1, loading()) }, fn(v : view::View, k : (comma_ui::Tone, Bool)) -> Unit {
+              let _ = status_badge_node(v, fn() { status().0 }, tone=k.0, loading=k.1)
             })
-            st.show(loading, fn(d : view::View) -> Unit { spins(comma_ui::icon_node(d, ic("LoadingCircleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_tertiary })) })
-            let _ = words_node(st, fn() { status().0 }, comma_tokens::type_mini, fn() { tone_ink(status().1) })
           })
         })
         copy.show(fn() { subtitle() != "" }, fn(w : view::View) -> Unit {
@@ -1759,19 +1762,19 @@ fn slug_ok(s : String) -> Bool {
 }
 
 ///|
-/// Whether a Team Workspace's name and URL may be sent (TeamWorkspaceCreateDialog: the name 2 to 80 characters on one
-/// line, the URL `slug_ok`).
+/// A name is required. When the URL is omitted the server assigns one.
 pub fn team_workspace_valid(name : String, slug : String) -> Bool {
   let n = name.trim()
-  n.length() >= 2 && n.length() <= 80 && !n.contains("\n") && slug_ok(slug)
+  n.length() >= 2 && n.length() <= 80 && !n.contains("\n") && (slug == "" || slug_ok(slug))
 }
 
 // (a Team Workspace refusal's words: the server's code)
 fn team_failed_words(code : String) -> String {
   match code {
     "slug_taken" | "taken" => msg("workspace_create_slug_taken")
-    "slug_reserved" | "reserved" => msg("workspace_create_slug_reserved")
-    "limit" | "limit_reached" => msg("workspace_create_limit")
+    "invalid" | "invalid_format" | "invalid_slug" => msg("workspace_create_slug_invalid")
+    "slug_reserved" | "reserved_slug" | "reserved" => msg("workspace_create_slug_reserved")
+    "limit" | "limit_reached" | "self_serve_org_limit_reached" => msg("workspace_create_limit")
     "rate_limited" => msg("workspace_create_rate_limited")
     "forbidden" => msg("workspace_create_forbidden")
     _ => msg("workspace_create_failed")
@@ -1787,31 +1790,74 @@ pub fn create_team_dialog(f : Frame, open : signals::Signal[Bool]) -> Unit {
   f.layer.node().reacts(fn() { f.model.more.team.get().created }, fn(made : Option[(String, String)]) { if made != None { comma_ui::cause(fn() { open.set(false) }) } }, at_start=false)
   let m = f.model
   let busy = fn() { m.more_busy("team:create") }
-  comma_ui::dialog_node(f.layer, open, fn() { msg("workspace_create_title") }, description=fn() { msg("workspace_create_description") }, body=fn(b : view::View) {
-    let _ = comma_ui::input_field_node(b, name, label=msg("workspace_create_name_label"), placeholder=msg("workspace_create_name_placeholder"), width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl)
-    let _ = comma_ui::input_field_node(b, slug, label=msg("workspace_create_slug_label"), placeholder=msg("workspace_create_slug_placeholder"), hint=msg("workspace_create_slug_hint"), width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl, invalid=fn() { slug.text() != "" && !slug_ok(slug.text()) })
-    // (the URL checked with the server as it is typed: taken or reserved said)
-    b.reacts(fn() { slug.text() }, fn(t : String) { if slug_ok(t) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckSlug(t)))) } }, at_start=false)
-    let said = fn() {
-      let t = m.more.team.get()
-      match t.slug_check {
-        Some((s, false, why)) => if s == slug.text() { team_failed_words(if why == "" { "taken" } else { why }) } else { "" }
-        _ => if t.failed != "" && t.created == None { team_failed_words(t.failed) } else { "" }
-      }
+  let submitted = signals::signal(false)
+  let cancel_check : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let checking = signals::signal(false)
+  let cancel = fn() {
+    (cancel_check.v)()
+    checking.set(false)
+  }
+  f.layer.node().reacts(fn() { open.get() }, fn(visible : Bool) { if !visible { cancel() } })
+  let status = fn() {
+    let value = slug.text()
+    if value == "" { return "" }
+    if !slug_ok(value) { return "invalid" }
+    let team = m.more.team.get()
+    if team.slug_failed == value { return "unknown" }
+    match team.slug_check {
+      Some((checked, available, why)) if checked == value =>
+        if available { "available" } else if why == "reserved" { "reserved" } else if why == "invalid_format" || why == "invalid" { "invalid" } else { "taken" }
+      _ => if checking.get() { "checking" } else { "" }
     }
-    b.show(fn() { said() != "" }, fn(n : view::View) -> Unit {
-      let _ = n.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=said())) }))
-      let _ = words_node(n, said, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+  }
+  let refused = fn() { match status() { "taken" | "reserved" | "invalid" => true; _ => false } }
+  let can_submit = fn() { !busy() && team_workspace_valid(name.text(), slug.text()) && !refused() }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("workspace_create_title") }, description=fn() { msg("workspace_create_description") }, body=fn(b : view::View) {
+    let _ = comma_ui::input_field_node(b, name, label=msg("workspace_create_name_label"), placeholder=msg("workspace_create_name_placeholder"), disabled=busy, width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl)
+    let _ = comma_ui::input_field_node(b, slug, label=msg("workspace_create_slug_label"), placeholder=msg("workspace_create_slug_placeholder"), disabled=busy, width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl, invalid=refused)
+    b.reacts(fn() { (name.text(), slug.text()) }, fn(_) { submitted.set(false) }, at_start=false)
+    // CreateTeamWorkspaceDialog checks once after typing stops. Submitting cancels the delayed read.
+    b.owns(cancel)
+    b.reacts(fn() { slug.text() }, fn(value : String) {
+      cancel()
+      if slug_ok(value) && signals::untracked(fn() { open.get() }) {
+        checking.set(true)
+        cancel_check.v = ui::after(b, 400.0, fn() {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckSlug(value))))
+        })
+      }
+    }, at_start=false)
+    let helper = fn() {
+      if refused() { team_failed_words(status()) }
+      else if status() == "checking" { msg("workspace_create_slug_checking") }
+      else { msg("workspace_create_slug_hint") }
+    }
+    let _ = b.box(fn(line : view::View) -> Unit {
+      let _ = line.row(view::Live::Is(true)).min_height(view::Live::Is(Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = line.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=helper())) }))
+      line.show(fn() { status() == "available" }, fn(slot : view::View) -> Unit {
+        let _ = comma_ui::icon_node(slot, ic("CheckIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_success_primary })
+      })
+      line.show(fn() { status() == "checking" }, fn(slot : view::View) -> Unit {
+        let spinner = comma_ui::icon_node(slot, ic("LoaderIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
+        comma_ui::task_status_spin(spinner)
+      })
+      let _ = words_node(line, helper, comma_tokens::type_mini, fn() { if refused() { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_tertiary } }, wrap=true)
+    })
+    b.show(fn() { let t = m.more.team.get(); submitted.get() && !busy() && t.failed != "" && t.created == None && !refused() }, fn(n : view::View) -> Unit {
+      let _ = words_node(n, fn() { team_failed_words(m.more.team.get().failed) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("workspace_create_submit") }, fn() {
       let n = name.text().trim()
       let sl = slug.text()
-      if team_workspace_valid(n, sl) {
+      if signals::untracked(can_submit) {
+        cancel()
+        submitted.set(true)
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CreateTeam(n, sl))))
       }
-    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !team_workspace_valid(name.text(), slug.text()) || busy() })
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !can_submit() })
   })
 }
 
@@ -1827,44 +1873,49 @@ fn team_role_words(role : String) -> String {
 
 // --- Browser -------------------------------------------------------------------------------------------------------
 
-// (the app's own browser (SettingsPanel's Browser, browser-sidebar/index.ts `clearStorage`): its saved sign-ins cleared
-// only once the person has confirmed it in the row, "cleared" said only once the host has let go of them; each Task's
-// own sign-ins a switch the browser's partitions follow (comma_app_state `browser_partition_of`). Another browser's
-// sign-ins are offered only where the host can bring them in)
+// One confirmation per workspace. Clear the host partition only after the workspace succeeds.
 fn browser_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
-  // (what the clear came to: 0 nothing asked, 1 cleared, 2 the host could not)
-  let asking = signals::signal(false)
-  let came = signals::signal(0)
   let import_open = signals::signal(false)
   browser_import_dialog_node(f.layer, m, import_open)
   section(c, msg("settings_browser"), fn(card : view::View) {
-    row_by(card, msg("settings_browser_storage_title"), fn() {
-      if asking.get() {
-        msg("settings_browser_storage_warning")
-      } else if came.get() == 1 {
-        msg("settings_browser_storage_success")
-      } else if came.get() == 2 {
-        msg("settings_browser_storage_failed")
-      } else {
-        msg("settings_browser_storage_description")
-      }
-    }, fn(x : view::View) {
-      x.switch_by(fn() { asking.get() }, fn(slot : view::View, sure : Bool) -> Unit {
-        let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-        if sure {
-          row_button(slot, fn() { msg("chat_browser_clear_cancel") }, fn() { comma_ui::cause(fn() { asking.set(false) }) })
-          row_button(slot, fn() { msg("settings_browser_storage_confirm") }, fn() {
-            let cleared = clear_browser_logins()
-            comma_ui::cause(fn() {
-              came.set(if cleared { 1 } else { 2 })
-              asking.set(false)
-            })
-          }, hierarchy=comma_ui::Hierarchy::Destructive)
-        } else {
-          row_button(slot, fn() { msg("settings_browser_storage_clear") }, fn() { comma_ui::cause(fn() { came.set(0); asking.set(true) }) }, busy=fn() { !browser_hosted() })
+    card.switch_by(fn() { m.ui.workspace_id.get() }, fn(rows : view::View, ws : String) -> Unit {
+      let confirm = signals::signal(false)
+      let fresh_confirmation = signals::signal(false)
+      let pending = fn() { ws == "" || m.settings_busy("browser:clear") }
+      let result = fn() {
+        match m.settings_feed.get().browser_clear {
+          Some((id, outcome)) if id == ws && !fresh_confirmation.get() && !pending() => outcome
+          _ => ""
         }
+      }
+      rows.reacts(result, fn(outcome : String) {
+        if outcome == "cleared" { comma_ui::cause(fn() { confirm.set(false) }) }
+      }, at_start=false)
+      let description = fn() {
+        match result() {
+          "busy" => msg("settings_browser_storage_busy")
+          "failed" => msg("settings_browser_storage_failed")
+          "cleared" => msg("settings_browser_storage_success")
+          _ => msg("settings_browser_storage_description")
+        }
+      }
+      row_by(rows, msg("settings_browser_storage_title"), description, fn(x : view::View) {
+        row_button(x, fn() { msg("settings_browser_storage_clear") }, fn() {
+          comma_ui::cause(fn() { fresh_confirmation.set(true); confirm.set(true) })
+        }, busy=pending)
       })
+      comma_ui::dialog_node(f.layer, confirm, fn() { msg("settings_browser_storage_confirm") }, owner=rows, dismiss_while=fn() { !pending() },
+        description=fn() { if result() == "busy" || result() == "failed" { description() } else { msg("settings_browser_storage_warning") } },
+        actions=fn(a : view::View) {
+          let _ = comma_ui::dialog_action_node(a, fn() { msg("chat_browser_clear_cancel") }, fn() { comma_ui::cause(fn() { confirm.set(false) }) }, disabled=pending)
+          let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_browser_storage_confirm") }, fn() {
+            if signals::untracked(fn() { m.ui.workspace_id.get() == ws && !pending() }) {
+              act_do(m, comma_app_state::SettingsCmd::ClearBrowserStorage(ws))
+              fresh_confirmation.set(false)
+            }
+          }, disabled=pending, hierarchy=comma_ui::Hierarchy::Destructive)
+        })
     })
     row(card, msg("settings_browser_isolated"), msg("settings_browser_isolated_hint"), fn(x : view::View) { pref_toggle(x, m, "browserIsolated", false, msg("settings_browser_isolated")) }, last=true)
   })
@@ -2599,7 +2650,7 @@ pub fn category_body(c : view::View, f : Frame, t : comma_app_state::SettingsTab
     comma_app_state::SettingsTab::Privacy => privacy_category(c, m)
     comma_app_state::SettingsTab::Profile => profile_category(c, m)
     comma_app_state::SettingsTab::Appearance => appearance_category(c, f, studio_open)
-    comma_app_state::SettingsTab::Notifications => notifications_category(c, m)
+    comma_app_state::SettingsTab::Notifications => notifications_category(c, f)
     comma_app_state::SettingsTab::KeyboardShortcuts => keyboard_category(c, m)
     comma_app_state::SettingsTab::UsageBilling => usage_category(c, f)
     comma_app_state::SettingsTab::Meeting => meeting_category(c, f)
@@ -2678,6 +2729,7 @@ fn settings_dialog(
   first? : (() -> String, () -> Unit, () -> Bool),
   // (what Cancel, Escape or the scrim does besides closing it)
   cancel~ : () -> Unit = fn() { () },
+  cancel_label~ : () -> String = fn() { msg("settings_profile_cancel") },
   // (whether the confirm action is offered: none while the browser is to finish it)
   confirm_shown~ : () -> Bool = fn() { true },
 ) -> Unit {
@@ -2696,7 +2748,7 @@ fn settings_dialog(
         })
       None => ()
     }
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() {
+    let _ = comma_ui::dialog_action_node(a, cancel_label, fn() {
       cancel()
       open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
     })
@@ -2860,6 +2912,20 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   let lcolor = signals::signal("#3B82F6")
   // (a custom colour typed as `#rrggbb`: taken as soon as it is one)
   let lhex = ui::Field::new()
+  let custom = signals::signal(false)
+  let draft = signals::signal(label_hsb("#6172f3"))
+  let choose = fn(hex : String) {
+    lcolor.set(hex)
+    let rgb = if is_hex_color(hex) { hex } else { hex_of(label_dot_color(hex)) }
+    lhex.set(rgb)
+    draft.set(label_hsb(rgb))
+  }
+  let commit_color = fn(c : color::Hsva) {
+    let hex = hex_of(label_rgba(c))
+    draft.set(c)
+    lcolor.set(hex)
+    lhex.set(hex)
+  }
   let editing = fn() -> String { match m.settings_dialog.get() { comma_app_state::SettingsDialog::EditLabel(id) => id; _ => "" } }
   // (whether it was opened to rename a label, kept while it leaves: closed, Rename label never flashes New label)
   let shown_editing = signals::signal("")
@@ -2870,30 +2936,56 @@ pub fn settings_dialogs(f : Frame) -> Unit {
       let _ = sw.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
       sw.switch_by(fn() { m.settings_feed.get().label_colors }, fn(row_box : view::View, colors : Array[String]) -> Unit {
         let _ = row_box.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-        let all = if colors.length() == 0 { ["#EF4444", "#F59E0B", "#10B981", "#3B82F6", "#8B5CF6", "#EC4899"] } else { colors }
+        let all = if colors.length() == 0 { ["gray", "blue", "indigo", "purple", "pink", "orange", "warning", "success", "error", "brand"] } else { colors }
         for col in all {
           let cc = col
-          let _ = plain_button(row_box, fn() { msg("settings_labels_color") + " " + cc }, fn() { lcolor.set(cc) }, fn(k : view::View) {
+          let _ = plain_button(row_box, fn() { msg("settings_labels_color") + " " + cc }, fn() { choose(cc); custom.set(false) }, fn(k : view::View) {
             let _ = k.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(cc))).ring(view::Live::By(fn() { if lcolor.get() == cc { (2.0, 1.0, comma_ui::colors().border_brand) } else if comma_ui::lit(k, fn() { true }) { (2.0, 1.0, comma_ui::colors().border_primary) } else { (0.0, 0.0, 0L) } }))
           })
         }
       })
+      let _ = sw.box(fn(divider : view::View) -> Unit {
+        let _ = divider.width(comma_tokens::border_width_default).height(comma_tokens::space_3xl)
+          .margin((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))
+          .ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+      let _ = plain_button(sw, fn() { msg("settings_labels_custom_color") }, fn() { custom.set(true) }, fn(k : view::View) {
+        let _ = k.width(comma_tokens::space_3xl).height(comma_tokens::space_3xl).radius(comma_tokens::radius_full)
+          .lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle)
+          .ground(view::Live::By(fn() { label_dot_color(lcolor.get()) }))
+          .gradient(view::Live::By(fn() {
+            if custom.get() { None } else { Some(paint::linear_gradient(from=comma_tokens::palette_pink_400, to=comma_tokens::palette_blue_light_500, angle=135.0)) }
+          }))
+        k.show(fn() { custom.get() }, fn(slot : view::View) {
+          let _ = comma_ui::icon_node(slot, ic("CheckIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_white })
+        })
+      })
     })
-    let _ = b.box(fn(hx : view::View) -> Unit {
-      let _ = hx.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-      let _ = hx.box(fn(sw : view::View) -> Unit {
-        let _ = sw.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { label_dot_color(lcolor.get()) }))
+    b.show(fn() { custom.get() }, fn(panel : view::View) -> Unit {
+      let _ = panel.gap(comma_tokens::space_lg)
+      label_track(panel, draft, false, commit_color)
+      let _ = panel.box(fn(hx : view::View) -> Unit {
+        let _ = hx.row(true).lines_up(Some(view::Along::Middle)).gap(comma_tokens::space_md)
+        let _ = hx.box(fn(slot : view::View) -> Unit {
+          let _ = slot.grow(1.0).basis(0.0)
+          label_track(slot, draft, true, commit_color)
+        })
+        let _ = hx.box(fn(sw : view::View) -> Unit {
+          let _ = sw.width(comma_tokens::space_xl).height(comma_tokens::space_xl).radius(comma_tokens::radius_full)
+            .ground(view::Live::By(fn() { label_dot_color(lcolor.get()) }))
+        })
+        let _ = hx.box(fn(w : view::View) -> Unit {
+          let _ = w.width(comma_tokens::space_9xl)
+          let _ = comma_ui::input_node(w, lhex, placeholder="#12ab34", label=msg("settings_labels_hex"), size=comma_ui::ControlSize::ControlSm)
+        })
+        hx.reacts(fn() { lhex.text() }, fn(t : String) {
+          let v = t.trim()
+          if is_hex_color(v) && v != signals::untracked(fn() { lcolor.get() }) {
+            lcolor.set(v)
+            draft.set(label_hsb(v))
+          }
+        }, at_start=false)
       })
-      let _ = hx.box(fn(w : view::View) -> Unit {
-        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = comma_ui::input_node(w, lhex, placeholder="#12ab34", label=msg("settings_labels_hex"), size=comma_ui::ControlSize::ControlSm)
-      })
-      hx.reacts(fn() { lhex.text() }, fn(t : String) {
-        let v = t.trim(" \t\r\n").to_string()
-        if is_hex_color(v) {
-          lcolor.set(v)
-        }
-      }, at_start=false)
     })
   }, fn() { msg("settings_profile_save") }, fn() {
     let trimmed = lname.text().trim(" \t\r\n").to_string()
@@ -2912,15 +3004,16 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     shown_editing.set(id)
     let mut n = ""
     let mut d = ""
-    lcolor.set("#3B82F6")
-    lhex.set("")
+    choose("#3B82F6")
+    custom.set(false)
     match signals::untracked(fn() { m.settings_feed.get().labels }) {
       Some(ls) => {
         for l in ls {
           if l.id == id {
             n = l.name
             d = l.description
-            lcolor.set(l.color)
+            choose(l.color)
+            custom.set(is_hex_color(l.color) && !signals::untracked(fn() { m.settings_feed.get().label_colors.contains(l.color) }))
           }
         }
       }
@@ -3225,7 +3318,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
               let err_start = v_failed_vstart.get()
               if err != "" {
                 voice_number_error_msg(err)
-              } else if err_start != "" && v_sent_e164.get() == "" {
+              } else if err_start != "" {
                 voice_number_error_msg(err_start)
               } else if v_sent_e164.get() != "" {
                 msg("settings_voice_code_description", args=[("e164", v_sent_e164.get())])
@@ -3247,6 +3340,16 @@ pub fn settings_dialogs(f : Frame) -> Unit {
                 reset_voice_verify()
                 comma_ui::cause(fn() { vn_open.set(false) })
                 open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+              })
+              let pending = fn() { vn_saving.get() || v_busy_vstart.get() || v_busy_vcheck.get() }
+              a.show(fn() { v_sent_e164.get() != "" }, fn(slot : view::View) -> Unit {
+                let _ = comma_ui::dialog_action_node(slot, fn() { msg("settings_voice_resend") }, fn() {
+                  let sent = signals::untracked(fn() { v_sent_e164.get() })
+                  if sent != "" && !signals::untracked(pending) {
+                    vn_error.set("")
+                    act_do(m, comma_app_state::SettingsCmd::VoiceVerifyStart(sent, signals::untracked(fn() { vn_line.get() })))
+                  }
+                }, shortcut=None, disabled=pending)
               })
               let _ = comma_ui::dialog_action_node(a, fn() { if v_sent_e164.get() != "" { msg("settings_voice_verify") } else { msg("settings_voice_send_code") } }, fn() {
                 let sent = signals::untracked(fn() { v_sent_e164.get() })
@@ -3271,7 +3374,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
                 if v_sent_e164.get() == "" {
                   v_busy_vstart.get() || !voice_is_e164(vn_phone.text().trim(" \t\r\n").to_string())
                 } else {
-                  vn_saving.get() || v_busy_vcheck.get() || !voice_is_digits(vn_code.text().trim(" \t\r\n").to_string(), 4, 10)
+                  pending() || !voice_is_digits(vn_code.text().trim(" \t\r\n").to_string(), 4, 10)
                 }
               })
             },
@@ -3851,23 +3954,24 @@ fn requests_page_result(m : comma_app_state::AppModel, r : comma_app_state::Requ
 }
 
 // (Review (useTaskRequestsCategory.tsx `detail.kind === "review"`): back to Requests, "From <name>", the request's words
-// as they were when it was opened, its Task's title to edit, Decline and Create task, held while a change of the page is
+// and immutable title as they were when it was opened, Decline and Create task, held while a change of the page is
 // under way; it is left once its change ends without a refusal (`requests_page_result`))
 fn task_request_review_page(c : view::View, m : comma_app_state::AppModel, r : comma_app_state::IncomingRequestRow, busy : () -> Bool) -> Unit {
   let id = r.id
+  let title = r.title
   let back = fn() { let _ = settings_pop_subpage() }
-  let title = ui::Field::new()
-  title.set(r.title)
-  let accept = fn() { req_do(m, comma_app_state::SettingsCmd::AcceptTaskRequest(id, title.text())) }
+  let accept = fn() { req_do(m, comma_app_state::SettingsCmd::AcceptTaskRequest(id, "")) }
   settings_subpage_head(c, msg("task_requests"), msg("task_requests_from", args=[("name", requests_person(r.sender, r.email))]), back~, description=r.content)
   // (content of its own lines up with the text: `px-xl` in the detail's column, itself `px-xl`)
   let _ = c.box(fn(body : view::View) -> Unit {
     let _ = body.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-    // (InputField: its label `text-sm font-medium text-secondary` over the field, `gap-1.5`; Enter submits, as the
-    // detail's `onSubmit`, which `run` holds no more than the buttons)
     let _ = body.gap(view::Live::Is(comma_ui::tw(1.5)))
     let _ = words_node(body, fn() { msg("task_requests_title_label") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
-    let _ = comma_ui::input_node(body, title, label=msg("task_requests_title_label"), submitted=fn(_t : String) { accept() })
+    let _ = body.box(fn(box : view::View) -> Unit {
+      let _ = box.padding(view::Live::Is((comma_ui::tw(3.0), comma_ui::tw(2.0), comma_ui::tw(3.0), comma_ui::tw(2.0))))
+      comma_ui::face(box, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+      let _ = words_node(box, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_disabled })
+    })
   })
   let _ = c.box(fn(acts : view::View) -> Unit {
     let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
@@ -4024,6 +4128,29 @@ fn task_request_link_page(c : view::View, m : comma_app_state::AppModel, link : 
 // (what a refused change says (`run`): billingError.ts `taskRequestAcceptBillingFailure` for `billing:<reason>:<scope>`,
 // else "Couldn't update the request")
 fn task_request_refusal_words(code : String) -> String {
+  if code == "task_request_edit_not_allowed" || code == "task_requests_edit_not_allowed" {
+    return msg("task_requests_edit_not_allowed")
+  }
+  if code == "task_run_refused" || code.starts_with("task_run_refused:") {
+    // NewStationTaskDialog.runRefusedMessage describes creation, not a model switch.
+    let parts : Array[String] = []
+    for part in code.split(":") {
+      parts.push(part.to_string())
+      if parts.length() == 2 { break }
+    }
+    let reason = if parts.length() > 1 { parts[1] } else { "" }
+    return msg(match reason {
+      "device_offline" => "task_run_refused_offline"
+      "station_outdated" => "station_task_create_station_outdated"
+      "cloud_vm_not_running" => "task_run_refused_cloud_vm"
+      "sandbox_not_running" => "task_run_refused_sandbox"
+      "device_not_found" => "station_task_create_station_not_found"
+      "device_needs_access" | "device_needs_station" => "station_task_create_station_access"
+      "cloud_vm_disabled" | "cloud_vm_retired" => "station_task_create_cloud_vm_unavailable"
+      "unsupported_model" | "model_not_offered" | "runtime_not_offered" | "no_account" | "provider_not_connected" => "station_task_create_model_unavailable"
+      _ => "station_task_create_failed"
+    })
+  }
   if !code.starts_with("billing:") {
     return msg("task_requests_failed")
   }
@@ -4439,6 +4566,81 @@ pub fn category_head(t : comma_app_state::SettingsTab) -> (String, String) {
   }
 }
 
+// (the ChatGPT account's state beside its title (SettingsPanel.tsx SettingsStatusBadge): a tick when connected, a loader
+// turning while the browser is waited for, else its words alone)
+fn skydive_account_status(parent : view::View, status : () -> String) -> Unit {
+  let _ = parent.box(fn(at : view::View) -> Unit {
+    let _ = at.shrink(view::Live::Is(0.0))
+    at.switch_by(status, fn(v : view::View, st : String) -> Unit {
+      let _ = match st {
+        "signed_in" => status_badge_node(v, fn() { msg("settings_debug_skydive_status_connected") }, tone=comma_ui::Tone::Success)
+        "pending" => status_badge_node(v, fn() { msg("settings_debug_skydive_status_waiting") }, loading=true)
+        "error" => status_badge_node(v, fn() { msg("settings_debug_skydive_status_failed") }, tone=comma_ui::Tone::Warning)
+        "unavailable" => return
+        _ => status_badge_node(v, fn() { msg("settings_debug_skydive_status_off") })
+      }
+    })
+  })
+}
+
+// (`debug.quick-control-computer.unrestricted`: on only from the dialog's red button, off at once)
+fn skydive_unrestricted_row(card : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let key = comma_app_state::quick_cua_unrestricted_pref
+  let set = fn(on : Bool) { act_do(m, comma_app_state::SettingsCmd::SetPref(key, if on { "true" } else { "false" })) }
+  let asking = signals::signal(false)
+  row_by(card, msg("settings_debug_skydive_unrestricted"), fn() { msg("settings_debug_skydive_unrestricted_description") }, fn(x : view::View) {
+    model_toggle(x, fn() { m.pref_on(key, false) }, fn(on : Bool) {
+      if on { comma_ui::cause(fn() { asking.set(true) }) } else { set(false) }
+    }, msg("settings_debug_skydive_unrestricted"))
+  }, last=true, error_by=fn() { if m.pref_on(key, false) { msg("settings_debug_skydive_unrestricted_on") } else { "" } })
+  skydive_unrestricted_dialog(card, f, asking, fn() { set(true) })
+}
+
+// (SkydiveUnrestrictedDialog.tsx: Enter does not run its red button; Escape, Cancel and the scrim leave the switch off)
+fn skydive_unrestricted_dialog(owner : view::View, f : Frame, open : signals::Signal[Bool], confirm : () -> Unit) -> Unit {
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  let red = fn() { comma_ui::colors().utility_error_700 }
+  let ink = fn() { comma_ui::colors().text_primary }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("settings_debug_skydive_unrestricted_confirm_title") }, owner=owner, body=fn(b : view::View) {
+    // (`rounded-lg border border-utility-error-200 bg-[color:var(--comma-badge-error-bg)] p-lg gap-md`)
+    let _ = b.box(fn(v : view::View) -> Unit {
+      let _ = v.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+      comma_ui::face(v, fn() { comma_tokens::radius_lg }, fn() { comma_tokens::css_comma_badge_error_bg(comma_ui::is_dark()) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().utility_error_200) })
+      let _ = v.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        // (`mt-0.5 size-4`)
+        let _ = comma_ui::icon_node(head, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), red).offset(view::Live::Is((0.0, comma_ui::tw(0.5))))
+        let _ = words_node(head, fn() { msg("settings_debug_skydive_unrestricted_confirm_danger") }, comma_tokens::type_small, red, weight=comma_tokens::weight_semibold, wrap=true)
+      })
+      let _ = v.box(fn(list : view::View) -> Unit {
+        let _ = list.gap(view::Live::Is(comma_tokens::space_xs))
+        for key in ["settings_debug_skydive_unrestricted_confirm_passwords", "settings_debug_skydive_unrestricted_confirm_approvals"] {
+          let _ = list.box(fn(li : view::View) -> Unit {
+            let _ = li.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+            let _ = li.box(fn(d : view::View) -> Unit {
+              // (`h-5 w-4` with a `size-1` dot in its middle: under the heading's icon, the words under its words)
+              let _ = d.width(view::Live::Is(Some(comma_ui::tw(4.0)))).height(view::Live::Is(Some(comma_ui::tw(5.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              let _ = d.box(fn(dot : view::View) -> Unit {
+                let _ = dot.width(view::Live::Is(Some(comma_ui::tw(1.0)))).height(view::Live::Is(Some(comma_ui::tw(1.0)))).radius(view::Live::Is(comma_ui::tw(0.5))).ground(view::Live::By(red))
+              })
+            })
+            let _ = words_node(li, fn() { msg(key) }, comma_tokens::type_small, ink, wrap=true)
+          })
+        }
+      })
+    })
+    let _ = words_node(b, fn() { msg("settings_debug_skydive_unrestricted_confirm_limits") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_debug_skydive_unrestricted_confirm_cancel") }, close)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_debug_skydive_unrestricted_confirm_accept") }, fn() {
+      close()
+      confirm()
+    }, hierarchy=comma_ui::Hierarchy::Destructive, shortcut=None)
+  })
+}
+
+
 // (Debug (AppSettingsRoute's `debug`): device preferences followed by the account's switches)
 fn debug_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
@@ -4511,21 +4713,10 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
           x.switch_by(fn() { m.more.skydive_auth.get().status }, fn(acts : view::View, st : String) -> Unit {
             let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
             if st == "signed_in" {
-              let _ = comma_ui::badge_node(acts, fn() { msg("settings_debug_skydive_status_connected") }, tone=comma_ui::Tone::Success, kind=comma_ui::BadgeKind::Status, size=comma_ui::BadgeSize::BadgeSm, dot=true)
               row_button(acts, fn() { msg("settings_debug_skydive_disconnect") }, fn() { act_do(m, comma_app_state::SettingsCmd::SkydiveLogout) }, hierarchy=comma_ui::Hierarchy::Destructive)
             } else if st == "pending" {
-              let _ = comma_ui::badge_node(acts, fn() { msg("settings_debug_skydive_status_waiting") }, tone=comma_ui::Tone::Gray, kind=comma_ui::BadgeKind::Status, size=comma_ui::BadgeSize::BadgeSm, dot=true)
               row_button(acts, fn() { msg("settings_debug_skydive_cancel") }, fn() { act_do(m, comma_app_state::SettingsCmd::SkydiveCancelLogin) })
             } else if st != "unavailable" {
-              let failed = st == "error"
-              let _ = comma_ui::badge_node(
-                acts,
-                fn() { msg(if failed { "settings_debug_skydive_status_failed" } else { "settings_debug_skydive_status_off" }) },
-                tone=if failed { comma_ui::Tone::Warning } else { comma_ui::Tone::Gray },
-                kind=comma_ui::BadgeKind::Status,
-                size=comma_ui::BadgeSize::BadgeSm,
-                dot=true,
-              )
               row_button(acts, fn() { msg("settings_debug_skydive_import") }, fn() { act_do(m, comma_app_state::SettingsCmd::SkydiveImportAuth) })
               row_button(acts, fn() { msg("settings_debug_skydive_connect") }, fn() { act_do(m, comma_app_state::SettingsCmd::SkydiveLogin) })
             }
@@ -4537,7 +4728,7 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
           } else {
             ""
           }
-        })
+        }, title_status=fn(x : view::View) { skydive_account_status(x, fn() { m.more.skydive_auth.get().status }) })
         row(slot, msg("skydive_reasoning"), "", fn(x : view::View) {
           let _ = choice(x, f.layer, msg("skydive_reasoning"), fn() {
             [("low", msg("skydive_low")), ("medium", msg("skydive_medium")), ("high", msg("skydive_high"))]
@@ -4547,7 +4738,8 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
         })
         row(slot, msg("settings_debug_skydive_dry_run"), msg("settings_debug_skydive_dry_run_description"), fn(x : view::View) {
           pref_toggle(x, m, comma_app_state::quick_cua_dry_run_pref, false, msg("settings_debug_skydive_dry_run"))
-        }, last=true)
+        })
+        skydive_unrestricted_row(slot, f)
       })
     })
   }
@@ -5199,6 +5391,57 @@ fn seat_section(s : view::View, t : comma_app_state::TeamFeed, open : (Int) -> U
   }, note~)
 }
 
+// TeamSeatDialog reads the same overview as the usage page. Never quote a different workspace's pool.
+fn seat_period_ms(t : comma_app_state::TeamFeed, admin : comma_app_state::TeamAdminView, raw : String) -> Option[Int64] {
+  if admin.workspace != t.workspace || parse_iso_date(raw) is None {
+    return None
+  }
+  let day = days_from_civil(digits_at(raw, 0, 4), digits_at(raw, 5, 2), digits_at(raw, 8, 2)) * 86400000L
+  if raw.length() == 10 {
+    return Some(day)
+  }
+  let hh = digits_at(raw, 11, 2)
+  let mm = digits_at(raw, 14, 2)
+  let seconds = raw.length() > 16 && raw.code_unit_at(16) == 0x3A
+  let ss = if seconds { digits_at(raw, 17, 2) } else { 0L }
+  if ss < 0L || ss > 59L {
+    return None
+  }
+  let mut pos = if seconds { 19 } else { 16 }
+  let mut ms = day + ((hh * 60L + mm) * 60L + ss) * 1000L
+  if seconds && pos < raw.length() && raw.code_unit_at(pos) == 0x2E {
+    pos += 1
+    let first = pos
+    let mut weight = 100L
+    while pos < raw.length() && is_ascii_digit(raw.code_unit_at(pos)) {
+      ms += digits_at(raw, pos, 1) * weight
+      weight = weight / 10L
+      pos += 1
+    }
+    if pos == first {
+      return None
+    }
+  }
+  if pos == raw.length() {
+    return Some(ms - comma_app_state::local_offset_min(ms).to_int64() * 60000L)
+  }
+  match parse_iso_tz_offset_min(raw, pos) {
+    Some(offset) => Some(ms - offset.to_int64() * 60000L)
+    None => None
+  }
+}
+
+fn seat_proration(t : comma_app_state::TeamFeed, admin : comma_app_state::TeamAdminView, added : Int, now : Int64) -> Option[String] {
+  match (seat_period_ms(t, admin, admin.period_start), seat_period_ms(t, admin, admin.period_end)) {
+    (Some(start), Some(end)) if end > start => {
+      let share = if now <= start { 1.0 } else if now >= end { 0.0 } else { (end - now).to_double() / (end - start).to_double() }
+      let cents = ((added.to_int64() * seat_price_cents).to_double() * share).round().to_int64()
+      Some(usd_words(cents * 10000L, cents=true))
+    }
+    _ => None
+  }
+}
+
 // The seat dialog (TeamSeatDialog.tsx): the count, its least (one per member), the price, and what the change does:
 // the first seats' checkout, an increase charged now for the rest of the period, a decrease at renewal. A count tried
 // again is the same intent: the core sends it under the same key.
@@ -5243,12 +5486,23 @@ fn seat_dialog(at : view::View, f : Frame, open : signals::Signal[Bool], start :
           msg("team_settings_seats_checkout_summary", args=[("total", total)])
         } else if n > paid {
           // (only the seats above those paid this period are charged today)
-          msg("team_settings_seats_increase_summary_unknown", args=[("count", member_count_words(n - paid)), ("total", total)]) + " " + msg("team_settings_seats_increase_note")
+          let count = member_count_words(n - paid)
+          let line = match seat_proration(t, team_admin_now(m), n - paid, m.clock.get()) {
+            Some(amount) => msg("team_settings_seats_increase_summary", args=[("count", count), ("amount", amount), ("total", total)])
+            None => msg("team_settings_seats_increase_summary_unknown", args=[("count", count), ("total", total)])
+          }
+          line + " " + msg("team_settings_seats_increase_note")
         } else if n > current {
           // (back up to seats already paid this period: nothing charged today)
           msg("team_settings_seats_restore_summary", args=[("total", total)]) + " " + msg("team_settings_seats_decrease_note", args=[("count", member_count_words(n))])
         } else if n < current {
-          msg("team_settings_seats_decrease_summary_unknown", args=[("count", member_count_words(current - n)), ("total", total)]) + " " + msg("team_settings_seats_decrease_note", args=[("count", member_count_words(n))])
+          let count = member_count_words(current - n)
+          let admin = team_admin_now(m)
+          let line = match seat_period_ms(t, admin, admin.period_end) {
+            Some(end) => msg("team_settings_seats_decrease_summary", args=[("count", count), ("date", comma_app_state::medium_date(end, is_zh())), ("total", total)])
+            None => msg("team_settings_seats_decrease_summary_unknown", args=[("count", count), ("total", total)])
+          }
+          line + " " + msg("team_settings_seats_decrease_note", args=[("count", member_count_words(n))])
         } else {
           ""
         }

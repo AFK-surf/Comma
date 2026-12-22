@@ -806,18 +806,53 @@ defmodule SalixIM.ProviderHTTP do
         # Mirroring already completed. Apply the recipient rule once, before
         # Task binding, command ownership, or legacy participation can wake an
         # agent. No route may turn another recipient's message into a command.
-        if Addressee.directed_elsewhere?(connect, envelope["event"] || %{}) do
-          # Its author still wrote in the thread (`SalixIM.ThreadPeople`).
-          record_slack_thread_author(connect, envelope["event"] || %{})
-          {:ok, {:ignored, :directed_elsewhere}}
-        else
-          case slack_task_thread_event?(connect, envelope) do
-            {:ok, true} -> consume_slack_task_thread_event(connect, envelope)
-            {:ok, false} -> consume_unbound_slack_event(connect, envelope)
-            {:error, _reason} = error -> error
+        event = envelope["event"] || %{}
+        task_thread = slack_task_thread_event?(connect, envelope)
+        provisioned? = slack_triage_provisioned?(connect)
+
+        # A person who addresses only another app may be handing it the
+        # thread, and that app's next post confirms it. Both must land before
+        # a rule below drops the callback, so a failure fails the callback.
+        with {:ok, :continue} <-
+               TriageCallbackRouter.settle_handoff(connect, envelope, task_thread, provisioned?) do
+          if Addressee.directed_elsewhere?(connect, event) do
+            # Its author still wrote in the thread (`SalixIM.ThreadPeople`).
+            record_slack_thread_author(connect, event)
+            observe_directed_elsewhere_for_triage(connect, envelope, event, task_thread)
+            {:ok, {:ignored, :directed_elsewhere}}
+          else
+            case task_thread do
+              {:ok, true} -> consume_slack_task_thread_event(connect, envelope)
+              {:ok, false} -> consume_unbound_slack_event(connect, envelope)
+              {:error, _reason} = error -> error
+            end
           end
+        else
+          # The app's own post just confirmed the handoff: the thread is
+          # yielded from this post on, and no route reads the row again.
+          {:ok, :yielded} -> {:ok, {:ignored, :thread_yielded}}
+          {:error, _reason} = error -> error
         end
     end
+  end
+
+  defp observe_directed_elsewhere_for_triage(connect, envelope, event, task_thread) do
+    with true <- InboundEvent.type(event) == "message",
+         {:ok, false} <- task_thread,
+         true <-
+           TriageCallbackRouter.ambient_observation_eligible?(
+             connect,
+             envelope,
+             check_owner?: slack_triage_provisioned?(connect)
+           ) do
+      SalixIM.GroupTriage.Slack.observe_slack(connect, event)
+    else
+      _skip -> :ok
+    end
+  rescue
+    _exception -> :ok
+  catch
+    _kind, _reason -> :ok
   end
 
   # A v3 binding is the explicit owner of the physical Slack thread. Resolve
@@ -3297,14 +3332,19 @@ defmodule SalixIM.ProviderHTTP do
             :ok
 
           :ignored ->
-            if Keyword.get(opts, :command_thread?, false) or
-                 slack_message_relevant?(connect, event) do
-              enqueue_slack_relevant_event(connect, envelope)
-            else
-              # No Router lane takes it: Slack group triage may, for a
-              # tenant on it.
-              SalixIM.GroupTriage.Slack.observe_slack(connect, event)
-              {:error, {:ignored, :not_relevant}}
+            case Keyword.get(opts, :command_thread?, false) or
+                   slack_message_relevant?(connect, event) do
+              true ->
+                enqueue_slack_relevant_event(connect, envelope)
+
+              false ->
+                # No Router lane takes it: Slack group triage may, for a
+                # tenant on it.
+                SalixIM.GroupTriage.Slack.observe_slack(connect, event)
+                {:error, {:ignored, :not_relevant}}
+
+              {:error, _participation_unreadable} ->
+                {:error, :slack_route_unavailable}
             end
 
           {:error, _} = err ->
@@ -3563,11 +3603,12 @@ defmodule SalixIM.ProviderHTTP do
            ) do
         {:ok, binding} ->
           if SlackConversationIngress.task_thread_unbinding?(binding),
-            do: slack_unbound_thread_participant?(bot_user_id, connect, channel, thread_ts),
+            do:
+              slack_unbound_thread_participant?(bot_user_id, connect, channel, thread_ts, event),
             else: true
 
         {:error, :not_found} ->
-          slack_unbound_thread_participant?(bot_user_id, connect, channel, thread_ts)
+          slack_unbound_thread_participant?(bot_user_id, connect, channel, thread_ts, event)
 
         {:error, reason} ->
           Logger.warning("slack thread binding lookup failed: #{inspect(reason)}")
@@ -3576,13 +3617,16 @@ defmodule SalixIM.ProviderHTTP do
     end
   end
 
-  defp slack_unbound_thread_participant?(bot_user_id, connect, channel, thread_ts) do
+  # True, false, or `{:error, reason}` when the participation store cannot
+  # answer: the callback then fails, so Slack retries it.
+  defp slack_unbound_thread_participant?(bot_user_id, connect, channel, thread_ts, event) do
     case ProviderConnects.resolve_im_connect_inbound_agent(connect) do
       {:ok, %{"role" => "router"}} ->
-        case slack_router_thread_participation_status(connect, channel, thread_ts) do
-          :participating -> true
-          state when state in [:not_participating, :left] -> false
-          :unknown -> slack_bot_authored_thread?(bot_user_id, connect, channel, thread_ts)
+        case TriageCallbackRouter.thread_participation(connect, event) do
+          {:ok, :participating} -> true
+          {:ok, state} when state in [:not_participating, :left, :yielded] -> false
+          {:ok, :unknown} -> slack_bot_authored_thread?(bot_user_id, connect, channel, thread_ts)
+          {:error, _reason} = error -> error
         end
 
       {:ok, %{"role" => "worker"}} ->
@@ -4730,14 +4774,21 @@ defmodule SalixIM.ProviderHTTP do
 
   defp restore_slack_human_mention(connect, message) do
     if message.bot_mentioned and message.metadata["app_authored"] != true do
-      SlackRouterThreadParticipations.mark_mentioned(
-        connect["group_id"],
-        connect["connect_id"],
-        connect["workspace_id"],
-        connect["bot_user_id"],
-        message.channel_id,
-        message.thread_ts
-      )
+      # A mention restores only when it is newer than the leave or yield, so
+      # one without a readable Slack time restores nothing.
+      with {:ok, mention_ts_us} <- SlackMessageMirror.Row.slack_ts_micros(message.message_ts) do
+        SlackRouterThreadParticipations.mark_mentioned(
+          connect["group_id"],
+          connect["connect_id"],
+          connect["workspace_id"],
+          connect["bot_user_id"],
+          message.channel_id,
+          message.thread_ts,
+          mention_ts_us
+        )
+      else
+        :error -> :ok
+      end
     else
       :ok
     end
@@ -4774,7 +4825,7 @@ defmodule SalixIM.ProviderHTTP do
            thread_ts
          ) do
       {:ok, participation_status}
-      when participation_status in [:not_participating, :participating, :left, :unknown] ->
+      when participation_status in [:not_participating, :participating, :left, :yielded, :unknown] ->
         participation_status
 
       {:error, reason} ->

@@ -6241,13 +6241,94 @@ defmodule SalixIM.Provider.Internal do
            |> Enum.filter(&(is_binary(&1) and &1 != "" and not MapSet.member?(passive, &1)))
            |> Enum.uniq(),
          [_ | _] = ids <- resolve_all_conversation_source_ids(sources, cid) do
-      put_message_metadata(attrs, "source_message_ids", ids)
+      explicit_sources =
+        ctx
+        |> tool_context_source_message_ids()
+        |> Enum.filter(&(is_binary(&1) and &1 != ""))
+        |> Enum.uniq()
+
+      causal_sources =
+        if explicit_sources != [] do
+          explicit_sources
+        else
+          act
+          |> Enum.filter(&(is_binary(&1) and &1 != "" and not MapSet.member?(passive, &1)))
+          |> Enum.uniq()
+        end
+
+      causal_ids = resolve_all_conversation_source_ids(causal_sources, cid)
+
+      attrs = put_message_metadata(attrs, "source_message_ids", ids)
+
+      if causal_sources != [] and length(causal_ids) == length(causal_sources) do
+        inherit_proactive_source_metadata(attrs, scope.group_id, cid, causal_ids)
+      else
+        attrs
+      end
     else
       _ -> attrs
     end
   end
 
   defp put_home_source_message_ids(attrs, _scope, _conversation), do: attrs
+
+  defp inherit_proactive_source_metadata(attrs, group_id, conversation_id, ids) do
+    pg_scope = SalixIM.ConversationPGStore.new(group_id, conversation_id)
+
+    case SalixIM.ConversationPGStore.messages_by_ids(pg_scope, ids) do
+      {:ok, messages} when is_list(messages) and length(messages) == length(ids) ->
+        proactive_sources =
+          Enum.flat_map(messages, fn msg ->
+            meta = if is_map(msg["metadata"]), do: msg["metadata"], else: %{}
+            owner = presence(meta["proactive_owner"])
+            mail_source = presence(meta["mail_source"])
+            pool = presence(meta["proactive_pool"])
+
+            if owner != nil and mail_source != nil do
+              [%{owner: owner, mail_source: mail_source, pool: pool}]
+            else
+              []
+            end
+          end)
+
+        if length(proactive_sources) == length(messages) do
+          case Enum.uniq_by(proactive_sources, &{&1.owner, &1.mail_source}) do
+            [%{owner: owner, mail_source: mail_source}] ->
+              pool =
+                proactive_sources
+                |> Enum.map(& &1.pool)
+                |> Enum.reject(&is_nil/1)
+                |> Enum.uniq()
+                |> case do
+                  [single_pool] -> single_pool
+                  _ -> nil
+                end
+
+              attrs
+              |> put_new_message_metadata("proactive_owner", owner)
+              |> put_new_message_metadata("mail_source", mail_source)
+              |> then(fn acc ->
+                if is_binary(pool),
+                  do: put_new_message_metadata(acc, "proactive_pool", pool),
+                  else: acc
+              end)
+
+            _ ->
+              attrs
+          end
+        else
+          attrs
+        end
+
+      _ ->
+        attrs
+    end
+  end
+
+  defp put_new_message_metadata(attrs, key, value) do
+    metadata = Map.get(attrs, "metadata", %{})
+    Map.put(attrs, "metadata", Map.put_new(metadata, key, value))
+  end
 
   defp put_voice_call_id(attrs, scope, %{"kind" => kind, "conversation_id" => cid})
        when kind in ["", "user_chat"] do

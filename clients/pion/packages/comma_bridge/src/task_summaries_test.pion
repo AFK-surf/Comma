@@ -1,0 +1,163 @@
+import "comma_core"
+import "comma_app"
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+
+fn summary_fixture_boot() -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let (h,s,b) = ctw_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p","Personal","standard")])), "workspace")
+  ctw_sync(h,s,b)
+  (h,s,b)
+}
+
+fn summary_fixture_chat(group : String, content : String, actor~ : String = "agent") -> comma_core::ChatView {
+  let raw = "{\"message_id\":\"m\",\"kind\":\"message\",\"actor_type\":\"\{actor}\",\"content\":[" + content + "]}"
+  let v = match json::parse(raw) { Ok(j) => j; _ => abort("message") }
+  let msg = match comma_protocol::decode_message(v,"$") { Ok(x) => x; _ => abort("decode") }
+  comma_core::ChatView::{
+    hosted: false,
+    conversation_id:"router", group_id:group, title:"", rows:[comma_core::ChatRow::Message(msg)], composer:"",
+    has_older:false, older_cursor:"", loading:false, loading_older:false, live:true, error:None, history_known:true,
+    reply_to:None, participant_status:None, sync_warning:"", activity:None, reply_wait:comma_core::ReplyWait::NotAwaited,
+  }
+}
+
+fn summary_fixture_asked(h : comma_core::FakeHost) -> String {
+  let mut out = ""
+  for r in h.waiting() { if r.req.path.contains("task-summaries") { out = out + r.req.path + ";" } }
+  out
+}
+
+let summary_fixture_path : String = "/v1/comma/groups/g_ws_p/task-summaries?ids="
+
+test "Desktop surfaces: chat references fetch one group at a time, deduplicated in batches of fifty" {
+  let (h,s,b) = summary_fixture_boot()
+  let refs : Array[String] = []
+  let ids : Array[String] = []
+  for i in 0..<51 {
+    if i < 50 { ids.push("t\{i}") }
+    refs.push("{\"type\":\"conversation_ref\",\"conversation_id\":\"t\{i}\"}")
+  }
+  refs.push(refs[0])
+  let chat = summary_fixture_chat("g_ws_p", refs.join(","))
+  b.record_task_ref_snapshots(Some(chat))
+  b.record_task_ref_snapshots(Some(chat))
+  let path = "/v1/comma/groups/g_ws_p/task-summaries?ids="
+  let row = fn(id : String, title : String, status : String) {
+    "{\"kind\":\"agent_task\",\"group_id\":\"g_ws_p\",\"id\":\"\{id}\",\"title\":\"\{title}\",\"status\":\"\{status}\",\"updated_at\":42}"
+  }
+  let pending = fn() {
+    let mut n = 0
+    for r in h.waiting() { if r.req.path.starts_with(path) { n += 1 } }
+    n
+  }
+  debug_assert(pending() == 1, "one request in flight")
+  debug_assert(ctw_respond_exact(h,"GET",path + comma_protocol::enc(ids.join(",")),200,ctw_page([row("t0","Budget","completed"),row("t1","Release","in_progress"),row("t2","Notes","archived"),row("t3","  ","in_progress"),row("foreign","Ignore","completed")])), "first fifty")
+  ctw_sync(h,s,b)
+  debug_assert(ctw_respond_exact(h,"GET",path + "t50",200,ctw_page([])), "last one")
+  ctw_sync(h,s,b)
+  b.record_task_ref_snapshots(Some(chat))
+  debug_assert(pending() == 0, "no repeated lookups")
+  debug_assert(b.model.more.task_ref_misses.get().contains("t50") && b.model.more.task_ref_misses.get().contains("t3") && !b.model.more.task_ref_misses.get().contains("t1"), "omitted and unnamed references are unavailable")
+  let rows = b.model.more.task_ref_snapshots.get()
+  let get = fn(id : String) { comma_app_state::resolve_task_ref([], rows, id, "Unknown") }
+  debug_assert(get("t0").title == "Budget" && get("t0").state == comma_app_state::TaskState::Done && get("t1").title == "Release" && get("t1").state == comma_app_state::TaskState::InProgress && get("t2").title == "Notes" && get("t2").state == comma_app_state::TaskState::Done && get("foreign").title == "Unknown","summary projection")
+}
+
+test "Desktop surfaces: a 500 is no answer: never said unavailable (Electron: unanswered stays pending)" {
+  let (h,s,b) = summary_fixture_boot()
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\"}")))
+  debug_assert(ctw_respond_exact(h,"GET",summary_fixture_path + "t1",500,"{}"), "500")
+  ctw_sync(h,s,b)
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\"}")))
+  debug_assert(summary_fixture_asked(h) == "" && !h.core.task_summary_answered("g_ws_p", "t1"), "unanswered without immediate retry")
+  debug_assert(!b.model.more.task_ref_misses.get().contains("t1"), "a 500 is said as unavailable; asked again now: [\{summary_fixture_asked(h)}]")
+}
+
+test "Desktop surfaces: known tab and thread titles survive a miss" {
+  let (h,s,b) = summary_fixture_boot()
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\"}")))
+  let tab = comma_app_state::SideTab::Task(comma_app_state::TaskTab::{ group: "", task:"t1", title:"Quarterly budget" })
+  debug_assert(comma_app::side_tab_name(b.model, tab) == "Quarterly budget", "before")
+  debug_assert(ctw_respond_exact(h,"GET",summary_fixture_path + "t1",500,"{}"), "500")
+  ctw_sync(h,s,b)
+  let now = comma_app::side_tab_name(b.model, tab)
+  debug_assert(now == "Quarterly budget", "after: \{now}")
+}
+
+test "Desktop surfaces: a preview's reference is asked again after the list reloads" {
+  let (h,s,b) = summary_fixture_boot()
+  h.cmd(comma_core::CoreCmd::LoadTaskPreview("g_ws_p","p1"))
+  let mut answered = false
+  for r in h.waiting() {
+    if r.req.path.contains("/p1/messages") {
+      h.answer_id(r.id,200,[],"{\"data\":[{\"message_id\":\"m\",\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\"}]}],\"has_more\":false}".to_bytes())
+      answered = true
+      break
+    }
+  }
+  debug_assert(answered, "preview read")
+  ctw_sync(h,s,b)
+  debug_assert(summary_fixture_asked(h) == summary_fixture_path + "t1;", "asked once: \{summary_fixture_asked(h)}")
+  let mut first = -1
+  for r in h.waiting() { if r.req.path == summary_fixture_path + "t1" { first = r.id } }
+  // the task list answers while the summary is in flight
+  let mut listed = false
+  for r in h.waiting() {
+    if r.req.path.contains("/tasks") || r.req.path.contains("conversations?") {
+      h.answer_id(r.id,200,[],"{\"data\":[],\"has_more\":false}".to_bytes())
+      listed = true
+      break
+    }
+  }
+  let mut paths = ""
+  for r in h.waiting() { paths = paths + r.req.path + " | " }
+  debug_assert(listed, "list: \{paths}")
+  ctw_sync(h,s,b)
+  let mut next = -1
+  for r in h.waiting() {
+    if r.req.path == summary_fixture_path + "t1" && r.id != first { next = r.id }
+  }
+  debug_assert(first >= 0 && next >= 0, "a fresh request for the unchanged preview")
+  h.answer_id(next, 200, [], ctw_page(["{\"kind\":\"agent_task\",\"group_id\":\"g_ws_p\",\"id\":\"t1\",\"title\":\"Budget\",\"status\":\"completed\",\"updated_at\":42}"]).to_bytes())
+  ctw_sync(h,s,b)
+  let item = comma_app_state::resolve_task_ref([], b.model.more.task_ref_snapshots.get(), "t1", "Task")
+  debug_assert(item.title == "Budget" && item.state == comma_app_state::TaskState::Done, "reloaded preview")
+}
+
+test "Desktop surfaces: a station task named in a message is not asked of the server" {
+  let (h,s,b) = summary_fixture_boot()
+  let c = summary_fixture_chat("g_ws_p", "{\"type\":\"text\",\"text\":\"see [My box](comma:task/station:st1:th1) now\"}", actor="user")
+  let msgs = thread_of(Some(c))
+  b.record_task_ref_snapshots(Some(c), messages=msgs)
+  debug_assert(summary_fixture_asked(h) == "", "sent: \{summary_fixture_asked(h)}")
+}
+
+test "Desktop surfaces: a titled reference in another group is kept" {
+  let (h,s,b) = summary_fixture_boot()
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\"}")))
+  debug_assert(ctw_respond_exact(h,"GET",summary_fixture_path + "t1",200,ctw_page([])), "omitted")
+  ctw_sync(h,s,b)
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_collab", "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\",\"title\":\"Launch\",\"status\":\"completed\",\"updated_at\":9}")))
+  let title = comma_app_state::resolve_task_ref([], b.model.more.task_ref_snapshots.get(), "t1", "Unavailable").title
+  debug_assert(title == "Launch", "shown \{title}, asked [\{summary_fixture_asked(h)}]")
+}
+
+test "Desktop surfaces: a titled reference past 1000 shows what it says" {
+  let (h,s,b) = summary_fixture_boot()
+  let refs : Array[String] = []
+  for i in 0..<1001 { refs.push("{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t\{i}\",\"title\":\"T\{i}\",\"status\":\"completed\",\"updated_at\":9}") }
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", refs.join(","))))
+  let item = comma_app_state::resolve_task_ref([], b.model.more.task_ref_snapshots.get(), "t1000", "Task")
+  debug_assert(item.title == "T1000" && item.state == comma_app_state::TaskState::Done && !h.core.task_summary_requested("g_ws_p", "t1000"), "shown \{item.title} in progress \{item.state == comma_app_state::TaskState::InProgress}")
+}
+
+test "Desktop surfaces: a reference with its own group is asked there" {
+  let (h,s,b) = summary_fixture_boot()
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\",\"group_id\":\"g_collab\"}")))
+  debug_assert(summary_fixture_asked(h) == "/v1/comma/groups/g_collab/task-summaries?ids=t1;", "asked [\{summary_fixture_asked(h)}]")
+}

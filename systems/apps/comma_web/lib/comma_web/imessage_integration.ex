@@ -175,7 +175,7 @@ defmodule CommaWeb.IMessageIntegration do
   end
 
   defp log_photon_message_failed(%{content_type: type} = info)
-       when type in ["space.typing.update", "space.profile.share"] do
+       when type in ["typing", "profile", "space.typing.update", "space.profile.share"] do
     Logger.info("imessage_photon_auxiliary_message_failed",
       message_id: info.message_id,
       space_id: info.space_id,

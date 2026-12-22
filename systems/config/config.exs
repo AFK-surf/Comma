@@ -597,11 +597,7 @@ config :esbuild,
 # at activation (SalixAgent.LlmResolver, wired to SalixWeb.LlmResolver).
 config :salix_agent,
   llm: SalixLlm.Provider,
-  recommendation_adapter_mod: CommaWeb.RecommendationRuntime,
-  # Disabled by default while ProjectKnowledge has no active production writes
-  # and sourced_context_features are off, avoiding idle 250 ms PG lookups per turn.
-  project_knowledge_provider_mod: nil,
-  project_knowledge_provider_timeout_ms: 250
+  recommendation_adapter_mod: CommaWeb.RecommendationRuntime
 
 # schedule_manager tool backend (runtime seam — no compile-time dep/cycle).
 config :salix_agent, schedules_mod: SalixCluster.Schedules

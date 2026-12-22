@@ -146,8 +146,20 @@ defmodule CommaWeb.TaskRequestTest do
     req(sender, :get, "#{incoming}/#{id}/sender-avatar/avt_x") |> expect_status(403)
     req(owner, :get, "#{incoming}/#{id}/sender-avatar/avt_x") |> expect_status(404)
 
+    # Modifying the title on accept is refused; passing the original title unchanged succeeds.
+    assert %{
+             "error" => "task_request_edit_not_allowed",
+             "code" => "task_request_edit_not_allowed"
+           } =
+             req(owner, :post, "#{incoming}/#{id}/accept", json: %{"title" => "Q3 summary"})
+             |> expect_status(422)
+
+    assert task_ids(owner) == []
+
     accepted =
-      req(owner, :post, "#{incoming}/#{id}/accept", json: %{"title" => "Q3 summary"})
+      req(owner, :post, "#{incoming}/#{id}/accept",
+        json: %{"title" => "Summarize the Q3 numbers"}
+      )
       |> expect_status(200)
 
     assert %{"status" => "accepted", "task" => %{"id" => task_id}} = accepted
@@ -156,8 +168,9 @@ defmodule CommaWeb.TaskRequestTest do
 
     sender_id = sender.user["id"]
 
+    # Request title and content are immutable.
     assert %{
-             "title" => "Q3 summary",
+             "title" => "Summarize the Q3 numbers",
              "origin" => "task_request",
              "requested_by" => "sender",
              "requested_by_id" => ^sender_id
@@ -216,8 +229,9 @@ defmodule CommaWeb.TaskRequestTest do
     sender_get = req(sender, :get, "/v1/comma/groups/#{group_id}/conversations/#{task_id}")
     assert sender_get.status in [403, 404]
 
-    # When the owner edits the request content on accept, the opening Message
-    # is authored by the owner rather than attributed to the sender.
+    # Request content cannot be edited on accept: modified wording (even if
+    # oversized) is explicitly refused with task_request_edit_not_allowed rather
+    # than silently discarded.
     sent_edited =
       req(sender, :post, send_path,
         json: %{
@@ -227,9 +241,39 @@ defmodule CommaWeb.TaskRequestTest do
       )
       |> expect_status(201)
 
+    assert %{
+             "error" => "task_request_edit_not_allowed",
+             "code" => "task_request_edit_not_allowed"
+           } =
+             req(owner, :post, "#{incoming}/#{sent_edited["id"]}/accept",
+               json: %{"content" => "Owner rewritten prompt"}
+             )
+             |> expect_status(422)
+
+    assert %{"error" => "task_request_edit_not_allowed"} =
+             req(owner, :post, "#{incoming}/#{sent_edited["id"]}/accept",
+               json: %{"content" => String.duplicate("x", 20_000)}
+             )
+             |> expect_status(422)
+
+    # A refused station placement includes structured reason for client localization.
+    assert %{
+             "error" => "task_run_refused",
+             "code" => "task_run_refused",
+             "reason" => "device_not_found",
+             "message" => message
+           } =
+             req(owner, :post, "#{incoming}/#{sent_edited["id"]}/accept",
+               json: %{"runs_on" => %{"kind" => "station", "device_id" => "dev_missing"}}
+             )
+             |> expect_status(422)
+
+    assert is_binary(message) and message != ""
+
+    # Passing the original content unchanged succeeds and keeps sender authorship.
     edited_accepted =
       req(owner, :post, "#{incoming}/#{sent_edited["id"]}/accept",
-        json: %{"content" => "Owner rewritten prompt"}
+        json: %{"content" => "Original words from sender"}
       )
       |> expect_status(200)
 
@@ -240,7 +284,11 @@ defmodule CommaWeb.TaskRequestTest do
 
     assert edited_opening["seq"] == 1
     assert edited_opening["actor_type"] == "user"
-    assert edited_opening["user_id"] == owner_id
+    assert edited_opening["user_id"] == sender_id
+
+    assert edited_opening["content"] == [
+             %{"text" => "Original words from sender", "type" => "text"}
+           ]
   end
 
   test "the Task a request became reports its status and result to the sender and their Router" do
@@ -1244,7 +1292,12 @@ defmodule CommaWeb.TaskRequestTest do
       settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
 
       # Owner immediately reopens the Task with a follow-up before the Oban receipt job runs,
-      # and the Worker posts progress B in the new round.
+      # and the Worker posts progress B while the reopened round is still active.
+      {:ok, owner} = SalixIM.ConversationPlacement.ensure_started(c.group, task_id)
+      {:ok, watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+      :ok = :sys.suspend(watch)
+      on_exit(fn -> if Process.alive?(watch), do: :sys.resume(watch) end)
+
       RequestWorker.answer("Also check shipping", "Checking shipping now...")
 
       assert {:ok, _} =
@@ -1269,6 +1322,7 @@ defmodule CommaWeb.TaskRequestTest do
                sent_view(c, sent["id"])
 
       assert %{task_status: "active"} = Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+      :ok = :sys.resume(watch)
     end
 
     test "out-of-order Oban receipts across a reopened round still send the immutable first-round reply",
@@ -1310,9 +1364,15 @@ defmodule CommaWeb.TaskRequestTest do
                  }
                )
 
-      settle_until(fn -> task_record(c, task_id)["status"] == "active" end)
-      settle_after(120_000)
-      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+      settle_until(fn ->
+        record = task_record(c, task_id)
+
+        record["status"] == "ready_for_review" and
+          Enum.count(
+            all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id}),
+            &(&1.args["status"] == "ready_for_review")
+          ) >= 2
+      end)
 
       # Immutable first_result_seq is never overwritten by round 2.
       assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
@@ -1337,20 +1397,81 @@ defmodule CommaWeb.TaskRequestTest do
                sent_view(c, sent["id"])
     end
 
+    test "Salix Worker normal stop freezes first_result_seq immediately so an immediate owner follow-up does not overwrite the sender reply",
+         c do
+      RequestWorker.answer("Package the Lite folder", "Zipped ~/Desktop/Lite.")
+      sent = ask!(c, %{}, "Package the Lite folder")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      # Without waiting 60s grace, normal stop with a pending result freezes first_result_seq at once.
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+
+      round1_seq =
+        get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"])
+
+      assert is_integer(round1_seq) and round1_seq > 0
+
+      # Owner immediately chats privately with their Worker inside the Task.
+      RequestWorker.answer(
+        "How do I turn off remote access?",
+        "Disconnect this computer in Settings."
+      )
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "How do I turn off remote access?",
+                   "client_request_id" => "immediate-private-followup-" <> task_id
+                 }
+               )
+
+      settle_until(fn ->
+        record = task_record(c, task_id)
+
+        record["status"] == "ready_for_review" and
+          (record["message_tail_seq"] || 0) >= round1_seq + 2
+      end)
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               round1_seq
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Zipped ~/Desktop/Lite."} =
+               sent_view(c, sent["id"])
+    end
+
     test "Salix Worker reply followed by 60 distinct milestones enters review with immutable first_result_seq",
          c do
-      RequestWorker.answer("Run milestone job", "Final Salix answer.")
+      parent = self()
+
+      RequestWorker.answer("Run milestone job", "Final Salix answer.", fn tid ->
+        {:ok, owner} = SalixIM.ConversationPlacement.ensure_started(c.group, tid)
+        {:ok, watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+        :ok = :sys.suspend(watch)
+        send(parent, {:watch_suspended, watch})
+      end)
+
       sent = ask!(c, %{}, "Run milestone job")
 
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      # Wait for the Worker to publish its reply while the Task is still active (before Watch grace).
+      # Wait for the Worker to publish its reply while the Task is still active (before Watch processes stop).
       settle_until(fn ->
         is_integer(
           get_in(task_record(c, task_id), ["metadata", "task_request", "pending_result_seq"])
         )
       end)
+
+      assert_received {:watch_suspended, watch}
+      on_exit(fn -> if Process.alive?(watch), do: :sys.resume(watch) end)
 
       record = task_record(c, task_id)
       assert record["status"] == "active"
@@ -1375,6 +1496,7 @@ defmodule CommaWeb.TaskRequestTest do
 
       assert last_seq == result_seq + 60
 
+      :ok = :sys.resume(watch)
       settle_after(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
 
@@ -1389,7 +1511,15 @@ defmodule CommaWeb.TaskRequestTest do
 
     test "Salix Worker progress followed by worker_task_failure and 60 distinct milestones fails the Task",
          c do
-      RequestWorker.answer("Fail after progress", "Intermediate progress.")
+      parent = self()
+
+      RequestWorker.answer("Fail after progress", "Intermediate progress.", fn tid ->
+        {:ok, owner} = SalixIM.ConversationPlacement.ensure_started(c.group, tid)
+        {:ok, watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+        :ok = :sys.suspend(watch)
+        send(parent, {:watch_suspended, watch})
+      end)
+
       sent = ask!(c, %{}, "Fail after progress")
 
       assert %{"task" => %{"id" => task_id}} =
@@ -1400,6 +1530,9 @@ defmodule CommaWeb.TaskRequestTest do
           get_in(task_record(c, task_id), ["metadata", "task_request", "pending_result_seq"])
         )
       end)
+
+      assert_received {:watch_suspended, watch}
+      on_exit(fn -> if Process.alive?(watch), do: :sys.resume(watch) end)
 
       record = task_record(c, task_id)
       assert record["status"] == "active"
@@ -1435,6 +1568,7 @@ defmodule CommaWeb.TaskRequestTest do
 
       assert last_seq == failure_seq + 60
 
+      :ok = :sys.resume(watch)
       settle_after(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] in ["failed", "ready_for_review"] end)
       assert task_record(c, task_id)["status"] == "failed"
@@ -1445,18 +1579,29 @@ defmodule CommaWeb.TaskRequestTest do
 
     test "manual completion of a tracked Task after re-delegation without a frozen first_result_seq does not send stale progress",
          c do
-      RequestWorker.answer("Check the invoice", "Old estimate, still checking.")
+      parent = self()
+
+      RequestWorker.answer("Check the invoice", "Old estimate, still checking.", fn tid ->
+        {:ok, owner} = SalixIM.ConversationPlacement.ensure_started(c.group, tid)
+        {:ok, watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+        :ok = :sys.suspend(watch)
+        send(parent, {:watch_suspended, watch})
+      end)
+
       sent = ask!(c, %{}, "Check the invoice")
 
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      # Worker posts progress at seq=2 while Task is still active (before Watch grace).
+      # Worker posts progress at seq=2 while Task is still active (before Watch processes stop).
       settle_until(fn ->
         is_integer(
           get_in(task_record(c, task_id), ["metadata", "task_request", "pending_result_seq"])
         )
       end)
+
+      assert_received {:watch_suspended, watch}
+      on_exit(fn -> if Process.alive?(watch), do: :sys.resume(watch) end)
 
       assert task_record(c, task_id)["status"] == "active"
 
@@ -1492,6 +1637,8 @@ defmodule CommaWeb.TaskRequestTest do
                  version,
                  c.owner.user["id"]
                )
+
+      :ok = :sys.resume(watch)
 
       assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
                nil
@@ -1565,7 +1712,15 @@ defmodule CommaWeb.TaskRequestTest do
 
     test "a new delegation after worker_task_failure clears the stale failure so round 2 enters review instead of failing",
          c do
-      RequestWorker.answer("Start task", "Initial progress.")
+      parent = self()
+
+      RequestWorker.answer("Start task", "Initial progress.", fn tid ->
+        {:ok, owner} = SalixIM.ConversationPlacement.ensure_started(c.group, tid)
+        {:ok, watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+        :ok = :sys.suspend(watch)
+        send(parent, {:watch_suspended, watch})
+      end)
+
       sent = ask!(c, %{}, "Start task")
 
       assert %{"task" => %{"id" => task_id}} =
@@ -1576,6 +1731,9 @@ defmodule CommaWeb.TaskRequestTest do
           get_in(task_record(c, task_id), ["metadata", "task_request", "pending_result_seq"])
         )
       end)
+
+      assert_received {:watch_suspended, watch}
+      on_exit(fn -> if Process.alive?(watch), do: :sys.resume(watch) end)
 
       record = task_record(c, task_id)
       worker_agent_id = record["task_worker_agent_id"]
@@ -1610,6 +1768,7 @@ defmodule CommaWeb.TaskRequestTest do
                  }
                )
 
+      :ok = :sys.resume(watch)
       SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
       assert task_record(c, task_id)["status"] == "ready_for_review"
@@ -6627,6 +6786,11 @@ defmodule CommaWeb.TaskRequestTest do
       end)
 
       # Owner immediately reopens the Task before the Oban receipt job runs.
+      {:ok, owner} = SalixIM.ConversationPlacement.ensure_started(group, task_id)
+      {:ok, watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+      :ok = :sys.suspend(watch)
+      on_exit(fn -> if Process.alive?(watch), do: :sys.resume(watch) end)
+
       RequestWorker.answer("Also add risks", "Working on risks B...")
 
       assert {:ok, _} =
@@ -6654,6 +6818,8 @@ defmodule CommaWeb.TaskRequestTest do
 
       assert %{cft_reply_status: "pending_review", cft_reply_draft: "Q4 draft A."} =
                Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+
+      :ok = :sys.resume(watch)
     end
 
     test "out-of-order Oban receipts across a reopened CFT personal round still draft reply A",
@@ -6706,18 +6872,13 @@ defmodule CommaWeb.TaskRequestTest do
 
       settle_until(fn ->
         match?(
-          {:ok, %{"status" => "active"}},
-          SalixIM.Conversations.get_group_conversation_record(group, task_id)
-        )
-      end)
-
-      settle_after(120_000)
-
-      settle_until(fn ->
-        match?(
           {:ok, %{"status" => "ready_for_review"}},
           SalixIM.Conversations.get_group_conversation_record(group, task_id)
-        )
+        ) and
+          Enum.count(
+            all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id}),
+            &(&1.args["status"] == "ready_for_review")
+          ) >= 2
       end)
 
       round2_review_job =

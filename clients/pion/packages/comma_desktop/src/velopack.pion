@@ -21,7 +21,7 @@
 
 import "crypto"
 import "json"
-import "ooxml_zip"
+import "zip"
 
 ///|
 /// Which updater a build has: Invar's (its own feed), the Velopack install's, the Velopack install's without the
@@ -234,7 +234,7 @@ pub struct VeloManifest {
 /// Read a package (`data`, the whole file) as Velopack's bundle reader does: a zip whose root `*.nuspec` is its
 /// manifest, with `lib/app/sq.version` and the updater (`…Squirrel.exe`) in it. Err when it is not one.
 pub fn velo_package_manifest(data : Bytes) -> Result[VeloManifest, String] {
-  let z = match ooxml_zip::ZipReader::open(data) {
+  let z = match zip::ZipReader::open(data) {
     Ok(z) => z
     Err(_) => return Err("the package is not a zip")
   }

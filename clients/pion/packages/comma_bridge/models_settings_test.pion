@@ -213,6 +213,9 @@ test "P1-233, P1-117: a profile's page turns it on, renames it, replaces its key
   // (turned on again: the version read and `disabled` alone)
   r.t.click(view::Role::Switch, label=comma_app::msg("settings_providers_enabled"))
   r.settle()
+  debug_assert(r.body("PATCH", path) == "" && r.says(comma_app::msg("settings_providers_enable_hint")), "no enabling write before consent")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_continue"))
+  r.settle()
   debug_assert(r.body("PATCH", path) == "{\"version\":\"v3\",\"disabled\":false}", "enable: " + r.body("PATCH", path))
   r.answer("PATCH", path, 200, "{\"id\":\"pf_off\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Old key\",\"disabled\":false,\"status\":\"active\",\"version\":\"v5\"}")
   debug_assert(!r.says(comma_app::msg("settings_providers_off")), "on again in the list")
@@ -328,5 +331,28 @@ test "a profile's page: no keycaps on its head (Check now without Escape); Remov
   r.t.key(ui::key_enter)
   r.settle()
   debug_assert(r.body("DELETE", path) == "{\"version\":\"v1\"}", "Enter asked again removes it: " + r.body("DELETE", path))
+  r.t.dispose()
+}
+
+test "TokenDance asks before using the new account and Not now disables it" {
+  let r = ms_loaded()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsTokenDance)))
+  r.settle()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::TokenDanceConnect)))
+  r.settle()
+  let id = r.host.loop_listens[0].0
+  r.host.loopback_opened(id, Ok((40001, "v", "c", "s")))
+  r.host.loopback_visit(id, 1, "/callback?state=s&code=k")
+  r.settle()
+  r.answer("POST", comma_core::TOKENDANCE + "/portal/api/v1/auth/keys", 200, "{\"key\":\"td-x\"}")
+  r.answer("POST", MS_WS + "/model-discovery", 200, "{\"models\":[{\"id\":\"m1\"}],\"data\":[{\"id\":\"m1\"}]}")
+  r.answer("POST", MS_WS + "/subscription-accounts", 200, "{\"id\":\"pf_new\",\"credential_kind\":\"provider_api_key\",\"source\":\"custom\",\"name\":\"TokenDance\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\"}")
+  debug_assert(r.b.model.settings_feed.get().token_dance == "" && r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "precondition: added and page back to rows: " + r.b.model.settings_feed.get().token_dance)
+  debug_assert(r.says(comma_app::msg("settings_providers_enable_hint")), "no notice after TokenDance added an enabled account")
+  debug_assert(r.asked("PATCH", MS_WS) == 0, "no change before the choice")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_not_now"))
+  r.settle()
+  debug_assert(r.body("PATCH", MS_WS + "/subscription-accounts/pf_new") == "{\"version\":\"v1\",\"disabled\":true}", "disable the new account")
+  debug_assert(r.b.model.pref("routerProfileNoticeSeen", "") != "true", "ask next time")
   r.t.dispose()
 }

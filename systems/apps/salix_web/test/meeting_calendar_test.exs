@@ -4688,7 +4688,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     assert personal_posts() == []
   end
 
-  test "public-channel revocation withholds advice while attendees still receive reminders",
+  test "public-channel revocation withholds advice and sends no blank reminder beside the channel notice",
        %{group: group} do
     {plan, _raw, group} = personal_fixture(group)
     assert {:ok, context} = SalixMeet.PersonalPreparation.context(plan)
@@ -4715,19 +4715,12 @@ defmodule Salix.Bindings.MeetingCalendarTest do
                now: plan["preparation"]["card_at"]
              )
 
-    assert eventually(fn -> length(personal_posts()) == 2 end)
-
-    assert Enum.all?(personal_posts(), fn request ->
-             request.body["text"] =~ "Personal preparation meeting" and
-               not String.contains?(request.body["text"], ["Public advice", "Saved public advice"])
-           end)
-
-    assert {:ok, false} = SalixMeet.PersonalPreparation.has_pending?(plan)
+    assert_no_dm(plan, ~w(UPENG UJINFEI))
   end
 
   test "attachment sharing is checked before first save and again before queue admission",
        %{group: group} do
-    {plan, _raw, group} = personal_fixture(group)
+    {plan, _raw, group} = personal_only_fixture(group)
     assert {:ok, context} = SalixMeet.PersonalPreparation.context(plan)
     connect = context["connect_id"]
 
@@ -4847,7 +4840,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     group: group
   } do
     names = Enum.map(1..29, &("p" <> String.pad_leading(to_string(&1), 2, "0")))
-    {plan, _raw, group} = personal_fixture(group, names)
+    {plan, _raw, group} = personal_only_fixture(group, names)
     schedule_id = plan["preparation"]["schedule_ids"]["personal"]
     assert {:ok, schedule} = Schedules.get(schedule_id)
     at = plan["preparation"]["card_at"]
@@ -4873,7 +4866,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
   end
 
   test "a Google group invite adds current user members across Directory pages", %{group: group} do
-    {plan, raw, group} = personal_fixture(group, ["peng", "developer"])
+    {plan, raw, group} = personal_only_fixture(group, ["peng", "developer"])
     stub_group_account(group)
 
     stub_group_proxy(raw, fn endpoint, token ->
@@ -4945,7 +4938,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
   end
 
   test "a former group member does not receive a reminder", %{group: group} do
-    {plan, raw, group} = personal_fixture(group, ["developer"])
+    {plan, raw, group} = personal_only_fixture(group, ["developer"])
     stub_group_account(group)
 
     stub_group_proxy(raw, fn endpoint, _token ->
@@ -5038,10 +5031,9 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     end)
   end
 
-  test "reviewed no-advice and unresearched attendees both receive a basic reminder", %{
-    group: group
-  } do
-    {plan, _raw, group} = personal_fixture(group)
+  test "without the channel notice, reviewed no-advice and unresearched attendees both get a basic reminder",
+       %{group: group} do
+    {plan, _raw, group} = personal_only_fixture(group)
     assert {:ok, context} = SalixMeet.PersonalPreparation.context(plan)
     connect = context["connect_id"]
 
@@ -5067,8 +5059,50 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     assert {:ok, false} = SalixMeet.PersonalPreparation.research_complete?(plan)
   end
 
+  test "with the channel notice, only the attendee with advice gets a DM", %{group: group} do
+    {plan, _raw, _group} = personal_fixture(group, ["peng", "jinfei", "remaining"])
+    assert {:ok, context} = SalixMeet.PersonalPreparation.context(plan)
+    connect = context["connect_id"]
+
+    # The first attendee has advice, the second a reviewed empty draft, and
+    # the third no report.
+    for {user, text} <- [{"UPENG", "Public advice"}, {"UJINFEI", nil}] do
+      assert {:ok, %{"status" => "saved"}} =
+               SalixMeet.PersonalPreparation.submit(plan, connect, user, text, %{
+                 "sources_label" => ["scope|#{connect}|@#{user}"]
+               })
+    end
+
+    assert {:ok, schedule} = Schedules.get(plan["preparation"]["schedule_ids"]["personal"])
+    at = plan["preparation"]["card_at"]
+    assert {:ok, :fired} = Schedules.fire(schedule, at, now: at)
+    assert eventually(fn -> length(personal_posts()) == 1 end)
+    SystemsClock.settle()
+
+    assert [%{body: %{"channel" => "DPENG", "text" => text}}] = personal_posts()
+    assert text =~ "Public advice"
+    assert opened_dms() == ["UPENG"]
+
+    assert recipient_statuses(plan) == %{
+             "UPENG" => "queued",
+             "UJINFEI" => "skipped",
+             "UREMAINING" => "skipped"
+           }
+  end
+
+  test "with the channel notice and no advice at all, every page finishes without a DM", %{
+    group: group
+  } do
+    names = Enum.map(1..21, &("p" <> String.pad_leading(to_string(&1), 2, "0")))
+    {plan, _raw, _group} = personal_fixture(group, names)
+    fire_personal!(plan)
+
+    assert {:error, :not_found} = Schedules.get(plan["preparation"]["schedule_ids"]["personal"])
+    assert_no_dm(plan, Enum.map(names, &("U" <> String.upcase(&1))))
+  end
+
   test "basic reminders respect opt-out and removed attendees after discovery", %{group: group} do
-    {plan, raw, group} = personal_fixture(group, ["peng", "jinfei", "remaining"])
+    {plan, raw, group} = personal_only_fixture(group, ["peng", "jinfei", "remaining"])
     assert {:ok, _} = SalixMeet.PersonalPreparation.context(plan)
 
     origin = %{
@@ -5095,6 +5129,38 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     assert {:ok, :fired} = Schedules.fire(schedule, at, now: at)
     assert eventually(fn -> length(personal_posts()) == 1 end)
     assert hd(personal_posts()).body["channel"] == "DREMAINING"
+  end
+
+  # Every attendee was skipped: no DM was opened or sent, and none is due.
+  defp assert_no_dm(plan, user_ids) do
+    SystemsClock.settle()
+    assert personal_posts() == []
+    assert opened_dms() == []
+    assert recipient_statuses(plan) == Map.new(user_ids, &{&1, "skipped"})
+    assert {:ok, false} = SalixMeet.PersonalPreparation.has_pending?(plan)
+  end
+
+  defp opened_dms do
+    for %{path: "/api/conversations.open", body: body} <- MockExternalHTTP.requests(),
+        do: body["users"]
+  end
+
+  defp recipient_statuses(plan) do
+    %{rows: rows} =
+      Ecto.Adapters.SQL.query!(
+        SalixStore.Repo,
+        """
+        SELECT user_id, delivery_status FROM meeting_personal_recipients
+        WHERE group_id = $1 AND meeting_plan_id = $2 AND dispatch_revision = $3
+        """,
+        [
+          plan["group_id"],
+          plan["meeting_plan_id"],
+          plan["preparation"]["dispatch_revision"]
+        ]
+      )
+
+    Map.new(rows, &List.to_tuple/1)
   end
 
   defp personal_lookups,
@@ -5126,6 +5192,12 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     stub_get(raw)
     assert {:ok, plan} = MeetingPlan.get(group["group_id"], event["meeting_plan_id"])
     {plan, raw, group}
+  end
+
+  # A meeting whose team channel gets no notice, so each attendee is reminded.
+  defp personal_only_fixture(group, names \\ @personal_names) do
+    off = %{"channel_notice" => false}
+    personal_fixture(Map.merge(group, off), names, off)
   end
 
   # Saved settings, the bot and Slack stand-ins for personal reminders: a

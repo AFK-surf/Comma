@@ -58,6 +58,7 @@ defmodule SalixIM.GroupTriageAdapterConformanceTest do
         )
       end,
       provider: &slack_provider/1,
+      preserves_thread_root: true,
       skip: %{}
     }
   end

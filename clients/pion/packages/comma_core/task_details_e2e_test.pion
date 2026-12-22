@@ -108,6 +108,10 @@ test "task details e2e: what a Task runs on and its Worker sessions come with th
   let e = h.core.task_edit("t1")
   debug_assert(match e.run { Some(r) => r.place == "station" && r.device_id == "dev_1" && r.place_name == "Mac Studio" && r.model_kind == "runtime" && r.model_provider == "claude"; None => false }, "its run")
   debug_assert(e.workers.length() == 2 && e.workers[0].primary && e.workers[0].model == "sonnet" && e.workers[1].state == "waiting", "its sessions")
+  debug_assert(e.workers[0].slot == "a" && e.workers[1].slot == "b" && e.workers[0].live, "their handles")
+  debug_assert(h.stream_push(stream, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_1\",\"conversation_id\":\"t1\",\"participants\":[],\"worker_sessions\":[{\"participant_id\":\"p1\",\"slot\":\"a\",\"label\":\"Claude\",\"is_primary\":true,\"subscribed\":false,\"state\":\"stopped\",\"status\":\"\"},{\"participant_id\":\"p2\",\"slot\":\"b\",\"label\":\"Codex\",\"is_primary\":false,\"state\":\"stopped\",\"status\":\"\",\"updated_at\":1720000000}]}\n\n"), "a later one")
+  let later = h.core.task_edit("t1").workers
+  debug_assert(later.length() == 2 && !later[0].live && later[1].live, "one only set up has not been live, one that ran has")
 }
 
 fn td_msg(id : String, seq : Int, actor : String, role : String, meta : String, content : String) -> String {

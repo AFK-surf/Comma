@@ -43,3 +43,31 @@ test "segmented_button_group_node: snaps on mount, glides smoothly on selection 
   t.dispose()
   ui::set_motion_chosen(None)
 }
+
+test "segmented_button_group_node: parts past its width go on to a next line, inside what holds it (ButtonGroup.tsx `min-w-0 flex-wrap`)" {
+  ui::set_motion_chosen(Some(true))
+  let labels = ["14-day trend", "Sources & pages", "Conversions", "7-day comparison"]
+  let chosen = signals::signal(0)
+  let seg_ref : signals::Ref[Option[SegmentedTrack]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.width(view::Live::Is(Some(240.0)))
+      seg_ref.v = Some(segmented_button_group_node(b, labels, chosen, label="Report"))
+    })
+  }, w=800.0, h=300.0)
+  t.run_for(100.0)
+  let first = t.get(view::Role::Radio, label=labels[0]).rect
+  for l in labels {
+    let (x, _, w, _) = t.get(view::Role::Radio, label=l).rect
+    debug_assert(x >= 0.0 && x + w <= 240.0, "\{l} inside 240: \{x} + \{w}")
+  }
+  let last = t.get(view::Role::Radio, label=labels[3]).rect
+  debug_assert(last.1 >= first.1 + first.3, "the last on a later line: \{last.1}")
+  // (the pill follows to the part on the later line)
+  t.click(view::Role::Radio, label=labels[3])
+  t.run_for(100.0)
+  let ind = match seg_ref.v { Some(s) => s.indicator_view().rect(); None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert((ind.0 - last.0).abs() <= 1.0 && (ind.1 - last.1).abs() <= 1.0 && (ind.2 - last.2).abs() <= 1.0, "the pill on it")
+  t.dispose()
+  ui::set_motion_chosen(None)
+}

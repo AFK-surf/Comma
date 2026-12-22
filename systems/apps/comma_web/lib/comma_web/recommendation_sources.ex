@@ -32,6 +32,51 @@ defmodule CommaWeb.RecommendationSources do
     end
   end
 
+  @doc """
+  Returns member-only OAuth providers (`feishu`, `lark`) that have personal
+  bindings under a non-canonical alias while lacking the canonical alias that
+  Routine reads (`RecommendationPreviewCatalog.binding_alias/1`).
+  """
+  def alias_mismatches(group_id) when is_binary(group_id) and group_id != "" do
+    group_id
+    |> Salix.Control.OAuthBindings.list()
+    |> alias_mismatches_from_bindings()
+  end
+
+  def alias_mismatches(_), do: %{}
+
+  @doc false
+  def alias_mismatches_from_bindings(bindings) when is_list(bindings) do
+    tracked =
+      Enum.filter(bindings, fn binding ->
+        provider = to_string(binding["provider"] || "")
+        CommaWeb.RecommendationPreviewCatalog.member_only?(provider)
+      end)
+
+    canonical_present =
+      for binding <- tracked,
+          provider = to_string(binding["provider"] || ""),
+          owner = binding["owner"],
+          owner not in [nil, ""],
+          to_string(binding["alias"] || "") ==
+            CommaWeb.RecommendationPreviewCatalog.binding_alias(provider),
+          into: MapSet.new(),
+          do: {provider, owner}
+
+    tracked
+    |> Enum.filter(fn binding ->
+      provider = to_string(binding["provider"] || "")
+      alias_ = to_string(binding["alias"] || "")
+      owner = binding["owner"]
+      canonical = CommaWeb.RecommendationPreviewCatalog.binding_alias(provider)
+
+      owner not in [nil, ""] and alias_ != "" and alias_ != canonical and
+        not MapSet.member?(canonical_present, {provider, owner})
+    end)
+    |> Enum.group_by(&to_string(&1["provider"]), &to_string(&1["alias"]))
+    |> Map.new(fn {provider, aliases} -> {provider, aliases |> Enum.uniq() |> Enum.sort()} end)
+  end
+
   defp member_scope(%{"owner_user_id" => user_id}, user_id) when is_binary(user_id), do: :ok
   defp member_scope(_, _), do: {:error, :forbidden}
 

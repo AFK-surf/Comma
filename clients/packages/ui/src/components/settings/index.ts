@@ -6,6 +6,7 @@ export {
   SettingsBanner,
   SettingsDetailHeader,
   SettingsDisclosure,
+  SettingsStatusBadge,
   SettingsStatusText,
   settingsDetailIconClassName,
   settingsListIconClassName,

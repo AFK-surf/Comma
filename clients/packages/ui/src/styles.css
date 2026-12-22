@@ -13,6 +13,7 @@
 @import "./components/command-palette/command-palette.css";
 @import "./components/hover-card/hover-card.css";
 @import "./components/inline-task/inline-task.css";
+@import "./components/inline-verification-code/inline-verification-code.css";
 @import "./components/choice-list/choice-list.css";
 @import "./components/selection-action-bar/selection-action-bar.css";
 @import "./components/chat-panel/chat-panel-media.css";

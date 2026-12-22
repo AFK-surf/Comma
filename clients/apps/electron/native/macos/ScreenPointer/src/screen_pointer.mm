@@ -13,6 +13,8 @@
 #include <condition_variable>
 #include <thread>
 #include <memory>
+#include <type_traits>
+#include <utility>
 #include "screen_pointer_bounds.h"
 extern "C" AXError _AXUIElementGetWindow(AXUIElementRef, CGWindowID *) __attribute__((weak_import));
 namespace {
@@ -708,30 +710,56 @@ bool WindowVisibleForPid(pid_t pid, uint32_t wid) {
   }
   return false;
 }
-bool FocusedWindowMatches(AXUIElementRef appAx, uint32_t expectedWid) {
-  if (!appAx || !_AXUIElementGetWindow) return false;
-  for (CFStringRef attr : {kAXFocusedWindowAttribute, kAXMainWindowAttribute}) {
-    CFTypeRef rawWin = nullptr;
-    if (AXUIElementCopyAttributeValue(appAx, attr, &rawWin) == kAXErrorSuccess && rawWin) {
-      id winObj = CFBridgingRelease(rawWin);
-      CGWindowID axw = 0;
-      if (Element(winObj) && _AXUIElementGetWindow(Element(winObj), &axw) == kAXErrorSuccess) {
-        return axw == expectedWid;
-      }
-    }
+screen_pointer::AxWindowAttrState ReadAxWindowAttr(AXUIElementRef appAx, CFStringRef attr,
+                                                   CGWindowID *widOut, id __autoreleasing *winOut = nullptr) {
+  if (widOut) *widOut = 0;
+  if (winOut) *winOut = nil;
+  CFTypeRef rawWin = nullptr;
+  AXError attrErr = AXUIElementCopyAttributeValue(appAx, attr, &rawWin);
+  id winObj = CFBridgingRelease(rawWin);
+  AXUIElementRef el = (attrErr == kAXErrorSuccess) ? Element(winObj) : nullptr;
+  CGWindowID wid = 0;
+  AXError getWinErr = (el && _AXUIElementGetWindow) ? _AXUIElementGetWindow(el, &wid) : kAXErrorFailure;
+  auto state = screen_pointer::ClassifyAxWindowAttr(
+      (int32_t)attrErr, el != nullptr, _AXUIElementGetWindow != nullptr, (int32_t)getWinErr);
+  if (state == screen_pointer::AxWindowAttrState::Resolved) {
+    if (widOut) *widOut = wid;
+    if (winOut) *winOut = winObj;
   }
-  return false;
+  return state;
+}
+screen_pointer::FocusedWindowCheck InspectFocusedWindow(
+    AXUIElementRef appAx, uint32_t expectedWid, id __autoreleasing *mainWinOut = nullptr) {
+  if (mainWinOut) *mainWinOut = nil;
+  if (!appAx || !_AXUIElementGetWindow) return screen_pointer::FocusedWindowCheck::Mismatch;
+  CGWindowID focusedWid = 0, mainWid = 0;
+  auto focusedState = ReadAxWindowAttr(appAx, kAXFocusedWindowAttribute, &focusedWid);
+  auto mainState = screen_pointer::AxWindowAttrState::Absent;
+  id mainWinObj = nil;
+  if (focusedState == screen_pointer::AxWindowAttrState::Absent) {
+    mainState = ReadAxWindowAttr(appAx, kAXMainWindowAttribute, &mainWid, &mainWinObj);
+  }
+  auto check = screen_pointer::ClassifyFocusedWindow(focusedState, focusedWid, mainState, mainWid, expectedWid);
+  if (check == screen_pointer::FocusedWindowCheck::MainMatchesNeedsKey && mainWinOut) {
+    *mainWinOut = mainWinObj;
+  }
+  return check;
+}
+bool FocusedWindowMatches(AXUIElementRef appAx, uint32_t expectedWid) {
+  return screen_pointer::IsFocusedWindowReadyForPaste(InspectFocusedWindow(appAx, expectedWid));
+}
+void SetAxTimeout(AXUIElementRef el) {
+  if (el) AXUIElementSetMessagingTimeout(el, 0.25f);
 }
 bool ReadElementBounds(AXUIElementRef el, CGRect *out) {
   if (!el || g_locked) return false;
+  SetAxTimeout(el);
   NSArray *a = Read(el, @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXPositionAttribute, (id)kAXSizeAttribute]);
   return a && Rect(a, out);
 }
-screen_pointer::EditableAxSnapshot CaptureEditableAxSnapshot(AXUIElementRef el) {
+screen_pointer::EditableAxSnapshot ParseEditableAxSnapshot(NSArray *a) {
   screen_pointer::EditableAxSnapshot snap;
-  if (!el || g_locked) return snap;
-  NSArray *a = Read(el, @[(id)kAXNumberOfCharactersAttribute, (id)kAXSelectedTextRangeAttribute, (id)kAXValueAttribute]);
-  if (!a) return snap;
+  if (!a || a.count != 3) return snap;
   if ([a[0] isKindOfClass:NSNumber.class]) {
     snap.hasCharCount = true;
     snap.charCount = [(NSNumber *)a[0] longLongValue];
@@ -745,53 +773,155 @@ screen_pointer::EditableAxSnapshot CaptureEditableAxSnapshot(AXUIElementRef el) 
     snap.selLength = range.length;
   }
   if (NSString *val = Text(a[2])) {
-    std::string utf8(val.UTF8String ?: "");
+    NSData *utf8 = [val dataUsingEncoding:NSUTF8StringEncoding];
     snap.hasValue = true;
-    snap.valueLen = utf8.size();
-    snap.valueHash = screen_pointer::Fnv1a64(utf8);
+    snap.valueLen = utf8 ? utf8.length : 0;
+    const char *bytes = (utf8 && snap.valueLen > 0 && utf8.bytes) ? (const char *)utf8.bytes : "";
+    snap.valueHash = screen_pointer::Fnv1a64(std::string_view(bytes, snap.valueLen));
   }
   snap.readable = snap.hasCharCount || snap.hasSelectionRange || snap.hasValue;
   return snap;
 }
-bool VerifyFocusedElementEditable(AXUIElementRef appAx, uint32_t expectedWid, CGRect expectedBounds,
-                                  const std::string &bid, std::string &errorOut, id *editableOut) {
+screen_pointer::EditableAxSnapshot CaptureEditableAxSnapshot(AXUIElementRef el) {
+  if (!el || g_locked) return {};
+  SetAxTimeout(el);
+  return ParseEditableAxSnapshot(
+      Read(el, @[(id)kAXNumberOfCharactersAttribute, (id)kAXSelectedTextRangeAttribute, (id)kAXValueAttribute]));
+}
+// Post-Cmd+V confirmation snapshot: ignores session cancellation (g_locked) so canceling a session
+// after Cmd+V has already been posted does not blind mutation detection and restore the old clipboard early.
+screen_pointer::EditableAxSnapshot CapturePostPasteAxSnapshot(AXUIElementRef el) {
+  if (!el || IsLocked()) return {};
+  SetAxTimeout(el);
+  NSArray *keys = @[(id)kAXNumberOfCharactersAttribute, (id)kAXSelectedTextRangeAttribute, (id)kAXValueAttribute];
+  CFArrayRef values = nullptr;
+  if (AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)keys, 0, &values) != kAXErrorSuccess || !values) {
+    return {};
+  }
+  NSArray *a = CFBridgingRelease(values);
+  return ParseEditableAxSnapshot(a);
+}
+bool ProtectedContentAttr(AXUIElementRef el, id v) {
+  if (v == (__bridge id)kCFBooleanFalse) return false;
+  if (v == NSNull.null) {
+    // Parity with Pion pt_optional: NSNull from batch read must be verified via single-attribute read.
+    CFTypeRef raw = nullptr;
+    AXError err = AXUIElementCopyAttributeValue(el, CFSTR("AXProtectedContent"), &raw);
+    if (screen_pointer::IsBenignAbsentAxError((int32_t)err)) return false;
+    if (err != kAXErrorSuccess) return true;
+    bool isProtected = (raw != nullptr && raw != kCFBooleanFalse);
+    if (raw) CFRelease(raw);
+    return isProtected;
+  }
+  return !OptionalEmpty(v);
+}
+enum class ElementIdentityResult { Matches, Different, RefStale };
+ElementIdentityResult CheckElementIdentityWithRef(AXUIElementRef el, AXUIElementRef editableEl,
+                                                  AXUIElementRef refTarget, bool matchedInElAncestors,
+                                                  uint64_t deadlineNs) {
+  if (!refTarget) return ElementIdentityResult::Matches;
+  if (matchedInElAncestors || CFEqual(el, refTarget) || (editableEl && CFEqual(editableEl, refTarget))) {
+    return ElementIdentityResult::Matches;
+  }
+  // Walk refTarget's ancestors (up to 32) to allow refTarget being a child of el/editableEl,
+  // and detect whether refTarget itself has gone stale (kAXErrorInvalidUIElement).
+  NSArray *keys = @[(id)kAXRoleAttribute, (id)kAXParentAttribute];
+  id cur = (__bridge id)refTarget;
+  for (int depth = 0; depth < 32 && Element(cur); ++depth) {
+    if (deadlineNs != 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) {
+      return ElementIdentityResult::Different;
+    }
+    AXUIElementRef curEl = Element(cur);
+    SetAxTimeout(curEl);
+    AXError readErr = kAXErrorSuccess;
+    NSArray *a = Read(curEl, keys, &readErr);
+    if (!a) {
+      return (depth == 0 && readErr == kAXErrorInvalidUIElement)
+                 ? ElementIdentityResult::RefStale
+                 : ElementIdentityResult::Different;
+    }
+    NSString *role = Text(a[0]);
+    if (!role) {
+      if (depth == 0) {
+        AXError attrErr = kAXErrorSuccess;
+        auto ax = (__bridge AXValueRef)a[0];
+        if (ax && CFGetTypeID(ax) == AXValueGetTypeID() &&
+            AXValueGetValue(ax, kAXValueTypeAXError, &attrErr) &&
+            attrErr == kAXErrorInvalidUIElement) {
+          return ElementIdentityResult::RefStale;
+        }
+      }
+      return ElementIdentityResult::Different;
+    }
+    if ([role isEqual:@"AXWindow"] || [role isEqual:@"AXApplication"]) break;
+    id next = a[1];
+    AXUIElementRef nextEl = Element(next);
+    if (!nextEl) break;
+    if (CFEqual(nextEl, el) || (editableEl && CFEqual(nextEl, editableEl))) {
+      return ElementIdentityResult::Matches;
+    }
+    cur = next;
+  }
+  return ElementIdentityResult::Different;
+}
+bool ValidateEditableElement(AXUIElementRef el, uint32_t expectedWid, CGRect expectedBounds,
+                             const std::string &bid, AXUIElementRef refTarget, bool allowStaleRef,
+                             uint64_t deadlineNs, std::string &errorOut, id *editableOut,
+                             AXError *axErrOut = nullptr) {
   if (editableOut) *editableOut = nil;
-  CFTypeRef rawFocused = nullptr;
-  AXError err = AXUIElementCopyAttributeValue(appAx, kAXFocusedUIElementAttribute, &rawFocused);
-  id focused = CFBridgingRelease(rawFocused);
-  if (err != kAXErrorSuccess || !Element(focused)) {
-    errorOut = "target_not_editable";
+  if (axErrOut) *axErrOut = kAXErrorSuccess;
+  if (!el || g_locked) {
+    errorOut = g_locked ? "locked" : "target_not_editable";
     return false;
   }
+  SetAxTimeout(el);
   CGWindowID axw = 0;
-  if (!_AXUIElementGetWindow ||
-      _AXUIElementGetWindow(Element(focused), &axw) != kAXErrorSuccess ||
-      axw != expectedWid) {
-    errorOut = "window_changed";
+  AXError getWinErr = _AXUIElementGetWindow ? _AXUIElementGetWindow(el, &axw) : kAXErrorFailure;
+  if (axErrOut) *axErrOut = getWinErr;
+  if (!_AXUIElementGetWindow || getWinErr != kAXErrorSuccess || axw != expectedWid) {
+    errorOut = (allowStaleRef && deadlineNs != 0 && getWinErr == kAXErrorCannotComplete)
+                   ? "transient_window"
+                   : "window_changed";
     return false;
   }
-  NSArray *guard = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXParentAttribute];
-  id cur = focused, editableEl = nil;
-  bool safe = false, hitWindow = false;
+  NSArray *guard = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, @"AXProtectedContent", (id)kAXParentAttribute];
+  id cur = (__bridge id)el, editableEl = nil;
+  bool safe = false, hitWindow = false, matchedRef = false;
   for (int depth = 0; depth < 128 && Element(cur); ++depth) {
-    NSArray *a = Read(Element(cur), guard);
-    if (!a || Protected(a)) {
-      errorOut = "protected_target";
+    if (deadlineNs != 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) {
+      errorOut = "transient_ax";
+      return false;
+    }
+    AXUIElementRef curEl = Element(cur);
+    SetAxTimeout(curEl);
+    AXError readErr = kAXErrorSuccess;
+    NSArray *a = Read(curEl, guard, &readErr);
+    if (depth == 0 && axErrOut && readErr != kAXErrorSuccess) *axErrOut = readErr;
+    if (!a) {
+      if (g_locked) { errorOut = "locked"; return false; }
+      errorOut = (readErr == kAXErrorCannotComplete) ? "transient_ax" : "protected_target";
+      return false;
+    }
+    if (Protected(a) || ProtectedContentAttr(curEl, a[2])) {
+      errorOut = g_locked ? "locked" : "protected_target";
       return false;
     }
     NSString *name = a[0];
     if ([name isEqual:@"AXApplication"]) { safe = true; break; }
     if ([name isEqual:@"AXWindow"]) hitWindow = true;
-    if (!hitWindow && !editableEl) {
-      NSString *sub = Text(a[1]);
-      std::string nameStr = name.UTF8String ?: "";
-      std::string subStr = sub ? (sub.UTF8String ?: "") : "";
-      if (depth == 0 || screen_pointer::IsEditableRole(nameStr, subStr) || [name isEqual:@"AXWebArea"]) {
-        if (CheckElementEditable(Element(cur), name, sub, false, false, bid)) editableEl = cur;
+    if (!hitWindow) {
+      if (refTarget && CFEqual(curEl, refTarget)) matchedRef = true;
+      if (!editableEl) {
+        NSString *sub = Text(a[1]);
+        std::string nameStr = name.UTF8String ?: "";
+        std::string subStr = sub ? (sub.UTF8String ?: "") : "";
+        if (depth == 0 || screen_pointer::IsEditableRole(nameStr, subStr) || [name isEqual:@"AXWebArea"]) {
+          if (CheckElementEditable(curEl, name, sub, false, false, bid)) editableEl = cur;
+        }
       }
     }
-    if ([name isEqual:@"AXWindow"] && OptionalEmpty(a[2])) { safe = true; break; }
-    cur = a[2];
+    if ([name isEqual:@"AXWindow"] && OptionalEmpty(a[3])) { safe = true; break; }
+    cur = a[3];
   }
   if (!safe || g_locked) {
     errorOut = g_locked ? "locked" : "protected_target";
@@ -801,43 +931,83 @@ bool VerifyFocusedElementEditable(AXUIElementRef appAx, uint32_t expectedWid, CG
     errorOut = "target_not_editable";
     return false;
   }
-  CGRect focusedRect = CGRectZero, editableRect = CGRectZero;
+  CGRect elRect = CGRectZero, editableRect = CGRectZero;
   bool boundsMatch =
-      (ReadElementBounds(Element(focused), &focusedRect) &&
-       screen_pointer::FocusedBoundsMatchesTarget(focusedRect, expectedBounds)) ||
-      (Element(editableEl) != Element(focused) &&
+      (ReadElementBounds(el, &elRect) &&
+       screen_pointer::FocusedBoundsMatchesTarget(elRect, expectedBounds)) ||
+      (Element(editableEl) != el &&
        ReadElementBounds(Element(editableEl), &editableRect) &&
        screen_pointer::FocusedBoundsMatchesTarget(editableRect, expectedBounds));
   if (!boundsMatch) {
     errorOut = "target_not_editable";
     return false;
   }
+  if (refTarget) {
+    auto idRes = CheckElementIdentityWithRef(el, Element(editableEl), refTarget, matchedRef, deadlineNs);
+    if (idRes == ElementIdentityResult::Different ||
+        (idRes == ElementIdentityResult::RefStale && !allowStaleRef)) {
+      errorOut = allowStaleRef ? "target_not_editable" : "window_changed";
+      return false;
+    }
+  }
   if (editableOut) *editableOut = editableEl;
   return true;
 }
-bool TryFocusPickedTarget(AXUIElementRef appAx, pid_t pid, uint32_t expectedWid, CGRect expectedBounds) {
-  id candidate = nil;
+bool VerifyFocusedElementEditable(AXUIElementRef appAx, uint32_t expectedWid, CGRect expectedBounds,
+                                  const std::string &bid, AXUIElementRef refTarget, bool allowStaleRef,
+                                  uint64_t deadlineNs, std::string &errorOut, id *editableOut) {
+  if (editableOut) *editableOut = nil;
+  CFTypeRef rawFocused = nullptr;
+  AXError err = AXUIElementCopyAttributeValue(appAx, kAXFocusedUIElementAttribute, &rawFocused);
+  id focused = CFBridgingRelease(rawFocused);
+  if (err != kAXErrorSuccess || !Element(focused)) {
+    errorOut = (err == kAXErrorCannotComplete) ? "transient_ax" : "target_not_editable";
+    return false;
+  }
+  return ValidateEditableElement(Element(focused), expectedWid, expectedBounds, bid,
+                                 refTarget, allowStaleRef, deadlineNs, errorOut, editableOut);
+}
+enum class FocusCandidateStatus { Focused, Stale, Rejected };
+FocusCandidateStatus TryFocusCandidate(AXUIElementRef candidate, uint32_t expectedWid,
+                                       CGRect expectedBounds, const std::string &bid,
+                                       uint64_t deadlineNs) {
+  if (!candidate || g_locked) return FocusCandidateStatus::Rejected;
+  std::string err;
+  AXError axErr = kAXErrorSuccess;
+  if (!ValidateEditableElement(candidate, expectedWid, expectedBounds, bid,
+                               nullptr, true, deadlineNs, err, nullptr, &axErr)) {
+    return (!g_locked && axErr == kAXErrorInvalidUIElement)
+               ? FocusCandidateStatus::Stale
+               : FocusCandidateStatus::Rejected;
+  }
+  SetAxTimeout(candidate);
+  AXError setErr = AXUIElementSetAttributeValue(candidate, kAXFocusedAttribute, kCFBooleanTrue);
+  if (setErr == kAXErrorSuccess) return FocusCandidateStatus::Focused;
+  return (!g_locked && setErr == kAXErrorInvalidUIElement)
+             ? FocusCandidateStatus::Stale
+             : FocusCandidateStatus::Rejected;
+}
+bool TryFocusPickedTarget(AXUIElementRef appAx, pid_t pid, uint32_t expectedWid,
+                          CGRect expectedBounds, const std::string &bid, uint64_t deadlineNs) {
   if (picker.fillPid == pid && picker.fillWid == expectedWid && Element(picker.fillTarget)) {
-    candidate = picker.fillTarget;
-  } else if (expectedBounds.size.width > 1.0 && expectedBounds.size.height > 1.0) {
+    FocusCandidateStatus st = TryFocusCandidate(Element(picker.fillTarget), expectedWid, expectedBounds, bid, deadlineNs);
+    if (st == FocusCandidateStatus::Focused) return true;
+    // Only fall back to position hit-test if the saved AX element specifically went stale.
+    if (st == FocusCandidateStatus::Rejected) return false;
+  }
+  if (expectedBounds.size.width > 1.0 && expectedBounds.size.height > 1.0) {
     AXUIElementRef raw = nullptr;
     if (AXUIElementCopyElementAtPosition(appAx, CGRectGetMidX(expectedBounds), CGRectGetMidY(expectedBounds), &raw) == kAXErrorSuccess && raw) {
-      candidate = CFBridgingRelease(raw);
+      id candidate = CFBridgingRelease(raw);
+      return TryFocusCandidate(Element(candidate), expectedWid, expectedBounds, bid, deadlineNs) == FocusCandidateStatus::Focused;
     }
   }
-  if (!Element(candidate)) return false;
-  if (_AXUIElementGetWindow) {
-    CGWindowID axw = 0;
-    if (_AXUIElementGetWindow(Element(candidate), &axw) != kAXErrorSuccess || axw != expectedWid) return false;
-  }
-  NSArray *a = Read(Element(candidate), @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute]);
-  if (!a || Protected(a)) return false;
-  return AXUIElementSetAttributeValue(Element(candidate), kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
+  return false;
 }
 struct SavedPasteboardItem {
   std::vector<std::pair<NSString *, NSData *>> entries;
 };
-void RestorePasteboardItems(NSPasteboard *pb, const std::vector<SavedPasteboardItem> &saved) {
+bool RestorePasteboardItems(NSPasteboard *pb, const std::vector<SavedPasteboardItem> &saved) {
   NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray arrayWithCapacity:saved.size()];
   for (const auto &s : saved) {
     NSPasteboardItem *item = [NSPasteboardItem new];
@@ -850,36 +1020,72 @@ void RestorePasteboardItems(NSPasteboard *pb, const std::vector<SavedPasteboardI
   if (restored.count > 0) {
     NSString *marker = [[NSString alloc] initWithBytes:screen_pointer::kInternalClipboardRestoreType.data() length:screen_pointer::kInternalClipboardRestoreType.size() encoding:NSUTF8StringEncoding];
     if (marker) [restored[0] setData:[NSData data] forType:marker];
-    [pb writeObjects:restored];
+    return [pb writeObjects:restored] ? true : false;
   }
+  return true;
 }
-FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std::string &text) {
-  if (g_locked || IsLocked()) { g_locked = true; return {false, false, "locked"}; }
-  if (!AXIsProcessTrusted()) return {false, false, "no_accessibility"};
-  if (pid <= 0 || wid == 0 || text.empty()) return {false, false, "target_not_editable"};
-  NSRunningApplication *runningApp = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-  if (!runningApp || runningApp.isTerminated) return {false, false, "app_not_found"};
-  std::string bid = Clean(runningApp.bundleIdentifier ?: @"", 128);
-  if (screen_pointer::IsPasswordManagerBundle(bid)) {
-    return {false, false, "protected_target"};
+// Race-free main-thread execution with atomic claim handoff: a timed-out closure can never run mid-paste.
+enum MainExecPhase : int { kMainExecPending = 0, kMainExecClaimed = 1, kMainExecTimedOut = 2 };
+template <typename Fn>
+bool RunOnMainWithTimeout(Fn &&fn, int64_t timeoutMs = 250) {
+  if ([NSThread isMainThread]) return fn();
+  struct MainExecState {
+    std::atomic<int> phase{kMainExecPending};
+    std::atomic<bool> ok{false};
+  };
+  auto state = std::make_shared<MainExecState>();
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  if (!sem) return false;
+  auto work = std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(fn));
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      int expected = kMainExecPending;
+      if (state->phase.compare_exchange_strong(expected, kMainExecClaimed, std::memory_order_acq_rel)) {
+        state->ok.store((*work)(), std::memory_order_release);
+      }
+    }
+    dispatch_semaphore_signal(sem);
+  });
+  if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, timeoutMs * NSEC_PER_MSEC)) == 0) {
+    return state->ok.load(std::memory_order_acquire);
   }
-  if (!WindowVisibleForPid(pid, wid)) return {false, false, "window_changed"};
-
-  // Snapshot clipboard before touching focus or pasteboard (fail closed on sensitive/oversized content).
-  NSPasteboard *pb = [NSPasteboard generalPasteboard];
-  NSInteger initialCount = pb.changeCount;
-  NSArray<NSPasteboardItem *> *items = pb.pasteboardItems ?: @[];
+  int expected = kMainExecPending;
+  if (state->phase.compare_exchange_strong(expected, kMainExecTimedOut, std::memory_order_acq_rel)) {
+    return false;
+  }
+  // Main thread already claimed the task right before the deadline; wait briefly so it finishes cleanly.
+  if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0) {
+    return state->ok.load(std::memory_order_acquire);
+  }
+  return false;
+}
+std::string FillAbortReason(const std::atomic<uint64_t> *currentGen, uint64_t expectedGen) {
+  if (IsLocked()) { g_locked = true; return "locked"; }
+  if (currentGen && currentGen->load(std::memory_order_acquire) != expectedGen) return "window_changed";
+  if (g_locked) return "locked";
+  return "";
+}
+struct ClipboardSnapshot {
+  NSPasteboard *pb = nil;
+  NSInteger initialCount = 0;
+  std::vector<SavedPasteboardItem> saved;
+};
+bool SnapshotClipboard(ClipboardSnapshot &out, std::string &errorOut) {
+  out.pb = [NSPasteboard generalPasteboard];
+  out.initialCount = out.pb.changeCount;
+  NSArray<NSPasteboardItem *> *items = out.pb.pasteboardItems ?: @[];
   for (NSPasteboardItem *item in items) {
     for (NSPasteboardType type in item.types) {
       std::string t = type.UTF8String ?: "";
       if (screen_pointer::IsInternalClipboardRestoreType(t)) continue;
       if (screen_pointer::IsSensitivePasteboardType(t)) {
-        return {false, false, "clipboard_sensitive"};
+        errorOut = "clipboard_sensitive";
+        return false;
       }
     }
   }
-  std::vector<SavedPasteboardItem> saved;
-  saved.reserve(items.count);
+  out.saved.clear();
+  out.saved.reserve(items.count);
   size_t totalBytes = 0;
   for (NSPasteboardItem *item in items) {
     SavedPasteboardItem s;
@@ -890,183 +1096,318 @@ FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std:
       if (!data) continue;
       totalBytes += data.length;
       if (totalBytes > screen_pointer::kMaxClipboardSnapshotBytes) {
-        return {false, false, "clipboard_too_large"};
+        errorOut = "clipboard_too_large";
+        return false;
       }
       s.entries.push_back({[type copy], [data copy]});
     }
-    if (!s.entries.empty()) saved.push_back(std::move(s));
+    if (!s.entries.empty()) out.saved.push_back(std::move(s));
   }
-  if (pb.changeCount != initialCount) return {false, false, "clipboard_changed"};
-
-  // Activate the original target app and wait up to 400 ms for it to become frontmost.
-  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+  if (out.pb.changeCount != out.initialCount) {
+    errorOut = "clipboard_changed";
+    return false;
+  }
+  return true;
+}
+bool YieldSelfNonActivatingPanelsOnMain(const std::atomic<uint64_t> *currentGen, uint64_t expectedGen) {
+  if (!FillAbortReason(currentGen, expectedGen).empty()) return false;
+  // Two-phase yield prevents A->B->A key ping-pong across multiple non-activating panels.
+  const NSUInteger maxPasses = std::max<NSUInteger>([NSApp windows].count, 4);
+  std::vector<std::pair<NSWindow *, NSWindowAnimationBehavior>> yielded;
+  for (NSUInteger pass = 0; pass < maxPasses; ++pass) {
+    if (!FillAbortReason(currentGen, expectedGen).empty()) break;
+    NSWindow *kw = [NSApp keyWindow];
+    if (!kw) break;
+    bool seen = false;
+    for (const auto &entry : yielded) {
+      if (entry.first == kw) { seen = true; break; }
+    }
+    if (seen) break;
+    bool isNonActivating = ([kw styleMask] & NSWindowStyleMaskNonactivatingPanel) != 0;
+    if (!screen_pointer::ShouldYieldSelfKeyWindowForExternalFill([kw isVisible], [kw isKeyWindow], isNonActivating)) {
+      break;
+    }
+    yielded.push_back({kw, [kw animationBehavior]});
+    [kw setAnimationBehavior:NSWindowAnimationBehaviorNone];
+    [kw orderOut:nil];
+  }
+  const bool aborted = !FillAbortReason(currentGen, expectedGen).empty();
+  NSArray<NSWindow *> *liveWindows = [NSApp windows];
+  for (size_t i = 0; i < yielded.size(); ++i) {
+    NSWindow *w = yielded[i].first;
+    const NSWindowAnimationBehavior prevBehavior = yielded[i].second;
+    // Point-to-Ask dismisses panels by hiding rather than closing (they remain in liveWindows).
+    // On abort, skip re-showing yielded[0] (the Point-to-Ask panel that initiated yield) while
+    // still restoring any unrelated secondary panels that also gave up key focus.
+    if ([liveWindows containsObject:w]) {
+      if ((!aborted || i > 0) && ![w isVisible]) [w orderFrontRegardless];
+      [w setAnimationBehavior:prevBehavior];
+    }
+  }
+  if (aborted) return false;
+  NSWindow *kw = [NSApp keyWindow];
+  if (!kw) return true;
+  bool kwNonActivating = ([kw styleMask] & NSWindowStyleMaskNonactivatingPanel) != 0;
+  return !screen_pointer::ShouldYieldSelfKeyWindowForExternalFill([kw isVisible], [kw isKeyWindow], kwNonActivating);
+}
+bool ActivateSelfWindowOnMain(uint32_t wid, const std::atomic<uint64_t> *currentGen, uint64_t expectedGen) {
+  if (!FillAbortReason(currentGen, expectedGen).empty()) return false;
+  NSArray<NSWindow *> *wins = [[NSApp windows] copy];
+  for (NSWindow *w in wins) {
+    if ([w windowNumber] == (NSInteger)wid && [w isVisible] && ![w isMiniaturized] &&
+        [w isOnActiveSpace] && [w level] == NSNormalWindowLevel) {
+      [w makeKeyAndOrderFront:nil];
+      break;
+    }
+  }
+  NSWindow *kw = [NSApp keyWindow];
+  return kw != nil && [kw windowNumber] == (NSInteger)wid;
+}
+bool HandoffFocusToTarget(NSRunningApplication *runningApp, pid_t pid, uint32_t wid,
+                          const std::atomic<uint64_t> *currentGen, uint64_t expectedGen,
+                          std::string &errorOut) {
+  const bool isSelf = (pid == getpid());
+  if (!isSelf) {
+    if (!RunOnMainWithTimeout([currentGen, expectedGen]() {
+          return YieldSelfNonActivatingPanelsOnMain(currentGen, expectedGen);
+        })) {
+      std::string abortErr = FillAbortReason(currentGen, expectedGen);
+      errorOut = abortErr.empty() ? "window_changed" : std::move(abortErr);
+      return false;
+    }
+    if (std::string abortErr = FillAbortReason(currentGen, expectedGen); !abortErr.empty()) {
+      errorOut = std::move(abortErr);
+      return false;
+    }
+  }
+  const bool wasFrontmost = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid;
+  if (!isSelf || !wasFrontmost) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     [runningApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-    for (int i = 0; i < 20; ++i) {
-      if (g_locked || IsLocked()) { g_locked = true; return {false, false, "locked"}; }
-      if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) break;
+#pragma clang diagnostic pop
+  }
+  if (!wasFrontmost) {
+    const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 400000000ULL;
+    while (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid &&
+           clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
+      if (std::string abortErr = FillAbortReason(currentGen, expectedGen); !abortErr.empty()) {
+        errorOut = std::move(abortErr);
+        return false;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   }
+  if (std::string abortErr = FillAbortReason(currentGen, expectedGen); !abortErr.empty()) {
+    errorOut = std::move(abortErr);
+    return false;
+  }
   if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
-    return {false, false, "app_not_frontmost"};
+    errorOut = "app_not_frontmost";
+    return false;
   }
-  if (pid == getpid()) {
-    auto activateSelf = [wid]() -> bool {
-      for (NSWindow *w in [NSApp windows]) {
-        if ([w windowNumber] == (NSInteger)wid && [w isVisible] && ![w isMiniaturized] &&
-            [w isOnActiveSpace] && [w level] == NSNormalWindowLevel) {
-          [w makeKeyAndOrderFront:nil];
-          break;
-        }
-      }
-      NSWindow *kw = [NSApp keyWindow];
-      return kw != nil && [kw windowNumber] == (NSInteger)wid;
-    };
-    bool keyOk = false;
-    if ([NSThread isMainThread]) {
-      keyOk = activateSelf();
-    } else {
-      struct SelfFocusState {
-        std::atomic<bool> timedOut{false};
-        std::atomic<bool> keyOk{false};
-      };
-      auto state = std::make_shared<SelfFocusState>();
-      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (!state->timedOut.load(std::memory_order_acquire)) {
-          state->keyOk.store(activateSelf(), std::memory_order_release);
-        }
-        dispatch_semaphore_signal(sem);
-      });
-      if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) != 0) {
-        state->timedOut.store(true, std::memory_order_release);
-      } else {
-        keyOk = state->keyOk.load(std::memory_order_acquire);
-      }
-    }
-    if (!keyOk) return {false, false, "window_changed"};
+  if (isSelf && !RunOnMainWithTimeout([wid, currentGen, expectedGen]() {
+        return ActivateSelfWindowOnMain(wid, currentGen, expectedGen);
+      })) {
+    std::string abortErr = FillAbortReason(currentGen, expectedGen);
+    errorOut = abortErr.empty() ? "window_changed" : std::move(abortErr);
+    return false;
   }
-
-  AXUIElementRef appAx = AXUIElementCreateApplication(pid);
-  if (!appAx) return {false, false, "app_not_found"};
-  AXUIElementSetMessagingTimeout(appAx, 0.25f);
-  bool windowOk = FocusedWindowMatches(appAx, wid);
-  if (!windowOk) {
-    CFRelease(appAx);
-    return {false, false, "window_changed"};
-  }
-  std::string focusErr;
+  return true;
+}
+bool PollEditableTarget(AXUIElementRef appAx, pid_t pid, uint32_t wid, CGRect expectedBounds,
+                        const std::string &bid, AXUIElementRef savedTarget,
+                        const std::atomic<uint64_t> *currentGen, uint64_t expectedGen,
+                        uint64_t deadlineNs, bool allowRaiseMain, bool &raisedMain,
+                        screen_pointer::FocusedWindowCheck &lastWinCheckOut,
+                        id __autoreleasing *editableOut, std::string &errorOut) {
+  *editableOut = nil;
   id verifiedEditable = nil;
-  bool refocused = false;
-  bool editableOk = VerifyFocusedElementEditable(appAx, wid, expectedBounds, bid, focusErr, &verifiedEditable);
-  if (!editableOk && focusErr == "target_not_editable" && TryFocusPickedTarget(appAx, pid, wid, expectedBounds)) {
-    refocused = true;
-    for (int i = 0; i < 6; ++i) {
+  std::string focusErr = "target_not_editable";
+  for (;;) {
+    bool matched = false, hardFail = false;
+    @autoreleasepool {
+      if (std::string abortErr = FillAbortReason(currentGen, expectedGen); !abortErr.empty()) {
+        errorOut = std::move(abortErr);
+        hardFail = true;
+      } else if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+        errorOut = "app_not_frontmost";
+        hardFail = true;
+      } else {
+        id mainWinToRaise = nil;
+        lastWinCheckOut = InspectFocusedWindow(appAx, wid, allowRaiseMain ? &mainWinToRaise : nullptr);
+        if (lastWinCheckOut == screen_pointer::FocusedWindowCheck::Mismatch) {
+          errorOut = "window_changed";
+          hardFail = true;
+        } else if (screen_pointer::IsFocusedWindowTransient(lastWinCheckOut)) {
+          focusErr = "window_changed";
+        } else {
+          if (allowRaiseMain &&
+              lastWinCheckOut == screen_pointer::FocusedWindowCheck::MainMatchesNeedsKey &&
+              pid != getpid() && !raisedMain && Element(mainWinToRaise)) {
+            SetAxTimeout(Element(mainWinToRaise));
+            AXUIElementPerformAction(Element(mainWinToRaise), kAXRaiseAction);
+            raisedMain = true;
+          }
+          id localEditable = nil;
+          const uint64_t walkDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ULL;
+          if (VerifyFocusedElementEditable(appAx, wid, expectedBounds, bid,
+                                           savedTarget, /*allowStaleRef=*/true, walkDeadline,
+                                           focusErr, &localEditable)) {
+            verifiedEditable = localEditable;
+            matched = true;
+          } else if (focusErr != "target_not_editable" &&
+                     focusErr != "transient_ax" &&
+                     focusErr != "transient_window") {
+            errorOut = focusErr;
+            hardFail = true;
+          }
+        }
+      }
+    }
+    if (hardFail) return false;
+    if (matched) {
+      *editableOut = verifiedEditable;
+      return true;
+    }
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) {
+      errorOut = (focusErr == "transient_ax")
+                     ? "protected_target"
+                     : ((focusErr == "transient_window")
+                            ? "window_changed"
+                            : (focusErr.empty() ? "target_not_editable" : focusErr));
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+bool ConvergeEditableTarget(AXUIElementRef appAx, pid_t pid, uint32_t wid, CGRect expectedBounds,
+                            const std::string &bid, const std::atomic<uint64_t> *currentGen,
+                            uint64_t expectedGen, id __autoreleasing *editableOut,
+                            std::string &errorOut) {
+  *editableOut = nil;
+  const bool hasSavedTarget = (picker.fillPid == pid && picker.fillWid == wid);
+  AXUIElementRef savedTarget = hasSavedTarget ? Element(picker.fillTarget) : nullptr;
+  bool raisedMain = false;
+  auto lastWinCheck = screen_pointer::FocusedWindowCheck::Mismatch;
+  std::string focusErr = "target_not_editable";
+
+  // Phase A: Wall-clock bounded native focus settle (250 ms) after key-window handoff.
+  const uint64_t nativeDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ULL;
+  if (PollEditableTarget(appAx, pid, wid, expectedBounds, bid, savedTarget, currentGen, expectedGen,
+                         nativeDeadline, /*allowRaiseMain=*/true, raisedMain, lastWinCheck,
+                         editableOut, focusErr)) {
+    return true;
+  }
+
+  // Phase B: Bounded explicit AX refocus fallback (200 ms) only if we have saved pick state and target window matched.
+  if (hasSavedTarget && focusErr == "target_not_editable" &&
+      screen_pointer::IsFocusedWindowReadyForPaste(lastWinCheck)) {
+    const uint64_t refocusDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 200000000ULL;
+    if (TryFocusPickedTarget(appAx, pid, wid, expectedBounds, bid, refocusDeadline)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      if (g_locked || IsLocked()) { g_locked = true; CFRelease(appAx); return {false, false, "locked"}; }
-      editableOk = VerifyFocusedElementEditable(appAx, wid, expectedBounds, bid, focusErr, &verifiedEditable);
-      if (editableOk) break;
-    }
-  }
-  if (!editableOk || !Element(verifiedEditable)) {
-    CFRelease(appAx);
-    return {false, false, focusErr.empty() ? "target_not_editable" : focusErr};
-  }
-
-  // Capture lightweight AX snapshot before paste to verify refocus selection safety and confirm mutation after ⌘V.
-  screen_pointer::EditableAxSnapshot beforeSnap = CaptureEditableAxSnapshot(Element(verifiedEditable));
-  if (!beforeSnap.readable) {
-    CFRelease(appAx);
-    return {false, false, "target_not_editable"};
-  }
-  if (refocused) {
-    const bool hasSavedTarget = picker.fillPid == pid && picker.fillWid == wid;
-    if (!hasSavedTarget ||
-        !screen_pointer::RefocusedSelectionSafe(
-            picker.fillHadSelection,
-            picker.fillHasSelectionRange,
-            picker.fillSelLocation,
-            picker.fillSelLength,
-            beforeSnap.hasSelectionRange,
-            beforeSnap.selLocation,
-            beforeSnap.selLength)) {
-      CFRelease(appAx);
-      return {false, false, "target_not_editable"};
+      if (PollEditableTarget(appAx, pid, wid, expectedBounds, bid, savedTarget, currentGen, expectedGen,
+                             refocusDeadline, /*allowRaiseMain=*/false, raisedMain, lastWinCheck,
+                             editableOut, focusErr)) {
+        return true;
+      }
     }
   }
 
-  // Last check before writing clipboard.
-  if (g_locked || IsLocked()) {
-    g_locked = true;
-    CFRelease(appAx);
-    return {false, false, "locked"};
-  }
-  if (pb.changeCount != initialCount) {
-    CFRelease(appAx);
-    return {false, false, "clipboard_changed"};
-  }
-  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
-    CFRelease(appAx);
-    return {false, false, "app_not_frontmost"};
-  }
-
-  NSInteger cleared = [pb clearContents];
-  if (cleared != initialCount + 1) {
-    CFRelease(appAx);
-    return {false, false, "clipboard_changed"};
+  errorOut = focusErr.empty() ? "target_not_editable" : focusErr;
+  return false;
+}
+FillResult ExecuteSafePaste(const ClipboardSnapshot &clip, AXUIElementRef appAx,
+                            AXUIElementRef verifiedEditable, pid_t pid, uint32_t wid,
+                            CGRect expectedBounds, const std::string &bid, const std::string &text,
+                            const std::atomic<uint64_t> *currentGen, uint64_t expectedGen) {
+  if (std::string abortErr = FillAbortReason(currentGen, expectedGen); !abortErr.empty()) {
+    return {false, false, std::move(abortErr)};
   }
   NSString *nsText = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
-  BOOL wrote = NO;
-  if (nsText != nil) {
-    NSPasteboardItem *tempItem = [NSPasteboardItem new];
-    [tempItem setString:nsText forType:NSPasteboardTypeString];
-    [tempItem setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
-    [tempItem setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"];
-    wrote = [pb writeObjects:@[tempItem]];
+  if (nsText == nil) return {false, false, "write_failed"};
+  if (clip.pb.changeCount != clip.initialCount) return {false, false, "clipboard_changed"};
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+    return {false, false, "app_not_frontmost"};
   }
+
+  NSInteger cleared = [clip.pb clearContents];
+  if (cleared != clip.initialCount + 1) return {false, false, "clipboard_changed"};
+
+  NSInteger ownedCount = cleared;
+  auto restoreIfOwned = [&]() -> bool {
+    if (!screen_pointer::CanRestoreClipboard(ownedCount, clip.pb.changeCount)) return false;
+    return RestorePasteboardItems(clip.pb, clip.saved);
+  };
+
+  NSPasteboardItem *tempItem = [NSPasteboardItem new];
+  [tempItem setString:nsText forType:NSPasteboardTypeString];
+  [tempItem setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
+  [tempItem setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"];
+  BOOL wrote = [clip.pb writeObjects:@[tempItem]];
   if (!wrote) {
-    if (screen_pointer::CanRestoreClipboard(cleared, pb.changeCount)) {
-      RestorePasteboardItems(pb, saved);
-    }
-    CFRelease(appAx);
-    return {false, false, "write_failed"};
+    bool restored = restoreIfOwned();
+    return {false, restored, "write_failed"};
   }
-  NSInteger writtenCount = pb.changeCount;
-  if (writtenCount != cleared) {
-    CFRelease(appAx);
-    return {false, false, "clipboard_changed"};
-  }
+  ownedCount = clip.pb.changeCount;
+  if (ownedCount != cleared) return {false, false, "clipboard_changed"};
 
-  // Final TOCTOU check immediately before posting ⌘V (never Enter/Return).
-  if (g_locked || IsLocked() ||
-      NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid ||
+  // Final TOCTOU check immediately before posting ⌘V (never Enter/Return):
+  // verify generation/lock, frontmost app, target window, exact focused element identity,
+  // fresh pre-paste AX snapshot, and selection safety.
+  if (std::string abortErr = FillAbortReason(currentGen, expectedGen); !abortErr.empty()) {
+    bool restored = restoreIfOwned();
+    return {false, restored, std::move(abortErr)};
+  }
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid ||
       !FocusedWindowMatches(appAx, wid)) {
-    bool locked = g_locked || IsLocked();
-    if (locked) g_locked = true;
-    if (screen_pointer::CanRestoreClipboard(writtenCount, pb.changeCount)) {
-      RestorePasteboardItems(pb, saved);
+    bool restored = restoreIfOwned();
+    return {false, restored, "window_changed"};
+  }
+  const uint64_t finalDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ULL;
+  std::string focusErr;
+  id finalEditable = nil;
+  if (!VerifyFocusedElementEditable(appAx, wid, expectedBounds, bid,
+                                    verifiedEditable, /*allowStaleRef=*/false, finalDeadline,
+                                    focusErr, &finalEditable) ||
+      !Element(finalEditable)) {
+    bool restored = restoreIfOwned();
+    std::string finalErr = (focusErr == "transient_ax") ? "protected_target"
+                                                        : (focusErr.empty() ? "window_changed" : focusErr);
+    return {false, restored, std::move(finalErr)};
+  }
+  screen_pointer::EditableAxSnapshot beforeSnap = CaptureEditableAxSnapshot(Element(finalEditable));
+  if (!beforeSnap.readable) {
+    bool restored = restoreIfOwned();
+    return {false, restored, "target_not_editable"};
+  }
+  if (picker.fillPid == pid && picker.fillWid == wid) {
+    if (!screen_pointer::RefocusedSelectionSafe(
+            picker.fillHadSelection, picker.fillHasSelectionRange,
+            picker.fillSelLocation, picker.fillSelLength,
+            beforeSnap.hasSelectionRange, beforeSnap.selLocation, beforeSnap.selLength)) {
+      bool restored = restoreIfOwned();
+      return {false, restored, "target_not_editable"};
     }
-    CFRelease(appAx);
-    return {false, false, locked ? "locked" : "window_changed"};
   }
-  if (pb.changeCount != writtenCount) {
-    CFRelease(appAx);
-    return {false, false, "clipboard_changed"};
+  if (std::string abortErr = FillAbortReason(currentGen, expectedGen); !abortErr.empty()) {
+    bool restored = restoreIfOwned();
+    return {false, restored, std::move(abortErr)};
   }
+  if (clip.pb.changeCount != ownedCount) return {false, false, "clipboard_changed"};
 
+  // Commit point: once ⌘V is posted, never shorten the clipboard-hold window on session cancellation
+  // or the target app may read the user's restored old clipboard instead of the pasted reply.
   constexpr CGKeyCode kAnsiVKeyCode = 9;
-  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
   CGEventRef down = CGEventCreateKeyboardEvent(source, kAnsiVKeyCode, true);
   CGEventRef up = CGEventCreateKeyboardEvent(source, kAnsiVKeyCode, false);
   if (source) CFRelease(source);
   if (!down || !up) {
     if (down) CFRelease(down);
     if (up) CFRelease(up);
-    if (screen_pointer::CanRestoreClipboard(writtenCount, pb.changeCount)) {
-      RestorePasteboardItems(pb, saved);
-    }
-    CFRelease(appAx);
-    return {false, false, "paste_failed"};
+    bool restored = restoreIfOwned();
+    return {false, restored, "paste_failed"};
   }
   CGEventSetFlags(down, kCGEventFlagMaskCommand);
   CGEventSetFlags(up, kCGEventFlagMaskCommand);
@@ -1079,27 +1420,68 @@ FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std:
   // DRAFT_CONFIRM_WINDOW_MS) to confirm the paste actually mutated the target before restoring the clipboard.
   const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1500000000ULL;
   bool mutated = false;
+  bool hitScreenLock = false;
   while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    screen_pointer::EditableAxSnapshot afterSnap = CaptureEditableAxSnapshot(Element(verifiedEditable));
-    if (screen_pointer::DidPasteMutateTarget(beforeSnap, afterSnap)) {
-      mutated = true;
+    bool stopPoll = false;
+    @autoreleasepool {
+      screen_pointer::EditableAxSnapshot afterSnap = CapturePostPasteAxSnapshot(Element(finalEditable));
+      if (screen_pointer::DidPasteMutateTarget(beforeSnap, afterSnap)) {
+        mutated = true;
+        stopPoll = true;
+      } else if (clip.pb.changeCount != ownedCount) {
+        stopPoll = true;
+      } else if (IsLocked()) {
+        g_locked = true;
+        hitScreenLock = true;
+        stopPoll = true;
+      }
+    }
+    if (mutated) {
       std::this_thread::sleep_for(std::chrono::milliseconds(45));
       break;
     }
-    if (pb.changeCount != writtenCount || g_locked || IsLocked()) break;
+    if (stopPoll) break;
   }
-  CFRelease(appAx);
 
-  bool restored = false;
-  if (screen_pointer::CanRestoreClipboard(writtenCount, pb.changeCount)) {
-    RestorePasteboardItems(pb, saved);
-    restored = true;
-  }
-  if (!mutated) {
-    return {false, restored, "paste_failed"};
-  }
+  bool restored = restoreIfOwned();
+  if (!mutated) return {false, restored, hitScreenLock ? "locked" : "paste_failed"};
   return {true, restored, ""};
+}
+FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std::string &text,
+                      const std::atomic<uint64_t> *currentGen, uint64_t expectedGen) {
+  if (std::string abortErr = FillAbortReason(currentGen, expectedGen); !abortErr.empty()) {
+    return {false, false, std::move(abortErr)};
+  }
+  if (!AXIsProcessTrusted()) return {false, false, "no_accessibility"};
+  if (pid <= 0 || wid == 0 || text.empty()) return {false, false, "target_not_editable"};
+  NSRunningApplication *runningApp = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  if (!runningApp || runningApp.isTerminated) return {false, false, "app_not_found"};
+  std::string bid = Clean(runningApp.bundleIdentifier ?: @"", 128);
+  if (screen_pointer::IsPasswordManagerBundle(bid)) return {false, false, "protected_target"};
+  if (!WindowVisibleForPid(pid, wid)) return {false, false, "window_changed"};
+
+  ClipboardSnapshot clip;
+  std::string err;
+  if (!SnapshotClipboard(clip, err)) return {false, false, std::move(err)};
+  if (!HandoffFocusToTarget(runningApp, pid, wid, currentGen, expectedGen, err)) {
+    return {false, false, std::move(err)};
+  }
+
+  AXUIElementRef appAx = AXUIElementCreateApplication(pid);
+  if (!appAx) return {false, false, "app_not_found"};
+  SetAxTimeout(appAx);
+
+  id verifiedEditable = nil;
+  if (!ConvergeEditableTarget(appAx, pid, wid, expectedBounds, bid, currentGen, expectedGen,
+                              &verifiedEditable, err)) {
+    CFRelease(appAx);
+    return {false, false, std::move(err)};
+  }
+  FillResult res = ExecuteSafePaste(clip, appAx, Element(verifiedEditable),
+                                    pid, wid, expectedBounds, bid, text, currentGen, expectedGen);
+  CFRelease(appAx);
+  return res;
 }
 void SStr(napi_env e, napi_value o, const char *k, const std::string &v) { if (!v.empty()) { napi_value x; napi_create_string_utf8(e, v.c_str(), v.size(), &x); napi_set_named_property(e, o, k, x); } }
 void SNum(napi_env e, napi_value o, const char *k, double v) { napi_value x; napi_create_double(e, v, &x); napi_set_named_property(e, o, k, x); }
@@ -1114,9 +1496,10 @@ struct Request {
   Hit result;
   FillResult fillResult;
   std::string icon, png, fillText;
-  void run() {
+  void run(const std::atomic<uint64_t> *currentGen) {
     if (fillBack) {
-      fillResult = DoFillBack((pid_t)v[0], (uint32_t)v[1], CGRectMake(v[2], v[3], v[4], v[5]), fillText);
+      fillResult = DoFillBack((pid_t)v[0], (uint32_t)v[1], CGRectMake(v[2], v[3], v[4], v[5]),
+                              fillText, currentGen, generation);
       return;
     }
     if (!snapshot) {
@@ -1192,8 +1575,8 @@ struct Request {
     if (fillBack) {
       bool ok = !stale && fillResult.ok;
       SBool(env, o, "ok", ok);
-      if (ok) SBool(env, o, "clipboardRestored", fillResult.clipboardRestored);
-      else SStr(env, o, "error", stale ? "window_changed" : (fillResult.error.empty() ? "paste_failed" : fillResult.error));
+      SBool(env, o, "clipboardRestored", fillResult.clipboardRestored);
+      if (!ok) SStr(env, o, "error", stale ? "window_changed" : (fillResult.error.empty() ? "paste_failed" : fillResult.error));
       return o;
     }
     auto &r = result;
@@ -1261,7 +1644,7 @@ struct Worker {
       if (!req) continue;
       if (last != delivered) picker.last = nil;
       last = req->generation;
-      if (last == generation) req->run();
+      if (last == generation) req->run(&generation);
       if (napi_call_threadsafe_function(done,req.get(),napi_tsfn_nonblocking) != napi_ok) break;
       req.release();
     }

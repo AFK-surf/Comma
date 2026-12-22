@@ -365,7 +365,7 @@ case "$(uname -s)" in
     file_card_dst="$app/Contents/Resources/native/darwin/$mac_arch/ProactiveFileCardHost"
     cp "$file_card_host" "$file_card_dst"
     chmod 755 "$file_card_dst"
-    # Bundle SkydiveHost + libskydive_rtc.dylib where helpers_host.pion probes them.
+    # Bundle prebuilt SkydiveHost + libskydive_rtc.dylib from overrides or pinned monoid.garden public release.
     skydive_host_dst="$app/Contents/Resources/native/darwin/$mac_arch/SkydiveHost"
     if [ -z "$skydive_host_bin" ] && [ -f "$clients/apps/electron/dist/native/darwin/$mac_arch/SkydiveHost" ]; then
       skydive_host_bin="$clients/apps/electron/dist/native/darwin/$mac_arch/SkydiveHost"
@@ -373,16 +373,18 @@ case "$(uname -s)" in
     if [ -z "$skydive_rtc_lib" ] && [ -f "$clients/apps/electron/dist/native/darwin/$mac_arch/libskydive_rtc.dylib" ]; then
       skydive_rtc_lib="$clients/apps/electron/dist/native/darwin/$mac_arch/libskydive_rtc.dylib"
     fi
-    skydive_rtc_dir="$clients/apps/electron/native/skydive-rtc"
-    if [ -z "$skydive_rtc_lib" ] && command -v cargo >/dev/null 2>&1 && [ -f "$skydive_rtc_dir/Cargo.toml" ]; then
-      (cd "$skydive_rtc_dir" && cargo build --release --locked)
-      built_rtc="$skydive_rtc_dir/target/release/libskydive_rtc.dylib"
-      [ -f "$built_rtc" ] && skydive_rtc_lib="$built_rtc"
-    fi
-    if [ -z "$skydive_host_bin" ] && [ -n "$skydive_rtc_lib" ] && [ -n "${PIONC:-}" ] && [ -x "$PIONC" ]; then
-      built_host="$out/SkydiveHost.built"
-      (cd "$clients/pion" && "$PIONC" build --release packages/comma_skydive_host -o "$built_host")
-      [ -f "$built_host" ] && skydive_host_bin="$built_host"
+    if { [ -z "$skydive_host_bin" ] || [ -z "$skydive_rtc_lib" ]; } && [ "${COMMA_SKYDIVE_FETCH:-1}" != "0" ] && command -v node >/dev/null 2>&1; then
+      skydive_stage="$out/skydive-release"
+      fetch_args=(--platform darwin --arch "$mac_arch" --out-dir "$skydive_stage")
+      [ -n "$skydive_host_bin" ] && fetch_args+=(--host "$skydive_host_bin")
+      [ -n "$skydive_rtc_lib" ] && fetch_args+=(--rtc "$skydive_rtc_lib")
+      if node "$clients/scripts/fetch-skydive-release.mjs" "${fetch_args[@]}"; then
+        skydive_host_bin="$skydive_stage/SkydiveHost"
+        skydive_rtc_lib="$skydive_stage/libskydive_rtc.dylib"
+      elif [ "${COMMA_SKYDIVE_REQUIRED:-0}" = "1" ]; then
+        echo "package.sh: failed to fetch pinned Skydive release for darwin/$mac_arch" >&2
+        exit 1
+      fi
     fi
     if [ -n "$skydive_host_bin" ] && [ -n "$skydive_rtc_lib" ]; then
       [ -f "$skydive_host_bin" ] || { echo "package.sh: SkydiveHost not found at $skydive_host_bin" >&2; exit 1; }
@@ -394,10 +396,10 @@ case "$(uname -s)" in
       cp "$skydive_rtc_lib" "$skydive_dir/libskydive_rtc.dylib"
       chmod 755 "$skydive_dir/libskydive_rtc.dylib"
     elif [ "${COMMA_SKYDIVE_REQUIRED:-0}" = "1" ]; then
-      echo "package.sh: COMMA_SKYDIVE_REQUIRED / --staging-full set but SkydiveHost + libskydive_rtc.dylib missing (pass --skydive-host/--skydive-rtc or provide cargo + PIONC)" >&2
+      echo "package.sh: COMMA_SKYDIVE_REQUIRED / --staging-full set but SkydiveHost + libskydive_rtc.dylib missing (pass --skydive-host/--skydive-rtc or allow fetch-skydive-release.mjs)" >&2
       exit 1
     else
-      echo "package.sh: note: SkydiveHost not bundled (set --skydive-host/--skydive-rtc or PIONC + cargo)" >&2
+      echo "package.sh: note: SkydiveHost not bundled (set --skydive-host/--skydive-rtc or run with fetch-skydive-release.mjs)" >&2
     fi
     computer_use_script="$repo/systems/station/computer-use/scripts/package-computer-use-helper.sh"
     computer_use_dst="$app/Contents/Resources/native/darwin/$mac_arch/CommaComputerUseHelper.app"

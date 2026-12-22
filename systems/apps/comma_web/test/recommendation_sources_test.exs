@@ -288,6 +288,67 @@ defmodule CommaWeb.RecommendationSourcesTest do
              CommaWeb.RecommendationSources.discover(context.workspace)
   end
 
+  test "alias_mismatches reports personal non-canonical feishu/lark bindings lacking canonical alias",
+       context do
+    SystemsRuntime.put_env(:comma_web, :recommendation_source_result, {:error, :not_configured})
+
+    for provider <- ~w(feishu lark) do
+      connection = "#{context.group_id}-#{provider}-legacy"
+
+      :ok =
+        SalixStore.OAuth.put(connection, %{
+          "connection_id" => connection,
+          "tenant" => context.tenant_id,
+          "provider" => provider,
+          "access_token" => "#{provider}-legacy",
+          "owner" => "comma_user|usr_owner",
+          "status" => "active"
+        })
+
+      assert {:ok, _, nil} =
+               Salix.Control.OAuthBindings.put(
+                 context.tenant_id,
+                 context.group_id,
+                 provider,
+                 provider,
+                 connection
+               )
+    end
+
+    assert {:ok, []} = CommaWeb.RecommendationSources.discover(context.workspace)
+
+    assert CommaWeb.RecommendationSources.alias_mismatches(context.group_id) == %{
+             "feishu" => ["feishu"],
+             "lark" => ["lark"]
+           }
+
+    # Adding the canonical binding for the same owner clears the mismatch, even before active.
+    for provider <- ~w(feishu lark) do
+      connection = "#{context.group_id}-#{provider}-member"
+
+      :ok =
+        SalixStore.OAuth.put(connection, %{
+          "connection_id" => connection,
+          "tenant" => context.tenant_id,
+          "provider" => provider,
+          "access_token" => "#{provider}-member",
+          "owner" => "comma_user|usr_owner",
+          "status" => "reauthorization_required"
+        })
+
+      assert {:ok, _, nil} =
+               Salix.Control.OAuthBindings.put(
+                 context.tenant_id,
+                 context.group_id,
+                 provider,
+                 "#{provider}-member",
+                 connection
+               )
+    end
+
+    assert CommaWeb.RecommendationSources.alias_mismatches(context.group_id) == %{}
+  end
+
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 end

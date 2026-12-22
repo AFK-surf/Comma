@@ -147,6 +147,7 @@ defmodule Salix.Bindings.MeetingPersonalPublication do
 
     with {:ok, true} <- PersonalPreparation.enabled?(group_id, connect_id, user_id),
          advice = authorized_advice(plan, recipient),
+         true <- advice != "" or not channel_notice_configured?(plan),
          {:ok, channel} <- Provider.open_dm(plan, recipient),
          :ok <- MeetingPlan.validate_report(plan),
          {:ok, action} <- MeetingPlan.card_action(group_id, plan_id, opts),
@@ -163,12 +164,21 @@ defmodule Salix.Bindings.MeetingPersonalPublication do
       {:ok, false} ->
         PersonalPreparation.settle(plan, user_id, "skipped")
 
+      # The team notice already carries the title, time and links.
+      false ->
+        PersonalPreparation.settle(plan, user_id, "skipped")
+
       {:settle, _} ->
         PersonalPreparation.settle(plan, user_id, "skipped")
 
       {:error, _} = error ->
         error
     end
+  end
+
+  defp channel_notice_configured?(plan) do
+    plan["channel_notice"] != false and
+      get_in(plan, ["publication_target", "tool"]) not in [nil, "", "none"]
   end
 
   # Without a team notice, the first personal reminder says once that
@@ -200,8 +210,8 @@ defmodule Salix.Bindings.MeetingPersonalPublication do
            SalixMeet.PreparationSources.authorize_files(plan, Map.get(report, "source_files", [])) do
       "\n\n" <> text
     else
-      # Withhold advice whose sources cannot be verified. The meeting's own
-      # title, time and entry links remain available to a current attendee.
+      # Withhold advice whose sources cannot be verified. Without a team
+      # notice, a current attendee still gets the title, time and entry links.
       {:error, _} -> ""
     end
   end

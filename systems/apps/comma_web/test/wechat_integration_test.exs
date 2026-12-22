@@ -32,6 +32,12 @@ defmodule CommaWeb.WeChatIntegrationTest do
       send_resp(conn, 200, SystemsRuntime.fetch_env!(:comma_web, :wechat_test_media))
     end
 
+    def call(%{request_path: "/upload"} = conn, _) do
+      conn
+      |> put_resp_header("x-encrypted-param", "uploaded-param")
+      |> send_resp(200, "")
+    end
+
     def call(conn, _) do
       conn = fetch_query_params(conn)
 
@@ -51,13 +57,24 @@ defmodule CommaWeb.WeChatIntegrationTest do
           "/ilink/bot/getupdates" ->
             SystemsRuntime.fetch_env!(:comma_web, :wechat_test_updates)
 
+          "/ilink/bot/getuploadurl" ->
+            SystemsRuntime.get_env(:comma_web, :wechat_test_upload_url_response, %{
+              "ret" => 0,
+              "upload_param" => "test-upload-param"
+            })
+
           "/ilink/bot/sendmessage" ->
             {:ok, body, _} = read_body(conn)
+            decoded = Jason.decode!(body)
 
             SystemsRuntime.Proc.send(
               SystemsRuntime.fetch_env!(:comma_web, :wechat_test_pid),
-              {:wechat_reply, get_req_header(conn, "authorization"), Jason.decode!(body)}
+              {:wechat_reply, get_req_header(conn, "authorization"), decoded}
             )
+
+            if hook = SystemsRuntime.get_env(:comma_web, :wechat_test_send_hook) do
+              hook.(decoded)
+            end
 
             SystemsRuntime.get_env(:comma_web, :wechat_test_send_response, %{
               "ret" => 0,
@@ -106,6 +123,15 @@ defmodule CommaWeb.WeChatIntegrationTest do
 
       {:ok, %{path: path, size: ref.size}}
     end
+
+    def read_upload(_agent, path, _title) do
+      {:ok,
+       %{
+         path: path,
+         filename: Path.basename(path),
+         data: <<0x89, "PNG", 13, 10, 26, 10, "image bytes">>
+       }}
+    end
   end
 
   setup_all do
@@ -130,7 +156,9 @@ defmodule CommaWeb.WeChatIntegrationTest do
       {:comma_web, :wechat_test_pid},
       {:comma_web, :wechat_test_response},
       {:comma_web, :wechat_test_updates},
-      {:comma_web, :wechat_test_send_response}
+      {:comma_web, :wechat_test_send_response},
+      {:comma_web, :wechat_test_upload_url_response},
+      {:comma_web, :wechat_test_send_hook}
     ]
 
     previous = for {app, key} <- keys, do: {app, key, SystemsRuntime.get_env(app, key)}
@@ -668,6 +696,296 @@ defmodule CommaWeb.WeChatIntegrationTest do
       )
 
     assert rec["status"] == "pending"
+  end
+
+  test "an expired session is not a ready reminder target", c do
+    attempt = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+    confirm(c)
+    id = poll(c, attempt)["connect_id"]
+    group = c.workspace["default_group_id"]
+    {:ok, connect} = ProviderConnects.get_active_connect_by_id(group, id, "wechat")
+
+    targets = fn ->
+      CommaWeb.ProactiveDelivery.personal_targets(c.workspace, c.user["id"])
+    end
+
+    assert [%{"provider" => "wechat", "ready" => false}] = targets.()
+
+    # The sender trims the token, so a blank token is no reply context.
+    key = SalixStore.Keys.ctl_im_connect(group, id)
+
+    assert {:ok, _} =
+             SalixStore.CasRecord.update(key, &Map.put(&1, "latest_context_token", "   "))
+
+    assert [%{"provider" => "wechat", "ready" => false}] = targets.()
+
+    assert {:ok, _} =
+             ProviderHTTP.handle_wechat_update(connect, %{
+               "message_id" => "in-ready",
+               "message_type" => 1,
+               "from_user_id" => "alice",
+               "to_user_id" => "bot-1",
+               "context_token" => "ctx-ready",
+               "item_list" => [%{"type" => 1, "text_item" => %{"text" => "hello"}}]
+             })
+
+    settle_receive({:router_input, router, _, _})
+    assert [%{"provider" => "wechat", "ready" => true}] = targets.()
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_send_response, %{"errcode" => -14})
+
+    assert {:error, _} =
+             SalixIM.Provider.call_api(router, "wechat", "wechat.reply_text", %{
+               "connect_id" => id,
+               "params" => %{"text" => "reminder"}
+             })
+
+    assert %{"status" => "error", "latest_context_token" => "ctx-ready"} = reload_connect(connect)
+    assert [%{"provider" => "wechat", "ready" => false}] = targets.()
+  end
+
+  test "sendmessage prepare failed clears expired context_token without disconnecting and recovers on new inbound context",
+       c do
+    attempt = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+    confirm(c)
+    id = poll(c, attempt)["connect_id"]
+    group = c.workspace["default_group_id"]
+    router = c.workspace["router_agent_id"]
+    {:ok, connect} = ProviderConnects.get_active_connect_by_id(group, id, "wechat")
+
+    targets = fn ->
+      CommaWeb.ProactiveDelivery.personal_targets(c.workspace, c.user["id"])
+    end
+
+    for {errmsg, token, event_id} <- [
+          {"prepare failed", "ctx-text-1", "in-text-1"},
+          {"prepare_failed", "ctx-text-2", "in-text-2"}
+        ] do
+      assert :ok = ProviderConnects.update_wechat_im_context(group, id, token, event_id)
+      assert [%{"provider" => "wechat", "ready" => true}] = targets.()
+
+      SystemsRuntime.put_env(:comma_web, :wechat_test_send_response, %{
+        "ret" => -2,
+        "errmsg" => errmsg
+      })
+
+      assert {:error, error} =
+               SalixIM.Provider.call_api(router, "wechat", "wechat.reply_text", %{
+                 "connect_id" => id,
+                 "params" => %{"text" => "proactive reminder"}
+               })
+
+      assert error =~ "errcode=-2"
+      assert error =~ errmsg
+
+      current = reload_connect(connect)
+      assert current["status"] == "connected"
+      refute Map.has_key?(current, "last_error")
+      refute Map.has_key?(current, "latest_context_token")
+      refute Map.has_key?(current, "latest_context_message_id")
+      assert [%{"provider" => "wechat", "ready" => false}] = targets.()
+    end
+
+    # Media send path (reply_image sendmessage stage) also clears expired context_token.
+    assert :ok = ProviderConnects.update_wechat_im_context(group, id, "ctx-img", "in-img")
+    assert [%{"provider" => "wechat", "ready" => true}] = targets.()
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_send_response, %{
+      "ret" => -2,
+      "errmsg" => "prepare failed"
+    })
+
+    assert {:error, error} =
+             SalixIM.Provider.call_api(router, "wechat", "wechat.reply_image", %{
+               "connect_id" => id,
+               "params" => %{"path" => "/tmp/chart.png"}
+             })
+
+    assert error =~ "errcode=-2"
+    current = reload_connect(connect)
+    assert current["status"] == "connected"
+    refute Map.has_key?(current, "last_error")
+    refute Map.has_key?(current, "latest_context_token")
+    refute Map.has_key?(current, "latest_context_message_id")
+    assert [%{"provider" => "wechat", "ready" => false}] = targets.()
+
+    # Subsequent inbound context update restores readiness without re-scanning.
+    assert :ok =
+             ProviderConnects.update_wechat_im_context(group, id, "ctx-recovered", "in-recovered")
+
+    assert [%{"provider" => "wechat", "ready" => true}] = targets.()
+  end
+
+  test "sendmessage prepare failed does not clear a newer context_token written concurrently",
+       c do
+    attempt = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+    confirm(c)
+    id = poll(c, attempt)["connect_id"]
+    group = c.workspace["default_group_id"]
+    router = c.workspace["router_agent_id"]
+    {:ok, connect} = ProviderConnects.get_active_connect_by_id(group, id, "wechat")
+
+    assert :ok = ProviderConnects.update_wechat_im_context(group, id, "ctx-old", "in-old")
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_send_hook, fn _body ->
+      assert :ok = ProviderConnects.update_wechat_im_context(group, id, "ctx-new", "in-new")
+    end)
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_send_response, %{
+      "ret" => -2,
+      "errmsg" => "prepare failed"
+    })
+
+    assert {:error, error} =
+             SalixIM.Provider.call_api(router, "wechat", "wechat.reply_text", %{
+               "connect_id" => id,
+               "params" => %{"text" => "stale attempt"}
+             })
+
+    assert error =~ "errcode=-2"
+    current = reload_connect(connect)
+    assert current["status"] == "connected"
+    assert current["latest_context_token"] == "ctx-new"
+    assert current["latest_context_message_id"] == "in-new"
+  end
+
+  test "non-matching -2 errors and getuploadurl prepare failed preserve latest_context_token",
+       c do
+    attempt = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+    confirm(c)
+    id = poll(c, attempt)["connect_id"]
+    group = c.workspace["default_group_id"]
+    router = c.workspace["router_agent_id"]
+    {:ok, connect} = ProviderConnects.get_active_connect_by_id(group, id, "wechat")
+
+    assert :ok = ProviderConnects.update_wechat_im_context(group, id, "ctx-keep", "in-keep")
+
+    for errmsg <- ["", "rate limit"] do
+      SystemsRuntime.put_env(:comma_web, :wechat_test_send_response, %{
+        "ret" => -2,
+        "errmsg" => errmsg
+      })
+
+      assert {:error, _} =
+               SalixIM.Provider.call_api(router, "wechat", "wechat.reply_text", %{
+                 "connect_id" => id,
+                 "params" => %{"text" => "hello"}
+               })
+
+      current = reload_connect(connect)
+      assert current["status"] == "connected"
+      assert current["latest_context_token"] == "ctx-keep"
+      assert current["latest_context_message_id"] == "in-keep"
+    end
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_upload_url_response, %{
+      "ret" => -2,
+      "errmsg" => "prepare failed"
+    })
+
+    assert {:error, error} =
+             SalixIM.Provider.call_api(router, "wechat", "wechat.reply_image", %{
+               "connect_id" => id,
+               "params" => %{"path" => "/tmp/chart.png"}
+             })
+
+    assert error =~ "getuploadurl"
+    current = reload_connect(connect)
+    assert current["status"] == "connected"
+    assert current["latest_context_token"] == "ctx-keep"
+    assert current["latest_context_message_id"] == "in-keep"
+  end
+
+  test "poll advancement and duplicate replay do not resurrect a cleared expired context_token until a new inbound message arrives",
+       c do
+    attempt = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+    confirm(c)
+    id = poll(c, attempt)["connect_id"]
+    group = c.workspace["default_group_id"]
+    router = c.workspace["router_agent_id"]
+    {:ok, connect} = ProviderConnects.get_active_connect_by_id(group, id, "wechat")
+
+    targets = fn ->
+      CommaWeb.ProactiveDelivery.personal_targets(c.workspace, c.user["id"])
+    end
+
+    msg_e = %{
+      "message_id" => "in-poll-1",
+      "message_type" => 1,
+      "from_user_id" => "alice",
+      "to_user_id" => "bot-1",
+      "context_token" => "ctx-poll-1",
+      "item_list" => [%{"type" => 1, "text_item" => %{"text" => "first inbound"}}]
+    }
+
+    # 1. prepare_wechat_poll installs ctx-poll-1; sendmessage prepare failed clears it
+    # before advance_wechat_poll runs; advancing the poll must not write ctx-poll-1 back.
+    assert {:ok, admitted} = ProviderConnects.admit_wechat_poll(connect, [msg_e], "cursor-poll-1")
+
+    assert {:ok, :queued} =
+             ProviderHTTP.handle_wechat_update(admitted, msg_e,
+               poll_revision: admitted["wechat_poll_revision"]
+             )
+
+    settle_receive({:router_input, ^router, _, _})
+    assert reload_connect(connect)["latest_context_token"] == "ctx-poll-1"
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_send_response, %{
+      "ret" => -2,
+      "errmsg" => "prepare failed"
+    })
+
+    assert {:error, _} =
+             SalixIM.Provider.call_api(router, "wechat", "wechat.reply_text", %{
+               "connect_id" => id,
+               "params" => %{"text" => "proactive after prepare"}
+             })
+
+    refute Map.has_key?(reload_connect(connect), "latest_context_token")
+
+    assert {:ok, advanced} = ProviderConnects.advance_wechat_poll(admitted)
+    assert advanced["updates_buf"] == "cursor-poll-1"
+    refute Map.has_key?(advanced, "latest_context_token")
+    refute Map.has_key?(advanced, "latest_context_message_id")
+    assert [%{"provider" => "wechat", "ready" => false}] = targets.()
+
+    # 2. A replayed duplicate of msg_e via ProviderRuntime.poll_connect returns :duplicate
+    # and advances the poll without resurrecting the dead context_token.
+    SystemsRuntime.put_env(:comma_web, :wechat_test_updates, %{
+      "ret" => 0,
+      "msgs" => [msg_e],
+      "get_updates_buf" => "cursor-poll-1-dup"
+    })
+
+    assert {:ok, :polled} = SalixIM.ProviderRuntime.poll_connect(advanced)
+    after_dup = reload_connect(connect)
+    assert after_dup["updates_buf"] == "cursor-poll-1-dup"
+    assert after_dup["status"] == "connected"
+    refute Map.has_key?(after_dup, "latest_context_token")
+    refute Map.has_key?(after_dup, "latest_context_message_id")
+    assert [%{"provider" => "wechat", "ready" => false}] = targets.()
+
+    # 3. A genuinely new inbound message E2 installs ctx-poll-2 and restores readiness.
+    msg_e2 = %{
+      msg_e
+      | "message_id" => "in-poll-2",
+        "context_token" => "ctx-poll-2",
+        "item_list" => [%{"type" => 1, "text_item" => %{"text" => "second inbound"}}]
+    }
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_updates, %{
+      "ret" => 0,
+      "msgs" => [msg_e2],
+      "get_updates_buf" => "cursor-poll-2"
+    })
+
+    assert {:ok, :polled} = SalixIM.ProviderRuntime.poll_connect(after_dup)
+    settle_receive({:router_input, ^router, _, _})
+    after_new = reload_connect(connect)
+    assert after_new["updates_buf"] == "cursor-poll-2"
+    assert after_new["latest_context_token"] == "ctx-poll-2"
+    assert after_new["latest_context_message_id"] == "in-poll-2"
+    assert [%{"provider" => "wechat", "ready" => true}] = targets.()
   end
 
   defp ordered_pair(c) do

@@ -729,3 +729,20 @@ test "dialog: nested dialog_node stacks above parent dialog and closes top-down"
   debug_assert(!outer_open.get(), "second Escape closes outer dialog")
   t.dispose()
 }
+
+test "long popup stays inside the window" {
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Machines" }, fn() { open.set(true) })
+    popup_node(layer, a, open, fn(b : view::View) {
+      for i in 0..<30 {
+        let _ = button_node(b, fn() { "Machine \{i}" }, fn() { () })
+      }
+    })
+  })
+  t.click(view::Role::Button, label="Machines")
+  t.run_shown(400.0)
+  let r = t.get(view::Role::Dialog, label="Popup").rect
+  debug_assert(r.1 > 0.0 && r.1 + r.3 < 700.0, "fits with edge space")
+  t.dispose()
+}

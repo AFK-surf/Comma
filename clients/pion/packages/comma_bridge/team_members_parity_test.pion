@@ -42,6 +42,7 @@ struct TmServer {
   host : comma_core::FakeHost
   members : Array[TmMember]
   mut role : String
+  manages_seats : Bool
   mut purchased : Int
   mut occupied : Int
   mut console : String
@@ -152,11 +153,12 @@ fn TmServer::page_json(self : TmServer, path : String) -> String {
 // plan's own; the seats to show are `seats.purchased_seats` (null where the plan sells none) and `occupied_seats`)
 fn TmServer::overview_json(self : TmServer) -> String {
   let admin = self.role != "member"
+  let now = self.host.core.now_ms()
   let purchased = if self.purchased < 0 { "null" } else { self.purchased.to_string() }
   "{\"workspace_id\":\"ws_team\",\"general\":{\"org_id\":\"org_1\",\"name\":\"Acme\",\"slug\":\"acme\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"my_role\":" + tm_q(self.role) + ",\"member_count\":" + self.members.length().to_string() + ",\"owner_count\":1,\"admin_count\":0,\"billing_tier\":\"managed\",\"billing_available\":true,\"subscription_active\":true,\"seat_limit\":25,\"cft_dashboard_url\":" + tm_or_null(self.console) + "}," +
   "\"seats\":{\"seat_consumption_rule\":\"org_membership\",\"purchased_seats\":" + purchased + ",\"directory_member_count\":" + self.occupied.to_string() + ",\"occupied_seats\":" + self.occupied.to_string() + ",\"remaining_seats\":null,\"over_purchased_seats\":" + (if self.purchased >= 0 && self.occupied > self.purchased { "true" } else { "false" }) + ",\"active_bindings_count\":1,\"pending_bindings_count\":0}," +
-  "\"permissions\":{\"my_role\":" + tm_q(self.role) + ",\"capabilities\":{\"can_update_org\":" + (if admin { "true" } else { "false" }) + ",\"can_manage_members\":" + (if admin { "true" } else { "false" }) + ",\"can_manage_models\":" + (if admin { "true" } else { "false" }) + ",\"can_leave_org\":true,\"is_sole_owner\":false},\"model_policy\":null,\"department_count\":null,\"search_grant_count\":null}," +
-  "\"security\":{\"sso_enabled\":false},\"usage\":{\"billing_tier\":\"managed\",\"upgrade_placeholder\":false,\"payer_label_kind\":\"org\",\"available\":true,\"pool\":{\"status\":\"active\",\"period_start\":null,\"period_end\":null,\"default_member_cap_credits\":" + self.default_cap.to_string() + "},\"me\":null,\"exhaustion_state\":\"none\"},\"plugins\":{\"available\":false},\"skills\":{\"available\":false},\"mcp\":{\"available\":false}}"
+  "\"permissions\":{\"my_role\":" + tm_q(self.role) + ",\"capabilities\":{\"can_manage_seats\":" + (if self.manages_seats { "true" } else { "false" }) + ",\"can_update_org\":" + (if admin { "true" } else { "false" }) + ",\"can_manage_members\":" + (if admin { "true" } else { "false" }) + ",\"can_manage_models\":" + (if admin { "true" } else { "false" }) + ",\"can_leave_org\":true,\"is_sole_owner\":false},\"model_policy\":null,\"department_count\":null,\"search_grant_count\":null}," +
+  "\"security\":{\"sso_enabled\":false},\"usage\":{\"seat_subscription_status\":\"active\",\"billing_tier\":\"managed\",\"upgrade_placeholder\":false,\"payer_label_kind\":\"org\",\"available\":true,\"pool\":{\"status\":\"active\",\"period_start\":" + tm_q(comma_protocol::iso8601_utc(now - 86400000L)) + ",\"period_end\":" + tm_q(comma_protocol::iso8601_utc(now + 86400000L)) + ",\"default_member_cap_credits\":" + self.default_cap.to_string() + "},\"me\":null,\"exhaustion_state\":\"none\"},\"plugins\":{\"available\":false},\"skills\":{\"available\":false},\"mcp\":{\"available\":false}}"
 }
 
 fn TmServer::find(self : TmServer, id : String) -> Option[TmMember] {
@@ -324,7 +326,7 @@ fn TmRun::answer_read(self : TmRun, part : String) -> Bool {
 }
 
 // Signed in to a Team Workspace as `role` (the first member), Settings › Members open.
-fn tm_open(role : String, members : Array[TmMember], purchased~ : Int = -1, occupied~ : Int = 0, console~ : String = "") -> TmRun {
+fn tm_open(role : String, members : Array[TmMember], purchased~ : Int = -1, occupied~ : Int = 0, console~ : String = "", manages_seats~ : Bool = false) -> TmRun {
   comma_app::set_locale(comma_i18n::Locale::En)
   let host = comma_core::FakeHost::new(test_info())
   let sig = comma_core::CoreSignals::new(host.core)
@@ -340,7 +342,7 @@ fn tm_open(role : String, members : Array[TmMember], purchased~ : Int = -1, occu
     traffic_lights: false,
   }
   let b = Bridge::new(ports)
-  let srv = TmServer::{ host, members, role, purchased, occupied, console, default_cap: 100000000L, seen: [], refusals: [], holds_reads: false }
+  let srv = TmServer::{ host, members, role, manages_seats, purchased, occupied, console, default_cap: 100000000L, seen: [], refusals: [], holds_reads: false }
   host.start()
   let _ = sig.apply(host.core)
   b.sync()
@@ -677,4 +679,16 @@ test "team members: a member reads the directory with when each joined, no Invit
     debug_assert(seats == "" && tm_shows(n.t, "kai@example.com"), "no seats said where none are bought (\{bought}): " + seats)
     n.t.dispose()
   }
+}
+
+test "team seats: overview JSON reaches the seat preview with both pool dates" {
+  let r = tm_open("owner", [tm_member("u1", "Lin", "owner", "active")], purchased=3, occupied=1, manages_seats=true)
+  let t = r.t
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_seats_change"))
+  t.run_shown(350.0)
+  t.act(view::Role::TextField, view::Action::SetText("4"), label=comma_app::msg("team_settings_seats_quantity"))
+  t.run_shown(100.0)
+  let line = comma_app::msg("team_settings_seats_increase_summary", args=[("count", "1"), ("amount", "$40.00"), ("total", "$320")])
+  debug_assert(tm_shows(t, line + " " + comma_app::msg("team_settings_seats_increase_note")), "one extra seat halfway through the pool period: " + tm_words(t))
+  t.dispose()
 }

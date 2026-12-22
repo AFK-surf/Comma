@@ -1,0 +1,23 @@
+// skydive_host.pion with a signed-in bridge (browser_host_test.pion's `bh_` helpers, which only test builds load).
+
+test "Skydive tells every helper the unrestricted switch before its first command" {
+  let ran : Array[skydive_client::SkydiveChildLink] = []
+  let worker : ui::Worker[SkydiveCmd, skydive_client::SkydiveEv] = ui::Worker::inline(fn(cmd : SkydiveCmd, _emit) {
+    if cmd is SkydiveCmd::Run(l) { ran.push(l) }
+  })
+  let sh = SkydiveHost::new(true, bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=comma_app_state::Platform::MacOS), worker)
+  let allow = fn(on : Bool) { "{\"type\":\"set_allow_sensitive\",\"allow\":\{on}}" }
+  sh.set_allow_sensitive(true)
+  debug_assert(ran.length() == 0, "no helper started for the switch alone")
+  sh.send_line("first")
+  debug_assert(ran.length() == 1 && ran[0].take() == [allow(true), "first"], "a new helper hears it on first")
+  sh.set_allow_sensitive(true)
+  sh.set_allow_sensitive(false)
+  debug_assert(ran[0].take() == [allow(false)], "the running one hears each change once")
+  sh.link = None
+  sh.send_line("next")
+  debug_assert(ran.length() == 2 && ran[1].take() == [allow(false), "next"], "the next helper hears it off, never left on")
+  let cfg = skydive_launch_config(DesktopOs::MacOS, "/Users/alice", "")
+  debug_assert(cfg.secret_key == COMMA_SKYDIVE_SECRET_KEY && cfg.secret_key == "skydive_chatgpt_oauth", "launch config preserves legacy oauth key")
+  debug_assert(cfg.signaling_url == "", "launch config omits signaling_url so SkydiveHost uses default")
+}

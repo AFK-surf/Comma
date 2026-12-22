@@ -75,7 +75,7 @@ it("changes the helper key with source bytes and toolchain inputs", () => {
   for (const path of helperInputs(false))
     mkdirSync(join(repo, path), { recursive: true });
   writeFileSync(source, "one");
-  const read = () => helperKey(repo, undefined, ["swift-a"]);
+  const read = () => helperKey(repo, false, ["swift-a"]);
   const swiftPM = join(
     repo,
     "clients/apps/electron/native/macos/MenuBarHost/Comma.xcodeproj/project.xcworkspace/xcshareddata/swiftpm"
@@ -91,7 +91,7 @@ it("changes the helper key with source bytes and toolchain inputs", () => {
   );
   rmSync(config, { recursive: true });
   expect(before.key).toMatch(/^[a-f0-9]{64}$/);
-  expect(helperKey(repo, undefined, ["swift-b"]).key).not.toBe(before.key);
+  expect(helperKey(repo, false, ["swift-b"]).key).not.toBe(before.key);
   vi.stubEnv("SWIFTFLAGS", "-DHELPER_TEST");
   try {
     expect(() => assertUnchanged(before, read())).toThrow("env:SWIFTFLAGS");
@@ -115,36 +115,30 @@ it("changes the helper key with source bytes and toolchain inputs", () => {
   );
 });
 
-it("keys the Pion compiler, pin and dependencies only when building Skydive", () => {
+it("keys the pinned Skydive release fetcher and overrides only when bundling Skydive", () => {
   const repo = fixture();
-  for (const path of helperInputs(true))
+  for (const path of helperInputs(false))
     mkdirSync(join(repo, path), { recursive: true });
-  const compiler = join(repo, "pionc");
-  writeFileSync(compiler, "compiler");
-  const read = (pionc?: string) => helperKey(repo, pionc, ["swift"]);
-  const plain = read();
-  const full = read(compiler);
+  const fetcher = join(repo, "clients/scripts/fetch-skydive-release.mjs");
+  mkdirSync(join(repo, "clients/scripts"), { recursive: true });
+  writeFileSync(fetcher, "v1");
+  const read = (includeSkydive: boolean) => helperKey(repo, includeSkydive, ["swift"]);
+  const plain = read(false);
+  const full = read(true);
   expect(full.key).not.toBe(plain.key);
-  vi.stubEnv("PION_SHA", "b".repeat(40));
+  vi.stubEnv("COMMA_SKYDIVE_HOST", "/tmp/SkydiveHost");
   try {
-    expect(() => assertUnchanged(full, read(compiler))).toThrow("env:PION_SHA");
-    expect(read().key).toBe(plain.key);
+    expect(() => assertUnchanged(full, read(true))).toThrow("env:COMMA_SKYDIVE_HOST");
+    expect(read(false).key).toBe(plain.key);
   } finally {
     vi.unstubAllEnvs();
   }
-  for (const path of [
-    "clients/pion/packages/comma_tls",
-    "clients/pion/packages/comma_skydive_host",
-    "clients/apps/electron/native/skydive-rtc",
-  ]) {
-    const before = read(compiler);
-    writeFileSync(join(repo, path, "source"), "changed");
-    expect(read(compiler).key).not.toBe(before.key);
-    expect(read().key).toBe(plain.key);
-  }
-  const before = read(compiler);
-  writeFileSync(compiler, "new compiler");
-  expect(() => assertUnchanged(before, read(compiler))).toThrow("pionc");
+  const before = read(true);
+  writeFileSync(fetcher, "v2");
+  expect(() => assertUnchanged(before, read(true))).toThrow(
+    "fetch-skydive-release.mjs"
+  );
+  expect(read(false).key).toBe(plain.key);
 });
 
 function helperFixture(root: string, binary: string) {
@@ -241,10 +235,12 @@ it.skipIf(
     }
     try {
       const { cold, menu } = helperFixture(root, binary);
-      for (const path of helperInputs(true))
+      for (const path of helperInputs(false))
         mkdirSync(join(root, path), { recursive: true });
-      const plain = helperKey(root, undefined, ["swift"]);
-      const full = helperKey(root, binary, ["swift"]);
+      mkdirSync(join(root, "clients/scripts"), { recursive: true });
+      writeFileSync(join(root, "clients/scripts/fetch-skydive-release.mjs"), "v1");
+      const plain = helperKey(root, false, ["swift"]);
+      const full = helperKey(root, true, ["swift"]);
       const output = join(root, "output");
       const stage = join(root, "stage");
       const dist = join(root, "dist");

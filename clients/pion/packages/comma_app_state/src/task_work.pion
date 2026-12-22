@@ -639,7 +639,7 @@ pub struct TaskPerson {
 }
 
 ///|
-/// A Task together's people: the account's part (`host`, `member`), its membership ("" the host's), who is in it, and,
+/// A Task together's people: the account's part (`host`, `member`, or `outside` after removal), its membership ("" the host's), who is in it, and,
 /// where the host can add people after it started (`open`), how many it takes and has.
 #derive(Eq)
 pub struct TaskPeople {
@@ -795,6 +795,8 @@ pub enum WorkCmd {
   StoreFile(Int, String, String, Int)
   // (read again though kept)
   ReadLink(String, String, Bool)
+  // (a proactive message the person used, `copied` its code or `link_opened`: its receipt, sent once)
+  ProactiveUsed(String, String)
 }
 
 ///|
@@ -1282,11 +1284,11 @@ pub fn AppModel::attach_task_file(self : AppModel, thread : String, task : Strin
 }
 
 ///|
-/// A Task's file opened in the sidebar's preview.
+/// A Task's file opened in the sidebar's preview: its tab made first, so the sidebar opens on it and never on another.
 pub fn AppModel::open_task_row(self : AppModel, f : TaskFileRow) -> Unit {
   self.note_preview_name(f.key, f.name)
-  self.act(AppAction::SetSidebarTab(SidebarTab::Files))
   self.act(AppAction::More(MoreAct::PreviewOpen(f.key)))
+  self.act(AppAction::SetSidebarTab(SidebarTab::Files))
 }
 
 ///|

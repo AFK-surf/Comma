@@ -8,8 +8,6 @@ defmodule BridgeForTeams.ProjectKnowledge do
   The project read model lists active Triage context through its canonical
   Salix read interface; `triage_context_entries` remains the lifecycle
   authority and is never copied into the append-only assertion table.
-  Resolution fails closed: unknown, ambiguous, or incomplete alias scans never
-  expose an assertion to an Agent.
   """
 
   import Ecto.Query
@@ -19,100 +17,19 @@ defmodule BridgeForTeams.ProjectKnowledge do
 
   alias BridgeForTeams.Schema.{
     Agent,
-    OrgMembership,
     Project,
     ProjectKnowledgeAlias,
     ProjectKnowledgeAssertion,
-    ProjectKnowledgeAssertionSubject,
     User
   }
 
   @alias_limit 200
-  @assertion_limit 50
   @list_limit 50
-  @subject_limit 20
   @usage_limit 100
   @usage_session_limit 50
   @member_limit 100
   @retained_context_limit 50
   @retained_context_max_limit 99
-  @source_types ~w(slack_receipt meeting manual product_directory)
-
-  @type entity_ref :: {:person, Ecto.UUID.t()} | {:project, Ecto.UUID.t()}
-  @type status :: :resolved | :unknown | :ambiguous | :incomplete
-
-  @doc "Register one sourced alias without replacing earlier evidence."
-  @spec register_alias(Ecto.UUID.t(), entity_ref(), String.t(), map()) ::
-          {:ok, ProjectKnowledgeAlias.t()} | {:error, term()}
-  def register_alias(project_id, entity, alias_value, source) do
-    alias_value = normalize_display(alias_value)
-
-    with {:ok, project} <- fetch_active_project(project_id),
-         :ok <- validate_entity_scope(project, entity),
-         {:ok, source_type, source_ref} <- validate_source(source) do
-      attrs =
-        %{
-          project_id: project.id,
-          entity_kind: entity_kind(entity),
-          alias: alias_value,
-          normalized_alias: normalize_alias(alias_value),
-          source_type: source_type,
-          source_ref: source_ref
-        }
-        |> put_entity(entity)
-
-      %ProjectKnowledgeAlias{}
-      |> ProjectKnowledgeAlias.changeset(attrs)
-      |> Repo.insert()
-    end
-  end
-
-  @doc "Append one sourced assertion and all of its stable product subjects atomically."
-  @spec append_assertion(Ecto.UUID.t(), String.t(), String.t(), [entity_ref()], map()) ::
-          {:ok, ProjectKnowledgeAssertion.t()} | {:error, term()}
-  def append_assertion(project_id, kind, content, subjects, source)
-      when is_list(subjects) and subjects != [] and length(subjects) <= @subject_limit do
-    with {:ok, project} <- fetch_active_project(project_id),
-         :ok <- validate_entity_scopes(project, subjects),
-         {:ok, source_type, source_ref} <- validate_source(source) do
-      Repo.transaction(fn ->
-        attrs = %{
-          project_id: project.id,
-          kind: to_string(kind),
-          content: normalize_display(content),
-          source_type: source_type,
-          source_ref: source_ref,
-          observed_at: source_time(source)
-        }
-
-        assertion =
-          %ProjectKnowledgeAssertion{}
-          |> ProjectKnowledgeAssertion.changeset(attrs)
-          |> Repo.insert!()
-
-        subjects
-        |> Enum.uniq()
-        |> Enum.each(fn entity ->
-          %ProjectKnowledgeAssertionSubject{}
-          |> ProjectKnowledgeAssertionSubject.changeset(
-            put_entity(%{assertion_id: assertion.id}, entity)
-          )
-          |> Repo.insert!()
-        end)
-
-        Repo.preload(assertion, :subjects)
-      end)
-    end
-  rescue
-    error in Ecto.InvalidChangesetError -> {:error, error.changeset}
-  end
-
-  def append_assertion(_project_id, _kind, _content, subjects, _source)
-      when is_list(subjects) and length(subjects) > @subject_limit,
-      do: {:error, :too_many_subjects}
-
-  def append_assertion(_project_id, _kind, _content, _subjects, _source),
-    do: {:error, :subjects_required}
 
   @doc """
   List one Agent's project-shared knowledge with source and accepted-use evidence.
@@ -151,132 +68,6 @@ defmodule BridgeForTeams.ProjectKnowledge do
          retained_context_complete: retained_context_complete?(retained_context)
        }}
     end
-  end
-
-  @doc "Resolve and retrieve project knowledge for an exact active Agent."
-  @spec ground_for_agent(Ecto.UUID.t(), String.t(), keyword()) ::
-          {:ok, %{status: status(), entities: [map()], facts: [map()]}} | {:error, term()}
-  def ground_for_agent(agent_id, question, opts \\ []) do
-    with {:ok, agent} <- fetch_active_agent(agent_id) do
-      ground(agent.project_id, question, opts)
-    end
-  end
-
-  @doc "Resolve and retrieve project knowledge inside one exact active project."
-  @spec ground(Ecto.UUID.t(), String.t(), keyword()) ::
-          {:ok, %{status: status(), entities: [map()], facts: [map()]}} | {:error, term()}
-  def ground(project_id, question, opts \\ []) do
-    alias_limit = bounded_limit(opts[:alias_limit], @alias_limit)
-    assertion_limit = bounded_limit(opts[:assertion_limit], @assertion_limit)
-
-    with {:ok, project} <- fetch_active_project(project_id) do
-      case load_aliases(project.id, alias_limit) do
-        {:ok, aliases} ->
-          resolve_grounding(project, aliases, normalize_display(question), assertion_limit)
-
-        {:error, :incomplete_alias_projection} ->
-          {:ok, empty_result(:incomplete)}
-      end
-    end
-  end
-
-  defp resolve_grounding(_project, _aliases, "", _assertion_limit),
-    do: {:ok, empty_result(:unknown)}
-
-  defp resolve_grounding(project, aliases, question, assertion_limit) do
-    matches = Enum.flat_map(aliases, &alias_matches(question, &1))
-
-    case classify_matches(matches) do
-      {:ok, []} ->
-        {:ok, empty_result(:unknown)}
-
-      {:error, :ambiguous} ->
-        {:ok, empty_result(:ambiguous)}
-
-      {:ok, entities} ->
-        facts = load_grounded_assertions(project.id, entities, assertion_limit)
-        {:ok, %{status: :resolved, entities: entities, facts: facts}}
-    end
-  end
-
-  defp load_aliases(project_id, limit) do
-    aliases =
-      from(a in ProjectKnowledgeAlias,
-        where: a.project_id == ^project_id,
-        order_by: [asc: a.normalized_alias, asc: a.id],
-        limit: ^(limit + 1)
-      )
-      |> Repo.all()
-
-    if length(aliases) > limit, do: {:error, :incomplete_alias_projection}, else: {:ok, aliases}
-  end
-
-  defp classify_matches(matches) do
-    by_alias =
-      Enum.group_by(matches, & &1.alias.normalized_alias, &entity_key(&1.alias))
-
-    if Enum.any?(by_alias, fn {_alias, keys} -> length(Enum.uniq(keys)) > 1 end) or
-         overlapping_entities?(matches) do
-      {:error, :ambiguous}
-    else
-      entities =
-        matches
-        |> Enum.uniq_by(&entity_key(&1.alias))
-        |> Enum.map(&entity_view(&1.alias))
-        |> Enum.sort_by(&{&1.kind, &1.id})
-
-      {:ok, entities}
-    end
-  end
-
-  defp load_grounded_assertions(project_id, entities, limit) do
-    user_ids = for %{kind: :person, id: id} <- entities, do: id
-    project_ids = for %{kind: :project, id: id} <- entities, do: id
-
-    from(a in ProjectKnowledgeAssertion,
-      as: :assertion,
-      where: a.project_id == ^project_id,
-      where:
-        exists(
-          from(s in ProjectKnowledgeAssertionSubject,
-            where:
-              s.assertion_id == parent_as(:assertion).id and
-                (s.user_id in ^user_ids or s.target_project_id in ^project_ids),
-            select: 1
-          )
-        ),
-      where:
-        not exists(
-          from(s in ProjectKnowledgeAssertionSubject,
-            where:
-              s.assertion_id == parent_as(:assertion).id and
-                not ((not is_nil(s.user_id) and s.user_id in ^user_ids) or
-                       (not is_nil(s.target_project_id) and
-                          s.target_project_id in ^project_ids)),
-            select: 1
-          )
-        ),
-      order_by: [desc: a.observed_at, desc: a.id],
-      limit: ^limit,
-      preload: [:subjects]
-    )
-    |> Repo.all()
-    |> Enum.map(&assertion_view/1)
-  end
-
-  defp assertion_view(assertion) do
-    %{
-      id: assertion.id,
-      kind: String.to_existing_atom(assertion.kind),
-      content: assertion.content,
-      source_refs: [%{type: assertion.source_type, ref: assertion.source_ref}],
-      about: assertion.subjects |> Enum.map(&subject_key/1) |> Enum.sort()
-    }
-  end
-
-  defp entity_view(%ProjectKnowledgeAlias{} = alias_record) do
-    {kind, id} = entity_key(alias_record)
-    %{kind: kind, id: id, matched_alias: alias_record.alias}
   end
 
   defp entity_key(%{entity_kind: "person", user_id: id}), do: {:person, id}
@@ -575,119 +366,11 @@ defmodule BridgeForTeams.ProjectKnowledge do
     end
   end
 
-  defp validate_entity_scopes(project, entities) do
-    entities
-    |> Enum.uniq()
-    |> Enum.reduce_while(:ok, fn entity, :ok ->
-      case validate_entity_scope(project, entity) do
-        :ok -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-  end
-
-  defp validate_entity_scope(%Project{org_id: org_id}, {:person, user_id}) do
-    if Repo.exists?(
-         from(m in OrgMembership, where: m.org_id == ^org_id and m.user_id == ^user_id)
-       ) do
-      :ok
-    else
-      {:error, :person_outside_project_org}
-    end
-  end
-
-  # Another Project is named only when it is a `"standard"` one: a `"cxo"` or
-  # `"privacy"` Project does not exist for other Projects' knowledge.
-  defp validate_entity_scope(%Project{id: id, org_id: org_id}, {:project, target_project_id}) do
-    if Repo.exists?(
-         from(p in Project,
-           where:
-             p.id == ^target_project_id and p.org_id == ^org_id and is_nil(p.archived_at) and
-               (p.kind == "standard" or p.id == ^id)
-         )
-       ) do
-      :ok
-    else
-      {:error, :project_outside_org}
-    end
-  end
-
-  defp validate_entity_scope(_project, _entity), do: {:error, :invalid_entity}
-
-  defp validate_source(source) when is_map(source) do
-    type = source[:type] || source["type"]
-    ref = normalize_display(source[:ref] || source["ref"])
-
-    if to_string(type) in @source_types and ref != "" do
-      {:ok, to_string(type), ref}
-    else
-      {:error, :invalid_source}
-    end
-  end
-
-  defp validate_source(_source), do: {:error, :invalid_source}
-
-  defp source_time(source) do
-    case source[:observed_at] || source["observed_at"] do
-      %DateTime{} = value -> value
-      _ -> SystemsClock.utc_now()
-    end
-  end
-
-  defp entity_kind({:person, _id}), do: "person"
-  defp entity_kind({:project, _id}), do: "project"
-
-  defp put_entity(attrs, {:person, user_id}), do: Map.put(attrs, :user_id, user_id)
-
-  defp put_entity(attrs, {:project, project_id}),
-    do: Map.put(attrs, :target_project_id, project_id)
-
   defp normalize_display(value) when is_binary(value), do: String.trim(value)
   defp normalize_display(_value), do: ""
-  defp normalize_alias(value), do: value |> normalize_display() |> String.downcase()
-
-  defp alias_matches(question, alias_record) do
-    alias_value = alias_record.normalized_alias
-    question = String.downcase(question)
-
-    pattern =
-      if Regex.match?(~r/\p{Han}/u, alias_value) do
-        Regex.escape(alias_value)
-      else
-        "(?<![\\p{L}\\p{N}_])" <> Regex.escape(alias_value) <> "(?![\\p{L}\\p{N}_])"
-      end
-
-    pattern
-    |> Regex.compile!("u")
-    |> Regex.scan(question, return: :index)
-    |> Enum.map(fn [{start, length}] ->
-      %{alias: alias_record, start: start, length: length}
-    end)
-  end
-
-  defp overlapping_entities?(matches) do
-    matches
-    |> Enum.with_index()
-    |> Enum.any?(fn {left, index} ->
-      matches
-      |> Enum.drop(index + 1)
-      |> Enum.any?(fn right ->
-        entity_key(left.alias) != entity_key(right.alias) and overlap?(left, right)
-      end)
-    end)
-  end
-
-  defp overlap?(left, right) do
-    left.start < right.start + right.length and right.start < left.start + left.length
-  end
-
-  defp bounded_limit(value, _default) when is_integer(value) and value in 1..500, do: value
-  defp bounded_limit(_value, default), do: default
 
   defp min_bounded(value, _default, max) when is_integer(value) and value > 0,
     do: min(value, max)
 
   defp min_bounded(_value, default, _max), do: default
-
-  defp empty_result(status), do: %{status: status, entities: [], facts: []}
 end

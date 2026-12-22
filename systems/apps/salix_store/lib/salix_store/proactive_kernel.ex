@@ -36,6 +36,16 @@ defmodule SalixStore.ProactiveKernel do
       {"drive", ~r<docs\.google\.com/\w+/d/([\w-]{20,})>},
       {"drive", ~r<drive\.google\.com/file/d/([\w-]{20,})>},
       {"slack", ~r<archives/([CDG][A-Z0-9]+)/p\d+\?thread_ts=([\d.]+)>},
+      {"feishu",
+       ~r<applink\.feishu\.cn/client/message/open\?[^\s#]*\bid=(om_[A-Za-z0-9_-]{1,128})>},
+      {"feishu",
+       ~r<feishu\.cn/messenger/(?:(?:thread|message)/)?((?:omt|om)_[A-Za-z0-9_-]{1,128})>},
+      {"lark",
+       ~r<applink\.larksuite\.com/client/message/open\?[^\s#]*\bid=(om_[A-Za-z0-9_-]{1,128})>},
+      {"lark",
+       ~r<larksuite\.com/messenger/(?:(?:thread|message)/)?((?:omt|om)_[A-Za-z0-9_-]{1,128})>},
+      {"gmail",
+       ~r<mail\.google\.com/mail/(?:u/[0-9]+/|\?[^\s#]*authuser=[^\s&#]*[^\s#]*)#(?:inbox|all|sent|starred|snoozed|drafts|imp|label/[^/\s#]+)/([A-Za-z0-9_-]{8,128})>},
       {"email", ~r<[\w.+-]+@[\w-]+(?:\.[\w-]+)+>}
     ]
   end
@@ -55,10 +65,12 @@ defmodule SalixStore.ProactiveKernel do
           into: MapSet.new(),
           do: kind <> ":" <> format_key(kind, match)
 
-    Enum.reduce(slack_root_keys(text), scanned, &MapSet.put(&2, &1))
+    scanned
+    |> then(&Enum.reduce(slack_root_keys(text), &1, fn k, acc -> MapSet.put(acc, k) end))
+    |> then(&Enum.reduce(outlook_url_keys(text), &1, fn k, acc -> MapSet.put(acc, k) end))
   end
 
-  @doc "Strong resource anchors (`slack:`, `github:`, `linear:`, `notion:`, `drive:`), excluding shared email addresses."
+  @doc "Strong resource anchors (`slack:`, `github:`, `github-run:`, `linear:`, `notion:`, `drive:`, `feishu:`, `lark:`, `gmail:`, `outlook:`), excluding shared email addresses."
   def strong_keys(item_or_keys) do
     set = if is_struct(item_or_keys, MapSet), do: item_or_keys, else: keys(item_or_keys)
     MapSet.filter(set, &(not weak_key?(&1)))
@@ -75,9 +87,28 @@ defmodule SalixStore.ProactiveKernel do
         do: "slack:#{channel}/#{seconds}.#{micros}"
   end
 
+  defp outlook_url_keys(text) do
+    for [_, encoded] <-
+          Regex.scan(
+            ~r{outlook\.(?:office|office365|live|cloud)\.(?:com|microsoft)/mail/(?:[A-Za-z0-9_-]+/)*id/([^/\s?#"'<>]+)},
+            text
+          ),
+        decoded = URI.decode(encoded),
+        match?({:ok, _}, anchor_from_key("outlook", "outlook:" <> decoded)),
+        do: "outlook:" <> decoded
+  end
+
   defp item_text(item) do
     Enum.map_join(
-      [item["url"], item["title"], item["excerpt"], item["what"], item["summary"]],
+      [
+        item["url"],
+        item["source_url"],
+        item["title"],
+        item["subject"],
+        item["excerpt"],
+        item["what"],
+        item["summary"]
+      ],
       "\n",
       &(&1 || "")
     )
@@ -1183,7 +1214,12 @@ defmodule SalixStore.ProactiveKernel do
 
   @gmail_fragment ~r{\A(?:inbox|all|sent|starred|snoozed|drafts|imp|label/([^/]+))/([^/]+)\z}
   defp parse_anchor("mail.google.com", path, uri) do
-    with true <- Regex.match?(~r{\A/mail/u/[0-9]+/\z}, path),
+    valid_path? =
+      Regex.match?(~r{\A/mail/u/[0-9]+/\z}, path) or
+        (path == "/mail/" and is_binary(uri.query) and
+           Map.has_key?(URI.decode_query(uri.query), "authuser"))
+
+    with true <- valid_path?,
          [_, label, id] <- Regex.run(@gmail_fragment, uri.fragment || ""),
          name = URI.decode(label),
          true <-
@@ -1196,7 +1232,7 @@ defmodule SalixStore.ProactiveKernel do
   end
 
   defp parse_anchor(host, path, _uri)
-       when host in ~w(outlook.office.com outlook.office365.com outlook.live.com) do
+       when host in ~w(outlook.office.com outlook.office365.com outlook.live.com outlook.cloud.microsoft) do
     case Regex.run(~r{\A/mail/(?:[A-Za-z0-9_-]+/)*id/([^/]+)\z}, path) do
       [_, id] -> anchor_from_key("outlook", "outlook:" <> URI.decode(id))
       _ -> {:error, :invalid_anchor}
@@ -1455,11 +1491,11 @@ defmodule SalixStore.ProactiveKernel do
   end
 
   @doc """
-  The legacy strong key (`keys/1`) of a strictly parsed anchor, so a T/R root
-  meets the active station worker anchors that `keys/1` produces
-  (`github:<owner>/<repo>/<num>`, `github-run:<owner>/<repo>/<num>`,
+  The canonical strong key (`keys/1`) of a strictly parsed anchor, covering all
+  10 anchor types (`github:<owner>/<repo>/<num>`, `github-run:<owner>/<repo>/<num>`,
   `linear:<KEY>-<num>`, `slack:<channel>/<thread_ts>`, `notion:<hex>`,
-  `drive:<id>`). GitHub keys are lowercased; compare them with
+  `drive:<id>`, `feishu:<im_id>`, `lark:<im_id>`, `gmail:<mail_id>`,
+  `outlook:<mail_id>`). GitHub keys are lowercased; compare them with
   `legacy_key_normal/1` of the worker side.
   """
   def worker_match_key(%{"type" => "github", "owner" => o, "repo" => r, "number" => n}),
@@ -1475,12 +1511,327 @@ defmodule SalixStore.ProactiveKernel do
 
   def worker_match_key(%{"type" => "notion", "page_id" => hex}), do: "notion:" <> hex
   def worker_match_key(%{"type" => "drive", "file_id" => id}), do: "drive:" <> id
+
+  def worker_match_key(%{"type" => "feishu", "im_id" => id}) when is_binary(id),
+    do: "feishu:" <> id
+
+  def worker_match_key(%{"type" => "lark", "im_id" => id}) when is_binary(id),
+    do: "lark:" <> id
+
+  def worker_match_key(%{"type" => "gmail", "mail_id" => id}) when is_binary(id),
+    do: "gmail:" <> id
+
+  def worker_match_key(%{"type" => "outlook", "mail_id" => id}) when is_binary(id),
+    do: "outlook:" <> id
+
   def worker_match_key(_anchor), do: nil
 
   @doc "A legacy strong key in the form `worker_match_key/1` compares (GitHub keys lowercased)."
   def legacy_key_normal("github:" <> _ = key), do: String.downcase(key)
   def legacy_key_normal("github-run:" <> _ = key), do: String.downcase(key)
   def legacy_key_normal(key), do: key
+
+  @doc """
+  Authoritative cross-source identity keys for read-time deduplication and
+  suppression across cloud reminders, morning briefs, and desktop T/R proposals.
+
+  Unlike `keys/1` (which scans title/excerpt text for grouping), this function:
+    * extracts ONLY from primary object coordinates (`anchor`, `anchor_key`,
+      `tr["anchor"]`, `source_url`, `url`, `rk1:` root_key, and provider-scoped
+      message/thread IDs) — NEVER from `title`, `subject`, `excerpt`, `what`,
+      `summary`, or document edges (`notion`, `drive`);
+    * requires explicit message/thread IDs (`om_*` / `omt_*`) for Feishu and
+      Lark and NEVER emits chat-level `oc_*` keys;
+    * preserves Linear workspace slugs (`linear:<org>/<KEY>-<num>`) so
+      identical issue numbers in different organizations never collide;
+    * keeps Gmail/Outlook message IDs (`<provider>:message:<id>`) distinct from
+      thread IDs (`<provider>:thread:<id>`) instead of flattening them.
+  """
+  def canonical_identity_keys(%MapSet{} = set), do: set
+
+  def canonical_identity_keys(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    cond do
+      trimmed == "" ->
+        MapSet.new()
+
+      String.starts_with?(trimmed, "rk1:") ->
+        MapSet.new([trimmed])
+
+      true ->
+        from_anchor =
+          case anchor(trimmed) do
+            {:ok, parsed} -> List.wrap(identity_key_from_anchor(parsed))
+            _ -> []
+          end
+
+        from_typed_key =
+          case String.split(trimmed, ":", parts: 2) do
+            [type, _] when type in @anchor_types ->
+              case anchor_from_key(type, trimmed) do
+                {:ok, parsed} -> List.wrap(identity_key_from_anchor(parsed))
+                _ -> []
+              end
+
+            _ ->
+              []
+          end
+
+        MapSet.new(from_anchor ++ from_typed_key)
+    end
+  end
+
+  def canonical_identity_keys(%_{} = struct) do
+    struct
+    |> Map.from_struct()
+    |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end)
+    |> canonical_identity_keys()
+  end
+
+  def canonical_identity_keys(%{} = item) do
+    provider = infer_provider_type(item)
+    provider_keys = provider_id_identity_keys(item)
+
+    base =
+      case identity_key_from_anchor(item) do
+        key when is_binary(key) -> MapSet.new([key])
+        _ -> MapSet.new()
+      end
+
+    has_structured_gmail_pids? =
+      provider == "gmail" and provider_keys != [] and
+        (is_binary(item["threadId"]) or is_binary(item["messageId"]) or
+           item["anchor_type"] == "gmail" or
+           (is_map(item["provider_ids"]) and
+              Enum.any?(~w(threadId thread_id messageId message_id), fn k ->
+                is_binary(item["provider_ids"][k]) and String.trim(item["provider_ids"][k]) != ""
+              end)))
+
+    explicit_gmail_msg_ids =
+      if provider == "gmail" do
+        MapSet.new(for "gmail:message:" <> id <- provider_keys, do: id)
+      else
+        MapSet.new()
+      end
+
+    filter_gmail_guess = fn set ->
+      cond do
+        has_structured_gmail_pids? ->
+          MapSet.reject(set, &String.starts_with?(&1, "gmail:thread:"))
+
+        MapSet.size(explicit_gmail_msg_ids) > 0 ->
+          MapSet.reject(set, fn
+            "gmail:thread:" <> id -> MapSet.member?(explicit_gmail_msg_ids, id)
+            _ -> false
+          end)
+
+        true ->
+          set
+      end
+    end
+
+    anchor_keys =
+      [get_in(item, ["tr", "anchor"]), item["anchor"], item["anchor_key"]]
+      |> Enum.reduce(MapSet.new(), fn
+        str, acc when is_binary(str) -> MapSet.union(acc, canonical_identity_keys(str))
+        %{} = map, acc -> MapSet.union(acc, canonical_identity_keys(map))
+        _, acc -> acc
+      end)
+      |> filter_gmail_guess.()
+
+    url_keys =
+      [item["source_url"], item["url"]]
+      |> Enum.reduce(MapSet.new(), fn
+        str, acc when is_binary(str) -> MapSet.union(acc, canonical_identity_keys(str))
+        _, acc -> acc
+      end)
+      |> filter_gmail_guess.()
+
+    base = base |> MapSet.union(anchor_keys) |> MapSet.union(url_keys)
+
+    base =
+      case item["thread_id"] do
+        "rk1:" <> _ = rk -> MapSet.put(base, rk)
+        _ -> base
+      end
+
+    Enum.reduce(provider_keys, base, &MapSet.put(&2, &1))
+  end
+
+  def canonical_identity_keys(_other), do: MapSet.new()
+
+  @doc "Whether `left` and `right` share at least one cross-source identity key."
+  def canonical_identity_match?(left, right) do
+    left_set = canonical_identity_keys(left)
+
+    if MapSet.size(left_set) == 0 do
+      false
+    else
+      right_set = canonical_identity_keys(right)
+      MapSet.size(right_set) > 0 and not MapSet.disjoint?(left_set, right_set)
+    end
+  end
+
+  defp identity_key_from_anchor(%{"type" => "github", "owner" => o, "repo" => r, "number" => n}),
+    do: String.downcase("github:#{o}/#{r}/#{n}")
+
+  defp identity_key_from_anchor(%{
+         "type" => "github_run",
+         "owner" => o,
+         "repo" => r,
+         "number" => n
+       }),
+       do: String.downcase("github-run:#{o}/#{r}/#{n}")
+
+  defp identity_key_from_anchor(%{
+         "type" => "linear",
+         "workspace_slug" => slug,
+         "identifier" => id
+       })
+       when is_binary(slug) and slug != "" and is_binary(id),
+       do: "linear:#{String.downcase(slug)}/#{String.upcase(id)}"
+
+  defp identity_key_from_anchor(%{"type" => "slack", "channel" => c, "thread_ts" => ts}),
+    do: "slack:#{c}/#{ts}"
+
+  # Feishu/Lark cross-source identity requires an explicit message (`om_*`) or
+  # thread (`omt_*`) ID; chat-level `oc_*` IDs never suppress sibling messages.
+  defp identity_key_from_anchor(%{"type" => type, "im_id" => id})
+       when type in ~w(feishu lark) and is_binary(id) do
+    if String.starts_with?(id, ["om_", "omt_"]), do: "#{type}:#{id}", else: nil
+  end
+
+  defp identity_key_from_anchor(%{"type" => "gmail", "mail_id" => id}) when is_binary(id),
+    do: "gmail:thread:" <> id
+
+  defp identity_key_from_anchor(%{"type" => "outlook", "mail_id" => id}) when is_binary(id),
+    do: "outlook:message:" <> id
+
+  # Document anchors (`notion`, `drive`) never carry cross-source suppression identity.
+  defp identity_key_from_anchor(_anchor), do: nil
+
+  defp provider_id_identity_keys(item) do
+    provider = infer_provider_type(item)
+    pids = if is_map(item["provider_ids"]), do: item["provider_ids"], else: %{}
+    tr_entry? = item["account_id"] == "proactive_root" or is_map(item["tr"])
+
+    cond do
+      provider in ~w(feishu lark) ->
+        candidates =
+          [
+            item["threadId"],
+            item["messageId"],
+            pids["thread_id"],
+            pids["threadId"],
+            pids["message_id"],
+            pids["messageId"]
+          ] ++ if(tr_entry?, do: [], else: [item["thread_id"], item["message_id"]])
+
+        for id when is_binary(id) <- candidates,
+            trimmed = String.trim(id),
+            String.starts_with?(trimmed, ["om_", "omt_"]),
+            key = "#{provider}:#{trimmed}",
+            match?({:ok, _}, anchor_from_key(provider, key)),
+            do: key
+
+      provider in ~w(gmail outlook) ->
+        thread_candidates =
+          [item["threadId"], pids["thread_id"], pids["threadId"]] ++
+            if(tr_entry?, do: [], else: [item["thread_id"]])
+
+        message_candidates =
+          [item["messageId"], pids["message_id"], pids["messageId"]] ++
+            if(tr_entry?, do: [], else: [item["message_id"]])
+
+        thread_ids =
+          for id when is_binary(id) <- thread_candidates,
+              trimmed = String.trim(id),
+              trimmed != "",
+              not synthetic_mail_id?(trimmed),
+              match?({:ok, _}, anchor_from_key(provider, "#{provider}:#{trimmed}")),
+              do: "#{provider}:thread:#{trimmed}"
+
+        message_ids =
+          for id when is_binary(id) <- message_candidates,
+              trimmed = String.trim(id),
+              trimmed != "",
+              not synthetic_mail_id?(trimmed),
+              match?({:ok, _}, anchor_from_key(provider, "#{provider}:#{trimmed}")),
+              do: "#{provider}:message:#{trimmed}"
+
+        thread_ids ++ message_ids
+
+      true ->
+        []
+    end
+  end
+
+  defp synthetic_mail_id?(id) when is_binary(id) do
+    String.starts_with?(id, ["routine:", "slack:", "rk1:", "meeting_prep:"]) or
+      (byte_size(id) == 64 and Regex.match?(~r/\A[0-9a-f]{64}\z/, id))
+  end
+
+  defp infer_provider_type(item) do
+    [
+      item["toolkit"],
+      item["source_kind"],
+      item["anchor_type"],
+      item["app"],
+      tr_anchor_provider(item),
+      url_provider_hint(item["source_url"]),
+      url_provider_hint(item["url"])
+    ]
+    |> Enum.find_value(fn
+      raw when is_binary(raw) ->
+        case raw |> String.trim() |> String.downcase() do
+          p when p in ~w(feishu lark gmail outlook) -> p
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp tr_anchor_provider(item) do
+    case get_in(item, ["tr", "anchor"]) || item["anchor"] || item["anchor_key"] do
+      "gmail:" <> _ -> "gmail"
+      "outlook:" <> _ -> "outlook"
+      "feishu:" <> _ -> "feishu"
+      "lark:" <> _ -> "lark"
+      _ -> nil
+    end
+  end
+
+  defp url_provider_hint(url) when is_binary(url) do
+    case URI.parse(String.trim(url)) do
+      %URI{host: host} when is_binary(host) ->
+        down = String.downcase(host)
+
+        cond do
+          down == "mail.google.com" ->
+            "gmail"
+
+          down in ~w(outlook.office.com outlook.office365.com outlook.live.com outlook.cloud.microsoft) ->
+            "outlook"
+
+          down == "applink.feishu.cn" or String.ends_with?(down, ".feishu.cn") ->
+            "feishu"
+
+          down == "applink.larksuite.com" or String.ends_with?(down, ".larksuite.com") ->
+            "lark"
+
+          true ->
+            nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp url_provider_hint(_), do: nil
 
   @doc """
   The normalized evidence revision of an anchored read (`REQ-TR-03`):

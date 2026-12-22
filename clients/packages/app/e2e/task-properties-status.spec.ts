@@ -8,6 +8,7 @@ import {
   chatSmokeWorkspace,
   startChatSmokeStub,
 } from "../../../e2e/p0/chat-stub";
+import { waitForVisibleTransitions } from "../../../e2e/helpers/motion";
 import {
   chooseTaskStatus,
   expectManualDoneChoice,
@@ -633,12 +634,7 @@ test("leaving a task during edge transitions releases its detached transcript", 
       await expect(card).toBeVisible();
     }
     await expect(viewport).toHaveCount(0);
-    await page.evaluate(async () => {
-      const transitions = document
-        .getAnimations()
-        .filter((animation) => animation instanceof CSSTransition);
-      await Promise.allSettled(transitions.map((animation) => animation.finished));
-    });
+    await waitForVisibleTransitions(page);
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("HeapProfiler.collectGarbage");
     // Wait for the next layout between collections.

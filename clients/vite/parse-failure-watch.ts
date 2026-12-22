@@ -521,6 +521,17 @@ function unlessGone(error: unknown) {
     throw error;
 }
 
+const encodedFileBodies = new WeakMap<Buffer, string>();
+
+function encodeBodyBase64(body: Buffer): string {
+  let encoded = encodedFileBodies.get(body);
+  if (encoded === undefined) {
+    encoded = body.toString("base64");
+    encodedFileBodies.set(body, encoded);
+  }
+  return encoded;
+}
+
 async function serveInPage(
   page: Page,
   sets: readonly ServedFiles[],
@@ -576,7 +587,7 @@ async function serveInPage(
                         value,
                       })),
                     ],
-                    body: file.body.toString("base64"),
+                    body: encodeBodyBase64(file.body),
                   }
                 : { requestId: event.requestId, responseCode: 404, responseHeaders: [] }
             )

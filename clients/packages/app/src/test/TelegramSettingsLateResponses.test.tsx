@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { TelegramIntegration, TelegramValue } from "@comma/core/contract";
 import { flush } from "@comma/test-utils/fake-clock";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
@@ -5,7 +6,8 @@ import { act, render, screen, within } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { WebSettings } from "./settingsHarness";
+import { useChannelsCategory } from "../components/channels/useChannelsCategory";
+import { SettingsGroups } from "./settingsHarness";
 
 // Settings › Channels › Telegram over a scripted core. That a login or disconnect goes on in the core while no page
 // shows it, how often it reads the login, and what it asks the server are tested in
@@ -49,6 +51,29 @@ const integration = (linked: boolean): TelegramIntegration => ({
   workspace_name: "Workspace A",
 });
 
+function ChannelsHarness() {
+  const [activeCategoryId, setActiveCategoryId] = useState("general");
+  const channelsCategory = useChannelsCategory({
+    active: activeCategoryId === "channels",
+    personalChannels: true,
+  });
+  return (
+    <SettingsGroups
+      activeCategoryId={activeCategoryId}
+      groups={[
+        {
+          id: "channels-test",
+          categories: [
+            { id: "general", icon: "general", label: "General", sections: [] },
+            channelsCategory,
+          ],
+        },
+      ]}
+      onActiveCategoryChange={setActiveCategoryId}
+    />
+  );
+}
+
 /**
  * Settings over a core whose Telegram is `value` (the test changes it with `say`); `answer` answers the UI's calls.
  */
@@ -78,7 +103,7 @@ async function channels(
     core.changed("telegram");
   }
   const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-  render(<WebSettings core={core} />);
+  render(core.wrap(<ChannelsHarness />));
   await flush();
   const open = async (category: string) => {
     await user.click(screen.getByRole("button", { name: category }));

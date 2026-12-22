@@ -1904,7 +1904,13 @@ defmodule CommaWeb.ProactiveBriefingTest do
                  gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
                  brief_fn: fn input, _locale, _now ->
                    send(test_pid, {:e2e_cross_key_brief, input})
-                   {:ok, %{"message" => "此前讨论的 staging 切流清单已进入执行阶段，Lena 提交了 [PR #8502](#{followup_url}) 请你评审。", "replyDraft" => nil}}
+
+                   {:ok,
+                    %{
+                      "message" =>
+                        "此前讨论的 staging 切流清单已进入执行阶段，Lena 提交了 [PR #8502](#{followup_url}) 请你评审。",
+                      "replyDraft" => nil
+                    }}
                  end
                )
 
@@ -1939,7 +1945,9 @@ defmodule CommaWeb.ProactiveBriefingTest do
         "reason" => "Updated PR",
         "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"},
         "linked" => [],
-        "relatedContext" => [%{"source" => "memory", "excerpt" => "Related context so briefing runs"}]
+        "relatedContext" => [
+          %{"source" => "memory", "excerpt" => "Related context so briefing runs"}
+        ]
       }
 
       self_key = CommaWeb.ProactiveCheck.Closure.item_key(self_base)
@@ -2000,7 +2008,9 @@ defmodule CommaWeb.ProactiveBriefingTest do
         "reason" => "Fresh PR",
         "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"},
         "linked" => [],
-        "relatedContext" => [%{"source" => "memory", "excerpt" => "Related context so briefing runs"}],
+        "relatedContext" => [
+          %{"source" => "memory", "excerpt" => "Related context so briefing runs"}
+        ],
         "assessment" => %{"role" => "act", "link" => "review_requested", "reversible" => true}
       }
 
@@ -2021,12 +2031,2456 @@ defmodule CommaWeb.ProactiveBriefingTest do
                  gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
                  brief_fn: fn input, _locale, _now ->
                    send(test_pid, {:e2e_plain_brief, input})
-                   {:ok, %{"message" => "Lena 新开了 [PR #8504](#{plain_url})。", "replyDraft" => nil}}
+
+                   {:ok,
+                    %{"message" => "Lena 新开了 [PR #8504](#{plain_url})。", "replyDraft" => nil}}
                  end
                )
 
       assert_received {:e2e_plain_brief, plain_input}
       refute Map.has_key?(plain_input["matter"], "continues")
+    end
+
+    test "briefing withdraw cancels delivery cleanly without blocking siblings" do
+      if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+        do: SalixStore.S3.Fake.reset(),
+        else: start_supervised!(SalixStore.S3.Fake)
+
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" => "lin-withdraw-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "Briefing Withdraw E2E"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      daytime_tz =
+        Enum.find(
+          ~w(Pacific/Honolulu America/Los_Angeles America/New_York Europe/London Asia/Shanghai Pacific/Auckland),
+          "UTC",
+          fn tz ->
+            case DateTime.shift_zone(now_dt, tz) do
+              {:ok, local} -> local.hour in 10..20
+              _ -> false
+            end
+          end
+        )
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: daytime_tz,
+            relevance_mode: "member",
+            sources: [
+              %{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true},
+              %{"connectionId" => "src_github", "toolkit" => "github", "enabled" => true}
+            ]
+          )
+        )
+
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+
+      slack_url =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000009000501?thread_ts=1795000000.000100"
+
+      item = %{
+        "id" => "m_withdraw_unit",
+        "sourceId" => "src_slack",
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "url" => slack_url,
+        "title" => "Deploy status question",
+        "excerpt" => "Can Lin check staging?",
+        "relationship" => "mentioned_you",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Direct question",
+        "facts" => %{"channelName" => "#release-ops"},
+        "linked" => [],
+        "relatedContext" => [%{"source" => "memory", "excerpt" => "Staging deploy context"}],
+        "assessment" => %{"role" => "act", "link" => "named", "reversible" => true}
+      }
+
+      fresh_thread_gather = fn _, _ ->
+        %{
+          thread: [
+            %{"sender" => "Maya", "text" => "Can Lin check staging?"},
+            %{"sender" => "Sam", "text" => "Checked — staging is green, all set."}
+          ],
+          research: [],
+          thread_urls: []
+        }
+      end
+
+      # Unit: withdraw: true with fresh thread evidence, blank message, nil draft, and valid reason returns {:withdraw, reason, evidence}.
+      assert {:withdraw, "Sam already answered and confirmed staging is green in thread.",
+              %{"closes_prior" => false}} =
+               ProactiveBriefing.enrich(
+                 workspace,
+                 ctx,
+                 profile,
+                 item,
+                 "Can Lin check staging?",
+                 %{},
+                 gather_fn: fresh_thread_gather,
+                 brief_fn: fn _input, _locale, _now ->
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "closesPrior" => false,
+                      "withdrawReason" =>
+                        "Sam already answered and confirmed staging is green in thread."
+                    }}
+                 end
+               )
+
+      # Unit safety: empty gather (no fresh evidence) or prior-only evidence cannot withdraw.
+      assert {"Can Lin check staging?", _ev} =
+               ProactiveBriefing.enrich(
+                 workspace,
+                 ctx,
+                 profile,
+                 item,
+                 "Can Lin check staging?",
+                 %{"research" => [%{"source" => "memory", "matches" => [%{"title" => "Old"}]}]},
+                 gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
+                 brief_fn: fn _input, _locale, _now ->
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "withdrawReason" => "Should not withdraw without fresh evidence."
+                    }}
+                 end
+               )
+
+      # Unit safety: contradictory or malformed output (non-empty/nil/missing message, non-nil/missing replyDraft,
+      # non-boolean closesPrior, or blank/oversized reason) falls back to original message.
+      for bad_answer <- [
+            %{
+              "message" => "Still check staging.",
+              "replyDraft" => nil,
+              "withdraw" => true,
+              "withdrawReason" => "Already handled."
+            },
+            %{
+              "message" => nil,
+              "replyDraft" => nil,
+              "withdraw" => true,
+              "withdrawReason" => "Already handled."
+            },
+            %{
+              "replyDraft" => nil,
+              "withdraw" => true,
+              "withdrawReason" => "Already handled."
+            },
+            %{
+              "message" => "",
+              "withdraw" => true,
+              "withdrawReason" => "Already handled."
+            },
+            %{
+              "message" => "",
+              "replyDraft" => %{"body" => "On it!"},
+              "withdraw" => true,
+              "withdrawReason" => "Already handled."
+            },
+            %{
+              "message" => "",
+              "replyDraft" => nil,
+              "withdraw" => true,
+              "closesPrior" => "true",
+              "withdrawReason" => "Already handled."
+            },
+            %{
+              "message" => "",
+              "replyDraft" => nil,
+              "withdraw" => true,
+              "closesPrior" => 1,
+              "withdrawReason" => "Already handled."
+            },
+            %{
+              "message" => "",
+              "replyDraft" => nil,
+              "withdraw" => true,
+              "withdrawReason" => "   "
+            },
+            %{
+              "message" => "",
+              "replyDraft" => nil,
+              "withdraw" => true,
+              "withdrawReason" => String.duplicate("x", 301)
+            }
+          ] do
+        assert {"Can Lin check staging?", _ev} =
+                 ProactiveBriefing.enrich(
+                   workspace,
+                   ctx,
+                   profile,
+                   item,
+                   "Can Lin check staging?",
+                   %{},
+                   gather_fn: fresh_thread_gather,
+                   brief_fn: fn _input, _locale, _now -> {:ok, bad_answer} end
+                 )
+      end
+
+      # P1-3: non-Slack item with 8,900 bytes old research + 1 fresh research match keeps fresh research
+      # ahead of old research within the 9,000-byte budget and allows withdraw; if fresh research is empty
+      # or has no matches surviving in the final prompt, withdraw falls back to original message.
+      non_slack_item = %{
+        "id" => "m_withdraw_gh",
+        "sourceId" => "src_github",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "url" => "https://github.com/acme/console/pull/910",
+        "title" => "PR #910 review needed",
+        "excerpt" => "Please review PR #910",
+        "relationship" => "review_requested",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Review requested",
+        "facts" => %{"author" => "Maya", "repo" => "acme/console"},
+        "linked" => [],
+        "assessment" => %{"role" => "act", "link" => "named", "reversible" => true}
+      }
+
+      huge_old_research = [
+        %{
+          "source" => "memory",
+          "query" => "old-context",
+          "matches" => [
+            %{"title" => "Old note", "snippet" => String.duplicate("a", 8_750)}
+          ]
+        }
+      ]
+
+      fresh_match_entry = %{
+        "source" => "github_issue",
+        "query" => "acme/console#910",
+        "matches" => [
+          %{
+            "title" => "PR #910 merged",
+            "url" => "https://github.com/acme/console/pull/910",
+            "snippet" => "Merged by Maya"
+          }
+        ]
+      }
+
+      test_pid = self()
+
+      assert {:withdraw, "PR #910 was already merged by Maya.", %{"closes_prior" => false}} =
+               ProactiveBriefing.enrich(
+                 workspace,
+                 ctx,
+                 profile,
+                 non_slack_item,
+                 "Please review PR #910.",
+                 %{"research" => huge_old_research},
+                 gather_fn: fn _, _ ->
+                   %{thread: [], research: [fresh_match_entry], thread_urls: []}
+                 end,
+                 brief_fn: fn input, _locale, _now ->
+                   send(test_pid, {:brief_prompt_research, input["research"]})
+
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "closesPrior" => false,
+                      "withdrawReason" => "PR #910 was already merged by Maya."
+                    }}
+                 end
+               )
+
+      assert_received {:brief_prompt_research, prompt_research}
+      assert Enum.any?(prompt_research, &(&1["query"] == "acme/console#910"))
+
+      # Fresh research with empty matches (or surviving zero fresh evidence) cannot withdraw.
+      assert {"Please review PR #910.", _ev} =
+               ProactiveBriefing.enrich(
+                 workspace,
+                 ctx,
+                 profile,
+                 non_slack_item,
+                 "Please review PR #910.",
+                 %{"research" => huge_old_research},
+                 gather_fn: fn _, _ ->
+                   %{
+                     thread: [],
+                     research: [
+                       %{
+                         "source" => "github_issue",
+                         "query" => "acme/console#910",
+                         "matches" => []
+                       }
+                     ],
+                     thread_urls: []
+                   }
+                 end,
+                 brief_fn: fn _input, _locale, _now ->
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "closesPrior" => false,
+                      "withdrawReason" => "Should fall back without visible fresh matches."
+                    }}
+                 end
+               )
+
+      # Delivery integration: with handoff_limit = 1, first item withdrawn does NOT consume handoff budget,
+      # leaves no active obligation / next_action, and sibling item still routes cleanly.
+      sibling_url = "https://github.com/acme/console/pull/901"
+
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => []},
+                     "src_github" => %{"toolkit" => "github", "app" => "GitHub", "items" => []}
+                   }
+                 },
+                 ["src_slack", "src_github"],
+                 now_dt
+               )
+
+      assert {:ok, %{new: 2}} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [
+                         %{
+                           "item_key" => "slack:" <> slack_url,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => slack_url,
+                           "title" => "Deploy status question",
+                           "excerpt" => "Can Lin check staging?",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{"channelName" => "#release-ops"}
+                         }
+                       ]
+                     },
+                     "src_github" => %{
+                       "toolkit" => "github",
+                       "app" => "GitHub",
+                       "items" => [
+                         %{
+                           "item_key" => "github:" <> sibling_url,
+                           "toolkit" => "github",
+                           "app" => "GitHub",
+                           "url" => sibling_url,
+                           "title" => "PR #901 needs review",
+                           "excerpt" => "Please review PR #901",
+                           "relationship" => "review_requested",
+                           "facts" => %{"author" => "Maya", "repo" => "acme/console"}
+                         }
+                       ]
+                     }
+                   }
+                 },
+                 ["src_slack", "src_github"],
+                 DateTime.add(now_dt, 5, :second)
+               )
+
+      rec_withdrawn =
+        Repo.one!(
+          from(i in MemberSourceItem,
+            where:
+              i.profile_id == ^profile.id and i.source_id == "src_slack" and i.url == ^slack_url
+          )
+        )
+
+      rec_sibling =
+        Repo.one!(
+          from(i in MemberSourceItem,
+            where:
+              i.profile_id == ^profile.id and i.source_id == "src_github" and
+                i.url == ^sibling_url
+          )
+        )
+
+      withdrawn_item =
+        item
+        |> Map.put("record", rec_withdrawn)
+        |> Map.put("arrivedAt", DateTime.add(now_dt, -60, :second))
+        |> Map.put("assessment", %{
+          "role" => "act",
+          "link" => "named",
+          "cost" => "Release blocked",
+          "due" => DateTime.to_iso8601(DateTime.add(now_dt, 3_600, :second)),
+          "reversible" => false
+        })
+
+      sibling_item = %{
+        "id" => "m_sibling_ok",
+        "record" => rec_sibling,
+        "sourceId" => "src_github",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "url" => sibling_url,
+        "title" => rec_sibling.title,
+        "excerpt" => rec_sibling.excerpt,
+        "relationship" => "review_requested",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Review requested",
+        "arrivedAt" => now_dt,
+        "facts" => %{"author" => "Maya", "repo" => "acme/console"},
+        "linked" => [],
+        "relatedContext" => [%{"source" => "memory", "excerpt" => "PR #901 context"}],
+        "assessment" => %{"role" => "act", "link" => "review_requested", "reversible" => true}
+      }
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _h, snap} = ProactiveDirectHome.snapshot_history(group, home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv,
+                 [
+                   {withdrawn_item, {:ok, {:handoff, withdrawn_item, "Can Lin check staging?"}}},
+                   {sibling_item,
+                    {:ok, {:handoff, sibling_item, "Maya asked you to review PR #901."}}}
+                 ],
+                 now_ms + 5_000,
+                 1,
+                 snapshot_tail_seq: snap,
+                 gather_fn: fresh_thread_gather,
+                 brief_fn: fn input, _locale, _now ->
+                   if get_in(input, ["matter", "url"]) == slack_url do
+                     {:ok,
+                      %{
+                        "message" => "",
+                        "replyDraft" => nil,
+                        "withdraw" => true,
+                        "closesPrior" => false,
+                        "withdrawReason" => "Already answered by Sam in thread."
+                      }}
+                   else
+                     {:ok,
+                      %{
+                        "message" => "Maya requested your review on [PR #901](#{sibling_url}).",
+                        "replyDraft" => nil,
+                        "withdraw" => false,
+                        "withdrawReason" => nil
+                      }}
+                   end
+                 end
+               )
+
+      reloaded_withdrawn = Repo.get!(MemberSourceItem, rec_withdrawn.id)
+      reloaded_sibling = Repo.get!(MemberSourceItem, rec_sibling.id)
+
+      assert reloaded_withdrawn.attention["outcome"] == "quiet"
+      assert reloaded_withdrawn.attention["decision"] == "briefing"
+      assert reloaded_withdrawn.attention["urgency"] == "normal"
+      assert reloaded_withdrawn.attention["role"] == "reference"
+      assert reloaded_withdrawn.attention["veto"] == "briefing_withdrawn"
+      assert reloaded_withdrawn.attention["reason"] == "Already answered by Sam in thread."
+      assert reloaded_sibling.attention["outcome"] == "routed"
+
+      # P1-1 + P2-4: withdrawn item must not appear in active_obligations or ProactiveNotebook.pool_lists.next_actions.
+      refute Enum.any?(
+               MemberSourceItems.active_obligations(profile.id),
+               &(&1.id == rec_withdrawn.id)
+             )
+
+      pool_lists = CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"])
+      next_actions = Map.get(pool_lists, "next_actions", [])
+      refute Enum.any?(next_actions, &(&1["url"] == slack_url))
+    end
+
+    test "briefing withdraw closesPrior closes prior Home notify and invalidates unread fallback" do
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" =>
+            "lin-closes-prior-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "Briefing ClosesPrior E2E"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      daytime_tz =
+        Enum.find(
+          ~w(Pacific/Honolulu America/Los_Angeles America/New_York Europe/London Asia/Shanghai Pacific/Auckland),
+          "UTC",
+          fn tz ->
+            case DateTime.shift_zone(now_dt, tz) do
+              {:ok, local} -> local.hour in 10..20
+              _ -> false
+            end
+          end
+        )
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: daytime_tz,
+            relevance_mode: "member",
+            sources: [%{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true}]
+          )
+        )
+
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+
+      prior_url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000001000100"
+      prior_key = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1795000001.000100")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_interaction(
+                 group,
+                 home,
+                 user["id"],
+                 ctx.agent_id,
+                 %{
+                   "action" => "present",
+                   "key" => prior_key,
+                   "account_id" => "src_slack",
+                   "thread_id" => "slack:C0BEVT4QPC7/1795000001.000100",
+                   "subject" => "Prior staging blocker",
+                   "source_url" => prior_url,
+                   "automatic" => true,
+                   "urgency" => "high",
+                   "pool" => "ordinary",
+                   "request_id" => "req-prior-1",
+                   "direct_home" => %{
+                     "content" => [%{"type" => "text", "text" => "Staging is blocked on PR #88."}],
+                     "metadata" => %{"proactive_direct" => true},
+                     "kind" => "ordinary",
+                     "reason" => "Staging blocked",
+                     "client_request_prefix" => "proactive-direct:",
+                     "context_key_prefix" => "proactive-direct-ctx:",
+                     "event_type" => "proactive_direct_notified",
+                     "advise_router" => false,
+                     "router_context" => %{"text" => "Staging is blocked on PR #88."}
+                   }
+                 }
+               )
+
+      {:ok, conv_before} = Conversations.get_group_conversation_record(group, home)
+      prior_before = SalixIM.MailInteraction.entries(conv_before)[prior_key]
+      assert prior_before["state"] == "active"
+      assert get_in(prior_before, ["decision", "decision"]) == "notify"
+      gen_before = prior_before["generation"]
+
+      followup_url_1 =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000002000200?thread_ts=1795000002.000200"
+
+      followup_url_2 =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000003000300?thread_ts=1795000003.000300"
+
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => []}
+                   }
+                 },
+                 ["src_slack"],
+                 now_dt
+               )
+
+      assert {:ok, %{new: 2}} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [
+                         %{
+                           "item_key" => "slack:" <> followup_url_1,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => followup_url_1,
+                           "title" => "Followup 1 on staging",
+                           "excerpt" => "Any update?",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{"channelName" => "#release-ops"}
+                         },
+                         %{
+                           "item_key" => "slack:" <> followup_url_2,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => followup_url_2,
+                           "title" => "Followup 2 on staging",
+                           "excerpt" => "Staging resolved?",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{"channelName" => "#release-ops"}
+                         }
+                       ]
+                     }
+                   }
+                 },
+                 ["src_slack"],
+                 DateTime.add(now_dt, 5, :second)
+               )
+
+      rec1 =
+        Repo.one!(
+          from(i in MemberSourceItem,
+            where: i.profile_id == ^profile.id and i.url == ^followup_url_1
+          )
+        )
+
+      rec2 =
+        Repo.one!(
+          from(i in MemberSourceItem,
+            where: i.profile_id == ^profile.id and i.url == ^followup_url_2
+          )
+        )
+
+      make_followup = fn rec, url ->
+        %{
+          "id" => rec.id,
+          "record" => rec,
+          "sourceId" => "src_slack",
+          "sourceVersion" => rec.fingerprint,
+          "toolkit" => "slack",
+          "app" => "Slack",
+          "url" => url,
+          "title" => rec.title,
+          "excerpt" => rec.excerpt,
+          "relationship" => "mentioned_you",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "Followup on prior blocker",
+          "facts" => %{"channelName" => "#release-ops"},
+          "linked" => [],
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "reversible" => true,
+            "continues" => %{"key" => prior_key, "subject" => "Prior staging blocker"}
+          }
+        }
+      end
+
+      fresh_gather = fn _, _ ->
+        %{
+          thread: [%{"sender" => "Sam", "text" => "Staging unblocked and PR #88 deployed."}],
+          research: [],
+          thread_urls: []
+        }
+      end
+
+      # 1. closesPrior: false -> prior Home entry remains active at original generation.
+      item1 = make_followup.(rec1, followup_url_1)
+      {:ok, _h, snap1} = ProactiveDirectHome.snapshot_history(group, home)
+
+      assert {:ok, :withdrawn} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_before,
+                 [{item1, {:ok, {:handoff, item1, "Any update?"}}}],
+                 now_ms + 5_000,
+                 3,
+                 snapshot_tail_seq: snap1,
+                 gather_fn: fresh_gather,
+                 brief_fn: fn _, _, _ ->
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "closesPrior" => false,
+                      "withdrawReason" => "This followup was answered, prior blocker still open."
+                    }}
+                 end
+               )
+
+      {:ok, conv_after_false} = Conversations.get_group_conversation_record(group, home)
+      prior_after_false = SalixIM.MailInteraction.entries(conv_after_false)[prior_key]
+      assert prior_after_false["state"] == "active"
+      assert prior_after_false["generation"] == gen_before
+
+      # 2. closesPrior: true -> prior Home entry transitions to handled, generation increments,
+      # invalidating pending unread fallback tied to `gen_before`.
+      item2 = make_followup.(rec2, followup_url_2)
+      {:ok, _h, snap2} = ProactiveDirectHome.snapshot_history(group, home)
+
+      assert {:ok, :withdrawn} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_after_false,
+                 [{item2, {:ok, {:handoff, item2, "Staging resolved?"}}}],
+                 now_ms + 6_000,
+                 3,
+                 snapshot_tail_seq: snap2,
+                 gather_fn: fresh_gather,
+                 brief_fn: fn _, _, _ ->
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "closesPrior" => true,
+                      "withdrawReason" => "Sam confirmed staging is unblocked and PR #88 is live."
+                    }}
+                 end
+               )
+
+      {:ok, conv_after_true} = Conversations.get_group_conversation_record(group, home)
+      prior_after_true = SalixIM.MailInteraction.entries(conv_after_true)[prior_key]
+      assert prior_after_true["state"] == "handled"
+      assert prior_after_true["generation"] == gen_before + 1
+      assert get_in(prior_after_true, ["resolution", "summary"]) =~ "staging is unblocked"
+
+      # Unread fallback for the old generation is now invalidated because state != "active" and generation changed.
+      refute prior_after_true["state"] == "active" and
+               prior_after_true["generation"] == gen_before
+    end
+
+    test "Jev local resolved has zero Home side effects and advised_text survives handled" do
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" => "lin-p14-p16-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "P1-4 and P1-6 E2E"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: "UTC",
+            relevance_mode: "member",
+            sources: [%{"connectionId" => "src_github", "toolkit" => "github", "enabled" => true}]
+          )
+        )
+
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+
+      pr_url = "https://github.com/acme/console/pull/601"
+      pr_item_stub = %{"sourceId" => "src_github", "toolkit" => "github", "url" => pr_url}
+      pr_key = CommaWeb.ProactiveCheck.Closure.item_key(pr_item_stub)
+      pr_ref = CommaWeb.ProactiveCheck.Closure.reference(pr_item_stub)["source_ref"]
+
+      # Seed an open thread on pr_url to verify local Jev resolved does NOT close OpenThreads (P2-4).
+      assert {:ok, _} =
+               Comma.OpenThreads.upsert_assigned(profile.id, %{
+                 "thread_key" => pr_key,
+                 "url" => pr_url,
+                 "summary" => "Follow up on PR #601",
+                 "source_id" => "src_github",
+                 "toolkit" => "github",
+                 "evidence_at" => now_dt
+               })
+
+      # 1. Present direct_home with distinct visible advised_text != decision.reason.
+      assert {:ok, public_active} =
+               SalixIM.ConversationServer.mail_interaction(
+                 group,
+                 home,
+                 user["id"],
+                 ctx.agent_id,
+                 %{
+                   "action" => "present",
+                   "key" => pr_key,
+                   "account_id" => "src_github",
+                   "thread_id" => pr_ref,
+                   "subject" => "PR #601 closed on GitHub",
+                   "source_url" => pr_url,
+                   "automatic" => true,
+                   "urgency" => "high",
+                   "pool" => "ordinary",
+                   "request_id" => "req-p16-1",
+                   "direct_home" => %{
+                     "content" => [
+                       %{
+                         "type" => "text",
+                         "text" => "Visible Home advice: PR #601 merged in queue."
+                       }
+                     ],
+                     "metadata" => %{"proactive_direct" => true},
+                     "kind" => "ordinary",
+                     "reason" => "Internal screening reason: github_pr_closed",
+                     "client_request_prefix" => "proactive-direct:",
+                     "context_key_prefix" => "proactive-direct-ctx:",
+                     "event_type" => "proactive_direct_notified",
+                     "advise_router" => false,
+                     "router_context" => %{
+                       "text" => "Visible Home advice: PR #601 merged in queue."
+                     }
+                   }
+                 }
+               )
+
+      # P1-4/P1-5: MailInteraction.public/1 strips internal advised_text.
+      refute Map.has_key?(public_active, "advised_text")
+
+      {:ok, conv_active} = Conversations.get_group_conversation_record(group, home)
+      entry_active = SalixIM.MailInteraction.entries(conv_active)[pr_key]
+      assert entry_active["advised_text"] == "Visible Home advice: PR #601 merged in queue."
+      gen_active = entry_active["generation"]
+
+      # 2. P1-4 + P1-6: Jev local resolved (`:settle_local` with `pregate_local_resolved: true`)
+      # settles ONLY pending row, leaving active Home MailInteraction and OpenThreads untouched.
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_github" => %{"toolkit" => "github", "app" => "GitHub", "items" => []}
+                   }
+                 },
+                 ["src_github"],
+                 now_dt
+               )
+
+      assert {:ok, %{new: 1}} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_github" => %{
+                       "toolkit" => "github",
+                       "app" => "GitHub",
+                       "items" => [
+                         %{
+                           "item_key" => "routine:" <> pr_url,
+                           "toolkit" => "github",
+                           "app" => "GitHub",
+                           "url" => pr_url,
+                           "title" => "PR #601 closed on GitHub",
+                           "excerpt" => "Closed",
+                           "relationship" => "authored_by_you"
+                         }
+                       ]
+                     }
+                   }
+                 },
+                 ["src_github"],
+                 DateTime.add(now_dt, 5, :second)
+               )
+
+      rec =
+        Repo.one!(
+          from(i in MemberSourceItem, where: i.profile_id == ^profile.id and i.url == ^pr_url)
+        )
+
+      pregate_matter = %{
+        "id" => rec.id,
+        "record" => rec,
+        "sourceId" => "src_github",
+        "sourceVersion" => rec.fingerprint,
+        "toolkit" => "github",
+        "url" => pr_url,
+        "title" => rec.title
+      }
+
+      pregate_assessment = %{
+        "role" => "reference",
+        "link" => "subscribed",
+        "cost" => "",
+        "due" => nil,
+        "reversible" => true,
+        "repeats" => false,
+        "code" => false,
+        "pregate_local_resolved" => true,
+        "reason" => "Pre-gated resolved by high-confidence Decide screen"
+      }
+
+      assert {:ok, :quiet} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_active,
+                 [
+                   {pregate_matter, {:ok, {:settle_local, "resolved", pregate_assessment}}}
+                 ],
+                 now_ms + 10_000,
+                 3
+               )
+
+      reloaded_rec = Repo.get!(MemberSourceItem, rec.id)
+      assert reloaded_rec.attention["outcome"] == "quiet"
+      assert reloaded_rec.attention["decision"] == "resolved"
+
+      {:ok, conv_after_pregate} = Conversations.get_group_conversation_record(group, home)
+      entry_after_pregate = SalixIM.MailInteraction.entries(conv_after_pregate)[pr_key]
+      assert entry_after_pregate["state"] == "active"
+      assert entry_after_pregate["generation"] == gen_active
+      assert Enum.any?(Comma.OpenThreads.list(profile.id), &(&1.url == pr_url))
+
+      # 3. P1-6: Transition entry to `handled` (clears home_message_id/presented_seq, keeps advised_text),
+      # then verify next-day `meeting_prep` receives visible advised_text rather than decision.reason.
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_interaction(
+                 group,
+                 home,
+                 user["id"],
+                 ctx.agent_id,
+                 %{
+                   "action" => "handled",
+                   "key" => pr_key,
+                   "generation" => gen_active,
+                   "request_id" => "req-p16-handled",
+                   "resolution" => %{"kind" => "handled", "summary" => "Owner acknowledged"}
+                 }
+               )
+
+      {:ok, conv_handled} = Conversations.get_group_conversation_record(group, home)
+      entry_handled = SalixIM.MailInteraction.entries(conv_handled)[pr_key]
+      assert entry_handled["state"] == "handled"
+      assert is_nil(entry_handled["home_message_id"])
+      assert is_nil(entry_handled["presented_seq"])
+      assert entry_handled["advised_text"] == "Visible Home advice: PR #601 merged in queue."
+
+      next_day = DateTime.add(now_dt, 24 * 3_600, :second)
+      known_next_day = ProactiveCheck.matters(conv_handled, user["id"], next_day)
+
+      prep_item = %{
+        "id" => "prep-next-day",
+        "sourceId" => "meeting_prep",
+        "toolkit" => "googlecalendar",
+        "url" => "https://calendar.example/e/next-day",
+        "title" => "Daily Standup",
+        "excerpt" => "Review #{pr_url}",
+        "relationship" => "upcoming_meeting_prep",
+        "meeting_prep" => true
+      }
+
+      matched =
+        CommaWeb.ProactiveCheck.Screening.matched_prior_advice(
+          known_next_day,
+          [prep_item],
+          lookup_fn: fn %{"key" => k, "_entry" => raw} ->
+            CommaWeb.ProactiveCheck.Closure.delivered_advice_text(
+              group,
+              home,
+              ctx.agent_id,
+              k,
+              raw
+            )
+          end
+        )
+
+      assert [%{"priorAdvice" => "Visible Home advice: PR #601 merged in queue."}] = matched
+    end
+
+    test "P1-1 pre-bound prior target protects newer generation, closes only continues target, and supports same-key target" do
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" =>
+            "lin-p11-target-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "P1-1 Prebound Target"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      daytime_tz =
+        Enum.find(
+          ~w(Pacific/Honolulu America/Los_Angeles America/New_York Europe/London Asia/Shanghai Pacific/Auckland),
+          "UTC",
+          fn tz ->
+            case DateTime.shift_zone(now_dt, tz) do
+              {:ok, local} -> local.hour in 10..20
+              _ -> false
+            end
+          end
+        )
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: daytime_tz,
+            relevance_mode: "member",
+            sources: [%{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true}]
+          )
+        )
+
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+
+      present_direct = fn key, thread_id, url, subject, text, req_id, gen, urgency ->
+        cmd =
+          %{
+            "action" => "present",
+            "key" => key,
+            "account_id" => "src_slack",
+            "thread_id" => thread_id,
+            "subject" => subject,
+            "source_url" => url,
+            "automatic" => true,
+            "urgency" => urgency,
+            "pool" => "ordinary",
+            "request_id" => req_id,
+            "direct_home" => %{
+              "content" => [%{"type" => "text", "text" => text}],
+              "metadata" => %{"proactive_direct" => true},
+              "kind" => "ordinary",
+              "reason" => subject,
+              "client_request_prefix" => "proactive-direct:",
+              "context_key_prefix" => "proactive-direct-ctx:",
+              "event_type" => "proactive_direct_notified",
+              "advise_router" => false,
+              "router_context" => %{"text" => text}
+            }
+          }
+          |> then(fn m -> if is_integer(gen), do: Map.put(m, "generation", gen), else: m end)
+
+        assert {:ok, _} =
+                 SalixIM.ConversationServer.mail_interaction(
+                   group,
+                   home,
+                   user["id"],
+                   ctx.agent_id,
+                   cmd
+                 )
+      end
+
+      # (a) Race: A(g1) is superseded by A(g2) during brief_fn -> B withdraws, A(g2) stays active.
+      url_a = "https://acme.slack.com/archives/C0BEVT4QPC7/p1796000001000100"
+      key_a = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1796000001.000100")
+
+      present_direct.(
+        key_a,
+        "slack:C0BEVT4QPC7/1796000001.000100",
+        url_a,
+        "Blocker A",
+        "Blocker A g1",
+        "req-a-1",
+        nil,
+        "high"
+      )
+
+      url_b =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1796000002000200?thread_ts=1796000002.000200"
+
+      url_c =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1796000003000300?thread_ts=1796000003.000300"
+
+      url_d =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1796000004000400?thread_ts=1796000004.000400"
+
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => []}
+                   }
+                 },
+                 ["src_slack"],
+                 now_dt
+               )
+
+      assert {:ok, %{new: 3}} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [
+                         %{
+                           "item_key" => "slack:" <> url_b,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_b,
+                           "title" => "Follow-up B",
+                           "excerpt" => "Update on A",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{"channelName" => "#ops"}
+                         },
+                         %{
+                           "item_key" => "slack:" <> url_c,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_c,
+                           "title" => "Follow-up C",
+                           "excerpt" => "Update on C",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{"channelName" => "#ops"}
+                         },
+                         %{
+                           "item_key" => "slack:" <> url_d,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_d,
+                           "title" => "Same-key D",
+                           "excerpt" => "Update on D",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{"channelName" => "#ops"}
+                         }
+                       ]
+                     }
+                   }
+                 },
+                 ["src_slack"],
+                 DateTime.add(now_dt, 5, :second)
+               )
+
+      rec_b =
+        Repo.one!(
+          from(i in MemberSourceItem, where: i.profile_id == ^profile.id and i.url == ^url_b)
+        )
+
+      rec_c =
+        Repo.one!(
+          from(i in MemberSourceItem, where: i.profile_id == ^profile.id and i.url == ^url_c)
+        )
+
+      rec_d =
+        Repo.one!(
+          from(i in MemberSourceItem, where: i.profile_id == ^profile.id and i.url == ^url_d)
+        )
+
+      {:ok, _, snap_race} = ProactiveDirectHome.snapshot_history(group, home)
+      {:ok, conv_race} = Conversations.get_group_conversation_record(group, home)
+
+      item_b = %{
+        "id" => rec_b.id,
+        "record" => rec_b,
+        "sourceId" => "src_slack",
+        "sourceVersion" => rec_b.fingerprint,
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "url" => url_b,
+        "title" => rec_b.title,
+        "excerpt" => rec_b.excerpt,
+        "relationship" => "mentioned_you",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "pool" => "ordinary",
+        "reason" => "Continues A",
+        "facts" => %{"channelName" => "#ops"},
+        "assessment" => %{
+          "role" => "act",
+          "link" => "named",
+          "reversible" => true,
+          "continues" => %{"key" => key_a, "subject" => "Blocker A"}
+        }
+      }
+
+      assert {:ok, :withdrawn} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_race,
+                 [{item_b, {:ok, {:handoff, item_b, "Check A"}}}],
+                 now_ms + 10_000,
+                 3,
+                 snapshot_tail_seq: snap_race,
+                 gather_fn: fn _, _ ->
+                   %{
+                     thread: [%{"sender" => "Sam", "text" => "Resolved"}],
+                     research: [],
+                     thread_urls: []
+                   }
+                 end,
+                 brief_fn: fn _input, _locale, _now ->
+                   # Supersede A(g1) -> A(g2) while briefing runs!
+                   present_direct.(
+                     key_a,
+                     "slack:C0BEVT4QPC7/1796000001.000100",
+                     url_a,
+                     "Blocker A",
+                     "Blocker A g2",
+                     "req-a-2",
+                     1,
+                     "high"
+                   )
+
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "closesPrior" => true,
+                      "withdrawReason" => "Resolved in thread."
+                    }}
+                 end
+               )
+
+      {:ok, conv_after_race} = Conversations.get_group_conversation_record(group, home)
+      a_after_race = SalixIM.MailInteraction.entries(conv_after_race)[key_a]
+      assert a_after_race["state"] == "active"
+      assert a_after_race["generation"] == 2
+      assert a_after_race["advised_text"] == "Blocker A g2"
+
+      # (b) C has BOTH continues -> key_a AND same-key active entry -> closes ONLY key_a.
+      key_c = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1796000003.000300")
+
+      present_direct.(
+        key_c,
+        "slack:C0BEVT4QPC7/1796000003.000300",
+        url_c,
+        "Same-key C",
+        "Same-key C active",
+        "req-c-1",
+        nil,
+        "normal"
+      )
+
+      {:ok, _, snap_both} = ProactiveDirectHome.snapshot_history(group, home)
+      {:ok, conv_both} = Conversations.get_group_conversation_record(group, home)
+
+      item_c = %{
+        "id" => rec_c.id,
+        "record" => rec_c,
+        "sourceId" => "src_slack",
+        "sourceVersion" => rec_c.fingerprint,
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "url" => url_c,
+        "title" => rec_c.title,
+        "excerpt" => rec_c.excerpt,
+        "relationship" => "mentioned_you",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "pool" => "ordinary",
+        "reason" => "Continues A",
+        "facts" => %{"channelName" => "#ops"},
+        "assessment" => %{
+          "role" => "act",
+          "link" => "named",
+          "reversible" => true,
+          "continues" => %{"key" => key_a, "subject" => "Blocker A"}
+        }
+      }
+
+      assert {:ok, :withdrawn} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_both,
+                 [{item_c, {:ok, {:handoff, item_c, "Check C"}}}],
+                 now_ms + 20_000,
+                 3,
+                 snapshot_tail_seq: snap_both,
+                 gather_fn: fn _, _ ->
+                   %{
+                     thread: [%{"sender" => "Sam", "text" => "A fixed"}],
+                     research: [],
+                     thread_urls: []
+                   }
+                 end,
+                 brief_fn: fn _input, _locale, _now ->
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "closesPrior" => true,
+                      "withdrawReason" => "Blocker A resolved."
+                    }}
+                 end
+               )
+
+      {:ok, conv_after_both} = Conversations.get_group_conversation_record(group, home)
+      assert SalixIM.MailInteraction.entries(conv_after_both)[key_a]["state"] == "handled"
+      assert SalixIM.MailInteraction.entries(conv_after_both)[key_c]["state"] == "active"
+
+      # (c) D has NO continues, same-key active entry -> model receives priorReminder and closesPrior closes it.
+      key_d = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1796000004.000400")
+
+      present_direct.(
+        key_d,
+        "slack:C0BEVT4QPC7/1796000004.000400",
+        url_d,
+        "Same-key D",
+        "Same-key D prior text",
+        "req-d-1",
+        nil,
+        "normal"
+      )
+
+      {:ok, _, snap_d} = ProactiveDirectHome.snapshot_history(group, home)
+      {:ok, conv_d} = Conversations.get_group_conversation_record(group, home)
+      test_pid = self()
+
+      item_d = %{
+        "id" => rec_d.id,
+        "record" => rec_d,
+        "sourceId" => "src_slack",
+        "sourceVersion" => rec_d.fingerprint,
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "url" => url_d,
+        "title" => rec_d.title,
+        "excerpt" => rec_d.excerpt,
+        "relationship" => "mentioned_you",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "pool" => "ordinary",
+        "reason" => "Same key D",
+        "facts" => %{"channelName" => "#ops"},
+        "assessment" => %{"role" => "act", "link" => "named", "reversible" => true}
+      }
+
+      assert {:ok, :withdrawn} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_d,
+                 [{item_d, {:ok, {:handoff, item_d, "Check D"}}}],
+                 now_ms + 30_000,
+                 3,
+                 snapshot_tail_seq: snap_d,
+                 gather_fn: fn _, _ ->
+                   %{
+                     thread: [%{"sender" => "Sam", "text" => "D done"}],
+                     research: [],
+                     thread_urls: []
+                   }
+                 end,
+                 brief_fn: fn input, _locale, _now ->
+                   send(
+                     test_pid,
+                     {:same_key_prior_reminder, get_in(input, ["matter", "priorReminder"])}
+                   )
+
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => true,
+                      "closesPrior" => true,
+                      "withdrawReason" => "D resolved in thread."
+                    }}
+                 end
+               )
+
+      assert_received {:same_key_prior_reminder, %{"advisedText" => "Same-key D prior text"}}
+      {:ok, conv_after_d} = Conversations.get_group_conversation_record(group, home)
+      assert SalixIM.MailInteraction.entries(conv_after_d)[key_d]["state"] == "handled"
+    end
+
+    test "P1-4/P1-5 pending reservations and direct_code never persist or leak advised_text" do
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" => "lin-p14-code-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "P1-4 Code & Pending"})
+      {:ok, _profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+      now_dt = SystemsClock.utc_now()
+
+      code_url = "https://mail.google.com/mail/u/0/#inbox/otp-msg-1"
+      code_key = SalixIM.MailInteraction.key("src_gmail", "otp-thread-1")
+
+      assert {:ok, public_code} =
+               SalixIM.ConversationServer.mail_interaction(
+                 group,
+                 home,
+                 user["id"],
+                 ctx.agent_id,
+                 %{
+                   "action" => "present",
+                   "key" => code_key,
+                   "account_id" => "src_gmail",
+                   "thread_id" => "otp-thread-1",
+                   "subject" => "Your login code is 482910",
+                   "source_url" => code_url,
+                   "automatic" => true,
+                   "urgency" => "high",
+                   "pool" => "code",
+                   "request_id" => "req-code-1",
+                   "assessment" => %{"role" => "act", "code" => true, "code_expiry_guard" => true},
+                   "direct_home" => %{
+                     "content" => [%{"type" => "text", "text" => "Login code: 482910"}],
+                     "metadata" => %{"proactive_direct" => true, "proactive_pool" => "code"},
+                     "kind" => "code",
+                     "reason" => "Fresh verification code",
+                     "client_request_prefix" => "proactive-code:",
+                     "context_key_prefix" => "proactive-code-ctx:",
+                     "event_type" => "proactive_code_notified",
+                     "advise_router" => false,
+                     "router_context" => %{"text" => "Login code: 482910"}
+                   }
+                 }
+               )
+
+      refute Map.has_key?(public_code, "advised_text")
+
+      {:ok, conv_code} = Conversations.get_group_conversation_record(group, home)
+      raw_code = SalixIM.MailInteraction.entries(conv_code)[code_key]
+      assert is_nil(raw_code["advised_text"])
+
+      # HomeMail.sources/2 also strips advised_text.
+      sources = HomeMail.sources(conv_code, user["id"])
+      assert Enum.all?(sources, fn s -> not Map.has_key?(s, "advised_text") end)
+
+      # Follow-up on same thread must NOT receive code text in matchedPriorAdvice.
+      known_code = ProactiveCheck.matters(conv_code, user["id"], now_dt)
+
+      followup_item = %{
+        "id" => "otp-follow-1",
+        "sourceId" => "src_gmail",
+        "toolkit" => "gmail",
+        "url" => code_url,
+        "title" => "Re: Your login code",
+        "excerpt" => "Follow up"
+      }
+
+      assert [] ==
+               CommaWeb.ProactiveCheck.Screening.matched_prior_advice(
+                 known_code,
+                 [followup_item],
+                 lookup_fn: fn %{"key" => k, "_entry" => raw} ->
+                   CommaWeb.ProactiveCheck.Closure.delivered_advice_text(
+                     group,
+                     home,
+                     ctx.agent_id,
+                     k,
+                     raw
+                   )
+                 end
+               )
+
+      # Reserved-only (pending != nil) entry is excluded from priorAdvice / matchedPriorAdvice.
+      pending_conv = %{
+        "metadata" => %{
+          "mail_interactions" => %{
+            "src_gmail:pending-1" => %{
+              "owner_id" => user["id"],
+              "state" => "active",
+              "urgency" => "high",
+              "subject" => "Pending reminder",
+              "source_url" => "https://github.com/acme/console/pull/999",
+              "changed_at" => DateTime.to_unix(now_dt, :millisecond),
+              "decision" => %{"decision" => "notify", "reason" => "pending"},
+              "advised_text" => "Uncommitted text should not leak",
+              "pending" => %{"request_id" => "req-pending-1"}
+            }
+          }
+        }
+      }
+
+      known_pending = ProactiveCheck.matters(pending_conv, user["id"], now_dt)
+      assert [pending_matter] = known_pending
+      refute Map.has_key?(pending_matter, "priorAdvice")
+
+      assert [] ==
+               CommaWeb.ProactiveCheck.Screening.matched_prior_advice(
+                 known_pending,
+                 [
+                   %{
+                     "id" => "cand-pending",
+                     "sourceId" => "src_gmail",
+                     "toolkit" => "github",
+                     "url" => "https://github.com/acme/console/pull/999"
+                   }
+                 ],
+                 lookup_fn: fn _ -> flunk("lookup_fn must not run for pending entries") end
+               )
+    end
+
+    test "P1-1 same batch refreshes conv on :withdrawn so follow-up C deduplicates and D still routes" do
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" => "r4-p1-1-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "R4 P1-1"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+
+      daytime_tz =
+        Enum.find(
+          ~w(Pacific/Honolulu America/Los_Angeles America/New_York Europe/London Asia/Shanghai Pacific/Auckland),
+          "UTC",
+          fn tz ->
+            case DateTime.shift_zone(now_dt, tz) do
+              {:ok, local} -> local.hour in 10..20
+              _ -> false
+            end
+          end
+        )
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: daytime_tz,
+            relevance_mode: "member",
+            sources: [%{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true}]
+          )
+        )
+
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+
+      url_a = "https://acme.slack.com/archives/C0BEVT4QPC7/p1797000001000100"
+      key_a = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1797000001.000100")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_interaction(
+                 group,
+                 home,
+                 user["id"],
+                 ctx.agent_id,
+                 %{
+                   "action" => "present",
+                   "key" => key_a,
+                   "account_id" => "src_slack",
+                   "thread_id" => "slack:C0BEVT4QPC7/1797000001.000100",
+                   "subject" => "Prior blocker A",
+                   "source_url" => url_a,
+                   "automatic" => true,
+                   "urgency" => "high",
+                   "pool" => "ordinary",
+                   "request_id" => "req-r4-a-1",
+                   "direct_home" => %{
+                     "content" => [%{"type" => "text", "text" => "Blocker A still open."}],
+                     "metadata" => %{"proactive_direct" => true},
+                     "kind" => "ordinary",
+                     "reason" => "Blocker A",
+                     "client_request_prefix" => "proactive-direct:",
+                     "context_key_prefix" => "proactive-direct-ctx:",
+                     "event_type" => "proactive_direct_notified",
+                     "advise_router" => false,
+                     "router_context" => %{"text" => "Blocker A still open."}
+                   }
+                 }
+               )
+
+      url_b =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1797000002000200?thread_ts=1797000002.000200"
+
+      url_c =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1797000003000300?thread_ts=1797000003.000300"
+
+      url_d =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1797000004000400?thread_ts=1797000004.000400"
+
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => []}
+                   }
+                 },
+                 ["src_slack"],
+                 now_dt
+               )
+
+      assert {:ok, %{new: 3}} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [
+                         %{
+                           "item_key" => "slack:" <> url_b,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_b,
+                           "title" => "Follow-up B",
+                           "excerpt" => "B resolves A",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{
+                             "channel" => "C0BEVT4QPC7",
+                             "threadTs" => "1797000002.000200",
+                             "ts" => "1797000002.000200"
+                           }
+                         },
+                         %{
+                           "item_key" => "slack:" <> url_c,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_c,
+                           "title" => "Follow-up C",
+                           "excerpt" => "C repeats A",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{
+                             "channel" => "C0BEVT4QPC7",
+                             "threadTs" => "1797000003.000300",
+                             "ts" => "1797000003.000300"
+                           }
+                         },
+                         %{
+                           "item_key" => "slack:" <> url_d,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_d,
+                           "title" => "Real alert D",
+                           "excerpt" => "D still needs action",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{
+                             "channel" => "C0BEVT4QPC7",
+                             "threadTs" => "1797000004.000400",
+                             "ts" => "1797000004.000400"
+                           }
+                         }
+                       ]
+                     }
+                   }
+                 },
+                 ["src_slack"],
+                 now_dt
+               )
+
+      [rec_b, rec_c, rec_d] =
+        MemberSourceItems.pending(profile.id, now_ms)
+        |> Enum.sort_by(& &1.url)
+
+      item_b =
+        ProactiveCheck.view(rec_b)
+        |> Map.merge(%{
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "pool" => "ordinary",
+          "reason" => "Check A",
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "repeats" => false,
+            "continues" => %{"key" => key_a, "subject" => "Prior blocker A"}
+          }
+        })
+
+      item_c =
+        ProactiveCheck.view(rec_c)
+        |> Map.merge(%{
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "pool" => "ordinary",
+          "reason" => "Repeat of A",
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "repeats" => true,
+            "continues" => %{"key" => key_a, "subject" => "Prior blocker A"}
+          }
+        })
+
+      item_d =
+        ProactiveCheck.view(rec_d)
+        |> Map.merge(%{
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "pool" => "ordinary",
+          "reason" => "Real D",
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "repeats" => false,
+            "continues" => nil
+          }
+        })
+
+      {:ok, conv_before} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _h, snap} = ProactiveDirectHome.snapshot_history(group, home)
+
+      fresh_gather = fn _, _ ->
+        %{
+          thread: [
+            %{"sender" => "Sam", "text" => "Resolved A", "ts" => "1797000002.000201"},
+            %{"sender" => "Lin", "text" => "Confirmed", "ts" => "1797000002.000202"}
+          ],
+          research: [],
+          thread_urls: []
+        }
+      end
+
+      brief_fn = fn input, _locale, _opts ->
+        case input["matter"]["title"] do
+          "Follow-up B" ->
+            {:ok,
+             %{
+               "withdraw" => true,
+               "closesPrior" => true,
+               "withdrawReason" => "Thread confirms blocker A is resolved.",
+               "message" => "",
+               "replyDraft" => nil
+             }}
+
+          "Real alert D" ->
+            {:ok,
+             %{
+               "withdraw" => false,
+               "closesPrior" => false,
+               "withdrawReason" => nil,
+               "message" => "Real alert D still needs your approval.",
+               "replyDraft" => nil
+             }}
+
+          other ->
+            flunk("Unexpected brief_fn call for #{inspect(other)}")
+        end
+      end
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_before,
+                 [
+                   {item_b, {:ok, {:handoff, item_b, "Initial B"}}},
+                   {item_c, {:ok, {:handoff, item_c, "Initial C"}}},
+                   {item_d, {:ok, {:handoff, item_d, "Initial D"}}}
+                 ],
+                 now_ms,
+                 1,
+                 snapshot_tail_seq: snap,
+                 gather_fn: fresh_gather,
+                 brief_fn: brief_fn
+               )
+
+      # B withdrew & closed A (not counted against limit 1), C deduplicated via refreshed conv, D routed cleanly.
+      assert Repo.get!(MemberSourceItem, rec_b.id).attention["outcome"] == "quiet"
+      assert Repo.get!(MemberSourceItem, rec_c.id).attention["outcome"] == "duplicate"
+      assert Repo.get!(MemberSourceItem, rec_d.id).attention["outcome"] == "routed"
+
+      {:ok, conv_after} = Conversations.get_group_conversation_record(group, home)
+      assert SalixIM.MailInteraction.entries(conv_after)[key_a]["state"] == "handled"
+    end
+
+    test "P1-2 + P2-1 closesPrior enforces commit_time_left?, while_pending, and atomic require_unlinked" do
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" => "r4-p1-2-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "R4 P1-2"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+
+      daytime_tz =
+        Enum.find(
+          ~w(Pacific/Honolulu America/Los_Angeles America/New_York Europe/London Asia/Shanghai Pacific/Auckland),
+          "UTC",
+          fn tz ->
+            case DateTime.shift_zone(now_dt, tz) do
+              {:ok, local} -> local.hour in 10..20
+              _ -> false
+            end
+          end
+        )
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: daytime_tz,
+            relevance_mode: "member",
+            sources: [%{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true}]
+          )
+        )
+
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+
+      present_prior = fn key, url, req_id ->
+        assert {:ok, _} =
+                 SalixIM.ConversationServer.mail_interaction(
+                   group,
+                   home,
+                   user["id"],
+                   ctx.agent_id,
+                   %{
+                     "action" => "present",
+                     "key" => key,
+                     "account_id" => "src_slack",
+                     "thread_id" => "slack:C0BEVT4QPC7/#{req_id}",
+                     "subject" => "Prior #{req_id}",
+                     "source_url" => url,
+                     "automatic" => true,
+                     "urgency" => "high",
+                     "pool" => "ordinary",
+                     "request_id" => req_id,
+                     "direct_home" => %{
+                       "content" => [%{"type" => "text", "text" => "Prior #{req_id} open."}],
+                       "metadata" => %{"proactive_direct" => true},
+                       "kind" => "ordinary",
+                       "reason" => "Prior #{req_id}",
+                       "client_request_prefix" => "proactive-direct:",
+                       "context_key_prefix" => "proactive-direct-ctx:",
+                       "event_type" => "proactive_direct_notified",
+                       "advise_router" => false,
+                       "router_context" => %{"text" => "Prior #{req_id} open."}
+                     }
+                   }
+                 )
+      end
+
+      key_a1 = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1798000001.000100")
+      key_a2 = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1798000002.000100")
+      key_a3 = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1798000003.000100")
+
+      present_prior.(
+        key_a1,
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1798000001000100",
+        "req-r4-p1"
+      )
+
+      present_prior.(
+        key_a2,
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1798000002000100",
+        "req-r4-p2"
+      )
+
+      present_prior.(
+        key_a3,
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1798000003000100",
+        "req-r4-p3"
+      )
+
+      url_b1 =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1798000011000100?thread_ts=1798000011.000100"
+
+      url_b2 =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1798000012000100?thread_ts=1798000012.000100"
+
+      url_b3 =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1798000013000100?thread_ts=1798000013.000100"
+
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => []}
+                   }
+                 },
+                 ["src_slack"],
+                 now_dt
+               )
+
+      assert {:ok, %{new: 3}} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [
+                         %{
+                           "item_key" => "slack:" <> url_b1,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_b1,
+                           "title" => "B1 out_of_time",
+                           "excerpt" => "B1",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{
+                             "channel" => "C0BEVT4QPC7",
+                             "threadTs" => "1798000011.000100",
+                             "ts" => "1798000011.000100"
+                           }
+                         },
+                         %{
+                           "item_key" => "slack:" <> url_b2,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_b2,
+                           "title" => "B2 removed",
+                           "excerpt" => "B2",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{
+                             "channel" => "C0BEVT4QPC7",
+                             "threadTs" => "1798000012.000100",
+                             "ts" => "1798000012.000100"
+                           }
+                         },
+                         %{
+                           "item_key" => "slack:" <> url_b3,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_b3,
+                           "title" => "B3 linked_task",
+                           "excerpt" => "B3",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{
+                             "channel" => "C0BEVT4QPC7",
+                             "threadTs" => "1798000013.000100",
+                             "ts" => "1798000013.000100"
+                           }
+                         }
+                       ]
+                     }
+                   }
+                 },
+                 ["src_slack"],
+                 now_dt
+               )
+
+      [rec_b1, rec_b2, rec_b3] =
+        MemberSourceItems.pending(profile.id, now_ms)
+        |> Enum.sort_by(& &1.url)
+
+      mk_item = fn rec, prior_key ->
+        ProactiveCheck.view(rec)
+        |> Map.merge(%{
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "pool" => "ordinary",
+          "reason" => "Check",
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "repeats" => false,
+            "continues" => %{"key" => prior_key, "subject" => "Prior"}
+          }
+        })
+      end
+
+      fresh_gather = fn _, _ ->
+        %{
+          thread: [
+            %{"sender" => "Sam", "text" => "Already fixed", "ts" => "1798000011.000101"},
+            %{"sender" => "Lin", "text" => "Done", "ts" => "1798000011.000102"}
+          ],
+          research: [],
+          thread_urls: []
+        }
+      end
+
+      # (1) Virtual clock leaves only 4s before job_deadline_ms inside lock -> :deferred, A1 stays active, B1 stays pending.
+      {:ok, conv1} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _h, snap1} = ProactiveDirectHome.snapshot_history(group, home)
+      item_b1 = mk_item.(rec_b1, key_a1)
+      deadline_ms = SystemsClock.monotonic_time(:millisecond) + 30_000
+
+      brief_fn_1 = fn _input, _locale, _opts ->
+        SystemsClock.run_for(26_000)
+
+        {:ok,
+         %{
+           "withdraw" => true,
+           "closesPrior" => true,
+           "withdrawReason" => "Resolved in thread",
+           "message" => "",
+           "replyDraft" => nil
+         }}
+      end
+
+      assert {:ok, :deferred} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv1,
+                 [{item_b1, {:ok, {:handoff, item_b1, "Initial B1"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap1,
+                 gather_fn: fresh_gather,
+                 brief_fn: brief_fn_1,
+                 job_deadline_ms: deadline_ms
+               )
+
+      {:ok, conv1_after} = Conversations.get_group_conversation_record(group, home)
+      assert SalixIM.MailInteraction.entries(conv1_after)[key_a1]["state"] == "active"
+      assert is_nil(Repo.get!(MemberSourceItem, rec_b1.id).attention)
+
+      # (2) Primary row removed from current_keys during brief_fn -> while_pending returns :withdrawn, A2 stays active.
+      {:ok, conv2} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _h, snap2} = ProactiveDirectHome.snapshot_history(group, home)
+      item_b2 = mk_item.(rec_b2, key_a2)
+
+      brief_fn_2 = fn _input, _locale, _opts ->
+        assert {:ok, _} =
+                 MemberSourceItems.record(
+                   profile.id,
+                   %{
+                     collected: %{
+                       "src_slack" => %{
+                         "toolkit" => "slack",
+                         "app" => "Slack",
+                         "items" => [
+                           %{
+                             "item_key" => "slack:" <> url_b3,
+                             "toolkit" => "slack",
+                             "app" => "Slack",
+                             "url" => url_b3,
+                             "title" => "B3 linked_task",
+                             "excerpt" => "B3",
+                             "relationship" => "mentioned_you",
+                             "facts" => %{
+                               "channel" => "C0BEVT4QPC7",
+                               "threadTs" => "1798000013.000100",
+                               "ts" => "1798000013.000100"
+                             }
+                           }
+                         ]
+                       }
+                     }
+                   },
+                   ["src_slack"],
+                   DateTime.add(now_dt, 60, :second)
+                 )
+
+        {:ok,
+         %{
+           "withdraw" => true,
+           "closesPrior" => true,
+           "withdrawReason" => "Resolved in thread",
+           "message" => "",
+           "replyDraft" => nil
+         }}
+      end
+
+      assert {:ok, :withdrawn} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv2,
+                 [{item_b2, {:ok, {:handoff, item_b2, "Initial B2"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap2,
+                 gather_fn: fresh_gather,
+                 brief_fn: brief_fn_2
+               )
+
+      {:ok, conv2_after} = Conversations.get_group_conversation_record(group, home)
+      assert SalixIM.MailInteraction.entries(conv2_after)[key_a2]["state"] == "active"
+
+      # (3) A3 gets linked to a Task at the same generation during brief_fn -> atomic require_unlinked rejects closing A3, B3 settles quiet.
+      {:ok, conv3} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _h, snap3} = ProactiveDirectHome.snapshot_history(group, home)
+      a3_gen = SalixIM.MailInteraction.entries(conv3)[key_a3]["generation"]
+      item_b3 = mk_item.(rec_b3, key_a3)
+
+      brief_fn_3 = fn _input, _locale, _opts ->
+        assert {:ok, _} =
+                 SalixIM.ConversationServer.mail_interaction(
+                   group,
+                   home,
+                   user["id"],
+                   ctx.agent_id,
+                   %{
+                     "action" => "link_task",
+                     "key" => key_a3,
+                     "generation" => a3_gen,
+                     "task_id" => "task-linked-r4",
+                     "request_id" => "req-link-a3"
+                   }
+                 )
+
+        {:ok,
+         %{
+           "withdraw" => true,
+           "closesPrior" => true,
+           "withdrawReason" => "Resolved in thread",
+           "message" => "",
+           "replyDraft" => nil
+         }}
+      end
+
+      assert {:ok, :withdrawn} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv3,
+                 [{item_b3, {:ok, {:handoff, item_b3, "Initial B3"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap3,
+                 gather_fn: fresh_gather,
+                 brief_fn: brief_fn_3
+               )
+
+      {:ok, conv3_after} = Conversations.get_group_conversation_record(group, home)
+      a3_after = SalixIM.MailInteraction.entries(conv3_after)[key_a3]
+      assert a3_after["state"] == "active"
+      assert a3_after["task_id"] == "task-linked-r4"
+      assert Repo.get!(MemberSourceItem, rec_b3.id).attention["outcome"] == "quiet"
+    end
+
+    test "P1-3 unified briefing parser rejects contradictory non-withdraw fields and non-boolean withdraw" do
+      now_dt = ~U[2026-12-22 11:00:00Z]
+
+      item = %{
+        "id" => "slack-p1-3",
+        "sourceId" => "src_slack",
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "url" =>
+          "https://acme.slack.com/archives/C0BEVT4QPC7/p1799000001000100?thread_ts=1799000001.000100",
+        "title" => "Check PR #900",
+        "excerpt" => "Need review on PR #900",
+        "relationship" => "mentioned",
+        "decision" => "interrupt",
+        "role" => "act",
+        "facts" => %{
+          "channel" => "C0BEVT4QPC7",
+          "threadTs" => "1799000001.000100",
+          "ts" => "1799000001.000100"
+        }
+      }
+
+      gather_fn = fn _, _ ->
+        %{
+          thread: [
+            %{"sender" => "Sam", "text" => "Opened PR #900", "ts" => "1799000001.000100"},
+            %{"sender" => "Maya", "text" => "Still needs Lin", "ts" => "1799000001.000101"}
+          ],
+          research: [],
+          thread_urls: []
+        }
+      end
+
+      original = "Original PR #900 reminder."
+      profile = %{user_id: "usr_p1_3", workspace_id: "ws_p1_3"}
+      calls = :atomics.new(1, signed: false)
+
+      for bad_answer <- [
+            %{
+              "withdraw" => false,
+              "closesPrior" => true,
+              "withdrawReason" => "已解决",
+              "message" => "Rewritten message",
+              "replyDraft" => %{"body" => "ok"}
+            },
+            %{
+              "withdraw" => "true",
+              "closesPrior" => false,
+              "withdrawReason" => nil,
+              "message" => "Rewritten message",
+              "replyDraft" => %{"body" => "ok"}
+            },
+            %{
+              "message" => "重写"
+            },
+            %{
+              "withdraw" => false,
+              "message" => "重写",
+              "replyDraft" => %{"body" => ""}
+            }
+          ] do
+        {msg, ev} =
+          ProactiveBriefing.enrich(
+            %{"id" => "ws_p1_3"},
+            %{group_id: "grp_p1_3"},
+            profile,
+            item,
+            original,
+            %{},
+            now_at: now_dt,
+            gather_fn: gather_fn,
+            brief_fn: fn _input, _locale, _opts ->
+              :atomics.add(calls, 1, 1)
+              {:ok, bad_answer}
+            end
+          )
+
+        assert msg == original
+        refute Map.has_key?(ev, "reply_draft")
+      end
+
+      assert :atomics.get(calls, 1) == 4
+    end
+
+    test "R4 P1 closesPrior preserves bare :mail_operation_pending so B stays pending and sibling D still routes" do
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" => "r5-p1-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "R5 P1 Pending"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+
+      daytime_tz =
+        Enum.find(
+          ~w(Pacific/Honolulu America/Los_Angeles America/New_York Europe/London Asia/Shanghai Pacific/Auckland),
+          "UTC",
+          fn tz ->
+            case DateTime.shift_zone(now_dt, tz) do
+              {:ok, local} -> local.hour in 10..20
+              _ -> false
+            end
+          end
+        )
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: daytime_tz,
+            relevance_mode: "member",
+            sources: [%{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true}]
+          )
+        )
+
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+
+      url_a = "https://acme.slack.com/archives/C0BEVT4QPC7/p1799100001000100"
+      key_a = SalixIM.MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1799100001.000100")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_interaction(
+                 group,
+                 home,
+                 user["id"],
+                 ctx.agent_id,
+                 %{
+                   "action" => "present",
+                   "key" => key_a,
+                   "account_id" => "src_slack",
+                   "thread_id" => "slack:C0BEVT4QPC7/1799100001.000100",
+                   "subject" => "Prior blocker A",
+                   "source_url" => url_a,
+                   "automatic" => true,
+                   "urgency" => "high",
+                   "pool" => "ordinary",
+                   "request_id" => "req-r5-a-1",
+                   "direct_home" => %{
+                     "content" => [%{"type" => "text", "text" => "Blocker A still open."}],
+                     "metadata" => %{"proactive_direct" => true},
+                     "kind" => "ordinary",
+                     "reason" => "Blocker A",
+                     "client_request_prefix" => "proactive-direct:",
+                     "context_key_prefix" => "proactive-direct-ctx:",
+                     "event_type" => "proactive_direct_notified",
+                     "advise_router" => false,
+                     "router_context" => %{"text" => "Blocker A still open."}
+                   }
+                 }
+               )
+
+      url_b =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1799100002000200?thread_ts=1799100002.000200"
+
+      url_d =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1799100003000300?thread_ts=1799100003.000300"
+
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => []}
+                   }
+                 },
+                 ["src_slack"],
+                 now_dt
+               )
+
+      assert {:ok, %{new: 2}} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [
+                         %{
+                           "item_key" => "slack:" <> url_b,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_b,
+                           "title" => "Follow-up B",
+                           "excerpt" => "B resolves A",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{
+                             "channel" => "C0BEVT4QPC7",
+                             "threadTs" => "1799100002.000200",
+                             "ts" => "1799100002.000200"
+                           }
+                         },
+                         %{
+                           "item_key" => "slack:" <> url_d,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => url_d,
+                           "title" => "Sibling alert D",
+                           "excerpt" => "D still needs action",
+                           "relationship" => "mentioned_you",
+                           "facts" => %{
+                             "channel" => "C0BEVT4QPC7",
+                             "threadTs" => "1799100003.000300",
+                             "ts" => "1799100003.000300"
+                           }
+                         }
+                       ]
+                     }
+                   }
+                 },
+                 ["src_slack"],
+                 now_dt
+               )
+
+      [rec_b, rec_d] =
+        MemberSourceItems.pending(profile.id, now_ms)
+        |> Enum.sort_by(& &1.url)
+
+      item_b =
+        ProactiveCheck.view(rec_b)
+        |> Map.merge(%{
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "pool" => "ordinary",
+          "reason" => "Check A",
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "repeats" => false,
+            "continues" => %{"key" => key_a, "subject" => "Prior blocker A"}
+          }
+        })
+
+      item_d =
+        ProactiveCheck.view(rec_d)
+        |> Map.merge(%{
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "pool" => "ordinary",
+          "reason" => "Real D",
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "repeats" => false,
+            "continues" => nil
+          }
+        })
+
+      {:ok, conv_before} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _h, snap} = ProactiveDirectHome.snapshot_history(group, home)
+
+      fresh_gather = fn _, _ ->
+        %{
+          thread: [
+            %{"sender" => "Sam", "text" => "Resolved A", "ts" => "1799100002.000201"},
+            %{"sender" => "Lin", "text" => "Confirmed", "ts" => "1799100002.000202"}
+          ],
+          research: [],
+          thread_urls: []
+        }
+      end
+
+      brief_fn = fn input, _locale, _opts ->
+        case input["matter"]["title"] do
+          "Follow-up B" ->
+            {:ok, conv_cur} = Conversations.get_group_conversation_record(group, home)
+            existing = get_in(conv_cur, ["metadata", "mail_interactions"]) || %{}
+            a_entry = Map.fetch!(existing, key_a)
+
+            pending_a =
+              Map.put(a_entry, "pending", %{
+                "command" => %{"action" => "present", "request_id" => "other-in-flight-req"}
+              })
+
+            assert {:ok, _} =
+                     SalixIM.ConversationServer.update_group_conversation_metadata_key(
+                       group,
+                       home,
+                       "mail_interactions",
+                       Map.put(existing, key_a, pending_a)
+                     )
+
+            {:ok,
+             %{
+               "withdraw" => true,
+               "closesPrior" => true,
+               "withdrawReason" => "Thread confirms blocker A is resolved.",
+               "message" => "",
+               "replyDraft" => nil
+             }}
+
+          "Sibling alert D" ->
+            {:ok,
+             %{
+               "withdraw" => false,
+               "closesPrior" => false,
+               "withdrawReason" => nil,
+               "message" => "Sibling alert D still needs your approval.",
+               "replyDraft" => nil
+             }}
+        end
+      end
+
+      assert {:error, :mail_operation_pending} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_before,
+                 [
+                   {item_b, {:ok, {:handoff, item_b, "Initial B"}}},
+                   {item_d, {:ok, {:handoff, item_d, "Initial D"}}}
+                 ],
+                 now_ms,
+                 1,
+                 snapshot_tail_seq: snap,
+                 gather_fn: fresh_gather,
+                 brief_fn: brief_fn
+               )
+
+      assert is_nil(Repo.get!(MemberSourceItem, rec_b.id).attention)
+      assert Repo.get!(MemberSourceItem, rec_d.id).attention["outcome"] == "routed"
     end
   end
 end

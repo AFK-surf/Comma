@@ -1018,11 +1018,8 @@ defmodule SalixIM.Provider do
         "duration_ms=#{duration_ms}",
         result_count_field(result),
         download_bytes_field(result),
-        next_cursor_field(result),
-        error_class_field(result),
-        error_code_field(result),
-        http_status_field(result),
-        retry_after_field(result)
+        next_cursor_field(result)
+        | failure_fields(result)
       ]
       |> Enum.reject(&is_nil/1)
       |> Enum.join(" ")
@@ -1073,20 +1070,50 @@ defmodule SalixIM.Provider do
 
   defp next_cursor_field(_result), do: nil
 
-  defp error_class_field({:error, reason}), do: log_field("error_class", error_class(reason))
-  defp error_class_field(_result), do: nil
+  @doc """
+  Log fields that classify a failed provider call. They never carry the reason text.
 
-  defp error_code_field({:error, reason}), do: log_field("error_code", error_code(reason))
-  defp error_code_field(_result), do: nil
-
-  defp http_status_field({:error, reason}) do
-    case http_status(reason) do
-      nil -> nil
-      status -> "http_status=#{status}"
-    end
+  Only reasons in a known internal format set a code, status or retry delay.
+  Provider text that names another failure does not change the fields.
+  A map reason's `"error_class"` must be a fixed class that a provider module
+  sets, never provider text.
+  """
+  @spec failure_log_fields(term()) :: [String.t()]
+  def failure_log_fields(%{"error_class" => class}) when is_binary(class) do
+    Enum.reject([log_field("error_class", class)], &is_nil/1)
   end
 
-  defp http_status_field(_result), do: nil
+  def failure_log_fields(reason) when is_map(reason), do: ["error_class=provider_error"]
+
+  def failure_log_fields(reason) do
+    reason = reason |> unwrap_failure_reason() |> drop_wechat_provider_text()
+
+    Enum.reject(
+      [
+        log_field("error_class", error_class(reason)),
+        log_field("error_code", error_code(reason)),
+        log_field("http_status", http_status(reason)),
+        retry_after_field({:error, reason})
+      ],
+      &is_nil/1
+    )
+  end
+
+  # Slack write failures carry their message in a delivery tuple.
+  defp unwrap_failure_reason({:retry_after, _delay_ms, message}) when is_binary(message),
+    do: message
+
+  defp unwrap_failure_reason({:ambiguous, message}) when is_binary(message), do: message
+  defp unwrap_failure_reason(reason), do: reason
+
+  # WeChat failures end in the provider's own text. Keep the code or status only.
+  defp drop_wechat_provider_text(reason) when is_binary(reason),
+    do: Regex.replace(~r/^(clawbot (?:api .+? \d{3}:|\S+ api error: \S+)).*/s, reason, "\\1")
+
+  defp drop_wechat_provider_text(reason), do: reason
+
+  defp failure_fields({:error, reason}), do: failure_log_fields(reason)
+  defp failure_fields(_result), do: []
 
   defp retry_after_field({:error, reason}) do
     case retry_after(reason) do
@@ -1095,34 +1122,53 @@ defmodule SalixIM.Provider do
     end
   end
 
-  defp retry_after_field(_result), do: nil
+  @slack_rate_limited ~r/^Slack API error: rate_limited\b/
+  @slack_missing_scope ~r/^Slack API error: missing_scope\b/
+  @lark_suite_write_unknown ~r/^(?:Feishu|Lark) write outcome unknown\b/
+  @unsupported_api ~r/^unsupported (?:\S+ )?(?:provider|table|document|meeting|Minutes) api$/
 
+  # Internal WeChat failures that carry no provider code.
+  @wechat_error_codes %{
+    "clawbot invalid response" => "invalid_response",
+    "wechat_unavailable" => "invalid_response",
+    "clawbot unexpected error" => "unexpected_error",
+    "WeChat is temporarily unreachable. Try again later." => "transport_error",
+    "WeChat message formatting failed" => "markdown_format_failed",
+    "clawbot get upload url returned no upload URL" => "missing_upload_url",
+    "clawbot cdn upload: missing x-encrypted-param header" => "missing_upload_param"
+  }
+
+  # Match only the exact internal formats. Provider text such as a Telegram
+  # description can contain any of these words.
   defp error_class(reason) do
     reason = reason_text(reason)
 
     cond do
-      String.contains?(reason, "write outcome unknown") ->
+      String.starts_with?(reason, "WeChat context_token is not available") ->
+        "context_token_missing"
+
+      Regex.match?(@lark_suite_write_unknown, reason) ->
         "unknown_write_outcome"
 
-      String.contains?(reason, "rate_limited") ->
+      Regex.match?(@slack_rate_limited, reason) ->
         "rate_limited"
 
-      String.contains?(reason, "missing_scope") ->
+      Regex.match?(@slack_missing_scope, reason) ->
         "missing_scope"
 
-      String.contains?(reason, "connect not found") ->
+      reason == "connect not found" ->
         "connect_not_found"
 
-      String.contains?(reason, "OAuth-complete") ->
+      reason == "Slack connect is not OAuth-complete" ->
         "oauth_incomplete"
 
-      String.contains?(reason, "operation is not available") ->
+      reason == "operation is not available to this agent role" ->
         "operation_role_restricted"
 
-      String.contains?(reason, "unsupported provider") ->
+      reason == "unsupported provider" ->
         "unsupported_provider"
 
-      String.contains?(reason, "unsupported") ->
+      unsupported_api?(reason) ->
         "unsupported_api"
 
       true ->
@@ -1134,31 +1180,43 @@ defmodule SalixIM.Provider do
     reason = reason_text(reason)
 
     cond do
-      match = Regex.run(~r/Feishu API error (?<code>\d+)/, reason, capture: ["code"]) ->
+      match =
+          Regex.run(~r/^clawbot \S+ api error: (?:errcode|ret)=(?<code>-?[1-9]\d*)/, reason,
+            capture: ["code"]
+          ) ->
         List.first(match)
 
-      String.contains?(reason, "write outcome unknown") ->
+      String.starts_with?(reason, "clawbot api ") ->
+        "http_error"
+
+      code = Map.get(@wechat_error_codes, reason) ->
+        code
+
+      match = Regex.run(~r/^Feishu API error (?<code>\d+)/, reason, capture: ["code"]) ->
+        List.first(match)
+
+      Regex.match?(@lark_suite_write_unknown, reason) ->
         "unknown_write_outcome"
 
-      String.contains?(reason, "rate_limited") ->
+      Regex.match?(@slack_rate_limited, reason) ->
         "rate_limited"
 
-      String.contains?(reason, "missing_scope") ->
+      Regex.match?(@slack_missing_scope, reason) ->
         "missing_scope"
 
-      String.contains?(reason, "connect not found") ->
+      reason == "connect not found" ->
         "connect_not_found"
 
-      String.contains?(reason, "operation is not available") ->
+      reason == "operation is not available to this agent role" ->
         "operation_role_restricted"
 
-      String.contains?(reason, "OAuth-complete") ->
+      reason == "Slack connect is not OAuth-complete" ->
         "oauth_incomplete"
 
-      String.contains?(reason, "unsupported provider") ->
+      reason == "unsupported provider" ->
         "unsupported_provider"
 
-      String.contains?(reason, "unsupported") ->
+      unsupported_api?(reason) ->
         "unsupported_api"
 
       String.starts_with?(reason, "Slack HTTP ") ->
@@ -1172,25 +1230,36 @@ defmodule SalixIM.Provider do
     end
   end
 
+  defp unsupported_api?(reason) do
+    Regex.match?(@unsupported_api, reason) or
+      reason == "unsupported Telegram API for a Comma-managed direct message"
+  end
+
   defp http_status(reason) do
     reason = reason_text(reason)
 
     cond do
-      String.contains?(reason, "rate_limited") ->
+      match =
+          Regex.run(~r/^clawbot api .+? (?<status>\d{3}):/, reason, capture: ["status"]) ->
+        List.first(match)
+
+      Regex.match?(@slack_rate_limited, reason) ->
         429
 
-      match = Regex.run(~r/Slack HTTP (?<status>\d+)/, reason, capture: ["status"]) ->
+      match = Regex.run(~r/^Slack HTTP (?<status>\d+)/, reason, capture: ["status"]) ->
         List.first(match)
 
-      match = Regex.run(~r/Feishu HTTP (?<status>\d+)/, reason, capture: ["status"]) ->
-        List.first(match)
-
-      match =
-          Regex.run(~r/Feishu API error \d+ \(HTTP (?<status>\d+)\)/, reason, capture: ["status"]) ->
+      match = Regex.run(~r/^Feishu HTTP (?<status>\d+)/, reason, capture: ["status"]) ->
         List.first(match)
 
       match =
-          Regex.run(~r/Feishu write outcome unknown after HTTP (?<status>\d+)/, reason,
+          Regex.run(~r/^Feishu API error \d+ \(HTTP (?<status>\d+)\)/, reason,
+            capture: ["status"]
+          ) ->
+        List.first(match)
+
+      match =
+          Regex.run(~r/^Feishu write outcome unknown after HTTP (?<status>\d+)/, reason,
             capture: ["status"]
           ) ->
         List.first(match)
@@ -1200,10 +1269,13 @@ defmodule SalixIM.Provider do
     end
   end
 
+  # Slack is the only provider that reports a retry delay in its error text.
   defp retry_after(reason) do
     reason = reason_text(reason)
 
-    case Regex.run(~r/retry_after=(?<retry_after>[A-Za-z0-9_.:,+-]+)/, reason,
+    case Regex.run(
+           ~r/^Slack API error: rate_limited; retry_after=(?<retry_after>\d+(?:\.\d+)?)\b/,
+           reason,
            capture: ["retry_after"]
          ) do
       [retry_after] -> retry_after

@@ -1529,11 +1529,10 @@ defmodule SalixIM.GroupTriageSlackTest do
 
   ## Context
 
-  test "a long thread gives the ten messages right before the batch, or none", %{
-    connect: connect
-  } do
+  test "a long thread preserves the root plus the nine newest replies past the 200-message page window, or none past five pages",
+       %{connect: connect} do
     root = ts(0)
-    replies = for n <- 1..150, do: ts(0, 100 + n)
+    replies = for n <- 1..210, do: ts(0, 100 + n)
     target = ts(1)
     :ok = GroupTriage.Slack.observe_slack(connect, event(target, %{"thread_ts" => root}))
     decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
@@ -1541,8 +1540,8 @@ defmodule SalixIM.GroupTriageSlackTest do
     pages = fn messages ->
       SlackApi.route("conversations.replies", fn params ->
         page = String.to_integer(params["cursor"] || "0")
-        chunk = messages |> Enum.chunk_every(100) |> Enum.at(page, [])
-        cursor = if (page + 1) * 100 < length(messages), do: Integer.to_string(page + 1), else: ""
+        chunk = messages |> Enum.chunk_every(110) |> Enum.at(page, [])
+        cursor = if (page + 1) * 110 < length(messages), do: Integer.to_string(page + 1), else: ""
 
         {:ok,
          %{
@@ -1557,7 +1556,35 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert_received {:evaluated, request, _identity}
 
     assert Enum.map(request["recent_context"], & &1["message_id"]) ==
-             Enum.slice(replies, 140..149)
+             [root | Enum.slice(replies, 201..209)]
+
+    # Duplicate root across two pages deduplicates by ts and keeps a single root.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    r1 = ts(0, 501)
+    r2 = ts(0, 502)
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(1, 500), %{"thread_ts" => root}))
+
+    SlackApi.route("conversations.replies", fn params ->
+      case params["cursor"] || "0" do
+        "0" ->
+          {:ok,
+           %{
+             "messages" => [listed(root, %{"text" => "root"}), listed(r1, %{"text" => "r1"})],
+             "next_cursor" => "1"
+           }}
+
+        _page1 ->
+          {:ok,
+           %{
+             "messages" => [listed(root, %{"text" => "root"}), listed(r2, %{"text" => "r2"})],
+             "next_cursor" => ""
+           }}
+      end
+    end)
+
+    assert [{_id, "applied"}] = run()
+    assert_received {:evaluated, dedup_request, _identity}
+    assert Enum.map(dedup_request["recent_context"], & &1["message_id"]) == [root, r1, r2]
 
     # Past five pages without reaching the batch: no context at all.
     Repo.query!("DELETE FROM slack_group_triage_batches")
@@ -1565,6 +1592,367 @@ defmodule SalixIM.GroupTriageSlackTest do
     pages.([root | for(n <- 1..1_100, do: ts(0, 1_000 + n))])
     assert [{_id, "applied"}] = run()
     assert_received {:evaluated, %{"recent_context" => []}, _identity}
+  end
+
+  test "mirror replies missing the thread root fall back to live replies, and keep mirror replies if live read fails",
+       %{connect: connect} do
+    root = ts(0)
+    reply1 = ts(1)
+    reply2 = ts(2)
+    target = ts(10)
+
+    defmodule MissingRootMirror do
+      def replies(_scope, _root_ts, _opts) do
+        {:ok,
+         %{
+           messages: [
+             %{
+               "ts" => SystemsRuntime.fetch_env!(:salix_im, :missing_root_r1),
+               "user" => "U_ALICE",
+               "text" => "mirror reply 1"
+             },
+             %{
+               "ts" => SystemsRuntime.fetch_env!(:salix_im, :missing_root_r2),
+               "user" => "U_BOB",
+               "text" => "mirror reply 2"
+             }
+           ],
+           has_more?: false
+         }}
+      end
+    end
+
+    SystemsRuntime.put_env(:salix_im, :missing_root_r1, reply1)
+    SystemsRuntime.put_env(:salix_im, :missing_root_r2, reply2)
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_im, :missing_root_r1)
+      SystemsRuntime.delete_env(:salix_im, :missing_root_r2)
+    end)
+
+    # 1. Live fallback succeeds and supplies the root alongside replies.
+    :ok = GroupTriage.Slack.observe_slack(connect, event(target, %{"thread_ts" => root}))
+    decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
+
+    SlackApi.route("conversations.replies", fn _params ->
+      {:ok,
+       %{
+         "messages" => [
+           listed(root, %{"user" => "U_ALICE", "text" => "root incident"}),
+           listed(reply1, %{"user" => "U_ALICE", "text" => "live reply 1"}),
+           listed(reply2, %{"user" => "U_BOB", "text" => "live reply 2"})
+         ],
+         "next_cursor" => ""
+       }}
+    end)
+
+    assert [{_id, "applied"}] = run(mirror_reader: MissingRootMirror)
+    assert_received {:evaluated, request, _identity}
+    assert Enum.map(request["recent_context"], & &1["message_id"]) == [root, reply1, reply2]
+    assert hd(request["recent_context"])["text"] == "root incident"
+
+    # 2. Live fallback fails: keep the original mirror replies instead of returning empty.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(11), %{"thread_ts" => root}))
+    SlackApi.route("conversations.replies", fn _params -> {:error, "ratelimited"} end)
+
+    assert [{_id, "applied"}] = run(mirror_reader: MissingRootMirror)
+    assert_received {:evaluated, fallback_req, _identity}
+    assert Enum.map(fallback_req["recent_context"], & &1["message_id"]) == [reply1, reply2]
+
+    assert Enum.map(fallback_req["recent_context"], & &1["text"]) == [
+             "mirror reply 1",
+             "mirror reply 2"
+           ]
+
+    # 3. Live fallback exceeds 5 pages (:too_long): still returns [] rather than stale mirror replies.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(12), %{"thread_ts" => root}))
+
+    SlackApi.route("conversations.replies", fn _params ->
+      {:ok, %{"messages" => [listed(reply1, %{"text" => "page"})], "next_cursor" => "more"}}
+    end)
+
+    assert [{_id, "applied"}] = run(mirror_reader: MissingRootMirror)
+    assert_received {:evaluated, %{"recent_context" => []}, _identity}
+
+    # 4. Mirror has_more?: true + live read error -> returns [] (never leaks stale ascending prefix).
+    defmodule HasMoreMirror do
+      def replies(_scope, _root_ts, _opts) do
+        {:ok,
+         %{
+           messages: [
+             %{
+               "ts" => SystemsRuntime.fetch_env!(:salix_im, :missing_root_r1),
+               "user" => "U_ALICE",
+               "text" => "old prefix"
+             }
+           ],
+           has_more?: true
+         }}
+      end
+    end
+
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(13), %{"thread_ts" => root}))
+    SlackApi.route("conversations.replies", fn _params -> {:error, "ratelimited"} end)
+
+    assert [{_id, "applied"}] = run(mirror_reader: HasMoreMirror)
+    assert_received {:evaluated, %{"recent_context" => []}, _identity}
+  end
+
+  test "thread context folds consecutive identical plain other_bot messages without folding distinct alerts, attachments/blocks, empty bot_id, root, or across human handoffs",
+       %{connect: connect} do
+    root = ts(0)
+    target = ts(30)
+    shared_prefix = String.duplicate("ALERT service=api region=us-east ", 20)
+
+    bot_msg = fn msg_ts, attrs ->
+      Map.merge(
+        %{
+          "type" => "message",
+          "ts" => msg_ts,
+          "bot_id" => "B_ALERT",
+          "username" => "AlertBot",
+          "text" => "still checking..."
+        },
+        attrs
+      )
+    end
+
+    :ok = GroupTriage.Slack.observe_slack(connect, event(target, %{"thread_ts" => root}))
+    decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
+
+    # Part A: verify folding + handoff break + root preservation in one run (<= 10 messages).
+    SlackApi.route("conversations.replies", fn _params ->
+      {:ok,
+       %{
+         "messages" => [
+           bot_msg.(root, %{"text" => "still checking..."}),
+           bot_msg.(ts(1), %{}),
+           bot_msg.(ts(2), %{}),
+           bot_msg.(ts(3), %{}),
+           bot_msg.(ts(4), %{}),
+           listed(ts(5), %{"user" => "U_ALICE", "text" => "taking over"}),
+           bot_msg.(ts(6), %{}),
+           bot_msg.(ts(7), %{"text" => shared_prefix <> "metric=cpu_98"}),
+           bot_msg.(ts(8), %{"text" => shared_prefix <> "metric=mem_99"})
+         ],
+         "next_cursor" => ""
+       }}
+    end)
+
+    assert [{_id, "applied"}] = run()
+    assert_received {:evaluated, req_a, _identity}
+
+    assert Enum.map(req_a["recent_context"], & &1["message_id"]) == [
+             root,
+             ts(4),
+             ts(5),
+             ts(6),
+             ts(7),
+             ts(8)
+           ]
+
+    assert Enum.at(req_a["recent_context"], 0)["text"] == "still checking..."
+    assert Enum.at(req_a["recent_context"], 1)["text"] == "still checking... [repeated 4 times]"
+    assert Enum.at(req_a["recent_context"], 3)["text"] == "still checking..."
+
+    # Part B: attachments, blocks, file_attachments, nameless raw files, empty-text human
+    # break, empty bot_id, and 500-byte cap on folded suffix.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(31), %{"thread_ts" => root}))
+
+    SlackApi.route("conversations.replies", fn _params ->
+      {:ok,
+       %{
+         "messages" => [
+           bot_msg.(root, %{"text" => "root alert"}),
+           bot_msg.(ts(9), %{"text" => "rich", "attachments" => [%{"text" => "a"}]}),
+           bot_msg.(ts(10), %{"text" => "rich", "attachments" => [%{"text" => "b"}]}),
+           bot_msg.(ts(11), %{"text" => "blk", "blocks" => [%{"type" => "section"}]}),
+           bot_msg.(ts(12), %{"text" => "blk", "blocks" => [%{"type" => "section"}]}),
+           bot_msg.(ts(13), %{"text" => "raw file", "files" => [%{"id" => "F1"}]}),
+           bot_msg.(ts(14), %{"text" => "raw file", "files" => [%{"id" => "F2"}]}),
+           %{"type" => "message", "ts" => ts(15), "app_id" => "A_ANON", "text" => "ping"},
+           %{"type" => "message", "ts" => ts(16), "app_id" => "A_ANON", "text" => "ping"}
+         ],
+         "next_cursor" => ""
+       }}
+    end)
+
+    assert [{_id, "applied"}] = run()
+    assert_received {:evaluated, req_b, _identity}
+
+    assert Enum.map(req_b["recent_context"], & &1["message_id"]) == [
+             root,
+             ts(9),
+             ts(10),
+             ts(11),
+             ts(12),
+             ts(13),
+             ts(14),
+             ts(15),
+             ts(16)
+           ]
+
+    refute Enum.any?(req_b["recent_context"], &String.contains?(&1["text"], "[repeated"))
+
+    # Part C: empty-text human message breaks bot folding, and long folded text stays <= 500 B.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(32), %{"thread_ts" => root}))
+    long_bot_text = String.duplicate("x", 520)
+
+    SlackApi.route("conversations.replies", fn _params ->
+      {:ok,
+       %{
+         "messages" => [
+           bot_msg.(root, %{"text" => "root"}),
+           bot_msg.(ts(17), %{"text" => "ping"}),
+           %{
+             "type" => "message",
+             "ts" => ts(18),
+             "user" => "U_ALICE",
+             "text" => "",
+             "files" => [%{"id" => "F_IMG"}]
+           },
+           bot_msg.(ts(19), %{"text" => "ping"}),
+           bot_msg.(ts(20), %{"text" => long_bot_text}),
+           bot_msg.(ts(21), %{"text" => long_bot_text})
+         ],
+         "next_cursor" => ""
+       }}
+    end)
+
+    assert [{_id, "applied"}] = run()
+    assert_received {:evaluated, req_c, _identity}
+    assert Enum.map(req_c["recent_context"], & &1["message_id"]) == [root, ts(17), ts(19), ts(21)]
+    assert Enum.at(req_c["recent_context"], 1)["text"] == "ping"
+    assert Enum.at(req_c["recent_context"], 2)["text"] == "ping"
+    folded_long = Enum.at(req_c["recent_context"], 3)["text"]
+    assert String.ends_with?(folded_long, " [repeated 2 times]")
+    assert byte_size(folded_long) <= 500
+  end
+
+  test "thread context folds consecutive other_bot messages with identical rich_text blocks across different block_ids",
+       %{connect: connect} do
+    root = ts(0)
+
+    rich_blocks = fn block_id, text ->
+      [
+        %{
+          "type" => "rich_text",
+          "block_id" => block_id,
+          "elements" => [
+            %{
+              "type" => "rich_text_section",
+              "elements" => [%{"type" => "text", "text" => text}]
+            }
+          ]
+        }
+      ]
+    end
+
+    bot_msg = fn msg_ts, block_id, text ->
+      %{
+        "type" => "message",
+        "subtype" => "bot_message",
+        "ts" => msg_ts,
+        "bot_id" => "B_NOISY",
+        "bot_profile" => %{"name" => "DeployBot"},
+        "text" => text,
+        "blocks" => rich_blocks.(block_id, text)
+      }
+    end
+
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(40), %{"thread_ts" => root}))
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+
+    SlackApi.route("conversations.replies", fn _params ->
+      {:ok,
+       %{
+         "messages" => [
+           listed(root, %{"user" => "U_ALICE", "text" => "deploy started"}),
+           bot_msg.(ts(1), "blk_1", "still checking..."),
+           bot_msg.(ts(2), "blk_2", "still checking..."),
+           bot_msg.(ts(3), "blk_3", "still checking...")
+         ],
+         "next_cursor" => ""
+       }}
+    end)
+
+    assert [{_id, "applied"}] = run()
+    assert_received {:evaluated, req, _identity}
+    assert Enum.map(req["recent_context"], & &1["message_id"]) == [root, ts(3)]
+    assert Enum.at(req["recent_context"], 1)["text"] == "still checking... [repeated 3 times]"
+  end
+
+  test "thread context does not fold other_bot messages with non-rich_text blocks or differing rich_text elements",
+       %{connect: connect} do
+    root = ts(0)
+
+    bot_msg = fn msg_ts, blocks ->
+      %{
+        "type" => "message",
+        "subtype" => "bot_message",
+        "ts" => msg_ts,
+        "bot_id" => "B_NOISY",
+        "bot_profile" => %{"name" => "DeployBot"},
+        "text" => "status update",
+        "blocks" => blocks
+      }
+    end
+
+    rich = fn block_id, body ->
+      %{
+        "type" => "rich_text",
+        "block_id" => block_id,
+        "elements" => [
+          %{
+            "type" => "rich_text_section",
+            "elements" => [%{"type" => "text", "text" => body}]
+          }
+        ]
+      }
+    end
+
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(41), %{"thread_ts" => root}))
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+
+    SlackApi.route("conversations.replies", fn _params ->
+      {:ok,
+       %{
+         "messages" => [
+           listed(root, %{"user" => "U_ALICE", "text" => "deploy started"}),
+           bot_msg.(ts(1), [rich.("b1", "step 1"), %{"type" => "actions", "elements" => []}]),
+           bot_msg.(ts(2), [rich.("b2", "step 1"), %{"type" => "actions", "elements" => []}]),
+           bot_msg.(ts(3), [rich.("b3", "step 1")]),
+           bot_msg.(ts(4), [rich.("b4", "step 2")]),
+           bot_msg.(ts(5), %{"type" => "rich_text"}),
+           bot_msg.(ts(6), %{"type" => "rich_text"}),
+           Map.put(bot_msg.(ts(7), []), "text", "  step"),
+           Map.put(bot_msg.(ts(8), []), "text", "step")
+         ],
+         "next_cursor" => ""
+       }}
+    end)
+
+    assert [{_id, "applied"}] = run()
+    assert_received {:evaluated, req, _identity}
+
+    assert Enum.map(req["recent_context"], & &1["message_id"]) == [
+             root,
+             ts(1),
+             ts(2),
+             ts(3),
+             ts(4),
+             ts(5),
+             ts(6),
+             ts(7),
+             ts(8)
+           ]
+
+    refute Enum.any?(req["recent_context"], &String.contains?(&1["text"], "[repeated"))
   end
 
   ## still.fail
@@ -2026,6 +2414,82 @@ defmodule SalixIM.GroupTriageSlackTest do
       assert_received {:evaluated, request, _identity}
       [msg] = request["messages"]
       assert msg["text"] == "看到这个报错了\n[attached image: err_502.png]"
+    end
+
+    test "Slack ingress separates display text from query_text for pure and mixed attachments with bracketed filenames",
+         %{connect: connect} do
+      parent = SystemsRuntime.Proc.self()
+
+      reader = fn _project_id, opts ->
+        SystemsRuntime.Proc.send(parent, {:reader_called, opts[:query]})
+        {:ok, []}
+      end
+
+      # 1. Pure attachment with bracketed filename + 3 files: display text keeps summary,
+      # batch_query is empty and read_for_batch never calls reader.
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(21), %{
+            "text" => "",
+            "files" => [
+              %{"name" => "[draft]image.png", "mimetype" => "image/png"},
+              %{"name" => "spec.pdf", "mimetype" => "application/pdf"},
+              %{"name" => "[v2]notes.txt", "mimetype" => "text/plain"}
+            ]
+          })
+        )
+
+      [pure_batch] =
+        SalixStore.SlackGroupTriage.claim_due_batches("holder", 10,
+          now: DateTime.add(SystemsClock.utc_now(), 120, :second)
+        )
+        |> then(fn {:ok, batches} -> batches end)
+
+      [pure_msg] = pure_batch.messages_json
+
+      assert pure_msg["text"] ==
+               "[attached image: [draft]image.png, pdf: spec.pdf, text: [v2]notes.txt]"
+
+      assert pure_msg["query_text"] == ""
+      assert SalixIM.GroupTriage.Knowledge.batch_query(pure_batch) == ""
+
+      assert [] ==
+               SalixIM.GroupTriage.Knowledge.read_for_batch(
+                 {:ok, %{project_id: "prj_1", agent_id: "agt_1"}},
+                 pure_batch,
+                 context_reader: reader
+               )
+
+      refute_received {:reader_called, _}
+
+      SalixStore.Repo.query!("DELETE FROM slack_group_triage_batches WHERE id = $1", [
+        pure_batch.id
+      ])
+
+      # 2. Mixed user text containing literal [attached devices] / [attached] / [P0] / [RFC] / [BUG]
+      # plus a bracketed filename: batch_query preserves full user text without filename tokens.
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(22), %{
+            "text" => "[attached devices] [attached] [P0] [RFC] [BUG]",
+            "files" => [%{"name" => "[draft]image.png", "mimetype" => "image/png"}]
+          })
+        )
+
+      {:ok, [mixed_batch]} =
+        SalixStore.SlackGroupTriage.claim_due_batches("holder", 10,
+          now: DateTime.add(SystemsClock.utc_now(), 240, :second)
+        )
+
+      [mixed_msg] = mixed_batch.messages_json
+
+      assert mixed_msg["text"] ==
+               "[attached devices] [attached] [P0] [RFC] [BUG]\n[attached image: [draft]image.png]"
+
+      assert SalixIM.GroupTriage.Knowledge.batch_query(mixed_batch) ==
+               "[attached devices] [attached] [P0] [RFC] [BUG]"
     end
 
     test "verified bot-only :operator batch skips Jev intake gate while human batch runs it", %{
@@ -3157,7 +3621,7 @@ defmodule SalixIM.GroupTriageSlackTest do
            }}
     end
 
-    test "a 68-message thread read over pages hands its newest 10 before a two-message batch; an unreadable thread hands off without history",
+    test "a 68-message thread read over pages preserves its root plus newest 9 before a two-message batch; an unreadable thread hands off without history",
          %{connect: connect, handoff: handoff} do
       root = ts(0)
 
@@ -3211,7 +3675,7 @@ defmodule SalixIM.GroupTriageSlackTest do
       assert [delivery] = Keyword.fetch!(enqueue_opts, :pre_deliveries)
       messages = history_json(delivery)["messages"]
 
-      assert Enum.map(messages, & &1["ts"]) == Enum.map(58..67, &ts/1)
+      assert Enum.map(messages, & &1["ts"]) == [root | Enum.map(59..67, &ts/1)]
       assert MapSet.new(messages, & &1["sender"]) == MapSet.new(["Gemini-Monoid", "Lin"])
 
       # An unreadable thread: the hand-off goes on without history.
@@ -3277,6 +3741,470 @@ defmodule SalixIM.GroupTriageSlackTest do
       huge = [%{hd(context) | "text" => String.duplicate("\"", 4_000)}]
       assert GroupTriage.Slack.router_thread_pre_delivery(batch, connect, huge, "src") == nil
       assert GroupTriage.Slack.router_thread_pre_delivery(batch, connect, [], "src") == nil
+    end
+
+    test "mixed batch preserves directed_elsewhere across sender_names and annotates only the directed-elsewhere item",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn _group_id, content, _metadata, _source_id, _enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:mixed_batch_content, content})
+        {:ok, :queued}
+      end
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(80), %{"text" => "General update: release window is Thursday"})
+        )
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(81), %{"text" => "<@U_ALICE> please update the runbook"})
+        )
+
+      assert [{id, "applied"}] =
+               run(voice_port: RouterVoice, router_handoff: handoff)
+
+      assert_received {:mixed_batch_content, content}
+      lines = String.split(content, "\n")
+
+      normal_line = Enum.find(lines, &String.contains?(&1, "General update: release window"))
+      directed_line = Enum.find(lines, &String.contains?(&1, "please update the runbook"))
+
+      assert normal_line != nil
+      refute normal_line =~ "[mentions another recipient; may be a quote]"
+      assert directed_line =~ "[mentions another recipient; may be a quote]"
+
+      assert [[messages_json]] =
+               Repo.query!(
+                 "SELECT messages_json FROM slack_group_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+
+      assert [plain_stored, directed_stored] = messages_json
+      refute Map.has_key?(plain_stored, "directed_elsewhere")
+      assert directed_stored["directed_elsewhere"] == true
+    end
+
+    test "Standard CFT vs full-CMFT Operator routing: gate_opts, knowledge_query, and memory choice",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn _group_id, content, metadata, _source_id, enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:handoff, content, metadata, enqueue_opts})
+        {:ok, :queued}
+      end
+
+      gate = fn _request, _identity, gate_opts ->
+        SystemsRuntime.Proc.send(owner, {:gate_opts, gate_opts})
+        :investigate
+      end
+
+      bot_event =
+        event(ts(85), %{
+          "subtype" => "bot_message",
+          "bot_id" => "B0ALERT",
+          "bot_profile" => %{"name" => "AlertBot"},
+          "text" => "Disk usage at 91%"
+        })
+        |> Map.delete("user")
+
+      :ok = GroupTriage.Slack.observe_slack(connect, bot_event)
+
+      assert [{_id, "applied"}] =
+               run(voice_port: RouterVoice, router_handoff: handoff, intake_gate: gate)
+
+      assert_received {:gate_opts, router_gate_opts}
+      assert Keyword.get(router_gate_opts, :durable_memory?) == true
+      assert_received {:handoff, router_content, router_meta, router_enqueue_opts}
+      assert router_meta["triage_contains_app"] == true
+      assert Keyword.get(router_enqueue_opts, :knowledge_query) == "Disk usage at 91%"
+      assert router_content =~ "update memory"
+
+      # Full-CMFT Operator (:router voice + operator group) passes durable_memory?: false,
+      # skips knowledge_query, and omits shared team memory write choices.
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      group_key = SalixStore.Keys.ctl_group(connect["group_id"])
+
+      {:ok, _} =
+        SalixStore.CasRecord.update(group_key, fn current ->
+          Map.put(current, "operator", true)
+        end)
+
+      on_exit(fn ->
+        SalixStore.CasRecord.update(group_key, fn current ->
+          Map.delete(current, "operator")
+        end)
+      end)
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(86), %{"text" => "staging deploy is blocked"})
+        )
+
+      assert [{_id, "applied"}] =
+               run(voice_port: RouterVoice, router_handoff: handoff, intake_gate: gate)
+
+      assert_received {:gate_opts, cmft_op_gate_opts}
+      assert Keyword.get(cmft_op_gate_opts, :durable_memory?) == false
+      assert_received {:handoff, cmft_op_content, _meta, cmft_op_enqueue_opts}
+      refute Keyword.has_key?(cmft_op_enqueue_opts, :knowledge_query)
+      refute cmft_op_content =~ "update memory"
+    end
+
+    test "mixed batch and rich_text external mention keep directed_elsewhere in evaluator and operator_fork",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+
+      rich_text_event =
+        event(ts(90), %{
+          "text" => "please check the rollout",
+          "blocks" => [
+            %{
+              "type" => "rich_text",
+              "elements" => [
+                %{
+                  "type" => "rich_text_section",
+                  "elements" => [
+                    %{"type" => "user", "user_id" => "U_ALICE"},
+                    %{"type" => "text", "text" => " please check the rollout"}
+                  ]
+                }
+              ]
+            }
+          ]
+        })
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(89), %{"text" => "release branch cut"})
+        )
+
+      :ok = GroupTriage.Slack.observe_slack(connect, rich_text_event)
+
+      decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+      assert [{_id, "applied"}] = run()
+      assert_received {:evaluated, eval_request, _identity}
+      assert [eval_plain, eval_directed] = eval_request["messages"]
+      refute Map.has_key?(eval_plain, "directed_elsewhere")
+      assert eval_directed["directed_elsewhere"] == true
+
+      # Same mixed batch reaching operator_fork preserves per-message directed_elsewhere.
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(91), %{"text" => "release branch cut"})
+        )
+
+      :ok = GroupTriage.Slack.observe_slack(connect, Map.put(rich_text_event, "ts", ts(92)))
+
+      fork = fn request, _identity, _opts ->
+        SystemsRuntime.Proc.send(owner, {:fork_messages, request["messages"]})
+        {:ok, %{"kind" => "silence", "reason_code" => "no_useful_addition"}}
+      end
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_providers: ~w(slack),
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}]
+               )
+
+      assert_received {:fork_messages, [fork_plain, fork_directed]}
+      refute Map.has_key?(fork_plain, "directed_elsewhere")
+      assert fork_directed["directed_elsewhere"] == true
+    end
+
+    test "history over 12,000 bytes drops oldest non-root first and keeps root with newest tail" do
+      root_ts = "1795080000.000100"
+
+      batch = %{
+        tenant_id: "tnt_root_cap",
+        connect_id: "con_root_cap",
+        chat_id: @channel,
+        thread_key: root_ts,
+        messages_json: []
+      }
+
+      connect = %{"workspace_id" => "T0RD"}
+
+      root_msg = %{
+        "message_id" => root_ts,
+        "sender_id" => "U_ALICE",
+        "sender_name" => "Alice",
+        "sent_at_ms" => 1,
+        "text" => "ROOT_INCIDENT " <> String.duplicate("\"", 400)
+      }
+
+      replies =
+        for n <- 2..10 do
+          %{
+            "message_id" => "1795080000.0001#{n + 10}",
+            "sender_id" => "U_BOB",
+            "sender_name" => "Bob",
+            "sent_at_ms" => n,
+            "text" => "reply #{n} " <> String.duplicate("\"", 500)
+          }
+        end
+
+      delivery =
+        GroupTriage.Slack.router_thread_pre_delivery(batch, connect, [root_msg | replies], "src")
+
+      assert byte_size(Jason.encode!(delivery)) <= 12_000
+      msgs = history_json(delivery)["messages"]
+      assert hd(msgs)["ts"] == root_ts
+      assert List.last(msgs)["sent_at_ms"] == 10
+      assert length(msgs) < 10
+
+      huge_root = %{root_msg | "text" => String.duplicate("\"", 4_000)}
+
+      assert GroupTriage.Slack.router_thread_pre_delivery(batch, connect, [huge_root], "src") ==
+               nil
+
+      # Huge root + short reply: drop oversized root and keep usable short reply instead of nil.
+      short_reply = %{
+        "message_id" => "1795080000.000199",
+        "sender_id" => "U_BOB",
+        "sender_name" => "Bob",
+        "sent_at_ms" => 99,
+        "text" => "short usable reply"
+      }
+
+      tail_delivery =
+        GroupTriage.Slack.router_thread_pre_delivery(
+          batch,
+          connect,
+          [huge_root, short_reply],
+          "src"
+        )
+
+      assert tail_delivery != nil
+      assert [kept_reply] = history_json(tail_delivery)["messages"]
+      assert kept_reply["ts"] == "1795080000.000199"
+      assert kept_reply["text"] == "short usable reply"
+    end
+
+    test "mention expansion skips name==uid and falls back to raw text rather than crowding out the latest request in router_content",
+         %{connect: connect, tenant: tenant} do
+      GroupTriage.Slack.clear_user_name_cache()
+      on_exit(fn -> GroupTriage.Slack.clear_user_name_cache() end)
+
+      long_name = "Alice " <> String.duplicate("a", 58)
+      GroupTriage.Slack.put_cached_user_name(tenant, "T0RD", "U0ALICE", long_name)
+      GroupTriage.Slack.put_cached_user_name(tenant, "T0RD", "U0SELFID", "U0SELFID")
+
+      # sender_name == sender_id must not shadow cached real name or render @U0SELFID (<@U0SELFID>).
+      batch_stub = %{
+        tenant_id: tenant,
+        connect_id: connect["connect_id"],
+        messages_json: [%{"sender_id" => "U0ALICE", "sender_name" => "U0ALICE"}]
+      }
+
+      formatted =
+        GroupTriage.Slack.format_display_text(
+          batch_stub,
+          connect,
+          "hi <@U0ALICE> and <@U0SELFID>",
+          []
+        )
+
+      assert formatted == "hi @#{long_name} (<@U0ALICE>) and <@U0SELFID>"
+
+      # Earlier message has 120 cached mentions (raw ~1.4 KB, expanded ~9.4 KB > 8 KB prompt budget);
+      # latest short request must survive intact inside router_content within @max_prompt_bytes.
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn _group, content, _metadata, _source_id, _enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:handed_budget, content})
+        {:ok, :queued}
+      end
+
+      mention_flood = String.duplicate("<@U0ALICE> ", 120)
+      latest_ask = "please check prod 502 right now"
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(1), %{"text" => mention_flood})
+        )
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(2), %{"text" => latest_ask})
+        )
+
+      assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+      assert_received {:handed_budget, content}
+      assert byte_size(content) <= 8_000
+      assert content =~ latest_ask
+      assert content =~ "<@U0ALICE>"
+      refute content =~ "@#{long_name} (<@U0ALICE>)"
+    end
+
+    test "display-only mention resolution uses same-tenant workspace cache without users.info or mutating stored/query/current? text",
+         %{connect: connect, tenant: tenant, router: router} do
+      GroupTriage.Slack.clear_user_name_cache()
+      on_exit(fn -> GroupTriage.Slack.clear_user_name_cache() end)
+
+      long_dirty_name = "Alice\n\t\x00  " <> String.duplicate("x", 80)
+      GroupTriage.Slack.put_cached_user_name(tenant, "T0RD", "U0ALICE", long_dirty_name)
+      GroupTriage.Slack.put_cached_user_name(tenant, "T_OTHER_WS", "U0CROSSWS", "OtherWsUser")
+      GroupTriage.Slack.put_cached_user_name("tnt_other", "T0RD", "U0CROSSTNT", "OtherTenantUser")
+
+      root = ts(0)
+      target = ts(10)
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn _group, content, _metadata, _source_id, enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:handed_display, content, enqueue_opts})
+        {:ok, :queued}
+      end
+
+      raw_target_text =
+        "cc <@U0ALICE|old> <@U0BOB> <@U0CROSSWS> <@U0CROSSTNT> <@U0MISS>"
+
+      SlackApi.route("conversations.replies", fn _params ->
+        {:ok,
+         %{
+           "messages" => [
+             listed(root, %{
+               "user" => "U0BOB",
+               "user_profile" => %{"display_name" => "Bob"},
+               "text" => "asking <@U0ALICE> and <@U0CROSSWS>"
+             }),
+             listed(target, %{"user" => "U0LIN", "text" => raw_target_text})
+           ],
+           "next_cursor" => ""
+         }}
+      end)
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(target, %{"thread_ts" => root, "text" => raw_target_text})
+        )
+
+      users_info_before = length(SlackApi.calls("users.info"))
+
+      assert [{batch_id, "applied"}] =
+               run(voice_port: RouterVoice, router_handoff: handoff)
+
+      # Only sender_names for U0LIN (the batch sender) may call users.info; none for mentioned users.
+      mentioned_calls =
+        SlackApi.calls("users.info")
+        |> Enum.drop(users_info_before)
+        |> Enum.map(& &1["user"])
+
+      refute "U0ALICE" in mentioned_calls
+      refute "U0BOB" in mentioned_calls
+      refute "U0CROSSWS" in mentioned_calls
+      refute "U0CROSSTNT" in mentioned_calls
+      refute "U0MISS" in mentioned_calls
+
+      assert_received {:handed_display, content, enqueue_opts}
+      expected_alice = String.slice("Alice " <> String.duplicate("x", 80), 0, 64)
+
+      # Router content resolves same-tenant cached U0ALICE & recent_context U0BOB,
+      # leaves cross-workspace / cross-tenant / miss untouched.
+      assert content =~ "@#{expected_alice} (<@U0ALICE>)"
+      assert content =~ "@Bob (<@U0BOB>)"
+      assert content =~ "<@U0CROSSWS>"
+      refute content =~ "OtherWsUser"
+      assert content =~ "<@U0CROSSTNT>"
+      refute content =~ "OtherTenantUser"
+      assert content =~ "<@U0MISS>"
+
+      # Knowledge query stays raw (unformatted).
+      assert Keyword.get(enqueue_opts, :knowledge_query) == raw_target_text
+
+      # Thread history pre-delivery also resolves mentions at display time only.
+      assert [delivery] = Keyword.fetch!(enqueue_opts, :pre_deliveries)
+      [root_hist] = history_json(delivery)["messages"]
+      assert root_hist["text"] == "asking @#{expected_alice} (<@U0ALICE>) and <@U0CROSSWS>"
+
+      # Stored batch messages_json keeps raw text unchanged, so current?/3 re-read matches.
+      assert [[stored_messages]] =
+               Repo.query!(
+                 "SELECT messages_json FROM slack_group_triage_batches WHERE id = $1",
+                 [batch_id]
+               ).rows
+
+      assert hd(stored_messages)["text"] == raw_target_text
+
+      batch_struct = %{
+        tenant_id: tenant,
+        router_agent_id: router,
+        connect_id: connect["connect_id"],
+        chat_id: @channel,
+        thread_key: root,
+        target_message_id: target,
+        message_ids: [target],
+        messages_json: stored_messages
+      }
+
+      assert GroupTriage.Slack.current?(batch_struct, connect, provider_call: &SlackApi.call/5)
+    end
+
+    test "router_content combines directed_elsewhere, cached mentions, and role-specific footer within 8,000 B budget",
+         %{connect: connect, tenant: tenant} do
+      GroupTriage.Slack.clear_user_name_cache()
+      on_exit(fn -> GroupTriage.Slack.clear_user_name_cache() end)
+
+      GroupTriage.Slack.put_cached_user_name(tenant, "T0RD", "U0ALICE", "Alice Chen")
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn _group, content, _metadata, _source_id, _enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:combined_router_content, content})
+        {:ok, :queued}
+      end
+
+      # Within budget: directed_elsewhere tag combines with cached mention expansion and role footer.
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(93), %{"text" => "<@U0ALICE> please check staging 503"})
+        )
+
+      assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+      assert_received {:combined_router_content, fit_content}
+      assert byte_size(fit_content) <= 8_000
+      assert fit_content =~ "@Alice Chen (<@U0ALICE>)"
+      assert fit_content =~ "please check staging 503"
+
+      # Over 8,000 B budget: truncates earlier filler while preserving target within budget.
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(94), %{"text" => "filler-1 " <> String.duplicate("z", 3_900)})
+        )
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(95), %{"text" => "filler-2 " <> String.duplicate("z", 3_900)})
+        )
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(96), %{"text" => "<@U0ALICE> please check staging 503"})
+        )
+
+      assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+      assert_received {:combined_router_content, trimmed_content}
+      assert byte_size(trimmed_content) <= 8_000
+      assert trimmed_content =~ "please check staging 503"
+      refute trimmed_content =~ "filler-1 "
     end
   end
 end

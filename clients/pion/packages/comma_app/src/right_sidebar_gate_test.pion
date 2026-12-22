@@ -487,7 +487,7 @@ test "right sidebar P2-149: the arrows, Home and End go along the tabs, the midd
   t.dispose()
 }
 
-test "right sidebar P2-273: a participant's session history opens from the chat as a tab, and the context is a press away" {
+test "right sidebar P2-273: a participant's session history opens from the chat as a tab" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
   let fx = effects_of(m)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
@@ -518,14 +518,6 @@ test "right sidebar P2-273: a participant's session history opens from the chat 
   t.tap(x, y)
   t.run_for(300.0)
   debug_assert(rs_words(t).contains("grep_files"), "back by its tab")
-  t.click(view::Role::Button, label="Context")
-  t.run_for(300.0)
-  let title = match comma_app_state::find_task(m.tasks.get(), "t-q4") { Some(k) => k.title; None => "" }
-  debug_assert(rs_words(t).contains(title), "the Task's context again: \{joined(rs_words(t))}")
-  // (and from it the workers running)
-  t.click(view::Role::Button, label="Workers")
-  t.run_for(300.0)
-  debug_assert(rs_words(t).contains(msg("tasks_in_progress") + " · 2"), "the workers: \{joined(rs_words(t))}")
   t.dispose()
 }
 

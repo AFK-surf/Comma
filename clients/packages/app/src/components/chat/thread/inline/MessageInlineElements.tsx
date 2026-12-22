@@ -51,6 +51,7 @@ import {
   type MarkdownTree,
 } from "@comma/core/markdown";
 import { withoutAttachedImages } from "../rows/assistant/messageMarkdownImages";
+import { MessageVerificationCode } from "./MessageVerificationCode";
 import { ScreenLinkCard } from "../../../remote-screen/ScreenLink";
 import {
   screenLinkCards,
@@ -224,6 +225,9 @@ const inlineElementRenderers = {
   // Drawn after the message (MessageMacAppItemCards), not in its text.
   "mac-app-item": {
     render: () => null,
+  },
+  "verification-code": {
+    render: (part) => <MessageVerificationCode part={part} />,
   },
   "inline-task": {
     render: (part, context) => (

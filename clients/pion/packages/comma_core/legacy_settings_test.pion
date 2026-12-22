@@ -188,3 +188,11 @@ test "legacy settings at start: own computers and Salix alone as the Electron ap
   sx.start()
   debug_assert(sx.core.own_computers() && sx.core.stations_salix_only(), "salix: followed, through Salix alone")
 }
+
+test "legacy settings at start: accept all desktop switches and quick control values" {
+  let h = FakeHost::new(test_host_info())
+  let rows = "[[\"quickControlComputerEnabled\",\"true\"],[\"quickControlComputerDryRun\",\"false\"],[\"quickControlComputerUnrestricted\",\"true\"],[\"quickControlComputerEngine\",\"skydive\"],[\"quickControlComputerReasoning\",\"medium\"],[\"quickControlComputerShortcut\",\"\"],[\"voiceLabsEnabled\",\"true\"],[\"routerProfileNoticeSeen\",\"true\"],[\"routerThreadsEnabled\",\"true\"],[\"showThreadRepliesInMain\",\"true\"],[\"usageAnalyticsEnabled\",\"false\"]]"
+  h.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, rows, "null"))
+  h.start()
+  debug_assert(ls_pref(h, "usageAnalyticsEnabled") == Some("false") && ls_pref(h, "quickControlComputerEngine") == Some("skydive") && ls_pref(h, "routerThreadsEnabled") == Some("true") && ls_pref(h, "showThreadRepliesInMain") == Some("true"), "complete import")
+}

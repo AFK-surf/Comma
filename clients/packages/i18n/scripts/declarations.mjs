@@ -16,6 +16,7 @@ export function declarationInputs(directory) {
 
 const options = '{ locale?: "en" | "zh-CN" }';
 const printedOptions = '{\n    locale?: "en" | "zh-CN";\n}';
+const literal = /`(?:\\[\s\S]|\$\{i\?\.\w+\}|[^`\\$]|\$(?!\{))*`/g;
 
 // Check the whole initializer. In particular, another binding on the same
 // const statement must not disappear from the declaration. Ignore translated
@@ -31,13 +32,16 @@ function initializer(locale, name, optional, source) {
 });`
     );
   }
-  const text = source.replace(
-    /`(?:\\[\s\S]|\$\{i\?\.\w+\}|[^`\\$]|\$(?!\{))*`/g,
-    "TEXT"
-  );
+  const literals = [];
+  const text = source.replace(literal, (matched) => {
+    literals.push(matched);
+    return "TEXT";
+  });
   const result = "return /** @type {LocalizedString} */ (TEXT)";
-  if (text === `(${optional ? "" : "i"}) => {\n\t${result}\n};`) return true;
-  return (
+  if (text === `(${optional ? "" : "i"}) => {\n\t${result}\n};`) {
+    return { kind: "plain", hasInput: !optional, expr: literals[0] };
+  }
+  if (
     !optional &&
     text ===
       `(i) => {const countPlural = registry.plural("${locale}", i?.count, {});
@@ -45,7 +49,38 @@ function initializer(locale, name, optional, source) {
 \tif (countPlural === "other") ${result};
 \treturn /** @type {LocalizedString} */ ("${name}");
 };`
-  );
+  ) {
+    return { kind: "plural", hasInput: true, one: literals[0], other: literals[1] };
+  }
+  return undefined;
+}
+
+// Collapse the validated three-module output (messages/_index.js + en.js +
+// zh-CN.js) into one compact static-ESM module with identical semantics and
+// zero JSDoc/typedef/wrapper bloat.
+function compactMessages(names, en, zh) {
+  const lines = [
+    "/* eslint-disable */",
+    'import { getLocale, experimentalStaticLocale } from "../runtime.js";',
+    'import * as registry from "../registry.js";',
+    "const L=(o)=>experimentalStaticLocale??o?.locale??getLocale();",
+  ];
+  for (const name of names) {
+    const e = en.get(name);
+    const z = zh.get(name);
+    if (!e || !z) return undefined;
+    if (e.kind === "plain" && z.kind === "plain") {
+      const sig = e.hasInput || z.hasInput ? "(i,o)" : "(_,o)";
+      lines.push(`export const ${name}=${sig}=>L(o)==="en"?${e.expr}:${z.expr};`);
+    } else if (e.kind === "plural" && z.kind === "plural") {
+      lines.push(
+        `export const ${name}=(i,o)=>{const l=L(o);if(l==="en"){const c=registry.plural("en",i?.count,{});return c==="one"?${e.one}:c==="other"?${e.other}:"${name}";}const c=registry.plural("zh-CN",i?.count,{});return c==="one"?${z.one}:c==="other"?${z.other}:"${name}";};`
+      );
+    } else {
+      return undefined;
+    }
+  }
+  return lines.join("\n") + "\n";
 }
 
 // Consume the whole module in order. Each input type must have exactly one
@@ -85,6 +120,7 @@ function messages(source, locale) {
   ];
   const signatures = [];
   const names = new Set();
+  const entries = new Map();
   const annotation = /export const ([a-zA-Z_]\w*) = \/\*\* @type \{(.+?)\} \*\/ /y;
   for (const [input, fields] of inputs) {
     const body = fields
@@ -120,8 +156,14 @@ function messages(source, locale) {
     const stop = source.indexOf(end, annotation.lastIndex);
     if (stop < 0) return;
     at = stop + end.length;
-    if (!initializer(locale, name, !fields, source.slice(annotation.lastIndex, at)))
-      return;
+    const entry = initializer(
+      locale,
+      name,
+      !fields,
+      source.slice(annotation.lastIndex, at)
+    );
+    if (!entry) return;
+    if (locale) entries.set(name, entry);
     if (names.size < inputs.size) {
       const separator = locale ? "\n\n" : "\n";
       if (!source.startsWith(separator, at)) return;
@@ -129,7 +171,7 @@ function messages(source, locale) {
     }
   }
   if (at !== source.length) return;
-  return { names, text: signatures.join("") + types.join("") };
+  return { names, entries, text: signatures.join("") + types.join("") };
 }
 
 export function writeDeclarations(directory, outdir, files) {
@@ -149,6 +191,7 @@ export function writeDeclarations(directory, outdir, files) {
     output.set(name, text.slice(text.indexOf("\n") + 1));
   }
   let keys;
+  const parsed = new Map();
   for (const locale of locales) {
     const name = "messages/" + (locale || "_index");
     if (!scripts.includes(name + ".js")) return false;
@@ -161,9 +204,16 @@ export function writeDeclarations(directory, outdir, files) {
     )
       return false;
     keys = result.names;
+    parsed.set(locale, result.entries);
     output.set(name, result.text);
   }
+  const compact = compactMessages(keys, parsed.get("en"), parsed.get("zh-CN"));
   for (const [name, text] of output)
     fs.writeFileSync(join(outdir, name + ".d.ts"), text);
+  if (compact) {
+    fs.writeFileSync(join(outdir, "messages/_index.js"), compact);
+    fs.rmSync(join(outdir, "messages/en.js"), { force: true });
+    fs.rmSync(join(outdir, "messages/zh-CN.js"), { force: true });
+  }
   return true;
 }

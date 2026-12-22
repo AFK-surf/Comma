@@ -1466,6 +1466,9 @@ export const commaClientSettingsSchema = z
     // Debug: Skydive only watches and says what it would do; it never clicks or types.
     quickControlComputerReasoning: z.enum(["low", "medium", "high"]).default("medium"),
     quickControlComputerDryRun: z.boolean().default(false),
+    // Debug: Skydive may use password managers and secure fields, and Comma continues every confirmation it asks for.
+    // Settings asks the person first. An agent cannot change it (client-control).
+    quickControlComputerUnrestricted: z.boolean().default(false),
     // Reaches this person's own computers over the mesh, which their screens' cards and views need: on by default, off
     // or through Salix alone (`salix`, to test that path) in Settings › Debug. Read when the app starts.
     computerMesh: z.enum(["off", "on", "salix"]).default("on"),
@@ -1532,6 +1535,7 @@ export const commaClientSettingsPatchSchema = z
     quickControlComputerEngine: quickControlComputerEngineSchema.optional(),
     quickControlComputerReasoning: z.enum(["low", "medium", "high"]).optional(),
     quickControlComputerDryRun: z.boolean().optional(),
+    quickControlComputerUnrestricted: z.boolean().optional(),
     computerMesh: z.enum(["off", "on", "salix"]).optional(),
     meetingStartRecording: z.enum(["reminder", "auto"]).optional(),
     meetingHideRecorder: z.boolean().optional(),

@@ -308,10 +308,6 @@ defmodule CommaWeb.ChannelBridge do
         "pre_deliveries",
         json_safe(payload[:pre_deliveries] || payload["pre_deliveries"])
       )
-      |> put_present(
-        "project_knowledge",
-        project_knowledge(identity, text, source_message_id || dedupe_id)
-      )
 
     frame = %{
       "type" => "channel_inbound",
@@ -492,22 +488,6 @@ defmodule CommaWeb.ChannelBridge do
     swarm = ctx[:project_name] || "Agent Swarm"
     swarm <> " · " <> (identity[:name] || identity.role)
   end
-
-  defp project_knowledge(identity, text, key) when is_binary(text) and text != "" do
-    case SalixAgent.ProjectKnowledgeContext.retrieve_block(
-           identity.agent_id,
-           identity.cft_session_id,
-           text,
-           key
-         ) do
-      {:ok, content} -> content
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  end
-
-  defp project_knowledge(_identity, _text, _key), do: nil
 
   # Data a station gets as JSON: anything that does not encode is left out.
   defp json_safe(nil), do: nil

@@ -722,7 +722,30 @@ defmodule CommaWeb.ProactiveEvidence do
 
   defp entry_signature(%{"kind" => kind} = entry)
        when kind in ~w(github_pull_request github_issue) do
-    Map.take(entry, ~w(kind url state merged draft merged_at closed_at))
+    base =
+      Map.take(
+        entry,
+        ~w(kind url state merged draft merged_at closed_at head_sha)
+      )
+
+    comments_count = entry["comments_count"] || entry["comments"]
+
+    assignees =
+      case entry["assignees"] do
+        list when is_list(list) ->
+          list |> Enum.filter(&is_binary/1) |> Enum.uniq() |> Enum.sort()
+
+        _ ->
+          nil
+      end
+
+    base
+    |> then(fn map ->
+      if is_nil(comments_count), do: map, else: Map.put(map, "comments_count", comments_count)
+    end)
+    |> then(fn map ->
+      if is_nil(assignees), do: map, else: Map.put(map, "assignees", assignees)
+    end)
   end
 
   defp entry_signature(%{"kind" => "github_actions_run"} = entry) do
@@ -801,8 +824,10 @@ defmodule CommaWeb.ProactiveEvidence do
 
     summary
     |> maybe_put("author", issue_author(issue))
+    |> maybe_put_list("assignees", issue_assignees(issue))
     |> maybe_put("head_sha", get_in(issue, ["head", "sha"]))
     |> maybe_put_int("comments", issue["comments"])
+    |> maybe_put_int("comments_count", issue["comments"])
     |> maybe_put_int("review_comments", issue["review_comments"])
     |> maybe_put_int("changed_files", issue["changed_files"])
     |> maybe_put("merged_at", issue["merged_at"])
@@ -873,6 +898,42 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   defp summarize(_kind, _body), do: nil
+
+  defp issue_assignees(issue) when is_map(issue) do
+    from_list =
+      case issue["assignees"] do
+        list when is_list(list) ->
+          list
+          |> Enum.map(fn
+            %{"login" => login} when is_binary(login) -> String.trim(login)
+            login when is_binary(login) -> String.trim(login)
+            _ -> nil
+          end)
+          |> Enum.reject(&(&1 in [nil, ""]))
+          |> Enum.uniq()
+
+        _ ->
+          []
+      end
+
+    if from_list != [] do
+      from_list
+    else
+      case get_in(issue, ["assignee", "login"]) do
+        login when is_binary(login) ->
+          trimmed = String.trim(login)
+          if trimmed != "", do: [trimmed], else: []
+
+        _ ->
+          []
+      end
+    end
+  end
+
+  defp maybe_put_list(map, key, list) when is_list(list) and list != [],
+    do: Map.put(map, key, list)
+
+  defp maybe_put_list(map, _key, _list), do: map
 
   defp summarize_channel_after(
          owner,

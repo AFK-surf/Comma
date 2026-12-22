@@ -8,6 +8,7 @@ comma_tokens = { workspace = true }
 comma_icons = { workspace = true }
 comma_i18n = { workspace = true }
 collections = { workspace = true }
+color = { workspace = true }
 utf16 = { workspace = true }
 halt = { workspace = true }
 dmath = { workspace = true }

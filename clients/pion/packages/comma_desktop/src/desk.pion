@@ -36,6 +36,9 @@ pub let DESK_FILES : ImmArray[String] = ImmArray::from_array(["desktop-prefs.jso
 ///|
 /// What the desk worker is asked.
 pub enum DeskCmd {
+  ScanCrashes(String, Int, Bool)
+  PollIdle(AtomicInt)
+  FinishCrash(String, Bool)
   // (the data directory)
   Load(String)
   // (a file and its new text)
@@ -75,6 +78,7 @@ pub enum DeskCmd {
 ///|
 /// What it says.
 pub enum DeskEv {
+  CrashText(String, String, Int)
   // (the preferences' JSON and the site permissions' JSON: "" where none were kept)
   Loaded(String, String)
   Saved(String, Bool)
@@ -186,9 +190,17 @@ pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
 }
 
 ///|
-/// Same as `desk_step` with injectable `sleep_guard` ports for deterministic tests.
-pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_guard~ : SleepGuardPorts = os_sleep_guard_ports()) -> Unit {
+/// Same as `desk_step` with injectable sleep guard and system idle readings.
+pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_guard~ : SleepGuardPorts = os_sleep_guard_ports(), read_idle~ : () -> Double = hostapi::system_idle_seconds, now_sec~ : () -> Int64 = fn() { clock_now_ms(w) / 1000L }) -> Unit {
   match cmd {
+    DeskCmd::FinishCrash(path, queued) => finish_crash(path, queued)
+    // Publish only the threshold, without a reply event that wakes the window.
+    DeskCmd::PollIdle(result) => result.store(if read_idle() >= 30.0 { 1 } else { 0 })
+    DeskCmd::ScanCrashes(dir, generation, discard) => {
+      scan_crashes(dir, now_sec(), ls_fs_read_text, fn(path, text) {
+        emit(DeskEv::CrashText(path, text, generation))
+      }, discard~)
+    }
     DeskCmd::Load(dir) => {
       let read = fn(name : String) -> String {
         match fs_read(w, dir + "/" + name) {
@@ -822,6 +834,10 @@ fn DeskHost::save(self : DeskHost, name : String, text : String) -> Unit {
 
 fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
   match ev {
+    DeskEv::CrashText(path, text, generation) => {
+      let queued = generation == self.bridge.model.analytics_gate.generation() && report_crash(self.bridge, text)
+      let _ = self.worker.send(DeskCmd::FinishCrash(path, queued))
+    }
     DeskEv::Loaded(prefs, sites) => {
       self.loaded = true
       if prefs != "" {

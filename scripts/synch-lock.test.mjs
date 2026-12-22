@@ -113,6 +113,33 @@ async function fixture(root, port, lockBucket) {
 
 // Each case owns its gateway, temporary repositories and child processes.
 describe("Synch cache locks", { concurrency: 3 }, () => {
+  test("a save with a budget waits briefly for a held lock and stops its own stalled upload", async () => {
+    const root = mkdtempSync(join(tmpdir(), "synch-lock-"));
+    const gw = gateway({ lockBucket: "locks", stallUploads: true });
+    await new Promise((resolve) => gw.server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { env } = await fixture(root, gw.server.address().port, "locks");
+      delete env.SYNCH_LOCK_WAIT; // the 600 s default, which the budget overrides
+      const archive = join(root, "cache.tar");
+      writeFileSync(archive, "x".repeat(4096));
+      const machine = (await run("bash", ["-c", 'echo "$(uname -s)-$(uname -m)"'])).stdout.trim();
+      gw.locks.set(`locks/comma-cache/v2/${machine}/fixture/k.tar`, "elsewhere");
+      const { stdout, stderr } = await run(
+        "bash",
+        [snapshot, "save", "fixture", "k", archive, "mutable"],
+        { env: { ...env, RUNNER_OS: "macOS", SYNCH_SAVE_BUDGET: "6" } },
+      );
+      assert.match(stdout, /still held after 3s; proceeding without it/);
+      // Stopped by the budget (--max-time), not by the 30 s speed limit.
+      assert.match(stderr, /Operation timed out/);
+      assert.match(stdout, /could not publish k/);
+    } finally {
+      gw.server.closeAllConnections();
+      gw.server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("jobs checking out the same commit at once publish its snapshot once", async () => {
     const root = mkdtempSync(join(tmpdir(), "synch-lock-"));
     const gw = gateway({ lockBucket: "locks" });
@@ -203,33 +230,6 @@ describe("Synch cache locks", { concurrency: 3 }, () => {
       assert.match(stdout, /still held after 1s; proceeding without it/);
       assert.match(stdout, /Synch git: published/);
     } finally {
-      gw.server.close();
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  test("a save with a budget waits briefly for a held lock and stops its own stalled upload", async () => {
-    const root = mkdtempSync(join(tmpdir(), "synch-lock-"));
-    const gw = gateway({ lockBucket: "locks", stallUploads: true });
-    await new Promise((resolve) => gw.server.listen(0, "127.0.0.1", resolve));
-    try {
-      const { env } = await fixture(root, gw.server.address().port, "locks");
-      delete env.SYNCH_LOCK_WAIT; // the 600 s default, which the budget overrides
-      const archive = join(root, "cache.tar");
-      writeFileSync(archive, "x".repeat(4096));
-      const machine = (await run("bash", ["-c", 'echo "$(uname -s)-$(uname -m)"'])).stdout.trim();
-      gw.locks.set(`locks/comma-cache/v2/${machine}/fixture/k.tar`, "elsewhere");
-      const { stdout, stderr } = await run(
-        "bash",
-        [snapshot, "save", "fixture", "k", archive, "mutable"],
-        { env: { ...env, RUNNER_OS: "macOS", SYNCH_SAVE_BUDGET: "6" } },
-      );
-      assert.match(stdout, /still held after 3s; proceeding without it/);
-      // Stopped by the budget (--max-time), not by the 30 s speed limit.
-      assert.match(stderr, /Operation timed out/);
-      assert.match(stdout, /could not publish k/);
-    } finally {
-      gw.server.closeAllConnections();
       gw.server.close();
       rmSync(root, { recursive: true, force: true });
     }

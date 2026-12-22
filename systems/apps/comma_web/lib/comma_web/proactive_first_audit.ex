@@ -228,7 +228,13 @@ defmodule CommaWeb.ProactiveFirstAudit do
                     if candidates == [] do
                       {:ok, :empty}
                     else
-                      locale = Accounts.locale(profile.user_id)
+                      locale =
+                        CommaWeb.ProactiveOwnerContext.resolve_home_locale(
+                          ctx.group_id,
+                          home,
+                          [],
+                          Accounts.locale(profile.user_id)
+                        )
 
                       select_and_deliver(
                         user,
@@ -512,7 +518,9 @@ defmodule CommaWeb.ProactiveFirstAudit do
                  profile,
                  home_msg,
                  ctx_request_id,
-                 opts
+                 opts,
+                 bounded_ctx,
+                 text
                ) do
             :ok -> {:ok, {:delivered, length(kept_selected)}}
             {:error, reason} -> {:error, {:router_context_failed, reason}}
@@ -589,14 +597,31 @@ defmodule CommaWeb.ProactiveFirstAudit do
     }
   end
 
-  defp ensure_router_context(pg_scope, group_id, home, profile, home_msg, ctx_request_id, opts) do
+  defp ensure_router_context(
+         pg_scope,
+         group_id,
+         home,
+         profile,
+         home_msg,
+         ctx_request_id,
+         opts,
+         bounded_ctx \\ nil,
+         rendered_text \\ nil
+       ) do
     msg_id = home_msg["message_id"]
 
     if router_context_committed?(pg_scope, ctx_request_id, msg_id) do
       :ok
     else
-      stored = get_in(home_msg, ["metadata", "proactive_router_context"]) || %{}
-      text = extract_message_text(home_msg)
+      stored =
+        if is_map(bounded_ctx) and map_size(bounded_ctx) > 0,
+          do: bounded_ctx,
+          else: get_in(home_msg, ["metadata", "proactive_router_context"]) || %{}
+
+      text =
+        if is_binary(rendered_text) and rendered_text != "",
+          do: rendered_text,
+          else: extract_message_text(home_msg)
 
       router_ctx = %{
         "event" => "proactive_first_audit_posted",

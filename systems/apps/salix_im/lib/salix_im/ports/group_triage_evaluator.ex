@@ -4,7 +4,8 @@ defmodule SalixIM.Ports.GroupTriageEvaluator do
 
   `request` holds the batch: `provider`, `capabilities`, `chat_name`,
   `in_thread`, `target_message_id`, `messages` (`message_id`, `sender_name`,
-  `text`, `sent_at_ms`), `recent_context`, optional `team_context`, optional
+  `text`, `sent_at_ms`, optional `reply_to_message_id`, optional
+  `directed_elsewhere`), `recent_context`, optional `team_context`, optional
   `team_knowledge` (active shared facts and decisions from the Swarm's
   `triage_context_entries`), `allowed_emoji`, `expression_context` (platform
   standard/custom emojis, observed reactions, and guidance), and `silence_reasons`.

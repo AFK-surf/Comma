@@ -1,0 +1,220 @@
+// Main instance only. Read the native recorder's bounded text format on the
+// desk worker. A dump, symlink, stale file or malformed name never reaches read.
+import "comma_app_state"
+import "comma_bridge"
+import "json"
+import "ui"
+
+fn scan_crashes(dir : String, now : Int64, read : (String) -> Option[String], found : (String, String) -> Unit, discard~ : Bool = false) -> Unit {
+  if ls_fs_kind(dir) != "dir" { return }
+  let names = match ls_fs_list_dir_whole(dir) { Some(xs) => xs; None => return }
+  for name in names {
+    if !name.starts_with("crash-") || !name.ends_with(".txt") { continue }
+    let parts = name.slice(0, name.length() - 4).to_string().split("-")
+    if parts.length() != 3 || crash_number(parts[2]) < 0L { continue }
+    let epoch = crash_number(parts[1])
+    if epoch < 0L || epoch > now || now - epoch > 604800L { continue }
+    let path = dir + "/" + name
+    if ls_fs_kind(path + ".sent") != "none" || ls_fs_kind(path + ".pending") != "none" || !ls_fs_kind(path).starts_with("file:") { continue }
+    let size = ls_fs_size(path)
+    if size <= 0L || size > 4095L { continue }
+    // On opt-in retire pre-existing reports without reading their contents.
+    if discard {
+      let _ = native_mkdir_exclusive(path + ".sent")
+      continue
+    }
+    match read(path) {
+      Some(text) => {
+        // Reserve before crossing threads. A crash between enqueue and receipt
+        // must not replay the same report. A declined handoff releases the slot.
+        if native_mkdir_exclusive(path + ".pending") == 0 {
+          if ls_fs_kind(path + ".sent") == "none" {
+            found(path, text)
+          } else {
+            let _ = ls_fs_rmdir_empty(path + ".pending")
+          }
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+fn finish_crash(path : String, queued : Bool) -> Unit {
+  if queued {
+    let _ = ls_fs_rename_dir(path + ".pending", path + ".sent")
+  } else {
+    let _ = ls_fs_rmdir_empty(path + ".pending")
+  }
+}
+
+fn crash_summary(text : String) -> Option[comma_app_state::AnalyticsEvent] {
+  let props : Array[(String, json::Json)] = []
+  let mut trail = false
+  let mut last = ""
+  for line in text.split("\n") {
+    if trail {
+      if line != "" { last = line }
+      continue
+    }
+    if line == "breadcrumbs:" {
+      trail = true
+      continue
+    }
+    let pair = line.split("=")
+    if pair.length() != 2 { continue }
+    let value = pair[1]
+    match pair[0] {
+      "version" => props.push(("crash_version", json::Json::Str(value)))
+      "commit" => props.push(("crash_commit", json::Json::Str(value)))
+      "channel" => props.push(("crash_channel", json::Json::Str(value)))
+      "exception" => props.push(("crash_kind", json::Json::Str("exception:" + value)))
+      "signal" => {
+        let kind = match value {
+          "11" => "sigsegv"
+          "6" => "sigabrt"
+          "7" => "sigbus"
+          "10" => "sigbus"
+          "8" => "sigfpe"
+          "4" => "sigill"
+          _ => return None
+        }
+        props.push(("crash_kind", json::Json::Str(kind)))
+      }
+      _ => ()
+    }
+  }
+  props.push(("last_breadcrumb", json::Json::Str(last)))
+  comma_app_state::analytics_sanitize(comma_app_state::AnalyticsEvent::{ name: "comma_crash_summary", props })
+}
+
+fn report_crash(b : comma_bridge::Bridge, text : String) -> Bool {
+  match crash_summary(text) {
+    Some(e) => b.analytics_summary(e)
+    None => false
+  }
+}
+
+// Fixed slots, allocated once. Route payloads (including conversation IDs)
+// never enter the accumulator.
+struct FrameWindow {
+  mut start : Int64
+  mut slow : Int
+  mut slower : Int
+  mut peak : Double
+  mut idle : Int
+  counts : Array[Int]
+}
+
+fn FrameWindow::new(start : Int64) -> FrameWindow {
+  FrameWindow::{ start, slow: 0, slower: 0, peak: 0.0, idle: 0, counts: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+fn FrameWindow::sample(self : FrameWindow, ms : Double, idle : Bool, route : Int) -> Unit {
+  if ms > 50.0 { self.slow = self.slow + 1 }
+  if ms > 100.0 { self.slower = self.slower + 1 }
+  if ms > self.peak { self.peak = ms }
+  if idle { self.idle = self.idle + 1 }
+  self.counts[route] = self.counts[route] + 1
+}
+
+fn FrameWindow::flush(self : FrameWindow, now : Int64, quit : Bool) -> Option[comma_app_state::AnalyticsEvent] {
+  if !quit && now - self.start < 600000L { return None }
+  let mut top = 0
+  for i in 0..<self.counts.length() {
+    if self.counts[i] > self.counts[top] { top = i }
+  }
+  let event = if self.slow > 0 || self.idle >= 60 {
+    Some(comma_app_state::AnalyticsEvent::{ name: "comma_frame_summary", props: [
+      ("route", json::Json::Str(comma_app_state::summary_place(top))),
+      ("long_frames_50ms", json::Json::Int(self.slow.to_int64())),
+      ("long_frames_100ms", json::Json::Int(self.slower.to_int64())),
+      ("max_frame_ms", json::Json::Int(self.peak.ceil().to_int64())),
+      ("idle_redraw_count", json::Json::Int(self.idle.to_int64())),
+    ] })
+  } else { None }
+  self.start = now
+  self.slow = 0
+  self.slower = 0
+  self.peak = 0.0
+  self.idle = 0
+  for i in 0..<self.counts.length() { self.counts[i] = 0 }
+  event
+}
+
+// The render thread sets -1 while pending. The worker publishes 1 for idle, 0 otherwise.
+// Date the result from dispatch so a slow worker cannot refresh a stale sample.
+// Both timestamps stay on the render thread. No worker reply wakes the UI.
+struct IdlePoll {
+  result : AtomicInt
+  mut valid : Bool
+  mut requested : Int64
+  mut idle_at : Int64
+}
+
+fn IdlePoll::new() -> IdlePoll {
+  IdlePoll::{ result: AtomicInt::new(0), valid: false, requested: -500L, idle_at: -2001L }
+}
+
+fn IdlePoll::idle(self : IdlePoll, now : Int64, worker : ui::Worker[DeskCmd, DeskEv]) -> Bool {
+  let answer = self.result.load()
+  if answer >= 0 && now - self.requested >= 500L {
+    self.idle_at = if self.valid && answer == 1 { self.requested } else { -2001L }
+    self.valid = true
+    self.requested = now
+    self.result.store(-1)
+    if !worker.send(DeskCmd::PollIdle(self.result)) { self.result.store(0) }
+  }
+  if !self.valid { return false }
+  match self.result.load() {
+    1 => now - self.requested <= 2000L
+    0 => false
+    _ => now - self.idle_at <= 2000L
+  }
+}
+
+// No timer or wakeup. The first presented main-window frame past ten minutes
+// closes the window. Invar times work through present, excluding sleep.
+fn install_diagnostics(b : comma_bridge::Bridge, dir : String, worker : ui::Worker[DeskCmd, DeskEv], now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, observe~ : ((ui::FrameStats) -> Unit) -> Int = ui::on_frame_stats) -> () -> Bool {
+  let gate = b.model.analytics_gate
+  let poll = IdlePoll::new()
+  let mut generation = -1
+  let mut scanned = false
+  let mut hook = -1
+  let mut frames = FrameWindow::new(0L)
+  let send = fn(now : Int64, quit : Bool) -> Bool {
+    if generation != gate.generation() { return false }
+    match frames.flush(now, quit) {
+      Some(e) => b.analytics_summary(e)
+      None => false
+    }
+  }
+  let before = ui::on_before_frame(fn() {
+    if generation != gate.generation() && hook >= 0 {
+      ui::remove_frame_stats(hook)
+      hook = -1
+    }
+    if hook < 0 && b.analytics_ready() {
+      generation = gate.generation()
+      if !scanned && dir != "" {
+        scanned = worker.send(DeskCmd::ScanCrashes(dir, generation, gate.declined_in_run()))
+      }
+      // Keep at most one outstanding command even across a rapid off/on.
+      poll.valid = false
+      frames = FrameWindow::new(now_ms())
+      hook = observe(fn(stats) {
+        if stats.wid != 0 || generation != gate.generation() { return }
+        let now = now_ms()
+        let idle = poll.idle(now, worker) && stats.perf.tree_laid == 0 && (stats.perf.painted || stats.perf.looks)
+        let slot = comma_app_state::summary_slot(b.model.route.get(), b.model.settings.get() is Some(_))
+        frames.sample(stats.total_ms, idle, slot)
+        if now - frames.start >= 600000L { let _ = send(now, false) }
+      })
+    }
+  })
+  fn() {
+    ui::remove_before_frame(before)
+    if hook >= 0 { ui::remove_frame_stats(hook) }
+    send(now_ms(), true)
+  }
+}

@@ -102,6 +102,14 @@ pub fn Core::station_duplex(self : Core, key : String) -> Option[StationDuplexVi
   }
 }
 
+/// Read the route in the stream's workspace even during a workspace change.
+pub fn Core::screen_via(self : Core, key : String) -> String {
+  match self.stations.duplexes.get(key) {
+    Some(d) if d.phase == DuplexPhase::Open => self.station_via(d.ws, d.station)
+    _ => ""
+  }
+}
+
 ///|
 /// Moves whenever a two-way stream changed or received a piece of its body.
 pub fn Core::version_duplex(self : Core) -> Int {
@@ -668,7 +676,10 @@ pub fn listed_screen(id : String, item : json::Json) -> ListedScreen {
     agent: match item.get("agent") { Some(json::Json::Bool(b)) => b; _ => false },
     closable: instance != "" && (match caps.get("closable") { Some(json::Json::Bool(b)) => b; _ => false }),
     buttons: names("buttons", ["home", "lock", "volume", "rotate"]),
-    poses: names("poses", ["closed", "book", "open"]),
+    // screen-views.ts projects the six postures only for a continuous hinge.
+    poses: if caps.get("hinge") is Some(json::Json::Bool(true)) {
+      ["coverPortrait", "coverLandscape", "tent", "laptop", "innerLandscape", "innerPortrait"]
+    } else { names("poses", ["closed", "book", "open"]) },
     phone: device && (match item.get("phone") { Some(json::Json::Bool(b)) => b; _ => false }),
   }
 }
@@ -723,5 +734,13 @@ fn Core::screen_asked(self : Core, key : String, r : Result[json::Json, (String,
       Err((code, why)) => self.duplex_fail(key, if code == "machine_offline" { "unreachable" } else { code }, why)
     }
     _ => ()
+  }
+}
+
+// Account-local like screen-views.ts: sign-out removes the preference with the account.
+pub fn Core::screen_quality(self : Core) -> String {
+  match self.kept_json("screens:quality") {
+    Some(json::Json::Str(q)) if self.account_key != "" && ["smooth", "hd", "original"].contains(q) => q
+    _ => "auto"
   }
 }

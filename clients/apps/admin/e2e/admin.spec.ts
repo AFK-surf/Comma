@@ -1549,7 +1549,7 @@ async function installSignedInAdmin(
   type WorkspaceAgentModel = {
     agent_id: string;
     role: "router" | "worker";
-    source: "pinned" | "platform_default";
+    source: "pinned" | "platform_default" | "org_policy";
     model: string;
     provider: string;
     reasoning_effort: string | null;

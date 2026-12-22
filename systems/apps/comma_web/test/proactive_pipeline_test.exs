@@ -852,9 +852,25 @@ defmodule CommaWeb.ProactivePipelineTest do
       assert shared_prefix == binary_part(untrusted_json, 0, schema_u)
 
       for key <-
-            ~w(outputLanguage timezone currentTime memberIdentity member standingMemory notebook matters conversation) do
+            ~w(outputLanguage timezone memberIdentity member standingMemory notebook matters conversation) do
         assert String.contains?(shared_prefix, ~s("#{key}":))
       end
+
+      # A later check, and a round that may not investigate, keep the system
+      # message and the owner context byte for byte.
+      [sys_last, %{content: last_json}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_a_r2,
+          "zh-CN",
+          "Asia/Shanghai",
+          DateTime.add(@now, 900, :second),
+          allow_investigate: false
+        )
+
+      assert sys_last == sys_a
+      assert String.starts_with?(last_json, shared_prefix)
+      assert Jason.decode!(last_json)["canInvestigate"] == false
+      assert Jason.decode!(slack_json)["canInvestigate"] == true
 
       assert String.contains?(shared_prefix, "Check staging health")
       assert schema_s / byte_size(slack_json) > 0.50
@@ -1508,6 +1524,107 @@ defmodule CommaWeb.ProactivePipelineClockTest do
       end
     end
 
+    test "calls, the retry and new matters fit the batch's remaining time" do
+      test_pid = self()
+
+      ports = %{
+        decide: :skip,
+        batch_deadline_ms: SystemsClock.monotonic_time(:millisecond) + 30_000,
+        llm: fn round_input, opts ->
+          id = hd(round_input["candidates"])["id"]
+          send(test_pid, {:call, id, opts[:timeout_ms]})
+          SystemsClock.advance(if id == "1", do: 10_000, else: 6_000)
+
+          if id == "1" and opts[:timeout_ms] < 30_000,
+            do: quiet_answer(id),
+            else: {:error, {:model_error, "transport_error"}}
+        end
+      }
+
+      {pairs, _metas} = Pipeline.screen_batch(Enum.map(~w(1 2 3), &mk_item/1), %{}, ports)
+
+      # 30 s for the first call, 20 s for its retry, 10 s for the second matter,
+      # whose retry would have 4 s left and does not start, nor does the third.
+      assert_received {:call, "1", 30_000}
+      assert_received {:call, "1", 20_000}
+      assert_received {:call, "2", 10_000}
+      refute_received {:call, _id, _timeout}
+
+      assert [
+               {_, {:ok, {:settle, "briefing", _}}},
+               {_, {:error, {:model_error, "transport_error"}}},
+               {_, {:error, :batch_aborted}}
+             ] = pairs
+    end
+
+    test "a call that reached its own limit is a timeout, one that the batch cut short is not" do
+      for {batch_ms, call_ms, error} <- [
+            {48_000, 45_000, :model_timed_out},
+            {20_000, 20_000, :batch_aborted}
+          ] do
+        ports = %{
+          decide: :skip,
+          call_timeout_ms: 45_000,
+          batch_deadline_ms: SystemsClock.monotonic_time(:millisecond) + batch_ms,
+          llm: fn _round_input, opts ->
+            assert opts[:timeout_ms] == call_ms
+            SystemsClock.advance(call_ms)
+            {:error, :model_timed_out}
+          end
+        }
+
+        assert {[{_matter, {:error, ^error}}], _meta} =
+                 Pipeline.screen_batch([mk_item("1")], %{}, ports)
+      end
+    end
+
+    test "the batch's end cuts a stalled matter off without counting it as a failure" do
+      test_pid = self()
+
+      ports = %{
+        decide: :skip,
+        screen_concurrency: 2,
+        screen_timeout_ms: 60_000,
+        batch_deadline_ms: SystemsClock.monotonic_time(:millisecond) + 20_000,
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          send(test_pid, {:started, id, self()})
+
+          receive do
+            :release -> quiet_answer(id)
+          end
+        end
+      }
+
+      batch_task =
+        Task.async(fn -> Pipeline.screen_batch(Enum.map(~w(1 2 3), &mk_item/1), %{}, ports) end)
+
+      receive do
+        {:started, "1", _pid} -> :ok
+      end
+
+      SystemsClock.run_for(6_000)
+
+      p2 =
+        receive do
+          {:started, "2", pid} -> pid
+        end
+
+      SystemsClock.run_for(10_000)
+      send(p2, :release)
+      SystemsClock.settle()
+      SystemsClock.run_for(4_000)
+
+      {pairs, _metas} = Task.await(batch_task, :infinity)
+      refute_received {:started, "3", _pid}
+
+      assert [
+               {_, {:error, :batch_aborted}},
+               {_, {:ok, {:settle, "briefing", _}}},
+               {_, {:error, :batch_aborted}}
+             ] = pairs
+    end
+
     test "stalled warm-up item #1 times out at screen_timeout_ms without blocking or re-running tail items" do
       test_pid = self()
       calls = :atomics.new(4, [])
@@ -1846,6 +1963,668 @@ defmodule CommaWeb.ProactivePipelineClockTest do
                :llm_screen,
                :batch_aborted
              ]
+    end
+  end
+
+  describe "Lever 1 R1 regressions" do
+    test "Jev resolved escalates on 21st active_home_keys and real local_context" do
+      test_pid = self()
+
+      jev_resolved = %{
+        "answers" => %{
+          "decision" => %{
+            "choice" => "resolved",
+            "probabilities_bp" => %{
+              "briefing" => 400,
+              "resolved" => 9_300,
+              "interrupt" => 50,
+              "ask" => 50,
+              "signal" => 100,
+              "unclear" => 100
+            }
+          }
+        }
+      }
+
+      matter = %{
+        "id" => "m-jev-21",
+        "sourceId" => "src-outlook",
+        "toolkit" => "outlook",
+        "url" => "https://outlook.office.com/mail/id/msg-acct-21",
+        "title" => "[Resolved] Billing alert for acct-prod-21",
+        "excerpt" => "Balance restored for acct-prod-21.",
+        "relationship" => "in_your_inbox",
+        "arrivedAt" => DateTime.add(@now, -120, :second)
+      }
+
+      matter_key = CommaWeb.ProactiveCheck.Closure.item_key(matter)
+
+      # 20 handled matters in `known`, 21st same-key active notify in `active_home_keys`, no open_threads.
+      twenty_handled =
+        for i <- 1..20 do
+          %{
+            "id" => "m#{i}",
+            "key" => "src-outlook:handled-#{i}",
+            "subject" => "Handled matter #{i}",
+            "state" => "handled",
+            "decision" => "notify",
+            "changedAt" => "2026-12-21T08:00:00Z"
+          }
+        end
+
+      ports_21 = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: fn _args, "proactive_pregate", _deadline -> {:ok, jev_resolved} end,
+        llm: fn _input, _opts ->
+          send(test_pid, :llm_escalated_21st)
+
+          {:ok,
+           %{
+             "id" => "m-jev-21",
+             "decision" => "resolved",
+             "role" => "reference",
+             "link" => "account",
+             "code" => false,
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "repeats" => false,
+             "continues" => nil,
+             "reason" => "Confirmed resolved",
+             "message" => nil
+           }}
+        end
+      }
+
+      res_21 =
+        Pipeline.run(
+          [matter],
+          %{statements: [], known: twenty_handled, active_home_keys: MapSet.new([matter_key])},
+          ports_21
+        )
+
+      assert_received :llm_escalated_21st
+      assert [{_, {:ok, {:settle, "resolved", _}}}] = res_21.screened
+
+      # Real `local_context` match escalates Jev `resolved` and passes the computed local_context into LLM without recomputing.
+      local_env_counter = :atomics.new(1, signed: false)
+
+      replay_env =
+        CommaWeb.ProactiveResearch.from_replay(
+          %{
+            "pool_items" => [
+              %{
+                "app" => "Outlook",
+                "title" => "[Alert] Billing alert for acct-prod-21",
+                "url" => "https://outlook.office.com/mail/id/msg-acct-21-alert",
+                "excerpt" => "acct-prod-21 balance exhausted",
+                "context" => %{"text" => "acct-prod-21 balance exhausted"}
+              }
+            ]
+          },
+          matter["url"]
+        )
+
+      ports_local_ctx = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: fn _args, "proactive_pregate", _deadline -> {:ok, jev_resolved} end,
+        sources: %{
+          research_env: fn _m ->
+            :atomics.add(local_env_counter, 1, 1)
+            replay_env
+          end
+        },
+        llm: fn input, _opts ->
+          send(test_pid, {:llm_escalated_local, input["relatedContext"]})
+
+          {:ok,
+           %{
+             "id" => "m-jev-21",
+             "decision" => "resolved",
+             "role" => "reference",
+             "link" => "account",
+             "code" => false,
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "repeats" => false,
+             "continues" => nil,
+             "reason" => "Resolved matching local alert",
+             "message" => nil
+           }}
+        end
+      }
+
+      res_local = Pipeline.run([matter], %{statements: [], known: []}, ports_local_ctx)
+      assert_received {:llm_escalated_local, [_ | _]}
+      assert :atomics.get(local_env_counter, 1) == 1
+      assert [{_, {:ok, {:settle, "resolved", _}}}] = res_local.screened
+    end
+
+    test "meeting_prep plain Daily Standup matches priorAdvice via open_threads and local_context" do
+      test_pid = self()
+      pr_url = "https://github.com/acme/console/pull/512"
+
+      prep_matter = %{
+        "id" => "prep-standup-1",
+        "sourceId" => "meeting_prep",
+        "toolkit" => "googlecalendar",
+        "url" => "https://calendar.example/e/standup",
+        "title" => "Daily Standup",
+        "excerpt" => "Daily Standup",
+        "relationship" => "upcoming_meeting_prep",
+        "meeting_prep" => true,
+        "facts" => %{
+          "start" => DateTime.to_iso8601(DateTime.add(@now, 15 * 60, :second)),
+          "end" => DateTime.to_iso8601(DateTime.add(@now, 45 * 60, :second))
+        },
+        "arrivedAt" => @now
+      }
+
+      known_pr = %{
+        "id" => "m1",
+        "key" => "src-gh:pr-512",
+        "subject" => "PR #512 merge status",
+        "state" => "handled",
+        "decision" => "notify",
+        "sourceUrl" => pr_url,
+        "changedAt" => "2026-12-21T08:00:00Z",
+        "_entry" => %{
+          "decision" => %{"decision" => "notify", "reason" => "internal reason"},
+          "advised_text" => "PR #512 was already merged via queue yesterday."
+        }
+      }
+
+      llm_stub_for = fn tag ->
+        fn input, _opts ->
+          send(test_pid, {:standup_matched_prior, tag, input["matchedPriorAdvice"]})
+
+          {:ok,
+           %{
+             "id" => "prep-standup-1",
+             "decision" => "briefing",
+             "role" => "calendar",
+             "link" => "conversation",
+             "code" => false,
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "repeats" => false,
+             "continues" => nil,
+             "reason" => "Already explained",
+             "message" => nil
+           }}
+        end
+      end
+
+      # (a) URL in notebook open_threads section (NOT in calendar body)
+      notebook_with_pr = """
+      # Comma notebook
+
+      ## What you may have left open
+      - Check Daily Standup update for #{pr_url}
+      """
+
+      Pipeline.run(
+        [prep_matter],
+        %{statements: [], known: [known_pr], notebook: notebook_with_pr},
+        %{
+          clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+          llm: llm_stub_for.(:case_a)
+        }
+      )
+
+      assert_received {:standup_matched_prior, :case_a,
+                       [
+                         %{
+                           "matterId" => "m1",
+                           "priorAdvice" => "PR #512 was already merged via queue yesterday."
+                         }
+                       ]}
+
+      # (b) URL in local_context pool item (NOT in calendar body, NOT in notebook)
+      prep_matter_local = %{
+        prep_matter
+        | "title" => "Daily Standup",
+          "excerpt" => "Daily Standup",
+          "facts" => Map.put(prep_matter["facts"], "attendeesSummary", "maya@example.com")
+      }
+
+      replay_env =
+        CommaWeb.ProactiveResearch.from_replay(
+          %{
+            "pool_items" => [
+              %{
+                "app" => "GitHub",
+                "title" => "PR #512 retry backoff update",
+                "url" => pr_url,
+                "excerpt" => "maya@example.com updated PR #512 before standup",
+                "context" => %{"text" => "maya@example.com updated PR #512 before standup"}
+              }
+            ]
+          },
+          prep_matter_local["url"]
+        )
+
+      Pipeline.run(
+        [prep_matter_local],
+        %{statements: [], known: [known_pr], notebook: nil},
+        %{
+          clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+          sources: %{research_env: fn _ -> replay_env end},
+          llm: llm_stub_for.(:case_b)
+        }
+      )
+
+      assert_received {:standup_matched_prior, :case_b,
+                       [
+                         %{
+                           "matterId" => "m1",
+                           "priorAdvice" => "PR #512 was already merged via queue yesterday."
+                         }
+                       ]}
+
+      # (c) P2-2: PR URL appears ONLY in local_context excerpt (not in structured url field or calendar body).
+      replay_env_excerpt =
+        CommaWeb.ProactiveResearch.from_replay(
+          %{
+            "memory" => [
+              %{
+                "path" => "/memory/semantic/notes.md",
+                "text" => "maya@example.com tracks standup item #{pr_url} for queue merge"
+              }
+            ]
+          },
+          prep_matter_local["url"]
+        )
+
+      Pipeline.run(
+        [prep_matter_local],
+        %{statements: [], known: [known_pr], notebook: nil},
+        %{
+          clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+          sources: %{research_env: fn _ -> replay_env_excerpt end},
+          llm: llm_stub_for.(:case_c)
+        }
+      )
+
+      assert_received {:standup_matched_prior, :case_c,
+                       [
+                         %{
+                           "matterId" => "m1",
+                           "priorAdvice" => "PR #512 was already merged via queue yesterday."
+                         }
+                       ]}
+    end
+
+    test "KV-cache prefix is byte-identical, lookup memoizes, no reason fallback, no bare ref" do
+      test_pid = self()
+      pr_url = "https://github.com/acme/console/pull/777"
+      lookup_counter = :atomics.new(1, signed: false)
+
+      known = [
+        %{
+          "id" => "m1",
+          "key" => "src-gh:pr-777",
+          "subject" => "PR #777 status",
+          "state" => "active",
+          "decision" => "notify",
+          "reason" => "INTERNAL_REASON_MUST_NOT_LEAK",
+          "sourceUrl" => pr_url,
+          "changedAt" => "2026-12-21T08:00:00Z",
+          "_entry" => %{"decision" => %{"decision" => "notify", "reason" => "INTERNAL_REASON"}}
+        },
+        %{
+          "id" => "m2",
+          "key" => "src-gh:no-advice",
+          "subject" => "SUBJECT_MUST_NOT_LEAK",
+          "state" => "active",
+          "decision" => "notify",
+          "reason" => "REASON_MUST_NOT_LEAK",
+          "sourceUrl" => "https://github.com/acme/console/pull/888",
+          "changedAt" => "2026-12-21T07:00:00Z",
+          "_entry" => %{
+            "decision" => %{"decision" => "notify", "reason" => "REASON_MUST_NOT_LEAK"}
+          }
+        }
+      ]
+
+      # P1-6: when lookup returns :not_advised and no advised_text exists, matchedPriorAdvice is empty (no reason/subject fallback).
+      no_advice_item = %{
+        "id" => "cand-no-advice",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => "https://github.com/acme/console/pull/888",
+        "title" => "PR #888",
+        "excerpt" => "Update on PR #888"
+      }
+
+      assert [] ==
+               CommaWeb.ProactiveCheck.Screening.matched_prior_advice(
+                 known,
+                 [no_advice_item],
+                 lookup_fn: fn _ -> :not_advised end
+               )
+
+      # P2-3 + P2-4: bare sourceRef alone does NOT match when key and URL differ (real top-level threadId/messageId).
+      bare_ref_known = [
+        %{
+          "id" => "m3",
+          "key" => "other-account:thread-9",
+          "sourceRef" => "thread-9",
+          "decision" => "notify",
+          "changedAt" => "2026-12-21T07:00:00Z",
+          "_entry" => %{"advised_text" => "Should not match via bare sourceRef"}
+        }
+      ]
+
+      assert [] ==
+               CommaWeb.ProactiveCheck.Screening.matched_prior_advice(
+                 bare_ref_known,
+                 [
+                   %{
+                     "id" => "cand-ref",
+                     "sourceId" => "src-mail-2",
+                     "toolkit" => "gmail",
+                     "url" => "https://mail.google.com/mail/u/0/#inbox/other-msg",
+                     "threadId" => "thread-9",
+                     "messageId" => "msg-9"
+                   }
+                 ]
+               )
+
+      # P2-2: batch with 2 matching items + 1 non-matching item:
+      # (1) ownerContext JSON prefix before `"contentSchema"` is byte-identical across all 3 items;
+      # (2) lookup_prior_advice is called only ONCE for `"src-gh:pr-777"`.
+      item_match_1 = %{
+        "id" => "batch-match-1",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => pr_url,
+        "title" => "PR #777 update 1",
+        "excerpt" => "Review update",
+        "relationship" => "authored_by_you",
+        "arrivedAt" => @now
+      }
+
+      item_match_2 = %{
+        "id" => "batch-match-2",
+        "sourceId" => "src-slack",
+        "toolkit" => "slack",
+        "url" => "https://acme.slack.com/archives/C1/p1795000001",
+        "title" => "Slack mention of PR #777",
+        "excerpt" => "Checking #{pr_url}",
+        "relationship" => "mentioned_you",
+        "arrivedAt" => @now
+      }
+
+      item_unmatched = %{
+        "id" => "batch-unmatched",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => "https://github.com/acme/console/pull/999",
+        "title" => "Unrelated PR #999",
+        "excerpt" => "Completely separate PR",
+        "relationship" => "authored_by_you",
+        "arrivedAt" => @now
+      }
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        sources: %{
+          lookup_prior_advice: fn
+            %{"key" => "src-gh:pr-777"} ->
+              :atomics.add(lookup_counter, 1, 1)
+              {:ok, "Delivered Home advice for PR #777."}
+
+            _ ->
+              :not_advised
+          end
+        },
+        llm: fn input, _opts ->
+          [_, %{content: json}] =
+            CommaWeb.RecommendationRenderer.attention_messages(input, "en", "UTC", @now)
+
+          [prefix, _rest] = String.split(json, "\"contentSchema\":", parts: 2)
+          [cand] = input["candidates"]
+          send(test_pid, {:batch_prefix, cand["id"], prefix, input["matchedPriorAdvice"]})
+
+          {:ok,
+           %{
+             "id" => cand["id"],
+             "decision" => "briefing",
+             "role" => "reference",
+             "link" => "authored",
+             "code" => false,
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "repeats" => false,
+             "continues" => nil,
+             "reason" => "Checked",
+             "message" => nil
+           }}
+        end
+      }
+
+      Pipeline.run(
+        [item_match_1, item_match_2, item_unmatched],
+        %{statements: [], known: known},
+        ports
+      )
+
+      assert_received {:batch_prefix, "batch-match-1", prefix_1, matched_1}
+      assert_received {:batch_prefix, "batch-match-2", prefix_2, matched_2}
+      assert_received {:batch_prefix, "batch-unmatched", prefix_3, matched_3}
+
+      assert prefix_1 == prefix_2
+      assert prefix_1 == prefix_3
+
+      assert [%{"matterId" => "m1", "priorAdvice" => "Delivered Home advice for PR #777."}] =
+               matched_1
+
+      assert [%{"matterId" => "m1", "priorAdvice" => "Delivered Home advice for PR #777."}] =
+               matched_2
+
+      assert is_nil(matched_3)
+      assert :atomics.get(lookup_counter, 1) == 1
+    end
+
+    test "P1-6 Cooldowns.pass_batch_fatal detects permanent_provider_error alongside local Jev resolved" do
+      pairs = [
+        {%{"id" => "m1"},
+         {:ok, {:settle_local, "resolved", %{"pregate_local_resolved" => true}}}},
+        {%{"id" => "m2"}, {:error, {:model_error, "permanent_provider_error"}}},
+        {%{"id" => "m3"}, {:error, {:model_error, "permanent_provider_error"}}}
+      ]
+
+      assert {:error, {:provider_unavailable, "permanent_provider_error", nil}} ==
+               CommaWeb.ProactiveCheck.Cooldowns.pass_batch_fatal(pairs)
+    end
+
+    test "P1-7 concurrent priorAdvice cache isolates per-key crashes and timeouts without blocking peer keys" do
+      test_pid = self()
+      url_a = "https://github.com/acme/console/pull/810"
+      url_b = "https://github.com/acme/console/pull/811"
+
+      known = [
+        %{
+          "id" => "m1",
+          "key" => "src-gh:pr-810",
+          "subject" => "PR #810",
+          "state" => "active",
+          "decision" => "notify",
+          "sourceUrl" => url_a,
+          "changedAt" => "2026-12-21T08:00:00Z",
+          "_entry" => %{"decision" => %{"decision" => "notify"}}
+        },
+        %{
+          "id" => "m2",
+          "key" => "src-gh:pr-811",
+          "subject" => "PR #811",
+          "state" => "active",
+          "decision" => "notify",
+          "sourceUrl" => url_b,
+          "changedAt" => "2026-12-21T08:00:00Z",
+          "_entry" => %{"decision" => %{"decision" => "notify"}}
+        }
+      ]
+
+      item_a = %{
+        "id" => "conc-a",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => url_a,
+        "title" => "PR #810",
+        "excerpt" => "Update on PR #810",
+        "relationship" => "authored_by_you",
+        "arrivedAt" => @now
+      }
+
+      item_b = %{
+        "id" => "conc-b",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => url_b,
+        "title" => "PR #811",
+        "excerpt" => "Update on PR #811",
+        "relationship" => "authored_by_you",
+        "arrivedAt" => @now
+      }
+
+      llm_stub = fn input, _opts ->
+        cand_id = hd(input["candidates"])["id"]
+        send(test_pid, {:conc_result, cand_id, input["matchedPriorAdvice"]})
+
+        {:ok,
+         %{
+           "id" => cand_id,
+           "decision" => "briefing",
+           "role" => "reference",
+           "link" => "subscribed",
+           "code" => false,
+           "cost" => "",
+           "due" => nil,
+           "reversible" => true,
+           "repeats" => false,
+           "continues" => nil,
+           "reason" => "Checked",
+           "message" => nil
+         }}
+      end
+
+      # (a) Key A lookup raises -> key B still gets its priorAdvice and batch does not crash.
+      res_crash =
+        Pipeline.run(
+          [item_a, item_b],
+          %{statements: [], known: known},
+          %{
+            clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+            screen_concurrency: 2,
+            sources: %{
+              lookup_prior_advice: fn
+                %{"key" => "src-gh:pr-810"} -> raise "boom on key A"
+                %{"key" => "src-gh:pr-811"} -> {:ok, "Advice for PR #811"}
+              end
+            },
+            llm: llm_stub
+          }
+        )
+
+      assert length(res_crash.screened) == 2
+      assert_received {:conc_result, "conc-a", nil}
+      assert_received {:conc_result, "conc-b", [%{"priorAdvice" => "Advice for PR #811"}]}
+
+      # (b) Key A lookup blocks past timeout -> key B is not serialized and completes before A times out.
+      timeout_task =
+        Task.async(fn ->
+          Pipeline.run(
+            [item_a, item_b],
+            %{statements: [], known: known},
+            %{
+              clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+              screen_concurrency: 2,
+              prior_advice_timeout_ms: 10_000,
+              sources: %{
+                lookup_prior_advice: fn
+                  %{"key" => "src-gh:pr-810"} ->
+                    send(test_pid, {:lookup_a_started, self()})
+
+                    receive do
+                      :never_sent -> {:ok, "unreachable"}
+                    end
+
+                  %{"key" => "src-gh:pr-811"} ->
+                    {:ok, "Fast advice for PR #811"}
+                end
+              },
+              llm: llm_stub
+            }
+          )
+        end)
+
+      receive do
+        {:lookup_a_started, _pid} -> :ok
+      end
+
+      # Advance past the 6s warm-up cap while key A is still blocked; key B starts concurrently and completes.
+      SystemsClock.run_for(6_000)
+
+      receive do
+        {:conc_result, "conc-b", matched_b} ->
+          assert [%{"priorAdvice" => "Fast advice for PR #811"}] = matched_b
+      end
+
+      refute_received {:conc_result, "conc-a", _}
+
+      # Advance to key A's 10s lookup timeout; key A falls back to :not_advised and finishes cleanly.
+      SystemsClock.run_for(4_000)
+
+      res_timeout = Task.await(timeout_task, :infinity)
+      assert length(res_timeout.screened) == 2
+      assert_received {:conc_result, "conc-a", nil}
+    end
+
+    test "P2-2 PriorAdviceCache exits and cleans up task_sup when caller process is killed" do
+      test_pid = self()
+
+      caller =
+        spawn(fn ->
+          {:ok, cache_pid} =
+            Pipeline.PriorAdviceCache.start(fn _matter ->
+              receive do
+                :never -> {:ok, "unreachable"}
+              end
+            end)
+
+          %{task_sup: task_sup} = :sys.get_state(cache_pid)
+          send(test_pid, {:cache_started, cache_pid, task_sup})
+
+          receive do
+            :stay -> :ok
+          end
+        end)
+
+      {cache_pid, task_sup} =
+        receive do
+          {:cache_started, c, s} -> {c, s}
+        end
+
+      cache_ref = Process.monitor(cache_pid)
+      sup_ref = Process.monitor(task_sup)
+
+      Process.exit(caller, :kill)
+
+      receive do
+        {:DOWN, ^cache_ref, :process, ^cache_pid, _} -> :ok
+      end
+
+      receive do
+        {:DOWN, ^sup_ref, :process, ^task_sup, _} -> :ok
+      end
+
+      refute Process.alive?(cache_pid)
+      refute Process.alive?(task_sup)
     end
   end
 end

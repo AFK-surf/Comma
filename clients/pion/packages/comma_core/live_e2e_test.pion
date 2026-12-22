@@ -131,7 +131,7 @@ test "live e2e: Home shows the kept chat at once on a cold start; unread replies
   debug_assert(h2.core.home_chat().unread_count == 2L, "two unread")
   h2.cmd(CoreCmd::MarkHomeRead)
   debug_assert(lv_body(h2, "POST", "/v1/comma/groups/g_1/router-notifications/read") == "{\"message_id\":\"m_9\"}", "read up to the newest")
-  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/router-notifications/read", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":0,\"latest_message_id\":\"m_9\",\"latest_seq\":9}"), "read")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/router-notifications/read", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"), "read")
   debug_assert(h2.core.home_chat().unread_count == 0L, "read")
   debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "confirmed")
   debug_assert(!h2.core.home_chat().kept, "confirmed by the server")
@@ -522,4 +522,55 @@ test "live e2e: an APNs token registers once for this session; FCM is refused; a
   h.cmd(CoreCmd::SignOut)
   let _ = h.respond("POST", "/v1/comma/notifications/devices", 200, "{\"id\":\"reg_2\",\"status\":\"active\"}")
   debug_assert(h.core.push().registration_id.is_none(), "dropped with the session")
+}
+
+test "Router replies during a pending unread read trigger a single catch-up without a read mark" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "resolved")
+  let path = "/v1/comma/groups/g_1/router-notifications"
+  let events = "/v1/comma/groups/g_1/conversations/r_1/events"
+  let _ = h.answer_detail("g_1", "r_1", "{\"data\":[]}", kind="user_chat")
+  let _ = h.stream_accept(events, 200, "")
+  let _ = h.stream_push(events, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[]}\n\n")
+  for i in 1..<3 {
+    let _ = h.stream_push(events, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_\{i}", i, "agent", "Reply") + "}\n\n")
+  }
+  debug_assert(h.respond("GET", path, 200, "{\"conversation_id\":\"r_1\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"), "initial")
+  debug_assert(h.respond("GET", path, 200, "{\"conversation_id\":\"r_1\",\"unread_count\":2,\"latest_message_id\":\"m_2\",\"latest_seq\":2}"), "caught up")
+  debug_assert(h.core.home_chat().unread_count == 2L && !h.has_request("GET", path) && !h.has_request("POST", path + "/read"), "two unread without polling")
+}
+
+test "A GET sent before the Router read cannot restore acknowledged replies" {
+  let h = lv_host()
+  let path = "/v1/comma/groups/g_1/router-notifications"
+  let old = "{\"conversation_id\":\"r_1\",\"unread_count\":2,\"latest_message_id\":\"m9\",\"latest_seq\":9}"
+  let clear = "{\"conversation_id\":\"r_1\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("GET", path, 200, old), "loaded")
+  h.cmd(CoreCmd::RefreshRouterUnread)
+  h.cmd(CoreCmd::MarkHomeRead)
+  debug_assert(h.respond("POST", path + "/read", 200, clear), "acknowledged")
+  debug_assert(h.respond("GET", path, 200, old), "stale reply arrived")
+  debug_assert(h.core.home_chat().unread_count == 0L && h.core.home_chat().latest_message_id is None, "still clear")
+  debug_assert(h.respond("GET", path, 200, clear) && !h.has_request("GET", path), "one fresh read")
+}
+
+test "A new lease reopens Router unread without inheriting the old pending refresh" {
+  let h = lv_host()
+  let path = "/v1/comma/groups/g_1/router-notifications"
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "resolved")
+  let events = "/v1/comma/groups/g_1/conversations/r_1/events"
+  let _ = h.answer_detail("g_1", "r_1", "{\"data\":[]}", kind="user_chat")
+  let _ = h.stream_accept(events, 200, "")
+  let _ = h.stream_push(events, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[]}\n\n")
+  let _ = h.stream_push(events, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m1", 1, "agent", "Reply") + "}\n\n")
+  debug_assert(lv_count(h, "GET", path) == 1, "refresh pending")
+  tq_session_changed(h)
+  debug_assert(lv_count(h, "GET", path) == 2, "new lease starts a fresh read")
+  let answer = "{\"conversation_id\":\"r_1\",\"unread_count\":1,\"latest_message_id\":\"m1\",\"latest_seq\":1}"
+  debug_assert(h.respond("GET", path, 200, answer) && h.core.home_chat().unread_count == 0L, "old answer ignored")
+  debug_assert(h.respond("GET", path, 200, answer) && h.core.home_chat().unread_count == 1L, "new answer accepted")
+  debug_assert(lv_count(h, "GET", path) == 2, "no trailing read from the prior lease")
 }

@@ -117,26 +117,42 @@ test "sidebar toggle: opened with nothing in it, it opens on a blank browser pag
   debug_assert(m2.right_sidebar_open.get() && m2.sidebar_view().items.length() == 1 && m2.sidebar_view().active() == "file:a", "its file, no page added")
 }
 
-test "P1 ⌥⌘B: the first time on a Task the sidebar opens on a blank browser page (New tab), not the Task's Context; again, as it was" {
-  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, Some("t-smoke")))
-  debug_assert(find_task(m.tasks.get(), "t-smoke") is Some(_), "a Task of the board")
-  let _ = m.dispatch(AppAction::ToggleRightSidebar)
-  let v = m.sidebar_view()
-  debug_assert(m.right_sidebar_open.get() && m.sidebar_tab.get() == SidebarTab::Browser, "open on the browser (old behavior: the Context report)")
-  let pages = m.ui.browser_tabs.get().length()
-  debug_assert(pages == 1 && v.panel != SidebarPanel::PanelContext, "one blank page: \{pages}")
-  let _ = m.dispatch(AppAction::ToggleRightSidebar)
-  debug_assert(!m.right_sidebar_open.get(), "closed")
-  let _ = m.dispatch(AppAction::ToggleRightSidebar)
-  debug_assert(m.right_sidebar_open.get() && m.ui.browser_tabs.get().length() == 1 && m.sidebar_tab.get() == SidebarTab::Browser, "opened again as it was, no second page")
+test "P1 ⌥⌘B: with nothing open the sidebar opens on a New tab, the same beside a Task, a chat and Home, each time; the last tab closed closes it" {
+  for route in [Route::Tasks(TasksView::Board, None, Some("t-smoke")), Route::Chat("t-smoke"), Route::Home] {
+    let m = AppModel::new(route~)
+    for _round in 0..<2 {
+      let _ = m.dispatch(AppAction::ToggleRightSidebar)
+      let v = m.sidebar_view()
+      let blank = match v.panel { SidebarPanel::PanelItem(SidebarItem::SidePage(p)) => p.url == ""; _ => false }
+      debug_assert(m.right_sidebar_open.get() && blank && v.items.length() == 1, "a New tab alone: \{v.items.length()}")
+      // (closed and opened again with it there: the same page, no second one)
+      let _ = m.dispatch(AppAction::ToggleRightSidebar)
+      let _ = m.dispatch(AppAction::ToggleRightSidebar)
+      debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == v.active() && m.sidebar_view().items.length() == 1, "as it was")
+      let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab(v.active())))
+      debug_assert(!m.right_sidebar_open.get() && m.sidebar_view().panel == SidebarPanel::PanelEmpty, "its last tab closed, the sidebar with it")
+    }
+  }
 }
 
-test "P1 ⌥⌘B: a Task whose sidebar was opened on its Context before opens on it again" {
+test "a Task's file opens the sidebar on its tab alone, the next beside it; a session history open there is let go of, never read again on the way" {
   let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, Some("t-smoke")))
-  // (Show task details: its Context, the sidebar open)
-  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Context))
-  let _ = m.dispatch(AppAction::ToggleRightSidebar)
-  debug_assert(!m.right_sidebar_open.get(), "closed")
-  let _ = m.dispatch(AppAction::ToggleRightSidebar)
-  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().panel == SidebarPanel::PanelContext && m.ui.browser_tabs.get().length() == 0, "its Context, no page made")
+  let row = fn(key : String, name : String) { TaskFileRow::{ key, message: "m-1", index: 0, name, mime: "text/markdown", image: false, size: 10L, at_ms: 0L } }
+  m.open_task_row(row("att:m-1:0", "a.md"))
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "file:att:m-1:0" && m.sidebar_view().items.length() == 1, "its preview, no New tab beside it")
+  m.open_task_row(row("att:m-1:1", "b.md"))
+  debug_assert(m.sidebar_view().active() == "file:att:m-1:1" && m.sidebar_view().items.length() == 2, "the next one's")
+  for k in ["att:m-1:0", "att:m-1:1"] {
+    let _ = m.dispatch(AppAction::More(MoreAct::PreviewClose(k)))
+  }
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenHistory(HistoryTab::{ conversation: "t-smoke", participant: "p-1", name: "Lead" })))
+  let asked : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { asked.push(e) })
+  m.open_task_row(row("att:m-1:0", "a.md"))
+  let mut read = false
+  for e in asked {
+    match e { Effect::More(MoreCmd::LoadSessionHistory(_, _, _)) => read = true; _ => () }
+  }
+  debug_assert(!read && !m.more.history_stream_active.get() && m.sidebar_view().active() == "file:att:m-1:0", "the history's stream stopped, not read again")
 }

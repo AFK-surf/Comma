@@ -1,0 +1,168 @@
+import "ui"
+import "view"
+import "comma_app_state"
+import "comma_protocol"
+
+test "ASC filters titles and descriptions but never web addresses" {
+  debug_assert(asc_matches("testflight", " TestFLIGHT "), "title")
+  debug_assert(!asc_matches("iap", "TestFlight"), "narrow")
+  debug_assert(asc_matches("iap", "example.org"), "address")
+}
+
+fn asc_fixture(tone : String) -> comma_protocol::AscSnapshot {
+  let a = comma_protocol::AscApp::{ id: "a", name: "Orchard", bundle_id: "org.example.orchard", sku: None, primary_locale: None, icon_url: None }
+  let s = comma_protocol::AscStatus::{ plugin_enabled: true, connected: true, needs_reauthorization: false, has_vendor_number: false,
+    default_app_id: Some("a"), default_app_name: None, default_bundle_id: None, default_app_icon_url: None, apps: [a] }
+  let summary = comma_protocol::AscSummary::{ app_id: "a", cached: false, generated_at: None,
+    items: [comma_protocol::AscSummaryItem::{ view: "aso", text: "Review", tone }] }
+  comma_protocol::AscSnapshot::{ ..comma_protocol::asc_empty("w"), status: Some(s), summary: Some(summary) }
+}
+
+test "ASC hands off attention only, pre-fills the current chat, and opens a queue item in place" {
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "")
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(!rs_words(t).contains(msg("asc_title")), "no plugin")
+  for tone in ["neutral", "progress", "attention"] {
+    asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture(tone)))
+    t.run_for(400.0)
+    let offered = rs_named(t, msg("asc_agent_action"))
+    debug_assert(offered.length() == (if tone == "attention" { 1 } else { 0 }), "attention only")
+  }
+  let (x, y) = rs_mid(rs_tab(t, msg("asc_agent_action")))
+  t.tap(x, y)
+  t.run_for(400.0)
+  debug_assert(m.draft_for("home").contains("Orchard") && m.side_task() == "", "unsent draft")
+  let (qx, qy) = rs_mid(rs_tab(t, asc_title("aso") + ": Review"))
+  t.tap(qx, qy)
+  t.run_for(400.0)
+  debug_assert(m.sidebar_view().active() == "asc:w:aso", "queue opens ASO")
+  t.dispose()
+}
+
+fn asc_send_handoff(m : comma_app_state::AppModel, fx : Array[comma_app_state::Effect], t : ui::Tester, thread : String) -> Unit {
+  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture("attention")))
+  t.run_for(500.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("before")
+  t.run_for(200.0)
+  let (x, y) = rs_mid(rs_tab(t, msg("asc_agent_action")))
+  t.tap(x, y)
+  t.run_for(500.0)
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::SendMessage(_, _)), "handoff never sends") }
+  let draft = m.draft_for(thread)
+  debug_assert(draft.contains("before") && draft.contains("Orchard") && draft.contains("Review"), "merged draft")
+  if thread == "home" {
+    t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    t.type_text("!")
+    t.run_for(200.0)
+  }
+  t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  t.run_for(300.0)
+  let mut sent = ""
+  for e in fx {
+    if e is comma_app_state::Effect::SendMessage(id, text) && id == thread { sent = text }
+  }
+  t.dispose()
+  // Clicking the field places the caret within the text at the click position.
+  debug_assert(sent.replace("!", "") == draft, "sent [\{sent}]")
+  debug_assert(thread != "home" || sent.contains("!"), "continued typing")
+}
+
+test "ASC task sends the typed text and handoff together" {
+  let (m, fx, t) = two_tasks()
+  asc_send_handoff(m, fx, t, "t-q4")
+}
+
+test "ASC Home keeps the handoff while typing and sends both" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  asc_send_handoff(m, fx, page(m), "home")
+}
+
+fn asc_two_apps(reading : Bool, line : String) -> comma_protocol::AscSnapshot {
+  let v = asc_fixture("neutral")
+  let b = comma_protocol::AscApp::{ id: "b", name: "Meadow", bundle_id: "org.example.b", sku: None, primary_locale: None, icon_url: None }
+  let s = match v.status { Some(s) => comma_protocol::AscStatus::{ ..s, apps: [s.apps[0], b] }; None => panic("status") }
+  let sum = comma_protocol::AscSummary::{ app_id: "a", cached: false, generated_at: None, items: [comma_protocol::AscSummaryItem::{ view: "aso", text: line, tone: "neutral" }] }
+  comma_protocol::AscSnapshot::{ ..v, status: Some(s), summary: Some(sum), reading }
+}
+
+test "ASC summary refresh preserves New Tab scroll position" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=600.0)
+  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(true, "Review")))
+  let t = page(m, h=600.0)
+  t.run_for(500.0)
+  let y0 = rs_tab(t, asc_title("aso") + ": Review").rect.1
+  let s = rs_side(t).rect
+  t.wheel(s.0 + s.2 * 0.5, s.1 + s.3 * 0.6, 200.0)
+  t.run_for(600.0)
+  let y1 = rs_tab(t, asc_title("aso") + ": Review").rect.1
+  debug_assert(y1 < y0 - 20.0, "scrolled \{y0} -> \{y1}")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(false, "Review")))
+  t.run_for(600.0)
+  let y2 = rs_tab(t, asc_title("aso") + ": Review").rect.1
+  debug_assert((y2 - y1).abs() < 1.0, "scroll position \{y0} -> \{y1} -> \{y2}")
+  t.dispose()
+}
+
+test "ASC summary refresh keeps the app menu open" {
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(true, "Review")))
+  let t = page(m)
+  t.run_for(500.0)
+  let (x, y) = rs_mid(rs_tab(t, msg("asc_switch_app") + ": Orchard"))
+  t.tap(x, y)
+  t.run_for(500.0)
+  let named = fn() { let mut n = 0; for w in drawn_words(t) { if w == "Meadow" { n += 1 } }; n }
+  debug_assert(named() == 1, "open: \{named()}")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(false, "Review")))
+  t.run_for(500.0)
+  debug_assert(named() == 1, "menu remains open")
+  t.dispose()
+}
+
+test "ASC shows the action error and names the bulk handoff" {
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "")
+  let v = asc_fixture("attention")
+  let items = [comma_protocol::AscSummaryItem::{ view: "aso", text: "Review", tone: "attention" },
+    comma_protocol::AscSummaryItem::{ view: "iap", text: "Price", tone: "attention" }]
+  let sum = comma_protocol::AscSummary::{ app_id: "a", cached: false, generated_at: None, items }
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..v, summary: Some(sum), failed_action: "default-app" }))
+  let t = page(m)
+  t.run_for(500.0)
+  debug_assert(drawn_words(t).contains(msg("asc_action_failed")), "refusal visible")
+  debug_assert(rs_named(t, msg("asc_agent_all")).length() == 1 && drawn_words(t).contains(msg("asc_agent_action_all")), "full accessible name and short label")
+  t.dispose()
+}
+
+test "ASC attention without an adjacent chat offers no handoff" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture("attention")))
+  let t = page(m)
+  t.run_for(500.0)
+  debug_assert(rs_named(t, asc_title("aso") + ": Review").length() > 0, "visible queue")
+  debug_assert(rs_named(t, msg("asc_agent_action")).is_empty(), "no chat")
+  t.dispose()
+}
+
+test "ASC recovered panel shows the failed change and permits another refresh" {
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "")
+  let v = comma_protocol::AscSnapshot::{ ..asc_two_apps(true, "Review"), view: "iap", summary: None, failed_action: "default-app" }
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(v))
+  let t = page(m)
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", "iap"))
+  t.run_for(500.0)
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..v, reading: false, read_at: Some(120000L) }))
+  t.run_for(700.0)
+  debug_assert(drawn_words(t).contains(msg("asc_action_failed")), "refusal still visible")
+  debug_assert(rs_named(t, msg("asc_refresh")).length() == 1, "refresh available")
+  t.dispose()
+}

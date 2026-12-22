@@ -1,0 +1,234 @@
+// Station files are resolved only against an open chat. No path or session comes from the caller.
+import "comma_protocol"
+import "json"
+
+// Match the Station file API deadline for each transfer, including each part.
+let station_file_timeout_ms : Int = 600000
+
+struct StationFileRead {
+  conv : String
+  opening : Int
+  key : String
+  leaf : String
+  sessions : Array[String]
+  mut session : Int
+  thumb : Bool
+  mut offset : Int64
+  length : Int64
+  download : Int
+  name : String
+  mut total : Int64
+  expected : Int64
+}
+
+fn station_number(s : String) -> Int64 {
+  match comma_protocol::parse_body(s.to_bytes()) {
+    Some(json::Json::Int(n)) if n >= 0L && n.to_string() == s => n
+    _ => -1L
+  }
+}
+
+fn station_leaf(s : String) -> Bool {
+  s != "" && s != "." && s != ".." && !s.contains("/") && !s.contains("\\") && !s.contains("\u{0}")
+}
+
+fn station_content(e : json::Json, words : String) -> Array[comma_protocol::ContentPart] {
+  let out : Array[comma_protocol::ContentPart] = []
+  if e.get("attachments") is Some(json::Json::Array(files)) {
+    for f in files {
+      let name = station_str(f, "name")
+      let mime = comma_protocol::infer_mime_from_name(name)
+      let kind = if mime.starts_with("image/") { "image" } else { "file" }
+      out.push(comma_protocol::ContentPart::Attachment(kind, json::Json::obj([
+        ("file_name", json::Json::Str(name)), ("mime_type", json::Json::Str(mime)),
+        ("size", f.get("size").unwrap_or(json::Json::Int(0L))),
+      ])))
+    }
+  }
+  out.push(comma_protocol::ContentPart::Text(words))
+  out
+}
+
+fn Core::station_file(self : Core, src : comma_protocol::FileSource, key : String, thumb : Bool, offset : Int64, length : Int64, download : Int, name : String) -> Option[StationFileRead] {
+  let (group, conv, message, index) = match src {
+    comma_protocol::FileSource::Attachment(g, c, m, i) => (g, c, m, i)
+    _ => return None
+  }
+  let o = self.stations.open.get(conv)?
+  let c = self.chats.get(conv)?
+  if c.group_id != group || o.ws != self.current_workspace.unwrap_or("") || !message.starts_with(conv + ":") || index < 0 { return None }
+  let seq = station_number(message.slice(conv.length() + 1, message.length()).to_string())
+  let e = o.shown.get(seq)?
+  let files = match e.get("attachments") {
+    Some(json::Json::Array(xs)) if index < xs.length() => xs
+    _ => return None
+  }
+  let f = files[index]
+  let expected = match f.get("size") { Some(json::Json::Int(size)) => size; _ => -1L }
+  let path = f.get_str("path").unwrap_or(station_str(f, "name"))
+  let mut leaf = ""
+  for part in path.split("/") { for piece in part.split("\\") { leaf = piece.to_string() } }
+  if !station_leaf(leaf) { return None }
+  let sessions : Array[String] = []
+  let add = fn(s : String) { if station_leaf(s) && !sessions.contains(s) { sessions.push(s) } }
+  if station_str(e, "authorKind") == "agent" { add(station_str(e, "author")) }
+  if self.station_row(o.station, station_number(o.thread)) is Some(row) {
+    if row.raw.get("agents") is Some(json::Json::Array(agents)) {
+      for a in agents { add(station_str(a, "key")) }
+    }
+    add(row.session)
+  }
+  if sessions.length() == 0 { return None }
+  Some(StationFileRead::{ conv, opening: o.id, key, leaf, sessions, session: 0, thumb, offset, length, download, name, total: -1L, expected })
+}
+
+fn Core::station_file_start(self : Core, src : comma_protocol::FileSource, key : String, thumb~ : Bool = false, offset~ : Int64 = 0L, length~ : Int64 = 0L, name~ : String = "", saving~ : Bool = false) -> Unit {
+  let x = self.chatx
+  let id = if saving { self.fresh_id() } else { -1 }
+  match self.station_file(src, key, thumb, offset, length, id, name) {
+    None => if saving { x.downloads.set(key, MediaDownload::DownloadFailed("not_found")) } else { x.failed.set(key, "not_found") }
+    Some(q) => {
+      x.failed.remove(key)
+      if saving {
+        x.downloads.set(key, MediaDownload::Downloading)
+        x.download_ids.set(id, (self.lease_gen(), key))
+        self.stations.saves.set(id, q)
+      } else if length > 0L { x.spans_loading.push(key) } else { x.loading.push(key) }
+      self.station_file_ask(q)
+    }
+  }
+  self.bump_chatx()
+}
+
+fn Core::station_file_ask(self : Core, q : StationFileRead) -> Unit {
+  let o = match self.station_open_of(q.conv, q.opening) {
+    Some(o) => o
+    None => return self.station_file_fail(q, "not_found")
+  }
+  let base = "/sessions/" + comma_protocol::enc(q.sessions[q.session])
+  let name = comma_protocol::enc(q.leaf)
+  let path = if q.length > 0L {
+    "/parts?name=" + name + "&offset=" + q.offset.to_string() + "&length=" + q.length.to_string()
+  } else { "/files?name=" + name + (if q.thumb { "&thumb=1" } else { "" }) }
+  self.station_ask(o.ws, o.station, "GET", base + path, None, "", StationPurpose::FileRead(q), timeout_ms=station_file_timeout_ms)
+}
+
+fn Core::station_file_fail(self : Core, q : StationFileRead, why : String) -> Unit {
+  if why == "http_404" && q.total < 0L && q.session + 1 < q.sessions.length() {
+    q.session = q.session + 1
+    return self.station_file_ask(q)
+  }
+  let code = if why == "http_404" { "not_found" } else if why == "frame_too_large" || why == "http_413" { "too_large" } else { why }
+  if q.download >= 0 {
+    self.emit(Effect::Abort(q.download))
+    return self.on_download_done(q.download, Err(code))
+  }
+  let x = self.chatx
+  drop_from(if q.length > 0L { x.spans_loading } else { x.loading }, q.key)
+  x.failed.set(q.key, code)
+  self.bump_chatx()
+}
+
+fn Core::station_file_received(self : Core, q : StationFileRead, headers : Array[(String, String)], body : Bytes) -> Unit {
+  let n = body.length().to_int64()
+  if n > (if q.length > 0L { q.length } else { comma_protocol::FILE_READ_MAX.to_int64() }) {
+    return self.station_file_fail(q, "too_large")
+  }
+  let end = q.offset + n
+  let raw = header_of(headers, "comma-station-total").unwrap_or(header_of(headers, "stillfail-total").unwrap_or(end.to_string()))
+  let size = if q.length > 0L { station_number(raw) } else { n }
+  if !q.thumb && q.expected >= 0L && q.expected != size && (q.length == 0L || header_of(headers, "comma-station-total").is_some() || header_of(headers, "stillfail-total").is_some()) {
+    return self.station_file_fail(q, "not_found")
+  }
+  if end < q.offset || size < end || (n == 0L && end < size) || (q.total >= 0L && size != q.total) {
+    return self.station_file_fail(q, "not_found")
+  }
+  if q.download >= 0 {
+    q.total = size
+    self.emit(Effect::SaveStationPart(q.download, q.name, q.offset, size, body.to_string()))
+    q.offset = end
+    return
+  }
+  let span = comma_protocol::FileSpan::{ is_thumbnail: q.thumb, bytes: body, media_type: header_of(headers, "content-type").unwrap_or(""), size }
+  if q.length > 0L {
+    drop_from(self.chatx.spans_loading, q.key)
+    self.span_put(q.key, span)
+  } else {
+    drop_from(self.chatx.loading, q.key)
+    self.cache_put(q.key, span)
+  }
+  self.bump_chatx()
+}
+
+// Withdraw both requests waiting for a credential and requests already on the mesh.
+fn Core::cancel_station_calls(self : Core, matches : (StationPurpose) -> Bool) -> Unit {
+  let st = self.stations
+  let queued = st.queue.copy()
+  st.queue.clear()
+  for call in queued {
+    if !matches(call.purpose) { st.queue.push(call) }
+  }
+  for id in st.asked.keys() {
+    if st.asked.get(id) is Some(call) {
+      if matches(call.purpose) {
+        st.asked.remove(id)
+        self.emit(Effect::MeshCancel(id))
+      }
+    }
+  }
+}
+
+fn Core::cancel_station_files(self : Core, conv : String, media~ : String = "") -> Unit {
+  self.cancel_station_calls(fn(p : StationPurpose) {
+    match p {
+      StationPurpose::FileRead(q) if (conv == "" || conv == q.conv) && (media == "" || media == q.key || (q.length > 0L && q.key.starts_with(media + "@"))) && q.download < 0 => {
+        drop_from(self.chatx.loading, q.key)
+        drop_from(self.chatx.spans_loading, q.key)
+        true
+      }
+      StationPurpose::FileRead(q) if media == "" && q.download >= 0 && (conv == "" || conv == q.conv) => true
+      _ => false
+    }
+  })
+  if media != "" { return self.bump_chatx() }
+  let st = self.stations
+  if conv == "" {
+    // Only the current workspace may serve its cached station bytes, even during a delayed UI refresh.
+    let x = self.chatx
+    let cache = x.cache.copy()
+    x.cache.clear()
+    for entry in cache {
+      if entry.0.starts_with("attachment\u{0}") && entry.0.contains("\u{0}station:") {
+        x.cache_bytes = x.cache_bytes - entry.1.bytes.length()
+      } else { x.cache.push(entry) }
+    }
+    for entry in x.spans.copy() {
+      if entry.0.starts_with("attachment\u{0}") && entry.0.contains("\u{0}station:") { let _ = self.span_remove_key(entry.0) }
+    }
+  }
+  for id in st.saves.keys() {
+    if st.saves.get(id) is Some(q) {
+      if conv == "" || q.conv == conv { self.station_file_fail(q, "cancelled") }
+    }
+  }
+  // Drafts survive navigation. Only workspace and account changes cancel every upload.
+  if conv == "" {
+    st.upload_queue.clear()
+    for k in st.uploads.keys() {
+      self.cancel_station_upload(k)
+      self.live.drive.uploads.set(k, GroupUpload::UploadFailed("cancelled"))
+    }
+    self.bump_drive()
+  }
+  self.bump_chatx()
+}
+
+fn Core::cancel_station_upload(self : Core, key : String) -> Unit {
+  if self.stations.uploads.get(key) is None { return }
+  self.cancel_station_calls(fn(p : StationPurpose) {
+    match p { StationPurpose::Upload(u) => u.key == key; _ => false }
+  })
+  self.stations.uploads.remove(key)
+  self.live.drive.upload_progress.remove(key)
+  self.station_upload_next(key)
+}

@@ -19,6 +19,7 @@
 
 import "comma_protocol"
 import "comma_workspace"
+import "ecma_string"
 import "json"
 
 pub let VOICE_RESUME_WINDOW_MS : Int64 = 15000L
@@ -472,7 +473,7 @@ fn Core::voice_call_command(self : Core, text : String, device : Option[String],
     }
     return
   }
-  let name = comma_protocol::js_trim(app.unwrap_or(""))
+  let name = ecma_string::trim(app.unwrap_or(""))
   let active_app = if name != "" && name.length() <= 128 { Some(name) } else { None }
   let frame = comma_protocol::encode_voice_command(text, device, id, active_app~)
   if frame.length() > comma_protocol::VOICE_MAX_COMMAND_FRAME_BYTES {

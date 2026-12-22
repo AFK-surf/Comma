@@ -75,22 +75,14 @@ const commonInputs = [
   ].map((p) => join(station, p)),
 ];
 
-const skydiveInputs = [
-  join(electron, "native/skydive-rtc"),
-  "clients/pion/pion.toml",
-  "clients/pion/pion.lock",
-  "clients/pion/packages/comma_skydive",
-  "clients/pion/packages/comma_skydive_host",
-  "clients/pion/packages/comma_tls",
-];
+const skydiveInputs = ["clients/scripts/fetch-skydive-release.mjs"];
 
 export function helperInputs(includeSkydive: boolean) {
   return includeSkydive ? [...commonInputs, ...skydiveInputs] : commonInputs;
 }
 
-function toolchain(pionc: string | undefined) {
+function toolchain() {
   return [
-    ...(pionc ? [run("rustc", "-vV"), run("cargo", "--version")] : []),
     run("sw_vers", "-buildVersion"),
     run("xcode-select", "-p"),
     run("xcodebuild", "-version"),
@@ -107,12 +99,7 @@ function toolchain(pionc: string | undefined) {
 
 // Hash the files the compiler reads, including generated Swift and file modes.
 // Ignore build products only at package roots, never inside a source tree.
-export function helperKey(
-  repo: string,
-  pionc: string | undefined,
-  tools = toolchain(pionc)
-) {
-  const includeSkydive = pionc !== undefined;
+export function helperKey(repo: string, includeSkydive: boolean, tools = toolchain()) {
   const inputs = helperInputs(includeSkydive);
   const hash = createHash("sha256");
   const entries = new Map<string, string>();
@@ -120,7 +107,12 @@ export function helperKey(
     "NODE_ENV",
     "COMMA_BUILD_FLAVOR",
     ...(includeSkydive
-      ? ["COMMA_REQUIRE_SKYDIVE_HOST", "PION_SHA", "RUSTFLAGS", "RUSTUP_TOOLCHAIN"]
+      ? [
+          "COMMA_REQUIRE_SKYDIVE_HOST",
+          "COMMA_SKYDIVE_HOST",
+          "COMMA_SKYDIVE_RTC",
+          "SKYDIVE_RELEASE_BASE_URL",
+        ]
       : []),
     "COMMA_TARGET_ARCH",
     "COMMA_TARGET_PLATFORM",
@@ -154,13 +146,6 @@ export function helperKey(
     ])
   );
   entries.set("includeSkydive", String(includeSkydive));
-  if (pionc) {
-    // An explicit or PATH compiler can change independently of the CI pin.
-    entries.set(
-      "pionc",
-      createHash("sha256").update(readFileSync(pionc)).digest("hex")
-    );
-  }
   for (const name of environment) {
     entries.set("env:" + name, JSON.stringify(process.env[name] ?? null));
   }
@@ -411,13 +396,13 @@ export function snapshotPolicy(env: NodeJS.ProcessEnv) {
     : "read";
 }
 
-export function restoreHelpers(repo: string, dist: string, pionc: string | undefined) {
+export function restoreHelpers(repo: string, dist: string, includeSkydive: boolean) {
   const policy = snapshotPolicy(process.env);
   if (!policy || process.platform !== "darwin" || process.arch !== "arm64") return;
   let root: string | undefined;
   try {
-    const tools = toolchain(pionc);
-    const before = helperKey(repo, pionc, tools);
+    const tools = toolchain();
+    const before = helperKey(repo, includeSkydive, tools);
     const { key } = before;
     mkdirSync(dirname(dist), { recursive: true });
     root = mkdtempSync(join(dirname(dist), "electron-helpers-"));
@@ -454,7 +439,7 @@ export function restoreHelpers(repo: string, dist: string, pionc: string | undef
         hit: false,
         stage() {
           try {
-            assertUnchanged(before, helperKey(repo, pionc, tools));
+            assertUnchanged(before, helperKey(repo, includeSkydive, tools));
             const dir = mkdtempSync(
               join(process.env.RUNNER_TEMP!, "electron-helpers-")
             );

@@ -302,14 +302,14 @@ pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::P
       }
       return
     }
-    comma_app_state::PickFor::PickAttach if thread == comma_app_state::new_task_thread => {
+    comma_app_state::PickFor::PickAttach if thread == comma_app_state::new_task_thread || self.attachment_station(thread) != "" => {
       let held : Array[(String, String, Bytes)] = []
       for f in files {
         card_pick_serial.v = card_pick_serial.v + 1
         held.push(("new-task-drop-" + card_pick_serial.v.to_string(), f.0, f.1))
       }
       if held.length() > 0 {
-        self.attach(comma_app_state::new_task_thread, held, false)
+        self.attach(thread, held, false)
       }
       return
     }
@@ -361,7 +361,7 @@ fn Bridge::attachment_still_missing(self : Bridge, target_conv : String, crid : 
 
 ///|
 /// Explicitly rebinds one missing attachment (`att_id`) on failed send (`crid` in `conv`) to a freshly picked local
-/// disk file streamed zero-copy via `CoreCmd::UploadGroupFilePath`.
+/// disk file streamed to the conversation's destination.
 pub fn Bridge::rebind_send_attachment_path(self : Bridge, conv : String, crid : String, att_id : String, name : String, path : String, size : Int64) -> Unit {
   let target = self.resolve_thread_conv(conv)
   if target == "" || crid == "" || att_id == "" || path == "" || size <= 0L || !self.attachment_still_missing(target, crid, att_id) {
@@ -370,13 +370,18 @@ pub fn Bridge::rebind_send_attachment_path(self : Bridge, conv : String, crid : 
   let ws = self.ports.core.current_workspace().unwrap_or("")
   card_pick_serial.v = card_pick_serial.v + 1
   let key = "rebind-" + card_pick_serial.v.to_string()
-  (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, name, path, size))
+  let station = self.attachment_station(target)
+  if station != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(key, target, station, name, path, size, [].to_imm()))
+  } else {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, name, path, size))
+  }
   (self.ports.dispatch)(comma_core::CoreCmd::RebindSendAttachment(target, crid, att_id, name, key))
 }
 
 ///|
 /// Explicitly rebinds one missing attachment (`att_id`) on failed send (`crid` in `conv`) to freshly picked bytes
-/// uploaded via `CoreCmd::UploadGroupFile`.
+/// uploaded to the same destination as the original message.
 pub fn Bridge::rebind_send_attachment_bytes(self : Bridge, conv : String, crid : String, att_id : String, name : String, bytes : Bytes) -> Unit {
   let target = self.resolve_thread_conv(conv)
   if target == "" || crid == "" || att_id == "" || bytes.length() == 0 || !self.attachment_still_missing(target, crid, att_id) {
@@ -384,7 +389,12 @@ pub fn Bridge::rebind_send_attachment_bytes(self : Bridge, conv : String, crid :
   }
   card_pick_serial.v = card_pick_serial.v + 1
   let key = "rebind-" + card_pick_serial.v.to_string()
-  (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(bytes)))
+  let station = self.attachment_station(target)
+  if station != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(key, target, station, name, "", bytes.length().to_int64(), to_imm(bytes)))
+  } else {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(bytes)))
+  }
   (self.ports.dispatch)(comma_core::CoreCmd::RebindSendAttachment(target, crid, att_id, name, key))
 }
 

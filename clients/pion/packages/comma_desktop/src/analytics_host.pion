@@ -22,7 +22,7 @@ pub struct AnalyticsBuild {
 
 ///|
 /// The project from `build.json`'s text (`posthogKey`, `posthogHost`, `buildSha`, as the packaging scripts write them):
-/// None where either the key or the host is missing or empty, the text not JSON, or the host not `https://`: nothing is
+/// None for malformed JSON, a missing or invalid project key or a host other than an HTTPS origin. Nothing is
 /// reported then. A commit not 40 lowercase hex is `unknown`.
 pub fn analytics_build_of(text : String) -> Option[AnalyticsBuild] {
   let v = match json::parse(text) {
@@ -31,8 +31,16 @@ pub fn analytics_build_of(text : String) -> Option[AnalyticsBuild] {
   }
   let key = v.get_str("posthogKey").unwrap_or("")
   let host = v.get_str("posthogHost").unwrap_or("")
-  if key == "" || host == "" || !host.starts_with("https://") {
+  if key == "" || key.length() > 256 || host.length() <= 8 || comma_net::analytics_target(host) is Err(_) {
     return None
+  }
+  for i in 0..<key.length() {
+    let c = key.code_unit_at(i)
+    if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45) { return None }
+  }
+  for i in 8..<host.length() {
+    let c = host.code_unit_at(i)
+    if c <= 32 || c == 64 || c == 92 || c == 127 { return None }
   }
   Some(AnalyticsBuild::{ key, host, build_sha: build_commit(v, "unknown") })
 }
@@ -64,9 +72,13 @@ pub fn analytics_device_props(platform : Int) -> Array[(String, json::Json)] {
 /// a signed-in person, `$lib` `web` (D3), the system (`device`, `analytics_device_props`), its `uuid` and `timestamp`
 /// (the same on a retry).
 pub fn analytics_envelope(r : comma_app_state::AnalyticsRecord, key : String, anon_of : (Int) -> String, uuid : String, timestamp : String, device~ : Array[(String, json::Json)] = []) -> Option[String] {
-  let (distinct, identified) = match r.who {
-    comma_app_state::AnalyticsWho::Identified(u) => (u, true)
-    comma_app_state::AnalyticsWho::Anonymous(n) => (anon_of(n), false)
+  let (distinct, identified) = if comma_app_state::analytics_is_summary(r.event.name) {
+    (anon_of(r.anon), false)
+  } else {
+    match r.who {
+      comma_app_state::AnalyticsWho::Identified(u) => (u, true)
+      comma_app_state::AnalyticsWho::Anonymous(n) => (anon_of(n), false)
+    }
   }
   let props : Array[(String, json::Json)] = []
   for p in r.event.props {

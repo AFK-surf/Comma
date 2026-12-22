@@ -3,19 +3,15 @@ import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { jsonResponse, WebSettings } from "./settingsHarness";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { useRouterApiKeysCategory } from "../components/inbound-api/useRouterApiKeysCategory";
+import { SettingsCategory } from "./settingsHarness";
 
 beforeEach(() => {
   installNativeBridgeMock({ platform: "web" });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => jsonResponse({ data: [] }))
-  );
 });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
   localStorage.clear();
 });
 
@@ -38,6 +34,10 @@ const shown = (keys: RouterKey[] | null, error = false): RouterKeysValue => ({
   error,
 });
 
+function InboundApiPage() {
+  return <SettingsCategory category={useRouterApiKeysCategory(true)} />;
+}
+
 /** Settings › Inbound API over a core whose keys are `value`; the calls it gets are noted. */
 async function inboundApi(value: RouterKeysValue) {
   const calls: [string, unknown][] = [];
@@ -50,8 +50,7 @@ async function inboundApi(value: RouterKeysValue) {
     },
   });
   const user = userEvent.setup();
-  render(<WebSettings core={core} />);
-  await user.click(await screen.findByRole("button", { name: "Inbound API" }));
+  render(core.wrap(<InboundApiPage />));
   const named = (name: string) => calls.filter(([n]) => n === name).map(([, p]) => p);
   return { core, user, named };
 }

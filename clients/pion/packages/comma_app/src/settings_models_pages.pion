@@ -394,7 +394,9 @@ fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
       section(pg, msg("settings_providers_manage"), fn(card : view::View) {
         row(card, msg("settings_providers_enabled"), msg("settings_providers_enabled_hint"), fn(x : view::View) {
           let _ = comma_ui::toggle_node(x, fn() { !p.disabled && !expired }, fn(on : Bool) {
-            if !expired {
+            if !expired && on && !m.profile_notice_seen() {
+              open_dialog(m, comma_app_state::SettingsDialog::EnableProfile(id, false))
+            } else if !expired {
               act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "disabled", if on { "false" } else { "true" }))
             }
           }, fn() { msg("settings_providers_enabled") }, disabled=fn() { expired })

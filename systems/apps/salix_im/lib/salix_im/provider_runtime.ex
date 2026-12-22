@@ -414,13 +414,13 @@ defmodule SalixIM.ProviderRuntime do
            poll_revision: connect["wechat_poll_revision"]
          ) do
       {:ok, _status} ->
-        advance_wechat_poll(connect, message["context_token"], wechat_event_id(message))
+        advance_wechat_poll(connect)
 
       {:error, :ignored} ->
-        advance_wechat_poll(connect, "", "")
+        advance_wechat_poll(connect)
 
       {:error, {:ignored, _reason}} ->
-        advance_wechat_poll(connect, "", "")
+        advance_wechat_poll(connect)
 
       error ->
         error
@@ -428,12 +428,12 @@ defmodule SalixIM.ProviderRuntime do
   end
 
   defp drain_wechat_poll(%{"pending_wechat_poll" => %{"messages" => []}} = connect),
-    do: advance_wechat_poll(connect, "", "")
+    do: advance_wechat_poll(connect)
 
   defp drain_wechat_poll(_connect), do: {:ok, :polled}
 
-  defp advance_wechat_poll(connect, context, event_id) do
-    case ProviderConnects.advance_wechat_poll(connect, context, event_id) do
+  defp advance_wechat_poll(connect) do
+    case ProviderConnects.advance_wechat_poll(connect) do
       {:ok, current} -> drain_wechat_poll(current)
       # Another worker completed this head. Do not continue the stale batch.
       {:error, :stale_wechat_poll} -> {:ok, :superseded}
@@ -461,12 +461,6 @@ defmodule SalixIM.ProviderRuntime do
       "" -> "https://api.telegram.org"
       base -> String.trim_trailing(base, "/")
     end
-  end
-
-  defp wechat_event_id(message) do
-    [message["client_id"], message["message_id"], message["id"], message["context_token"]]
-    |> Enum.map(&trim/1)
-    |> Enum.find(&(&1 != "")) || :erlang.phash2(message) |> Integer.to_string()
   end
 
   defp maybe_put(map, _key, nil), do: map

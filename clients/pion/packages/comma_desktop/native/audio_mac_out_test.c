@@ -159,6 +159,16 @@ int main(void) {
   int64_t done = settle(h, written, 1000, &monotonic);
   CHECK(done == written && monotonic, "completed settles at every frame written: %lld of %lld", (long long)done, (long long)written);
 
+  /* Drain without a clear. The queue can stay running across idle silence,
+   * but neither that silence nor a buffer-return callback completes new PCM. */
+  sleep_ms(350);
+  CHECK(comma_audio_out_completed(h) == written, "idle time adds no completed frames");
+  n = write_tone(h, LEAD);
+  CHECK(n == LEAD && wait_running(s, 1) == 1, "resumes after 350 ms idle without clear");
+  written += n;
+  done = settle(h, written, 1000, &monotonic);
+  CHECK(done == written && monotonic, "post-idle completion %lld of %lld", (long long)done, (long long)written);
+
   /* 4. clear stops the queue; the next write starts it again and completes. */
   CHECK(comma_audio_out_clear(h) == 0, "clear succeeds");
   CHECK(wait_running(s, 0) == 0, "after clear the queue is not running (IsRunning %d)", is_running(s));

@@ -1,0 +1,97 @@
+// A Task's Worker sessions in its details, as WorkerSessionsRoster.tsx draws them (ConversationView.multiSession.test.tsx).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "Worker sessions: a model by its compact name, a session's own without the note its mark says, its handle where it says more" {
+  for c in [
+    ("claude-sonnet-4-6", "Sonnet-4-6"),
+    ("anthropic/claude-opus-4", "Opus-4"),
+    ("gpt-5.3-codex", "GPT-5.3-codex"),
+    ("google/gemini-3-pro", "Gemini-3-pro"),
+    ("kimi-k2", "kimi-k2"),
+    ("sonnet", "sonnet"),
+    ("-x", "-x"),
+  ] {
+    debug_assert(worker_session_model_name(c.0) == c.1, "\{c.0}: \{worker_session_model_name(c.0)}")
+  }
+  for c in [
+    ("Lead (Claude)", "claude", "", "Lead"),
+    ("Lead（Claude）", "", "claude-sonnet-4-6", "Lead"),
+    ("Lead (Anthropic)", "", "claude-sonnet-4-6", "Lead"),
+    ("Lead (backend)", "claude", "claude-sonnet-4-6", "Lead (backend)"),
+    ("(Claude)", "claude", "", "(Claude)"),
+    ("Lead ()", "", "", "Lead ()"),
+    ("Lead", "claude", "", "Lead"),
+  ] {
+    let (label, runtime, model, want) = c
+    debug_assert(worker_session_display_label(label, runtime, model) == want, "\{label}: \{worker_session_display_label(label, runtime, model)}")
+  }
+  debug_assert(!shows_worker_session_slot("Lead", "lead") && !shows_worker_session_slot("@lead", "lead") && !shows_worker_session_slot("Lead", ""), "said already, or none")
+  debug_assert(shows_worker_session_slot("Sonnet-4-6", "lead"), "beside a model")
+}
+
+test "Worker sessions: each its model and handle, its state a dot at its mark's lower right, clear of its name; the whole model and what it does in its tooltip; the marks line up with the heading, pressable or not" {
+  let (m, _fx, t) = tfd_task_page(1920.0)
+  let lead = comma_app_state::TaskWorkerRow::{ participant: "p-lead", slot: "lead", label: "Lead", model: "claude-sonnet-4-6", runtime: "", primary: true, state: "active", status: "Adding the charts", live: true }
+  let waiting = comma_app_state::TaskWorkerRow::{ ..lead, participant: "p-rev", slot: "reviewer", label: "Reviewer", model: "gpt-5.3-codex", primary: false, state: "waiting", status: "" }
+  let fresh = comma_app_state::TaskWorkerRow::{ ..lead, participant: "p-new", slot: "tester", label: "Tester", model: "", primary: false, state: "stopped", status: "", live: false }
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), workers: [lead, waiting, fresh] })
+  t.run_for(300.0)
+  for w in ["Sonnet-4-6", "@lead", "GPT-5.3-codex", "@reviewer", "Tester"] {
+    debug_assert(tfd_shows_in(t, w), "\{w} drawn: \{joined(drawn_words(t))}")
+  }
+  let active = msg("task_worker_session_state_active")
+  for w in ["@tester", active, msg("task_worker_session_state_waiting"), msg("task_worker_session_state_idle"), "claude-sonnet-4-6"] {
+    debug_assert(!tfd_shows_in(t, w), "\{w} is not a word of a row")
+  }
+  let at = fn(w : String) -> (Double, Double) {
+    for d in t.drawn() {
+      if d.words == w {
+        return (d.x, d.y)
+      }
+    }
+    panic("not drawn: " + w)
+  }
+  let head = at(msg("task_panel_sessions")).0
+  let step = comma_tokens::space_xl + comma_tokens::space_xs
+  debug_assert((at("Sonnet-4-6").0 - head - step).abs() < 0.6, "its mark under the heading's start: \{at("Sonnet-4-6").0 - head}")
+  let before = at("GPT-5.3-codex")
+  // (the state's dot: `size-sm`, ending where the mark does, short of the name; none for one never live)
+  let mut dots = 0
+  for d in t.drawn_cut() {
+    let (kind, x, _, w, h, _) = d
+    if kind != 2 && (w - comma_tokens::space_sm).abs() < 0.01 && (h - comma_tokens::space_sm).abs() < 0.01 && x > head && x < head + step {
+      dots += 1
+      debug_assert((x + w - (head + comma_tokens::space_xl)).abs() < 0.6 && x + w + 1.0 < at("Sonnet-4-6").0, "at the mark's end, clear of the name: \{x + w - head}")
+    }
+  }
+  debug_assert(dots == 2, "a dot on each live one's mark: \{dots}")
+  // (read only: what is not drawn is said)
+  debug_assert(t.query(view::Role::Group, label="Sonnet-4-6 @lead, Lead, claude-sonnet-4-6, " + active + ": Adding the charts") is Some(_), "what it is and does is heard")
+  debug_assert(t.query(view::Role::Group, label="Tester") is Some(_), "one never live says no state")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+  t.run_for(300.0)
+  debug_assert(at("GPT-5.3-codex") == before, "pressable, it stands where it stood")
+  let row = t.get(view::Role::Button, label="GPT-5.3-codex @reviewer, Reviewer, gpt-5.3-codex, " + msg("task_worker_session_state_waiting") + ", " + msg("session_history_open", args=[("name", "Reviewer")])).rect
+  debug_assert((row.0 - (head - comma_tokens::space_xs)).abs() < 0.6 && (row.3 - comma_tokens::space_3xl).abs() < 0.6, "its fill hangs outside the column: \{row.0 - head}, \{row.3}")
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.move_to(row.0 + 40.0, row.1 + row.3 / 2.0)
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Tooltip, label="gpt-5.3-codex") is Some(_) && tfd_shows_in(t, msg("task_worker_session_state_waiting")), "its whole model and its state in the tooltip: \{joined(drawn_words(t))}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Worker sessions: the primary one with no model of its own goes by the Task's" {
+  let (m, _fx, t) = tfd_task_page(1920.0)
+  let run = comma_app_state::TaskRunView::{ place: "salix", device_id: "", place_name: "", sandbox_state: "", repo: "", model_kind: "catalog", model_name: "claude-opus-4", model_provider: "", vendor: "anthropic" }
+  let lead = comma_app_state::TaskWorkerRow::{ participant: "p-1", slot: "lead", label: "Lead", model: "", runtime: "", primary: true, state: "active", status: "", live: true }
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), workers: [lead, comma_app_state::TaskWorkerRow::{ ..lead, participant: "p-2", slot: "", label: "Second", primary: false }] })
+  t.run_for(300.0)
+  debug_assert(tfd_shows_in(t, "Opus-4") && tfd_shows_in(t, "@lead") && tfd_shows_in(t, "Second"), "the Task's model, and the other's own name: \{joined(drawn_words(t))}")
+  t.dispose()
+}

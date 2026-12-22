@@ -3,6 +3,7 @@
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
+import "ecma_string"
 import "hostapi"
 import "json"
 
@@ -59,7 +60,7 @@ fn lc_sanitize_display(s : String) -> String {
       sb2.write_string("[redacted]"); while j < n2 && lc_is_tok_byte(s1.code_unit_at(j)) { j = j + 1 }
     } else { sb2.write_byte(s1.code_unit_at(j).to_byte()); j = j + 1 }
   }
-  comma_protocol::voice_bound_str(comma_protocol::js_trim(sb2.to_string()), 160)
+  comma_protocol::voice_bound_str(ecma_string::trim(sb2.to_string()), 160)
 }
 fn LiveControlReducer::push_step(self : LiveControlReducer, step : comma_app_state::QuickCuaStep) -> Unit {
   let next : Array[comma_app_state::QuickCuaStep] = []
@@ -315,7 +316,7 @@ pub fn LiveControlClient::warm(
 ) -> Unit {
   if self.dismissed || self.cmd_id != "" || !self.ensure(ws, dev, now) { return }
   let hint = match draft {
-    Some(d) => { let t = comma_protocol::js_trim(d); if t != "" && t.length() <= 4096 { Some(t) } else { None } }
+    Some(d) => { let t = ecma_string::trim(d); if t != "" && t.length() <= 4096 { Some(t) } else { None } }
     None => None
   }
   if !self.started {

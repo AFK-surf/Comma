@@ -7,7 +7,7 @@ defmodule Comma.MemberSourceItems do
   Source collection is the only writer of item content. Consumers read the
   items that arrived or changed, and each consumer records its own outcome.
   The pool keeps bounded excerpts, never raw provider payloads. An item expires
-  5 days after collection last saw it. Revoking, removing or turning off a
+  5 days after collection last saw it (longer: `expire/2`). Revoking, removing or turning off a
   source, or leaving member mode, deletes its items and open threads at once.
   """
 
@@ -36,6 +36,65 @@ defmodule Comma.MemberSourceItems do
   # bounded recovery horizon after leaving the latest page, while non-truncated
   # mailbox reads still withdraw archived or replied mail immediately.
   @off_window_deferred_s 24 * 60 * 60
+  # A quiet window outlasts both horizons, so an item it holds carries a fixed end
+  # of protection, `quiet_hold_until`: that horizon after the window ends, at most
+  # 15 days after the item changed (two longest windows and a day). A later meeting
+  # deferral or retry keeps it. Rows stored before the key count from `next_at`.
+  @quiet_hold_max_ms 15 * 24 * 60 * 60 * 1_000
+
+  @doc "SQL: the integer in a JSONB field, or NULL when it is absent or no bigint."
+  defmacro json_int(json, key) do
+    sql = "CASE WHEN pg_input_is_valid(?->>'#{key}', 'bigint') THEN (?->>'#{key}')::bigint END"
+    quote(do: fragment(unquote(sql), unquote(json), unquote(json)))
+  end
+
+  # Numeric, so a stored extreme value cannot overflow.
+  defmacrop quiet_hold(att) do
+    sql =
+      "CASE WHEN ?->>'outcome' IN ('deferred', 'retry') THEN coalesce(?::numeric, CASE WHEN ?->>'outcome' = 'deferred' AND ?->>'reason' = 'quiet_hours' THEN ?::numeric + #{@off_window_deferred_s * 1_000} END) END"
+
+    until = quote(do: json_int(unquote(att), "quiet_hold_until"))
+    next_at = quote(do: json_int(unquote(att), "next_at"))
+    quote(do: fragment(unquote(sql), unquote_splicing([att, until, att, att, next_at])))
+  end
+
+  defmacrop quiet_held?(att, at) do
+    hold = quote(do: quiet_hold(unquote(att)))
+    quote(do: fragment("coalesce(? >= ?::bigint, false)", unquote(hold), unquote(at)))
+  end
+
+  # A hold of 0 marks mail that a complete mailbox read no longer returned.
+  defmacrop quiet_withdrawn?(att),
+    do: quote(do: coalesce(json_int(unquote(att), "quiet_hold_until"), -1) == 0)
+
+  # An off-page item that was held has one absolute end. Others count from the last collection.
+  defmacrop off_window_waits?(item, state, window_s, now_ms) do
+    sql =
+      "CASE WHEN ?::numeric IS NULL THEN ? >= ? - make_interval(secs => ?) ELSE GREATEST(floor(extract(epoch from ?) * 1000) + ?::bigint, ?) >= ?::bigint END"
+
+    quote do
+      not quiet_withdrawn?(unquote(item).attention) and
+        fragment(
+          unquote(sql),
+          quiet_hold(unquote(item).attention),
+          unquote(item).changed_at,
+          unquote(state).collected_at,
+          ^unquote(window_s),
+          unquote(item).changed_at,
+          ^(unquote(window_s) * 1_000),
+          quiet_hold(unquote(item).attention),
+          ^unquote(now_ms)
+        )
+    end
+  end
+
+  defmacrop capped_hold(hold, changed_at) do
+    sql =
+      "CASE WHEN ? IS NOT NULL THEN LEAST(?, floor(extract(epoch from ?) * 1000) + #{@quiet_hold_max_ms}) END"
+
+    quote(do: fragment(unquote(sql), unquote_splicing([hold, hold, changed_at])))
+  end
+
   # Pre-#7733 deferred rows stamped with retired pool/budget reasons stay
   # eligible only within 24 hours of their last content change (including while
   # still inside `current_keys`), so rollout cannot resurrect days-old backlog.
@@ -68,6 +127,16 @@ defmodule Comma.MemberSourceItems do
   # pre-v3 rows rebase silently once on first collection without triggering
   # `changed` or clearing `baseline`/`attention`.
   @fingerprint_version "v3:"
+
+  defmacrop legacy_budget_expired?(item, cutoff) do
+    quote do
+      fragment(
+        "coalesce(?->>'reason', '') = ANY(?)",
+        unquote(item).attention,
+        type(^@legacy_budget_defer_reasons, {:array, :string})
+      ) and unquote(item).changed_at < ^unquote(cutoff)
+    end
+  end
 
   # Priority tiers for `pending/2` so high-volume background noise (CI failures,
   # Drive file edits, Notion edits, junk mail) cannot starve direct human DMs,
@@ -346,6 +415,31 @@ defmodule Comma.MemberSourceItems do
   end
 
   @doc """
+  The items of `current/1` that `toolkits` collected with a `start` and an
+  `end`, read without the rest of the pool. Unlike `current_calendar_items/5`
+  it applies no meeting rule: solo holds, naive local times with a `timeZone`
+  and participation facts stay for the caller to judge.
+  """
+  def current_events(profile_id, toolkits) when is_binary(profile_id) and is_list(toolkits) do
+    from(i in MemberSourceItem,
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.profile_id == ^profile_id and
+          i.toolkit in ^toolkits and
+          not is_nil(s.collected_at) and
+          (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          fragment("? = ANY(?)", i.item_key, s.current_keys) and
+          fragment("(? -> 'start') IS NOT NULL AND (? -> 'end') IS NOT NULL", i.facts, i.facts),
+      order_by: [
+        asc: s.source_id,
+        asc: fragment("array_position(?, ?)", s.current_keys, i.item_key)
+      ]
+    )
+    |> Repo.all()
+  end
+
+  @doc """
   At most `limit` newest items belonging to currently collected, non-failed
   sources of `profile_id`, bounded directly in SQL.
   """
@@ -562,7 +656,7 @@ defmodule Comma.MemberSourceItems do
   def judged(profile_id, limit) when is_integer(limit) and limit > 0 do
     from(i in MemberSourceItem,
       where: i.profile_id == ^profile_id and not is_nil(i.attention),
-      order_by: [desc: fragment("(?->>'at')::bigint", i.attention), desc: i.id],
+      order_by: [desc: json_int(i.attention, "at"), desc: i.id],
       limit: ^limit
     )
     |> Repo.all()
@@ -587,8 +681,8 @@ defmodule Comma.MemberSourceItems do
             i.attention
           ),
       order_by: [
-        asc_nulls_last: fragment("(?->>'due_at')::bigint", i.attention),
-        desc: fragment("(?->>'at')::bigint", i.attention),
+        asc_nulls_last: json_int(i.attention, "due_at"),
+        desc: json_int(i.attention, "at"),
         desc: i.id
       ],
       limit: ^limit
@@ -629,6 +723,70 @@ defmodule Comma.MemberSourceItems do
   end
 
   @doc """
+  At most `limit` recent non-baseline items across healthy enabled sources of
+  `profile_id` whose `changed_at` falls on or after `since_dt`, newest first.
+  Used by `CommaWeb.ProactiveMorningBrief` for local cross-source ledger review
+  with zero extra provider API calls. When `:enabled_source_ids` is omitted,
+  filters to the profile's currently enabled sources.
+  """
+  def recent_activity_items(profile_id, since_dt, opts_or_limit \\ 40)
+
+  def recent_activity_items(profile_id, %DateTime{} = since_dt, limit)
+      when is_binary(profile_id) and is_integer(limit) and limit > 0 do
+    recent_activity_items(profile_id, since_dt, limit: limit)
+  end
+
+  def recent_activity_items(profile_id, %DateTime{} = since_dt, opts)
+      when is_binary(profile_id) and is_list(opts) do
+    limit = Keyword.get(opts, :limit, 40)
+
+    enabled_ids =
+      case Keyword.get(opts, :enabled_source_ids) do
+        ids when is_list(ids) ->
+          ids
+
+        _ ->
+          case Repo.get(RecommendationProfile, profile_id) do
+            %RecommendationProfile{} = profile -> enabled_source_ids(profile)
+            nil -> []
+          end
+      end
+
+    if enabled_ids == [] do
+      []
+    else
+      from(i in MemberSourceItem,
+        join: s in MemberSourceState,
+        on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+        where:
+          i.profile_id == ^profile_id and
+            i.source_id in ^enabled_ids and
+            not i.baseline and
+            i.changed_at >= ^since_dt and
+            not is_nil(s.collected_at) and
+            (is_nil(s.failure) or s.attempted_at <= s.collected_at),
+        order_by: [desc: i.changed_at, asc: i.id],
+        limit: ^limit
+      )
+      |> Repo.all()
+    end
+  end
+
+  @doc false
+  def quiet_withdrawn_item?(%MemberSourceItem{id: id}) when is_binary(id) do
+    from(i in MemberSourceItem,
+      where:
+        i.id == ^id and
+          (quiet_withdrawn?(i.attention) or
+             fragment("coalesce(?->>'waiting_withdrawn', 'false') = 'true'", i.attention)),
+      limit: 1
+    )
+    |> Repo.exists?()
+  end
+
+  def quiet_withdrawn_item?(_), do: false
+
+  @doc """
   At most `limit` current items downgraded by an owner `brief_only` scope rule
   (`attention.assessment.scope_brief_only == true`) settled on or after
   `since_ms`, excluding terminal `resolved`/`dismissed`/`duplicate` outcomes.
@@ -652,13 +810,8 @@ defmodule Comma.MemberSourceItems do
             "coalesce(?->>'outcome', '') NOT IN ('resolved', 'dismissed', 'duplicate')",
             i.attention
           ) and
-          fragment(
-            "coalesce(?->>'at', '') ~ '^[0-9]+$' AND (?->>'at')::bigint >= ?",
-            i.attention,
-            i.attention,
-            ^since_ms
-          ),
-      order_by: [desc: fragment("(?->>'at')::bigint", i.attention), desc: i.id],
+          json_int(i.attention, "at") >= ^since_ms,
+      order_by: [desc: json_int(i.attention, "at"), desc: i.id],
       limit: ^limit
     )
     |> Repo.all()
@@ -666,8 +819,8 @@ defmodule Comma.MemberSourceItems do
 
   @doc """
   At most `limit` current items deferred within `[since_ms, now]` (such as
-  overnight quiet-hours or busy-meeting deferrals) for the daily personal
-  morning brief.
+  overnight quiet-hours or busy-meeting deferrals), newest first. To know which
+  deferred items a check can still deliver, use `recoverable_deferred_items/3`.
   """
   def recent_deferred_items(profile_id, since_ms, limit \\ 8)
       when is_binary(profile_id) and is_integer(since_ms) and is_integer(limit) and limit > 0 do
@@ -681,13 +834,8 @@ defmodule Comma.MemberSourceItems do
           fragment("? = ANY(?)", i.item_key, s.current_keys) and
           not is_nil(i.attention) and
           fragment("?->>'outcome'", i.attention) == "deferred" and
-          fragment(
-            "coalesce(?->>'at', '') ~ '^[0-9]+$' AND (?->>'at')::bigint >= ?",
-            i.attention,
-            i.attention,
-            ^since_ms
-          ),
-      order_by: [desc: fragment("(?->>'at')::bigint", i.attention), desc: i.id],
+          json_int(i.attention, "at") >= ^since_ms,
+      order_by: [desc: json_int(i.attention, "at"), desc: i.id],
       limit: ^limit
     )
     |> Repo.all()
@@ -948,6 +1096,7 @@ defmodule Comma.MemberSourceItems do
 
         not String.starts_with?(old.fingerprint, @fingerprint_version) or
           slack_fingerprint_rebase?(item, old) or
+          lark_provider_id_rebase?(item, old) or
           relationship_only_change?(item, old.fingerprint, old.relationship) or
           answered_due_drift?(
             item,
@@ -1101,13 +1250,75 @@ defmodule Comma.MemberSourceItems do
     from(i in MemberSourceItem, where: i.id in ^unchanged_ids and i.last_seen_at < ^stale)
     |> Repo.update_all(set: [last_seen_at: now])
 
+    # A complete mailbox read withdraws a mail once held, waiting on silence,
+    # or still unjudged/in-flight, also for later truncated reads, while
+    # preserving any independent due_at. Ordinary retry rows without a
+    # waiting_anchor keep their retry recovery semantics but record
+    # `waiting_withdrawn: true` so a late transition to `waiting` cannot
+    # schedule a silence `next_at` or revive on later truncated reads.
+    if not truncated? do
+      from(i in MemberSourceItem,
+        where:
+          i.profile_id == ^profile_id and i.source_id == ^source_id and
+            i.toolkit in ["gmail", "outlook"] and i.item_key not in ^keys and
+            (is_nil(i.attention) or
+               fragment("?->>'outcome' IS NULL", i.attention) or
+               fragment("coalesce(?, 0) > 0", quiet_hold(i.attention)) or
+               (fragment("?->>'outcome'", i.attention) == "waiting" and
+                  not is_nil(json_int(i.attention, "next_at"))) or
+               (fragment("?->>'outcome'", i.attention) == "retry" and
+                  not is_nil(json_int(i.attention, "waiting_anchor")))),
+        update: [
+          set: [
+            attention:
+              fragment(
+                "coalesce(?, '{}'::jsonb) || '{\"quiet_hold_until\":0}'::jsonb",
+                i.attention
+              )
+          ]
+        ]
+      )
+      |> Repo.update_all([])
+
+      from(i in MemberSourceItem,
+        where:
+          i.profile_id == ^profile_id and i.source_id == ^source_id and
+            i.toolkit in ["gmail", "outlook"] and i.item_key not in ^keys and
+            fragment("?->>'outcome'", i.attention) == "retry" and
+            is_nil(json_int(i.attention, "waiting_anchor")),
+        update: [
+          set: [
+            attention:
+              fragment(
+                "coalesce(?, '{}'::jsonb) || '{\"waiting_withdrawn\":true}'::jsonb",
+                i.attention
+              )
+          ]
+        ]
+      )
+      |> Repo.update_all([])
+    end
+
+    from(i in MemberSourceItem,
+      where:
+        i.profile_id == ^profile_id and i.source_id == ^source_id and i.item_key in ^keys and
+          (quiet_withdrawn?(i.attention) or
+             fragment("coalesce(?->>'waiting_withdrawn', 'false') = 'true'", i.attention)),
+      update: [
+        set: [attention: fragment("? - 'quiet_hold_until' - 'waiting_withdrawn'", i.attention)]
+      ]
+    )
+    |> Repo.update_all([])
+
     retry_cutoff = DateTime.add(now, -@off_window_retry_s, :second)
+    waiting_overdue_floor = now_ms - @off_window_deferred_s * 1_000
 
     # The cap keeps first what can still wait for a consumer (`pending_items/1`):
     # a retry still in this page or in its recovery window, a deferred or
     # waiting matter that a recheck or its due time can wake (excluding expired
-    # legacy budget deferrals without a `due_at`), and a quiet
-    # matter with a due time. Unjudged arrivals come next, then settled history.
+    # legacy budget deferrals without a `due_at` and withdrawn/expired silence
+    # checks), and a quiet matter with a due time. Unjudged arrivals come next,
+    # then settled history.
     keep =
       from(i in MemberSourceItem,
         where: i.profile_id == ^profile_id and i.source_id == ^source_id,
@@ -1118,16 +1329,18 @@ defmodule Comma.MemberSourceItems do
               CASE
                 WHEN NOT ? AND (
                   (coalesce(?->>'outcome', '') = 'retry'
-                    AND coalesce((?->>'attempts')::int, 0) < ?
+                    AND coalesce(?, 0) < ?
                     AND (? = ANY(?)
-                      OR (coalesce((?->>'failures')::int, 0) < ?
-                        AND ? >= ?
+                      OR (coalesce(?, 0) < ?
+                        AND (? >= ? OR ? OR ? >= ?)
+                        AND NOT ?
                         AND (? NOT IN ('gmail', 'outlook') OR ?))))
                   OR (coalesce(?->>'outcome', '') = 'waiting'
-                    AND (?->>'next_at' IS NOT NULL OR ?->>'due_at' IS NOT NULL))
+                    AND (?->>'due_at' IS NOT NULL
+                      OR (?->>'next_at' IS NOT NULL AND NOT ? AND ? >= ?)))
                   OR (coalesce(?->>'outcome', '') = 'deferred'
                     AND (?->>'due_at' IS NOT NULL
-                      OR (?->>'next_at' IS NOT NULL
+                      OR (?->>'next_at' IS NOT NULL AND NOT ?
                         AND NOT (coalesce(?->>'reason', '') = ANY(?) AND ? < ?))))
                   OR (coalesce(?->>'outcome', '') = 'quiet' AND ?->>'due_at' IS NOT NULL)
                 ) THEN 2
@@ -1137,22 +1350,30 @@ defmodule Comma.MemberSourceItems do
               """,
               i.baseline,
               i.attention,
-              i.attention,
+              json_int(i.attention, "attempts"),
               ^@judge_attempts,
               i.item_key,
               type(^keys, {:array, :string}),
-              i.attention,
+              json_int(i.attention, "failures"),
               ^@off_window_retry_failures,
               i.changed_at,
               ^retry_cutoff,
+              quiet_held?(i.attention, ^now_ms),
+              json_int(i.attention, "waiting_anchor"),
+              ^waiting_overdue_floor,
+              quiet_withdrawn?(i.attention),
               i.toolkit,
               ^truncated?,
               i.attention,
               i.attention,
               i.attention,
+              quiet_withdrawn?(i.attention),
+              json_int(i.attention, "next_at"),
+              ^waiting_overdue_floor,
               i.attention,
               i.attention,
               i.attention,
+              quiet_withdrawn?(i.attention),
               i.attention,
               type(^@legacy_budget_defer_reasons, {:array, :string}),
               i.changed_at,
@@ -1399,8 +1620,8 @@ defmodule Comma.MemberSourceItems do
           outcome in ~w(deferred waiting quiet) and is_integer(att["due_at"]) ->
             # Keep independent `due_at` deadline reminders per DOMAIN_CONCEPTS.md:3823;
             # only withdraw ordinary `next_at` / `prep_deferred_until` deferrals.
-            if Enum.any?(~w(next_at prep_deferred_until), &Map.has_key?(att, &1)) do
-              next_att = Map.drop(att, ~w(next_at prep_deferred_until))
+            if Enum.any?(~w(next_at prep_deferred_until quiet_hold_until), &Map.has_key?(att, &1)) do
+              next_att = Map.drop(att, ~w(next_at prep_deferred_until quiet_hold_until))
 
               from(i in MemberSourceItem, where: i.id == ^row.id)
               |> Repo.update_all(set: [attention: next_att])
@@ -1772,7 +1993,8 @@ defmodule Comma.MemberSourceItems do
   defp attention_status(_attention, _changed_at, _cutoff), do: :unjudged
 
   defp strip_schedule(%{} = attention) do
-    cleaned = Map.drop(attention, ~w(due_at next_at prep_deferred_until))
+    cleaned = Map.drop(attention, ~w(due_at next_at prep_deferred_until quiet_hold_until))
+
     if map_size(cleaned) == 0, do: nil, else: cleaned
   end
 
@@ -1955,6 +2177,30 @@ defmodule Comma.MemberSourceItems do
 
   defp slack_fingerprint_rebase?(_item, _old), do: false
 
+  # One-time upgrade rebase when a Feishu/Lark item gains `messageId`/`threadId`
+  # in `provider_ids` for the first time without any content change: preserves
+  # `baseline`, `attention` (including future `next_at`), and `changed_at`.
+  defp lark_provider_id_rebase?(
+         %{toolkit: toolkit} = item,
+         %MemberSourceItem{toolkit: toolkit} = old
+       )
+       when toolkit in ~w(feishu lark) do
+    old_pids = if is_map(old.provider_ids), do: old.provider_ids, else: %{}
+    new_pids = if is_map(item.provider_ids), do: item.provider_ids, else: %{}
+
+    old_has_id? = map_size(Map.take(old_pids, ~w(messageId threadId))) > 0
+    new_has_id? = map_size(Map.take(new_pids, ~w(messageId threadId))) > 0
+
+    if not old_has_id? and new_has_id? and old.fingerprint != item.fingerprint do
+      stripped = %{item | provider_ids: Map.drop(new_pids, ~w(messageId threadId))}
+      compute_fingerprint(stripped) == old.fingerprint
+    else
+      false
+    end
+  end
+
+  defp lark_provider_id_rebase?(_item, _old), do: false
+
   @envelope_fact_keys ~w(
     kind trust sender occurredAt messageTimestamp ts updated_at updatedAt
     modifiedTime start end channelName status isCancelled responseStatus
@@ -2048,6 +2294,7 @@ defmodule Comma.MemberSourceItems do
   defp pending_items(profile_id) do
     now = SystemsClock.system_time(:millisecond)
     due_overdue_floor = now - @off_window_due_overdue_ms
+    waiting_overdue_floor = now - @off_window_deferred_s * 1_000
 
     legacy_budget_cutoff =
       DateTime.from_unix!(now - @legacy_budget_deferred_max_age_s * 1_000, :millisecond)
@@ -2063,49 +2310,82 @@ defmodule Comma.MemberSourceItems do
           (((is_nil(i.attention) or
                fragment("?->>'outcome' IS NULL", i.attention) or
                (fragment("?->>'outcome'", i.attention) == "retry" and
-                  fragment("coalesce((?->>'attempts')::int, 0)", i.attention) < ^@judge_attempts) or
+                  coalesce(json_int(i.attention, "attempts"), 0) < ^@judge_attempts) or
                (fragment("?->>'outcome'", i.attention) == "waiting" and
-                  fragment("(?->>'next_at')::bigint", i.attention) <= ^now) or
+                  json_int(i.attention, "next_at") <= ^now) or
                (fragment("?->>'outcome'", i.attention) == "deferred" and
-                  fragment("(?->>'next_at')::bigint", i.attention) <= ^now and
-                  not (fragment(
-                         "coalesce(?->>'reason', '') = ANY(?)",
-                         i.attention,
-                         type(^@legacy_budget_defer_reasons, {:array, :string})
-                       ) and i.changed_at < ^legacy_budget_cutoff)) or
+                  json_int(i.attention, "next_at") <= ^now and
+                  not legacy_budget_expired?(i, legacy_budget_cutoff)) or
                (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"] and
-                  fragment("(?->>'due_at')::bigint", i.attention) <= ^now)) and
+                  json_int(i.attention, "due_at") <= ^now)) and
               fragment("? = ANY(?)", i.item_key, s.current_keys)) or
              (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"] and
-                fragment("(?->>'due_at')::bigint", i.attention) <= ^now and
-                fragment("(?->>'due_at')::bigint", i.attention) >= ^due_overdue_floor) or
+                json_int(i.attention, "due_at") <= ^now and
+                json_int(i.attention, "due_at") >= ^due_overdue_floor) or
              ((i.toolkit not in ["gmail", "outlook"] or
                  fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)) and
                 ((fragment("?->>'outcome'", i.attention) == "retry" and
-                    fragment("coalesce((?->>'attempts')::int, 0)", i.attention) < ^@judge_attempts and
-                    fragment("coalesce((?->>'failures')::int, 0)", i.attention) <
+                    coalesce(json_int(i.attention, "attempts"), 0) < ^@judge_attempts and
+                    coalesce(json_int(i.attention, "failures"), 0) <
                       ^@off_window_retry_failures and
-                    fragment(
-                      "? >= ? - make_interval(secs => ?)",
-                      i.changed_at,
-                      s.collected_at,
-                      ^@off_window_retry_s
-                    )) or
-                   (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting"] and
-                      fragment("(?->>'next_at')::bigint", i.attention) <= ^now and
-                      fragment(
-                        "? >= ? - make_interval(secs => ?)",
-                        i.changed_at,
-                        s.collected_at,
-                        ^@off_window_deferred_s
-                      ) and
-                      not (fragment("?->>'outcome'", i.attention) == "deferred" and
-                             fragment(
-                               "coalesce(?->>'reason', '') = ANY(?)",
-                               i.attention,
-                               type(^@legacy_budget_defer_reasons, {:array, :string})
-                             ) and i.changed_at < ^legacy_budget_cutoff)))))
+                    (off_window_waits?(i, s, @off_window_retry_s, now) or
+                       (json_int(i.attention, "waiting_anchor") >= ^waiting_overdue_floor and
+                          not quiet_withdrawn?(i.attention)))) or
+                   (fragment("?->>'outcome'", i.attention) == "deferred" and
+                      json_int(i.attention, "next_at") <= ^now and
+                      off_window_waits?(i, s, @off_window_deferred_s, now) and
+                      not legacy_budget_expired?(i, legacy_budget_cutoff)) or
+                   (fragment("?->>'outcome'", i.attention) == "waiting" and
+                      json_int(i.attention, "next_at") <= ^now and
+                      json_int(i.attention, "next_at") >= ^waiting_overdue_floor and
+                      not quiet_withdrawn?(i.attention)))))
     )
+  end
+
+  @doc """
+  The deferred items of `source_ids` that `pending/2` still returns now or once
+  their wake time comes: the conditions of `pending_items/1` for `deferred`,
+  without the wake time. An item leaves when a check settles it, when its source
+  withdraws it or when its recovery window ends. Rows carry only their
+  identity: `id`, `item_key`, `source_id`, `url` and `provider_ids`.
+  """
+  def recoverable_deferred_items(
+        profile_id,
+        source_ids,
+        now_ms \\ SystemsClock.system_time(:millisecond)
+      )
+
+  def recoverable_deferred_items(_profile_id, [], _now_ms), do: []
+
+  def recoverable_deferred_items(profile_id, source_ids, now_ms)
+      when is_binary(profile_id) and is_list(source_ids) and is_integer(now_ms) do
+    due_overdue_floor = now_ms - @off_window_due_overdue_ms
+
+    legacy_budget_cutoff =
+      DateTime.from_unix!(now_ms - @legacy_budget_deferred_max_age_s * 1_000, :millisecond)
+
+    from(i in MemberSourceItem,
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.profile_id == ^profile_id and i.source_id in ^source_ids and
+          not i.baseline and
+          not is_nil(s.collected_at) and
+          (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          fragment("?->>'outcome'", i.attention) == "deferred" and
+          ((fragment("? = ANY(?)", i.item_key, s.current_keys) and
+              (not is_nil(json_int(i.attention, "due_at")) or
+                 (not is_nil(json_int(i.attention, "next_at")) and
+                    not legacy_budget_expired?(i, legacy_budget_cutoff)))) or
+             json_int(i.attention, "due_at") >= ^due_overdue_floor or
+             ((i.toolkit not in ["gmail", "outlook"] or
+                 fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)) and
+                not is_nil(json_int(i.attention, "next_at")) and
+                off_window_waits?(i, s, @off_window_deferred_s, now_ms) and
+                not legacy_budget_expired?(i, legacy_budget_cutoff))),
+      select: struct(i, [:id, :item_key, :source_id, :url, :provider_ids])
+    )
+    |> Repo.all()
   end
 
   @doc """
@@ -2208,9 +2488,13 @@ defmodule Comma.MemberSourceItems do
               att["reason"] in @legacy_budget_defer_reasons and
               age_at_ms > @legacy_budget_deferred_max_age_s * 1_000
 
+          hold = att["quiet_hold_until"] || if(att["reason"] == "quiet_hours", do: at)
+
           within_off_window? =
-            rolling_eligible? and
-              age_at_ms <= @off_window_deferred_s * 1_000
+            rolling_eligible? and hold != 0 and
+              (outcome == "waiting" or
+                 age_at_ms <= @off_window_deferred_s * 1_000 or
+                 (is_integer(hold) and hold >= at))
 
           if not row.baseline and not stale_legacy_budget? and
                outcome in ["deferred", "waiting"] and
@@ -2284,7 +2568,7 @@ defmodule Comma.MemberSourceItems do
         (is_nil(i.attention) or
            fragment("?->>'outcome' IS NULL", i.attention) or
            fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"]) and
-          (is_nil(i.attention) or fragment("coalesce((?->>'failures')::int, 0)", i.attention) == 0),
+          (is_nil(i.attention) or coalesce(json_int(i.attention, "failures"), 0) == 0),
       limit: 1
     )
     |> Repo.exists?()
@@ -2308,9 +2592,9 @@ defmodule Comma.MemberSourceItems do
             ),
           asc:
             fragment(
-              "LEAST(COALESCE((?->>'due_at')::bigint, 9223372036854775807), COALESCE((?->>'next_at')::bigint, 9223372036854775807))",
-              i.attention,
-              i.attention
+              "LEAST(COALESCE(?, 9223372036854775807), COALESCE(?, 9223372036854775807))",
+              json_int(i.attention, "due_at"),
+              json_int(i.attention, "next_at")
             ),
           asc: i.changed_at,
           asc: i.id
@@ -2525,23 +2809,29 @@ defmodule Comma.MemberSourceItems do
   end
 
   @doc """
-  Records a non-terminal consumer outcome only while each item's `fingerprint`
-  still matches and its stored `attention->>'outcome'` is not already a
-  terminal outcome (`routed`, `routed_earlier`, `resolved`, `dismissed`,
-  `duplicate`, `off`). Atomically preserves existing `prep_*` fields and
-  returns the total number of rows updated so concurrent deferrals or late
-  settlements never overwrite an already delivered or resolved item.
+  Records a consumer outcome only while each item's `fingerprint` still matches
+  and its stored `attention->>'outcome'` is not already a terminal outcome
+  (`routed`, `routed_earlier`, `resolved`, `dismissed`, `duplicate`, `off`).
+  Atomically preserves existing `prep_*` fields and `quiet_hold_until: 0`
+  withdrawal markers across `deferred`/`retry`/`waiting` (stripping `next_at`
+  when a withdrawn mail settles as `waiting`) so concurrent deferrals never
+  overwrite a delivered or resolved item.
   """
   def settle_if_pending(items, attention) when is_list(items) and is_map(attention) do
     items |> settle_if_pending_ids(attention) |> length()
   end
 
   @doc """
-  Like `settle_if_pending/2`, returning the list of `MemberSourceItem` IDs
-  that actually transitioned so callers handling grouped matters can tell
-  whether the primary item itself settled.
+  Like `settle_if_pending/2`, returning the list of `MemberSourceItem` IDs that
+  actually transitioned so callers handling grouped matters can tell whether
+  the primary item itself settled.
   """
   def settle_if_pending_ids(items, attention) when is_list(items) and is_map(attention) do
+    new_hold =
+      if attention["outcome"] == "deferred" and attention["reason"] == "quiet_hours" and
+           is_integer(attention["next_at"]),
+         do: attention["next_at"] + @off_window_deferred_s * 1_000
+
     items
     |> Enum.reduce([], fn %MemberSourceItem{id: id, fingerprint: fingerprint}, acc ->
       {count, _} =
@@ -2561,12 +2851,32 @@ defmodule Comma.MemberSourceItems do
             set: [
               attention:
                 fragment(
-                  "jsonb_strip_nulls(jsonb_build_object('prep_start_ms', ?->'prep_start_ms', 'prep_checked_at', ?->'prep_checked_at', 'prep_deferred_start_ms', ?->'prep_deferred_start_ms', 'prep_deferred_until', ?->'prep_deferred_until', 'prep_deferred_reason', ?->'prep_deferred_reason')) || ?::jsonb",
+                  "jsonb_strip_nulls(jsonb_build_object('prep_start_ms', ?->'prep_start_ms', 'prep_checked_at', ?->'prep_checked_at', 'prep_deferred_start_ms', ?->'prep_deferred_start_ms', 'prep_deferred_until', ?->'prep_deferred_until', 'prep_deferred_reason', ?->'prep_deferred_reason', 'waiting_withdrawn', CASE WHEN ? AND coalesce(?->>'waiting_withdrawn', 'false') = 'true' THEN to_jsonb(true) END, 'quiet_hold_until', CASE WHEN (? AND ?) OR (? AND coalesce(?->>'waiting_withdrawn', 'false') = 'true') THEN 0 WHEN ? THEN ? END)) || CASE WHEN ? AND (? OR coalesce(?->>'waiting_withdrawn', 'false') = 'true') THEN (?::jsonb - 'next_at') ELSE ?::jsonb END",
                   i.attention,
                   i.attention,
                   i.attention,
                   i.attention,
                   i.attention,
+                  # Preserve waiting_withdrawn across subsequent retries until mail returns or settles.
+                  type(^(attention["outcome"] == "retry"), :boolean),
+                  i.attention,
+                  # Preserve mailbox withdrawal marker (0) across deferred/retry/waiting,
+                  # and promote waiting_withdrawn -> quiet_hold_until: 0 when settling as waiting.
+                  type(^(attention["outcome"] in ~w(deferred retry waiting)), :boolean),
+                  quiet_withdrawn?(i.attention),
+                  type(^(attention["outcome"] == "waiting"), :boolean),
+                  i.attention,
+                  # Only a deferral or a retry still waits on quiet hold.
+                  type(^(attention["outcome"] in ~w(deferred retry)), :boolean),
+                  capped_hold(
+                    fragment("GREATEST(?, ?::bigint)", quiet_hold(i.attention), ^new_hold),
+                    i.changed_at
+                  ),
+                  # A withdrawn mail settling as waiting must not gain a silence next_at.
+                  type(^(attention["outcome"] == "waiting"), :boolean),
+                  quiet_withdrawn?(i.attention),
+                  i.attention,
+                  ^attention,
                   ^attention
                 )
             ]
@@ -2577,6 +2887,44 @@ defmodule Comma.MemberSourceItems do
       if count > 0, do: [id | acc], else: acc
     end)
     |> Enum.reverse()
+  end
+
+  @doc """
+  Moves the `quiet_hours` deferrals in `query` to the new end of quiet,
+  `target_ms`, with their hold. A sooner end pulls all of them forward. A later
+  end needs `allow_extend?`, moves only what still waits, and keeps an earlier
+  check `pierce_ms` before a due time.
+  """
+  def move_quiet_deferrals(query, target_ms, now_ms, pierce_ms, opts \\ []) do
+    hold_ms = target_ms + @off_window_deferred_s * 1_000
+    extend? = opts[:allow_extend?] == true and target_ms > now_ms
+
+    from(i in query,
+      where:
+        fragment("? @> ?::jsonb", i.attention, ^%{outcome: "deferred", reason: "quiet_hours"}) and
+          not quiet_withdrawn?(i.attention) and
+          (json_int(i.attention, "next_at") > ^target_ms or
+             (^extend? and json_int(i.attention, "next_at") < ^target_ms and
+                quiet_held?(i.attention, ^now_ms) and
+                fragment(
+                  "coalesce(CASE WHEN pg_input_is_valid(?#>>'{assessment,due}', 'timestamptz') THEN extract(epoch from (?#>>'{assessment,due}')::timestamptz) * 1000 END >= ?::bigint, true)",
+                  i.attention,
+                  i.attention,
+                  ^(target_ms + pierce_ms)
+                ))),
+      update: [
+        set: [
+          attention:
+            fragment(
+              "? || jsonb_build_object('next_at', ?::bigint, 'quiet_hold_until', ?)",
+              i.attention,
+              ^target_ms,
+              capped_hold(fragment("?::bigint", ^hold_ms), i.changed_at)
+            )
+        ]
+      ]
+    )
+    |> Repo.update_all([])
   end
 
   @doc """
@@ -2693,25 +3041,31 @@ defmodule Comma.MemberSourceItems do
   @doc """
   Deletes up to `batch` items that collection has not seen for the retention
   period, preserving items that still carry an active future or recently-overdue
-  `due_at` wakeup (bounded to #{@due_retention_max_days} days from first sight).
+  `due_at` wakeup or that a quiet window still holds (bounded to #{@due_retention_max_days} days from first sight).
   """
   def expire(now \\ SystemsClock.utc_now(), batch \\ 1_000) do
     cutoff = DateTime.add(now, -@retention_days * 86_400, :second)
     hard_cutoff = DateTime.add(now, -@due_retention_max_days * 86_400, :second)
-    due_floor_ms = DateTime.to_unix(now, :millisecond) - @due_retention_grace_ms
+    now_ms = DateTime.to_unix(now, :millisecond)
+    due_floor_ms = now_ms - @due_retention_grace_ms
 
     ids =
       from(i in MemberSourceItem,
+        left_join: s in MemberSourceState,
+        on: s.profile_id == i.profile_id and s.source_id == i.source_id,
         where:
           i.last_seen_at < ^cutoff and
             (i.first_seen_at < ^hard_cutoff or
-               is_nil(i.attention) or
-               fragment(
-                 "coalesce(?->>'outcome', '') NOT IN ('quiet', 'deferred', 'waiting')",
-                 i.attention
-               ) or
-               fragment("(?->>'due_at') IS NULL", i.attention) or
-               fragment("(?->>'due_at')::bigint < ?", i.attention, ^due_floor_ms)),
+               ((is_nil(i.attention) or
+                   fragment(
+                     "coalesce(?->>'outcome', '') NOT IN ('quiet', 'deferred', 'waiting')",
+                     i.attention
+                   ) or
+                   is_nil(json_int(i.attention, "due_at")) or
+                   json_int(i.attention, "due_at") < ^due_floor_ms) and
+                  not ((i.toolkit not in ["gmail", "outlook"] or
+                          fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)) and
+                         quiet_held?(i.attention, ^now_ms)))),
         limit: ^batch,
         select: i.id
       )

@@ -42,6 +42,102 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
     :ok
   end
 
+  test "a completed check cuts both streaks and a skipped check preserves the new provider outage" do
+    {owner, workspace, profile, ctx, home} = setup_owner_with_source("gmail", "src_stall")
+    now = SystemsClock.utc_now()
+    since = DateTime.add(now, -6 * 3600)
+    denied = [%{"error" => "insufficient_credits"}]
+    failed = [%{"error" => "provider_unavailable"}]
+
+    for errors <- [denied, failed] do
+      insert_proactive_job!(profile.id, "cancelled", %{
+        cancelled_at: DateTime.add(now, -10 * 3600),
+        errors: errors
+      })
+    end
+
+    insert_proactive_job!(profile.id, "completed", %{completed_at: DateTime.add(now, -9 * 3600)})
+    insert_proactive_job!(profile.id, "discarded", %{discarded_at: since, errors: failed})
+    assert :none = ProactiveCheck.provider_cooldown_state(profile.id, now)
+
+    insert_proactive_job!(profile.id, "completed", %{
+      completed_at: DateTime.add(now, -3600),
+      meta: %{"provider_cooldown_skipped" => true, "billing_cooldown_skipped" => true}
+    })
+
+    insert_proactive_job!(profile.id, "cancelled", %{
+      cancelled_at: DateTime.add(now, -60),
+      meta: %{"provider_cancel_reason" => "http_403"}
+    })
+
+    assert %{
+             "kind" => "provider",
+             "reason" => "http_403",
+             "stalled_seconds" => 21600,
+             "remaining_s" => 7140
+           } =
+             Cooldowns.proactive_health(workspace, profile.id, now)
+
+    assert {:ok, %{"proactive_health" => %{"kind" => "provider"}}} =
+             HomeMail.status(owner, %{}, ctx.group_id)
+
+    {:ok, notebook} = CommaWeb.ProactiveNotebook.render_for(workspace, owner["id"], %{})
+    assert notebook =~ "current model is unavailable"
+    refute notebook =~ "http_403"
+
+    {:ok, _} =
+      CommaWeb.Proactive.configure(owner, %{}, ctx.group_id, %{
+        "enabled" => false,
+        "request_id" => "disable-stall"
+      })
+
+    assert :ok =
+             ProactiveCheck.perform(%Oban.Job{args: %{"profile_id" => profile.id}, attempt: 1})
+
+    {:ok, messages} = Conversations.list_group_conversation_messages(ctx.group_id, home)
+    refute Enum.any?(messages, &(get_in(&1, ["metadata", "proactive_stall_notice"]) == true))
+
+    {:ok, _} =
+      CommaWeb.Proactive.configure(owner, %{}, ctx.group_id, %{
+        "enabled" => true,
+        "request_id" => "enable-stall"
+      })
+
+    Repo.update!(Ecto.Changeset.change(profile, timezone: "UTC"))
+
+    assert :ok =
+             ProactiveCheck.perform(%Oban.Job{args: %{"profile_id" => profile.id}, attempt: 1})
+
+    {:ok, messages} = Conversations.list_group_conversation_messages(ctx.group_id, home)
+
+    assert [notice] =
+             Enum.filter(messages, &(get_in(&1, ["metadata", "proactive_stall_notice"]) == true))
+
+    assert hd(notice["content"])["text"] =~ "switch to an available model"
+
+    latest = DateTime.add(now, -30)
+    insert_proactive_job!(profile.id, "cancelled", %{cancelled_at: latest, errors: denied})
+
+    assert %{since_at: ^latest, streak: 1} =
+             ProactiveCheck.billing_cooldown_state(profile.id, now)
+
+    assert %{"kind" => "billing", "stalled_seconds" => 30} =
+             Cooldowns.proactive_health(%{}, profile.id, now)
+
+    insert_proactive_job!(profile.id, "completed", %{completed_at: now})
+    assert %{"status" => "ok"} = Cooldowns.proactive_health(workspace, profile.id, now)
+  end
+
+  test "health distinguishes an unavailable repo from a recovered profile" do
+    previous = Repo.put_dynamic_repo(:unavailable_for_health_test)
+
+    try do
+      assert %{"status" => "unknown"} = Cooldowns.proactive_health(%{}, "unavailable")
+    after
+      Repo.put_dynamic_repo(previous)
+    end
+  end
+
   test "pre-flight fallback respects cooldown_ms, disabled_models, explicit pins, and never uses API keys or platform keys" do
     {_owner, workspace, _profile, _ctx, _home} = setup_owner_with_source("gmail", "src_gmail_1")
     tenant = workspace["salix_tenant_id"]
@@ -400,7 +496,8 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
     # Persist cancel metadata with fallback's http_403, primary reason, and failed fallback model.
     job = insert_proactive_job!(profile.id, "executing", %{meta: %{}})
 
-    assert :ok ==
+    assert %DateTime{} =
+             since =
              Cooldowns.record_provider_cancel_meta(
                job,
                workspace,
@@ -411,6 +508,7 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
              )
 
     saved = Repo.get!(Oban.Job, job.id)
+    assert saved.meta["provider_since_ms"] == DateTime.to_unix(since, :millisecond)
     assert saved.meta["provider_cancel_reason"] == "http_403"
     assert saved.meta["provider_primary_reason"] == "subscription_accounts_unavailable"
     assert saved.meta["provider_cancel_model"] == "catalog:claude-sonnet-5-5"
@@ -437,6 +535,409 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
     # Switching from broken subscription catalog model to platform model also lifts cooldown.
     set_router_model!(workspace, %{"kind" => "platform", "tier" => "router"})
     assert ProactiveCheck.provider_recovered?(workspace, state)
+  end
+
+  test "one matter's transport errors or crash leave its peers delivered and back off alone" do
+    {_owner, workspace, profile, ctx, home} =
+      setup_owner_with_source("gmail", "src_gmail_mixed")
+
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+    keys = ~w(ok_a flaky crash ok_b)
+
+    records =
+      Map.new(keys, fn key ->
+        {key,
+         insert_pending_item!(profile.id, "src_gmail_mixed", key, %{
+           url: "https://mail.google.com/mail/u/0/#inbox/#{key}",
+           title: "Approval request #{key}",
+           excerpt: "Please approve request #{key}.",
+           context: %{"text" => "Please approve request #{key}."},
+           changed_at: DateTime.add(now, -60, :second)
+         })}
+      end)
+
+    insert_state!(profile.id, "src_gmail_mixed", keys, now)
+    primary = %{"kind" => "catalog", "model" => "claude-sonnet-5-5", "allow_paid" => false}
+    flaky_id = ProactiveCheck.view(records["flaky"])["id"]
+    crash_id = ProactiveCheck.view(records["crash"])["id"]
+    calls = :counters.new(1, [])
+
+    ports_builder = fn _model ->
+      %{
+        clock: %{now_ms: now_ms, at: now},
+        decide: :skip,
+        sources: %{with_evidence: & &1},
+        llm: fn input, _opts ->
+          case hd(input["candidates"])["id"] do
+            ^flaky_id ->
+              :counters.add(calls, 1, 1)
+              {:error, {:model_error, "transport_error"}}
+
+            ^crash_id ->
+              exit(:boom)
+
+            id ->
+              {:ok, interrupt_answer(id)}
+          end
+        end,
+        screen_concurrency: 4,
+        abort_ref: :atomics.new(1, signed: false),
+        abort_on_error?: &Cooldowns.abort_batch_error?/1
+      }
+    end
+
+    assert {:ok, screened, ^primary} =
+             ProactiveCheck.screen_batch_with_fallback(
+               Enum.map(keys, &ProactiveCheck.view(records[&1])),
+               %{},
+               ports_builder,
+               primary,
+               fn -> flunk("a partial failure must not switch the model") end
+             )
+
+    # One retry in place, then the matter fails alone.
+    assert :counters.get(calls, 1) == 2
+
+    {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group_id, home)
+
+    assert {:ok, :routed} =
+             ProactiveCheck.route_screened(
+               workspace,
+               ctx,
+               home,
+               profile,
+               conversation,
+               screened,
+               now_ms
+             )
+
+    attention = Map.new(records, fn {key, r} -> {key, Repo.reload!(r).attention} end)
+    assert %{"outcome" => "routed"} = attention["ok_a"]
+    assert %{"outcome" => "routed"} = attention["ok_b"]
+    assert %{"outcome" => "retry", "failures" => 1, "isolated" => false} = attention["flaky"]
+    assert %{"outcome" => "retry", "failures" => 1, "isolated" => false} = attention["crash"]
+  end
+
+  test "a transient model error recovers on its one retry" do
+    calls = :counters.new(1, [])
+
+    ports = %{
+      decide: :skip,
+      llm: fn input, _opts ->
+        :counters.add(calls, 1, 1)
+
+        if :counters.get(calls, 1) == 1,
+          do: {:error, {:model_error, "retryable_provider_error"}},
+          else: {:ok, quiet_answer(hd(input["candidates"])["id"])}
+      end
+    }
+
+    assert {[{_matter, {:ok, {:settle, "briefing", _assessment}}}], _meta} =
+             CommaWeb.ProactiveCheck.Pipeline.screen_batch(
+               [sample_matter("m_retry", "Weekly notes")],
+               %{},
+               ports
+             )
+
+    assert :counters.get(calls, 1) == 2
+  end
+
+  test "handing over fits the job's time: late matters skip the briefing, then stay pending" do
+    {_owner, workspace, profile, ctx, home} =
+      setup_owner_with_source("gmail", "src_gmail_deadline")
+
+    test_pid = self()
+
+    # Hands over three fresh matters with `left_ms` of the job left, while each
+    # briefing takes `brief_ms`. Returns the outcomes of the matters in order.
+    hand_over = fn round, left_ms, brief_ms ->
+      now = SystemsClock.utc_now()
+      keys = for n <- 1..3, do: "#{round}_#{n}"
+
+      records =
+        for {key, n} <- Enum.with_index(keys) do
+          insert_pending_item!(profile.id, "src_gmail_deadline", key, %{
+            url: "https://mail.google.com/mail/u/0/#inbox/#{key}",
+            title: "Approval request #{key}",
+            excerpt: "Please approve request #{key}.",
+            context: %{"text" => "Please approve request #{key}."},
+            facts: %{"sender" => "Lin <lin@example.com>"},
+            changed_at: DateTime.add(now, n - 60, :second)
+          })
+        end
+
+      insert_state!(profile.id, "src_gmail_deadline", keys, now)
+      {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group_id, home)
+
+      {:ok, _history, tail_seq} =
+        CommaWeb.ProactiveDirectHome.snapshot_history(ctx.group_id, home)
+
+      screened =
+        for record <- records do
+          matter = Map.put(ProactiveCheck.view(record), "linked", [])
+          {matter, ProactiveCheck.decide(interrupt_answer(matter["id"]), matter, now)}
+        end
+
+      result =
+        ProactiveCheck.route_screened(
+          workspace,
+          ctx,
+          home,
+          profile,
+          conversation,
+          screened,
+          DateTime.to_unix(now, :millisecond),
+          3,
+          snapshot_tail_seq: tail_seq,
+          job_deadline_ms: SystemsClock.monotonic_time(:millisecond) + left_ms,
+          gather_fn: fn _item, _evidence ->
+            %{thread: [], research: [%{"source" => "pool", "query" => "q", "matches" => ["m"]}]}
+          end,
+          brief_fn: fn _input, _locale, _now ->
+            send(test_pid, {:briefed, round})
+            SystemsClock.advance(brief_ms)
+            {:error, :unused}
+          end
+        )
+
+      {result, for(record <- records, do: Repo.reload!(record).attention["outcome"])}
+    end
+
+    # 29 s: the first briefing takes 12 s, which leaves the next two no time for
+    # theirs, but time to be sent with the screening's message.
+    assert {{:ok, :routed}, ["routed", "routed", "routed"]} = hand_over.("a", 29_000, 12_000)
+    assert_received {:briefed, "a"}
+    refute_received {:briefed, "a"}
+
+    # 21 s: after the first only 9 s are left, too little to start another.
+    assert {{:ok, :routed}, ["routed", nil, nil]} = hand_over.("b", 21_000, 12_000)
+
+    # Too little time to commit after the reads: nothing is sent or settled.
+    assert {{:ok, :deferred}, [nil, nil, nil]} = hand_over.("c", 21_000, 17_000)
+    assert {{:ok, :deferred}, [nil, nil, nil]} = hand_over.("d", 9_000, 0)
+    assert MemberSourceItems.ready_followup_pending?(profile.id)
+  end
+
+  test "no Home commit starts late: neither after the item lock nor instead of a refused direct one" do
+    {_owner, workspace, profile, ctx, home} =
+      setup_owner_with_source("gmail", "src_gmail_late")
+
+    test_pid = self()
+
+    # Hands over one matter while the owner writes in Home, so the direct
+    # delivery is refused. `burn_ms` passes at `moment`: while the item is being
+    # locked, or once the commit has started.
+    hand_over = fn key, moment, burn_ms ->
+      now = SystemsClock.utc_now()
+
+      record =
+        insert_pending_item!(profile.id, "src_gmail_late", key, %{
+          url: "https://mail.google.com/mail/u/0/#inbox/#{key}",
+          title: "Approval request #{key}",
+          excerpt: "Please approve request #{key}.",
+          context: %{"text" => "Please approve request #{key}."},
+          facts: %{"sender" => "Lin <lin@example.com>"},
+          changed_at: DateTime.add(now, -60, :second)
+        })
+
+      insert_state!(profile.id, "src_gmail_late", [key], now)
+      {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group_id, home)
+
+      {:ok, _history, tail_seq} =
+        CommaWeb.ProactiveDirectHome.snapshot_history(ctx.group_id, home)
+
+      matter = Map.put(ProactiveCheck.view(record), "linked", [])
+      left = :atomics.new(1, signed: false)
+
+      handler = fn _event, _measurements, %{query: query}, _config ->
+        if self() == test_pid and burn_ms > 0 do
+          now? =
+            case {moment, :atomics.get(left, 1)} do
+              {:lock, 0} -> query =~ "FOR SHARE"
+              {:commit, 1} -> true
+              _ -> false
+            end
+
+          if query =~ "FOR SHARE" or now?, do: :atomics.add(left, 1, 1)
+          if now?, do: SystemsClock.advance(burn_ms)
+        end
+      end
+
+      :ok = :telemetry.attach({__MODULE__, key}, [:comma, :repo, :query], handler, nil)
+
+      result =
+        ProactiveCheck.route_screened(
+          workspace,
+          ctx,
+          home,
+          profile,
+          conversation,
+          [{matter, ProactiveCheck.decide(interrupt_answer(matter["id"]), matter, now)}],
+          DateTime.to_unix(now, :millisecond),
+          3,
+          snapshot_tail_seq: tail_seq,
+          job_deadline_ms: SystemsClock.monotonic_time(:millisecond) + 30_000,
+          gather_fn: fn _item, _evidence ->
+            %{thread: [], research: [%{"source" => "pool", "query" => "q", "matches" => ["m"]}]}
+          end,
+          brief_fn: fn _input, _locale, _now ->
+            {:ok, _} =
+              SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
+                "content" => "On it"
+              })
+
+            {:error, :unused}
+          end
+        )
+
+      :telemetry.detach({__MODULE__, key})
+      if burn_ms > 0, do: assert(:atomics.get(left, 1) >= 1)
+      {:ok, after_conv} = Conversations.get_group_conversation_record(ctx.group_id, home)
+
+      committed? =
+        after_conv
+        |> SalixIM.MailInteraction.entries()
+        |> Map.values()
+        |> Enum.any?(&(&1["subject"] == "Approval request #{key}"))
+
+      {result, Repo.reload!(record).attention["outcome"], committed?}
+    end
+
+    # With time left the refused direct delivery goes to the Router.
+    assert {{:ok, :routed}, "routed", true} = hand_over.("early", :commit, 0)
+    assert {{:ok, :deferred}, nil, false} = hand_over.("late_escalation", :commit, 26_000)
+    assert {{:ok, :deferred}, nil, false} = hand_over.("late_lock", :lock, 26_000)
+  end
+
+  test "the fallback's answers survive item failures around them" do
+    primary = %{"kind" => "catalog", "model" => "claude-sonnet-5-5", "allow_paid" => false}
+    fallback = %{"kind" => "catalog", "model" => "gpt-6.2-astra", "allow_paid" => false}
+    matters = for id <- ~w(a b c), do: sample_matter(id, "Request #{id}")
+    signed_out = {:error, {:provider_unavailable, "subscription_authentication_required", nil}}
+    permanent = {:error, {:model_error, "permanent_provider_error"}}
+    transient = {:error, {:model_error, "transport_error"}}
+
+    screen = fn llm ->
+      ProactiveCheck.screen_batch_with_fallback(
+        matters,
+        %{},
+        fn model ->
+          primary? = model == primary
+
+          %{
+            decide: :skip,
+            llm: fn input, _opts -> llm.(primary?, hd(input["candidates"])["id"]) end,
+            abort_ref: :atomics.new(1, signed: false),
+            abort_on_error?: &Cooldowns.abort_batch_error?/1
+          }
+        end,
+        primary,
+        fn -> {:ok, fallback} end
+      )
+    end
+
+    # Two item failures kept from the primary are not its outage.
+    assert {:ok, [{_a, ^permanent}, {_b, ^permanent}, {_c, {:ok, {:settle, _, _}}}], ^fallback} =
+             screen.(fn
+               true, "c" -> signed_out
+               true, _id -> permanent
+               false, id -> {:ok, quiet_answer(id)}
+             end)
+
+    # The fallback's transient failure on the first matter does not keep the
+    # ones the primary never started from it.
+    assert {:ok, [{_, ^transient}, {_, {:ok, {:settle, _, _}}}, {_, {:ok, {:settle, _, _}}}],
+            ^fallback} =
+             screen.(fn
+               true, _id -> signed_out
+               false, "a" -> transient
+               false, id -> {:ok, quiet_answer(id)}
+             end)
+
+    # A fallback without its account, or without any answer, still ends the batch.
+    assert {:fatal, ^signed_out, ^fallback, "subscription_authentication_required"} =
+             screen.(fn _primary?, _id -> signed_out end)
+
+    assert {:fatal, ^transient, ^fallback, "subscription_authentication_required"} =
+             screen.(fn
+               true, _id -> signed_out
+               false, _id -> transient
+             end)
+  end
+
+  test "a batch without time for any matter fails instead of checking again at once" do
+    primary = %{"kind" => "catalog", "model" => "claude-sonnet-5-5", "allow_paid" => false}
+
+    assert {:fatal, {:error, :screen_budget_exhausted}, ^primary, nil} =
+             ProactiveCheck.screen_batch_with_fallback(
+               [sample_matter("late", "Request")],
+               %{},
+               fn _model ->
+                 %{
+                   decide: :skip,
+                   llm: fn _input, _opts -> flunk("no time is left for a call") end,
+                   screen_concurrency: 8,
+                   batch_deadline_ms: SystemsClock.monotonic_time(:millisecond) + 1_000
+                 }
+               end,
+               primary,
+               fn -> :none end
+             )
+  end
+
+  test "a batch in which every matter fails still snoozes, and still falls back once" do
+    matters = for n <- 1..3, do: sample_matter("m_down_#{n}", "Request #{n}")
+    primary = %{"kind" => "catalog", "model" => "claude-sonnet-5-5", "allow_paid" => false}
+    fallback = %{"kind" => "catalog", "model" => "gpt-6.2-astra", "allow_paid" => false}
+
+    screen = fn llm, lookup ->
+      ProactiveCheck.screen_batch_with_fallback(
+        matters,
+        %{},
+        fn model ->
+          %{
+            decide: :skip,
+            llm: fn input, _opts -> llm.(model["model"], hd(input["candidates"])["id"]) end,
+            screen_concurrency: 3,
+            abort_ref: :atomics.new(1, signed: false),
+            abort_on_error?: &Cooldowns.abort_batch_error?/1
+          }
+        end,
+        primary,
+        lookup
+      )
+    end
+
+    transient = {:model_error, "transport_error"}
+
+    assert {:fatal, {:error, ^transient}, ^primary, nil} =
+             screen.(fn _model, _id -> {:error, transient} end, fn -> :none end)
+
+    assert {:snooze, _seconds} = Cooldowns.job_error_disposition(transient, 1)
+
+    # The subscription is out for every matter: the fallback answers them all,
+    # except one that crashed on the primary and fails alone.
+    assert {:ok, screened, ^fallback} =
+             screen.(
+               fn
+                 "claude-sonnet-5-5", "m_down_1" ->
+                   exit(:boom)
+
+                 "claude-sonnet-5-5", _id ->
+                   {:error, {:provider_unavailable, "subscription_authentication_required", nil}}
+
+                 _fallback, id ->
+                   {:ok, quiet_answer(id)}
+               end,
+               fn -> {:ok, fallback} end
+             )
+
+    assert [
+             {%{"id" => "m_down_1"}, {:error, :screen_task_crashed}},
+             {%{"id" => "m_down_2"}, {:ok, {:settle, "briefing", _}}},
+             {%{"id" => "m_down_3"}, {:ok, {:settle, "briefing", _}}}
+           ] = screened
   end
 
   test "contended 5s lock snooze clears stale provider_cancel_* metadata" do
@@ -952,6 +1453,22 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
       "reversible" => true,
       "decision" => "briefing",
       "reason" => "Routine update"
+    }
+  end
+
+  defp interrupt_answer(id) do
+    %{
+      "id" => id,
+      "repeats" => false,
+      "code" => false,
+      "role" => "act",
+      "link" => "named",
+      "cost" => "The request waits for approval",
+      "due" => nil,
+      "reversible" => true,
+      "decision" => "interrupt",
+      "reason" => "Lin waits for the owner's approval",
+      "message" => "Lin is waiting for your approval."
     }
   end
 

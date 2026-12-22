@@ -1505,74 +1505,6 @@
         }
       }
     },
-    "Action needed and failures" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Action needed and failures"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "需要处理或出错时"
-          }
-        }
-      }
-    },
-    "All updates" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "All updates"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "所有动态"
-          }
-        }
-      }
-    },
-    "Also when a chat finishes and stays unread for 3 minutes." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Also when a chat finishes and stays unread for 3 minutes."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "对话完成且 3 分钟未读时也会提醒。"
-          }
-        }
-      }
-    },
-    "Also when a chat stops with an error." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Also when a chat stops with an error."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "对话出错中止时也会提醒。"
-          }
-        }
-      }
-    },
     "Close screen" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1709,23 +1641,6 @@
         }
       }
     },
-    "No reminders for Monoid chats. You can still ask Comma about them anytime." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No reminders for Monoid chats. You can still ask Comma about them anytime."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "不提醒 Monoid 对话。你仍可随时向 Comma 询问。"
-          }
-        }
-      }
-    },
     "No workspaces are connected yet. Connect one to get a line to paste into its Monoid station." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1841,40 +1756,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "这行连接码只显示一次。连接其他工作区时会生成新的连接码。"
-          }
-        }
-      }
-    },
-    "When a chat needs your approval, a sign-in, a choice, or a reply." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "When a chat needs your approval, a sign-in, a choice, or a reply."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "对话需要你批准、登录、选择或回复时提醒。"
-          }
-        }
-      }
-    },
-    "When action is needed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "When action is needed"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "需要处理时"
           }
         }
       }
@@ -2074,23 +1955,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "连接另一个工作区"
-          }
-        }
-      }
-    },
-    "Couldn’t save notification level. Try again." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Couldn’t save notification level. Try again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法保存提醒级别，请重试。"
           }
         }
       }
@@ -24360,19 +24224,19 @@
         }
       }
     },
-    "Creates a new task in your workspace. You can edit the title or content before accepting." : {
+    "Creates a new task in your workspace." : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Creates a new task in your workspace. You can edit the title or content before accepting."
+            "value" : "Creates a new task in your workspace."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "接受后会在你的工作区创建新任务。接受前可修改标题或内容。"
+            "value" : "接受后会在你的工作区创建新任务。"
           }
         }
       }

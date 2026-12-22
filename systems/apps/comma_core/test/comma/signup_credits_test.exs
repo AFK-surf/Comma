@@ -127,14 +127,19 @@ defmodule Comma.SignupCreditsTest do
       refute Repo.get!(Comma.Accounts.User, user["id"]).signup_credit_eligible
     end
 
-    # Domains on Cloudflare Email Routing, as read at registration; the
-    # Gmail one takes the canonical Gmail path.
+    # Domains on Cloudflare Email Routing or shared disposable-email MX hosts,
+    # as read at registration; the Gmail one takes the canonical Gmail path.
     Comma.TestSupport.MxRecords.put(%{
       "catchall.test" => ["route1.mx.cloudflare.net"],
+      "burner.test" => ["mx.smtp.is"],
       "gmail.com" => ["route2.mx.cloudflare.net"]
     })
 
-    for email <- ["routed#{unique}@catchall.test", "routed#{unique}@gmail.com"] do
+    for email <- [
+          "routed#{unique}@catchall.test",
+          "burner#{unique}@burner.test",
+          "routed#{unique}@gmail.com"
+        ] do
       {:ok, user} =
         Comma.Accounts.get_or_create_user_by_email(email, %{}, %{email_verified: true})
 
@@ -144,6 +149,23 @@ defmodule Comma.SignupCreditsTest do
     end
 
     Comma.TestSupport.MxRecords.put(%{})
+
+    # Clean up the synthetic gmail.com persistence from the test mock above,
+    # while verifying that catchall.test and burner.test remain restricted even
+    # after their MX records change away from restricted providers.
+    Repo.delete_all(from(d in "comma_restricted_email_domains", where: d.domain == "gmail.com"))
+
+    assert Comma.Auth.EmailRestriction.listed?("later#{unique}@catchall.test")
+    assert Comma.Auth.EmailRestriction.listed?("later#{unique}@burner.test")
+
+    {:ok, reused_user} =
+      Comma.Accounts.get_or_create_user_by_email("reused#{unique}@burner.test", %{}, %{
+        email_verified: true
+      })
+
+    create_ready_workspace!(reused_user["id"])
+    assert grants(reused_user["id"]) == []
+    refute Repo.get!(Comma.Accounts.User, reused_user["id"]).signup_credit_eligible
 
     for domain <- ["gmail.com", "notmozmail.com", "sub.outlook.com", "comma.test"] do
       {:ok, user} =

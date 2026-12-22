@@ -1,0 +1,144 @@
+// Exercise the installed shell and native host callbacks without running an installer.
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn exit_shell(b : comma_bridge::Bridge) -> Shell {
+  let (updates, _) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let slot : Array[Shell] = []
+  let t = ui::Tester::tree(fn(_root : view::View) {
+    slot.push(install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, comma_host::install_mini_app_host(b, windows=false)))
+  })
+  t.frame(ms=16.0)
+  slot[0]
+}
+
+fn draft_at_exit(w : World, path_kind : String) -> String {
+  let path = comma_store::temp_dir() + "/draft-exit-" + os_random_hex(6) + ".sqlite"
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let h = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 7L))
+  h.seed_credential("token", "s", "lin", "lin@example.com")
+  h.start()
+  let app = comma_host::NetApp::from_core(h.core, calls, "", fn(_) { () }, fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  let shell = exit_shell(b)
+  let reg = QuitRegistry::new()
+  install_draft_hooks(shell, reg, app)
+  let native = hostapi::host()
+  let prior = native.update_apply
+  let applied : Array[String] = []
+  // Cut off the inbox inside the updater, so flushing on return is too late.
+  native.update_apply = fn(v) {
+    applied.push(v)
+    if path_kind == "apply" { let _ = calls.send(comma_net::NetEvent::Quit) }
+  }
+  if path_kind == "windows" {
+    shell.set_on_update_quit(fn(v) {
+      applied.push(v)
+      let _ = calls.send(comma_net::NetEvent::Quit)
+    })
+  }
+  let _ = b.model.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("2")))
+  h.cmd(comma_core::CoreCmd::SetComposer("chat", "before"))
+  debug_assert(h.store.get("acct:lin:draft:chat") is None, "debounce pending")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let store = comma_store::open_cache(w, path)
+      let worker = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), store)
+      worker.run(w, fn(_) { true })
+      store.close()
+    })
+    if path_kind == "quit" {
+      reg.on_quit("close", fn() { let _ = calls.send(comma_net::NetEvent::Quit) })
+      reg.stop_all()
+    } else {
+      shell.effect(comma_app_state::Effect::ApplyUpdate)
+      if path_kind == "during" { app.dispatch(comma_core::CoreCmd::SetComposer("chat", "during")) }
+      // The native updater can terminate the process without calling app.quit.
+      if applied.length() == 0 || path_kind == "during" { let _ = calls.send(comma_net::NetEvent::Quit) }
+    }
+  })
+  native.update_apply = prior
+  if path_kind != "quit" { debug_assert(applied == [if path_kind == "windows" { "2" } else { "Comma 2" }], "updater called") }
+  let disk = comma_store::open_cache(w, path)
+  let result = disk.get("acct:lin:draft:chat").unwrap_or("")
+  disk.close()
+  let _ = fs_remove(w, path)
+  result
+}
+
+test "quit registry commits drafts before the worker closes SQLite" (w : World) {
+  debug_assert(draft_at_exit(w, "quit") == "before", "draft missing at quit")
+}
+
+test "native ApplyUpdate commits a pending draft without a quit callback" (w : World) {
+  debug_assert(draft_at_exit(w, "apply") == "before", "draft missing at handover")
+}
+
+test "Windows update quit receives control only after draft commit" (w : World) {
+  debug_assert(draft_at_exit(w, "windows") == "before", "draft missing before quit callback")
+}
+
+test "edits during native update preflight reach SQLite without a timer tick" (w : World) {
+  debug_assert(draft_at_exit(w, "during") == "during", "last edit missing")
+}
+
+test "desktop shell connects Mac app cards and microphone settings to native actions" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { abort("unexpected external link") }, comma_app_state::Platform::MacOS, false))
+  let old = comma_app::meeting_open_mic_settings_port.v
+  comma_app::meeting_open_mic_settings_port.v = None
+  let _ = exit_shell(b)
+  let native = hostapi::host()
+  let prior = native.open_url
+  let opened : Array[String] = []
+  native.open_url = fn(u) { opened.push(u); true }
+  let item = comma_app_state::MacAppItemCard::{ id: "map", app: "maps", item_id: "", title: "Cafe", start: "", end: "", all_day: false, calendar: "", color: "", location: "", due: "", completed: false, list: "", folder: "", detail: "", address: "", latitude: None, longitude: None, category: "" }
+  b.effect(comma_app_state::Effect::OpenMacAppItem(item))
+  if comma_app::meeting_open_mic_settings_port.v is Some(open) { open() }
+  native.open_url = prior
+  comma_app::meeting_open_mic_settings_port.v = old
+  debug_assert(opened == ["maps://?q=Cafe", "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"], "both native actions")
+}
+
+test "startup diagnostics precede the helper wait and survive without a window" (w : World) {
+  let dir = comma_store::temp_dir() + "/startup-" + os_random_hex(6)
+  debug_assert(fs_mkdir_private(dir), "scratch folder")
+  let path = dir + "/startup.log"
+  let installed = signals::ref_new(false)
+  let st = velo_starting(ledger(VeloState::VeloReady), "start")
+  let result = observed_start(w, dir, installed, fn() { true }, fn(_) { () }, fn(log) {
+    velo_start_core("2.0.0-pion.1", false, 250, fn(_) {
+      debug_assert(installed.v && fs_read(w, path).unwrap_or("").contains("waiting for Update.exe"), "wait visible on disk before sleep")
+    }, fn() { LedgerRead::LedgerAt(st) }, fn(_) { true }, fn() { () }, fn() { 1 }, fn(_) { Err("unexpected") }, log)
+  })
+  debug_assert(result is VeloStart::VeloGoOn && fs_read(w, path).unwrap_or("").contains("timed out"), "timeout before window")
+  let end = observed_start(w, dir, installed, fn() { true }, fn(_) { () }, fn(_) { VeloStart::VeloEndForUpdate })
+  debug_assert(end is VeloStart::VeloEndForUpdate && fs_read(w, path).unwrap_or("").contains("handed over"), "exit reason without window")
+  let _ = fs_remove(w, path)
+  debug_assert(fs_mkdir_private(path), "make the log path unwritable")
+  let refused = observed_start(w, dir, installed, fn() { false }, fn(_) { () }, fn(_) { VeloStart::VeloGoOn })
+  debug_assert(refused is VeloStart::VeloGoOn && !installed.v, "diagnostics are best effort")
+  let _ = ls_fs_rmdir_empty(path)
+  let _ = ls_fs_rmdir_empty(dir)
+}
+
+test "browser exits log blocked protocols and invalid mail without recording the recipient" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let opened : Array[String] = []
+  let logs : Array[String] = []
+  let b = comma_bridge::Bridge::new(app.ports(fn(u) { opened.push(u) }, comma_app_state::Platform::MacOS, false))
+  for u in ["tel:123", "mailto:a@example.com?bcc=b@example.com", "mailto:a@example.com"] {
+    browser_leaves(b, u, true, log=fn(line) { logs.push(line) })
+  }
+  debug_assert(opened == ["mailto:a@example.com"] && logs.length() == 2 && !logs.join("").contains("example.com"), "blocked links logged without content")
+}

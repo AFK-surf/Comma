@@ -8,6 +8,22 @@ import {
   workerSessionVendor,
 } from "../../tasks/WorkerSessionsRoster";
 import type { ChatWorkerSession, ConversationChannelState } from "@comma/core/chat";
+import {
+  ChatSidebarProvider,
+  useChatSidebar,
+} from "../../../chat-sidebar/ChatSidebarContext";
+
+const device = vi.hoisted(() => ({ sessionHistoryEnabled: false }));
+
+vi.mock("../../ChatProvider", async (original) => ({
+  ...(await original<typeof import("../../ChatProvider")>()),
+  useChatProductLease: () => ({}),
+}));
+
+vi.mock("../../../commaClientSettings", async (original) => ({
+  ...(await original<typeof import("../../../commaClientSettings")>()),
+  useOptionalCommaClientSettings: () => device,
+}));
 
 const noop = () => {};
 
@@ -84,6 +100,7 @@ const reviewerSession: ChatWorkerSession = {
 describe("ConversationView multi-session run switch guard (R1 Item 10)", () => {
   beforeEach(() => {
     initializeCommaI18n(["en"]);
+    device.sessionHistoryEnabled = false;
   });
 
   it("disables model switching for multi-worker Tasks and auto-closes an open switch dialog on 1->2 upgrade", async () => {
@@ -189,6 +206,69 @@ describe("ConversationView multi-session run switch guard (R1 Item 10)", () => {
     ).toHaveLength(1);
     expect(screen.getByText("Lead, claude-sonnet-4-6, Active: Working")).toBeTruthy();
     expect(screen.getByText("Reviewer, gpt-5.3-codex, Waiting")).toBeTruthy();
+  });
+
+  it("opens a Worker session's history in the sidebar from its row, only where this device shows histories", async () => {
+    let sidebar: ReturnType<typeof useChatSidebar> | undefined;
+    function SidebarProbe() {
+      sidebar = useChatSidebar();
+      return null;
+    }
+    const core = {
+      ...fakeCore,
+      call: async () => ({ status: "ready", files: [] }),
+    } as unknown as CoreClient;
+    const tree = () => (
+      <CoreProvider client={core}>
+        <ChatSidebarProvider>
+          <SidebarProbe />
+          <ConversationView
+            actions={
+              {
+                discard: noop,
+                refresh: noop,
+                removeAttachment: noop,
+                retry: noop,
+                retryAttachment: noop,
+                send: noop,
+                setDraft: noop,
+              } as ConversationViewActions
+            }
+            conversationId="cnv_task_run_switch"
+            draftSource={fakeDraftSource as never}
+            groupId="grp_1"
+            state={makeState([leadSession, reviewerSession])}
+            workspaceId="wsp_1"
+          />
+        </ChatSidebarProvider>
+      </CoreProvider>
+    );
+
+    const view = render(tree());
+    expect(screen.getByText("GPT-5.3-codex")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Open Reviewer session/ })).toBeNull();
+    view.unmount();
+
+    device.sessionHistoryEnabled = true;
+    render(tree());
+    for (const name of [/Open Reviewer session/, /Open Lead session/]) {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name }));
+      });
+    }
+    // The details stay for the next one; each session has a tab of its own, the last one shown.
+    expect(screen.getByRole("button", { name: /Open Reviewer session/ })).toBeTruthy();
+    expect(sidebar!.activeSession?.activeSurface).toBe("history");
+    expect(
+      sidebar!.activeSession?.historyPages?.map((page) => [
+        page.groupId,
+        page.participant.conversationId,
+        page.participant.participantId,
+      ])
+    ).toEqual([
+      ["grp_1", "cnv_task_run_switch", "prt_rev"],
+      ["grp_1", "cnv_task_run_switch", "prt_lead"],
+    ]);
   });
 
   it("workerSessionVendor maps runtime and falls back to model prefix for salix/empty runtime", () => {

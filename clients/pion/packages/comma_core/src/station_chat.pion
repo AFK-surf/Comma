@@ -43,6 +43,7 @@ struct StationOpen {
   station : String
   thread : String
   entries : Map[Int64, json::Json]
+  shown : Map[Int64, json::Json]
   mut first : Int64
   mut loading : Bool
   mut loading_older : Bool
@@ -76,6 +77,7 @@ pub enum StationChatRead {
 /// what is being sent there, which the conversation's pending sends show. A message leaves it once the chat holds it
 /// (`#settle`), not when the station takes it.
 struct StationOutgoing {
+  files : Array[json::Json]
   id : String
   key : String
   text : String
@@ -131,7 +133,7 @@ fn Core::open_station_chat(self : Core, c : ChatState) -> Unit {
     ws: station_chat_ws(self, c.group_id),
     station: place.0,
     thread: place.1,
-    entries: Map::new(),
+    entries: Map::new(), shown: Map::new(),
     first: 0L,
     loading: true,
     loading_older: false,
@@ -149,6 +151,7 @@ fn Core::open_station_chat(self : Core, c : ChatState) -> Unit {
 
 /// The chat closed (`#hide`): its opening goes, with its periodic read; what it asked for is let go when it answers.
 fn Core::close_station_chat(self : Core, conv : String) -> Unit {
+  if station_chat_of(conv).is_some() { self.cancel_station_files(conv) }
   match self.stations.open.get(conv) {
     Some(o) => {
       if o.poll >= 0 {
@@ -395,7 +398,7 @@ fn Core::settle_station_sends(self : Core, c : ChatState, o : StationOpen) -> Un
       if top >= x.seq {
         held = x.seq
       }
-    } else if viewer != "" {
+    } else if viewer != "" && x.files.length() == 0 {
       for n in ns {
         // (an entry another message of theirs is already is not this one: two sent with the same words each find their
         // own)
@@ -505,6 +508,7 @@ fn station_quoted(e : json::Json) -> String {
 fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> Array[comma_protocol::SalixMessage] {
   let (viewer, me) = self.station_viewer()
   let list : Array[json::Json] = []
+  o.shown.clear()
   for e in station_messages_of(o.entries) {
     let kind = station_str(e, "kind")
     if kind == "message" || kind == "" {
@@ -526,6 +530,7 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
       Some(json::Json::Int(n)) => n
       _ => continue
     }
+    o.shown.set(n, e)
     let kind = match station_str(e, "authorKind") {
       "person" => "person"
       "agent" => "agent"
@@ -638,7 +643,7 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
       // (as a Salix message says it (`messageActorRole`): the Router handing a request in is the delegator, any other
       // agent the Worker, named as its station names it)
       role_label: if kind != "agent" { None } else if request { Some("delegator") } else { Some(if name != "" { name } else { author }) },
-      content: [comma_protocol::ContentPart::Text(words)],
+      content: station_content(e, words),
       client_request_id: if mine { self.stations.sent_as.get(id) } else { None },
       created_at: at,
       seq: Some(n),
@@ -705,6 +710,7 @@ fn Core::station_outbox(self : Core, conv : String) -> Array[StationOutgoing] {
           }
         }
         out.push(StationOutgoing::{
+          files: match r.get("attachments") { Some(json::Json::Array(xs)) => xs; _ => [] },
           id,
           key: if station_str(r, "key") != "" { station_str(r, "key") } else { id },
           text: station_str(r, "text"),
@@ -739,6 +745,7 @@ fn Core::station_outbox_set(self : Core, c : ChatState, outbox : Array[StationOu
       ("text", json::Json::Str(x.text)),
       ("at", json::Json::Int(x.at)),
       ("quotes", json::Json::Array(x.quotes)),
+      ("attachments", json::Json::Array(x.files)),
       ("after", json::Json::Int(x.after)),
       ("state", json::Json::Str(if x.failed { "failed" } else { "sending" })),
       ("error", json::Json::Str(x.error)),
@@ -762,6 +769,10 @@ fn Core::station_outbox_shown(self : Core, c : ChatState) -> Unit {
   let shown : Array[PendingSend] = []
   for x in self.station_outbox(c.conversation_id) {
     shown.push(PendingSend::{ client_request_id: x.id, text: x.text, status: if x.failed { SendStatus::Failed(x.error) } else { SendStatus::Sending }, created_at: x.at, message_type: None })
+  }
+  // Edits can still be uploading when another message refreshes the outbox.
+  for pending in c.sends {
+    if self.live.held_files.get(pending.client_request_id).is_some() { shown.push(pending) }
   }
   c.sends.clear()
   c.sends.extend(shown)
@@ -815,7 +826,7 @@ fn Core::station_quote(self : Core, conv : String, message : String) -> Option[j
 
 /// A message sent to a station chat (`send`, `#add`): into the chat's outbox, with the last entry held when it went and
 /// the quote of the message it answers, then to its station. Each goes on its own: none waits for another.
-fn Core::station_chat_add(self : Core, c : ChatState, crid : String, text : String, key~ : String = crid) -> Unit {
+fn Core::station_chat_add(self : Core, c : ChatState, crid : String, text : String, key~ : String = crid, files~ : Array[json::Json] = []) -> Unit {
   let conv = c.conversation_id
   let quotes = match c.reply_for.get(crid) {
     Some(r) =>
@@ -830,7 +841,7 @@ fn Core::station_chat_add(self : Core, c : ChatState, crid : String, text : Stri
     None => 0L
   }
   let outbox = self.station_outbox(conv).copy()
-  outbox.push(StationOutgoing::{ id: crid, key, text, at: self.now, quotes, after, failed: false, error: "", seq: 0L })
+  outbox.push(StationOutgoing::{ files, id: crid, key, text, at: self.now, quotes, after, failed: false, error: "", seq: 0L })
   self.station_outbox_set(c, outbox)
   self.station_chat_deliver(c, crid)
 }
@@ -852,6 +863,7 @@ fn Core::station_chat_deliver(self : Core, c : ChatState, crid : String) -> Unit
     None => return
   }
   let pairs : Array[(String, json::Json)] = [("text", json::Json::Str(x.text.trim()))]
+  if x.files.length() > 0 { pairs.push(("attachments", json::Json::Array(x.files))) }
   if x.quotes.length() > 0 {
     pairs.push(("quotes", json::Json::Array(x.quotes)))
   }
@@ -862,13 +874,13 @@ fn Core::station_chat_deliver(self : Core, c : ChatState, crid : String) -> Unit
 
 /// `text` into the chat's outbox and to its station, once under `key` (`post`, chat.ts:925-938): a message the outbox
 /// has under that key already is not added again (a new Task's first message, made again). True when it was added.
-fn Core::station_chat_post(self : Core, c : ChatState, text : String, key : String) -> Bool {
+fn Core::station_chat_post(self : Core, c : ChatState, text : String, key : String, files : Array[json::Json]) -> Bool {
   for x in self.station_outbox(c.conversation_id) {
     if x.key == key {
       return false
     }
   }
-  self.station_chat_add(c, self.send_id(), text, key~)
+  self.station_chat_add(c, self.send_id(), text, key~, files~)
   true
 }
 

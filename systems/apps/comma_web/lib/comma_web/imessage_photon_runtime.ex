@@ -254,11 +254,12 @@ defmodule CommaWeb.IMessagePhotonRuntime do
             key ->
               case bursts[key] do
                 [{_, last_at, _} | _] = burst ->
-                  if DateTime.diff(at, last_at, :millisecond) <= @quiet_ms,
-                    do: {ready, Map.put(bursts, key, [{id, at, event} | burst]), cursor},
-                    else:
-                      {ready ++ [{:events, Enum.reverse(burst)}],
-                       Map.put(bursts, key, [{id, at, event}]), cursor}
+                  if DateTime.diff(at, last_at, :millisecond) <= @quiet_ms and
+                       compatible_burst_reply?(burst, event),
+                     do: {ready, Map.put(bursts, key, [{id, at, event} | burst]), cursor},
+                     else:
+                       {ready ++ [{:events, Enum.reverse(burst)}],
+                        Map.put(bursts, key, [{id, at, event}]), cursor}
 
                 nil ->
                   {ready, Map.put(bursts, key, [{id, at, event}]), cursor}
@@ -314,8 +315,12 @@ defmodule CommaWeb.IMessagePhotonRuntime do
        })
        when is_binary(sender) and sender != "" and is_binary(chat) and chat != "" do
     if PhotonIMessage.group_replies_enabled?() do
+      reply_to = message["reply_to_message_id"]
+
       addressed_or_media? =
-        message["bot_mentioned"] == true or List.wrap(message["attachments"]) != []
+        message["bot_mentioned"] == true or
+          List.wrap(message["attachments"]) != [] or
+          (is_binary(reply_to) and String.trim(reply_to) != "")
 
       with true <- addressed_or_media?,
            %{transport: "photon"} <- IMessageLinks.get_link_by_sender(sender) do
@@ -343,6 +348,33 @@ defmodule CommaWeb.IMessagePhotonRuntime do
   end
 
   defp burst_key(_event), do: nil
+
+  # Keep an image + adjacent reply in one burst, but never merge two replies
+  # aimed at different parent messages into the same burst.
+  defp compatible_burst_reply?(burst, event) do
+    incoming_parent = nonblank_string(get_in(event, ["message", "reply_to_message_id"]))
+
+    if is_nil(incoming_parent) do
+      true
+    else
+      case Enum.find_value(burst, fn {_, _, ev} ->
+             nonblank_string(get_in(ev, ["message", "reply_to_message_id"]))
+           end) do
+        nil -> true
+        ^incoming_parent -> true
+        _other_parent -> false
+      end
+    end
+  end
+
+  defp nonblank_string(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp nonblank_string(_value), do: nil
 
   defp wait_ms([{first, _, _} | _] = burst, cursor, now) do
     {last, _, _} = List.last(burst)

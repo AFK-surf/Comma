@@ -237,10 +237,20 @@ COPY systems/runtime-images/runtime-dependencies.lock.json runtime-images/runtim
 COPY systems/private private
 # rustler_precompiled downloads prebuilt NIFs (mdex_native and others) from
 # GitHub releases; the builder's cache keeps them between builds.
-# .deps-layer-id names this layer. The Mix build cache below belongs to it.
+# .deps-layer-id hashes the dependency-layer inputs before deps.compile
+# (excluding config.exs, so runtime-only config edits do not throw away cached
+# umbrella compilation while the deps layer still compiles fresh hex/path deps
+# against config.exs).
 RUN --mount=type=cache,target=/root/.cache/rustler_precompiled,sharing=locked \
-    mix deps.get --only prod && mix deps.compile \
-    && od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > .deps-layer-id
+    { \
+      printf 'MIX_ENV=%s\nCOMMA_LOCAL_RECOMMENDATION_MOCK=%s\n' "$MIX_ENV" "$COMMA_LOCAL_RECOMMENDATION_MOCK"; \
+      elixir --version; \
+      rustc --version; \
+      find mix.exs mix.lock apps native connector runtime-images private -type f -print0 \
+        | LC_ALL=C sort -z \
+        | xargs -0r sha256sum; \
+    } | sha256sum | cut -d' ' -f1 > .deps-layer-id \
+    && mix deps.get --only prod && mix deps.compile
 
 # Source + release.
 COPY systems/config config
@@ -277,7 +287,7 @@ RUN --mount=type=cache,target=/root/.cache/comma-mix-assets,sharing=locked \
     --mount=type=cache,id=comma-mix-build-prod,target=/root/.cache/comma-mix-build,sharing=locked \
     key="$(cat .deps-layer-id)" \
     && node /usr/local/lib/mix-build-cache.mjs prune /root/.cache/comma-mix-build "$key" 2 \
-    && node /usr/local/lib/mix-build-cache.mjs restore "/root/.cache/comma-mix-build/$key" _build \
+    && node /usr/local/lib/mix-build-cache.mjs restore --apps /app/apps "/root/.cache/comma-mix-build/$key" _build \
       /app/config /app/apps /app/rel /resources \
     && mkdir -p _build \
     && find /root/.cache/comma-mix-assets -maxdepth 1 -type f -exec cp -p {} _build/ \; \
@@ -286,7 +296,7 @@ RUN --mount=type=cache,target=/root/.cache/comma-mix-assets,sharing=locked \
     && mix assets.deploy \
     && mix compile \
     && mix release comma \
-    && node /usr/local/lib/mix-build-cache.mjs save "/root/.cache/comma-mix-build/$key" _build
+    && node /usr/local/lib/mix-build-cache.mjs save --apps /app/apps "/root/.cache/comma-mix-build/$key" _build
 
 # ---- Stage 2: runtime ------------------------------------------------------
 # MUST track the builder's Debian release. mdex_native ships a precompiled NIF

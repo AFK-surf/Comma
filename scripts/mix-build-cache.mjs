@@ -11,9 +11,14 @@
 // `restore` restores nothing and the build starts from the image's own build
 // directory, as a build without the cache does.
 //
-//   mix-build-cache.mjs restore CACHE BUILD SOURCE...
-//   mix-build-cache.mjs save CACHE BUILD
+//   mix-build-cache.mjs restore [--apps APPS_DIR] CACHE BUILD SOURCE...
+//   mix-build-cache.mjs save [--apps APPS_DIR] CACHE BUILD
 //   mix-build-cache.mjs prune PARENT KEEP MAX
+//
+// When --apps APPS_DIR is given, non-umbrella entries under `prod/lib/<dep>`
+// are neither cached nor overwritten on restore, so freshly compiled deps
+// from the Docker dependency layer remain authoritative even after config.exs
+// edits.
 //
 // The build runs in the same directory every time, so compile-time paths do
 // not change. The cache never stores `prod/rel`: `mix release` writes the
@@ -35,7 +40,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const COMMITTED = "sources.json";
@@ -67,15 +72,44 @@ function* sourceFiles(root, top = root) {
 
 const digest = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
+function readUmbrellaApps(appsDir) {
+  const apps = new Set();
+  for (const entry of readdirSync(appsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const mixFile = join(appsDir, entry.name, "mix.exs");
+    if (!existsSync(mixFile)) continue;
+    const match = readFileSync(mixFile, "utf8").match(/\bapp:\s*:([a-z0-9_]+)/);
+    apps.add(match ? match[1] : entry.name);
+  }
+  return apps;
+}
+
+function makeSkipPredicate(umbrellaApps) {
+  return (rel) => {
+    const normalized = sep === "/" ? rel : rel.split(sep).join("/");
+    if (BUILD_SKIP.has(normalized)) return true;
+    if (!umbrellaApps) return false;
+    const parts = normalized.split("/");
+    return (
+      parts.length === 3 &&
+      parts[0] === "prod" &&
+      parts[1] === "lib" &&
+      !umbrellaApps.has(parts[2])
+    );
+  };
+}
+
 // Makes `to` an exact copy of `from` (files, modes, mtimes, symlinks), except
-// the relative paths in `skip`, which it neither copies nor deletes. A file
-// with the same size, mode and mtime is taken to be the same and not copied.
-export function mirror(from, to, skip = new Set(), base = from) {
+// the relative paths matched by `skip`, which it neither copies nor deletes. A
+// file with the same size, mode and mtime is taken to be the same and not
+// copied.
+export function mirror(from, to, skip = () => false, base = from) {
+  const isSkipped = typeof skip === "function" ? skip : (rel) => skip.has(rel);
   mkdirSync(to, { recursive: true });
   const names = new Set();
   for (const entry of readdirSync(from)) {
     const source = join(from, entry);
-    if (skip.has(relative(base, source))) continue;
+    if (isSkipped(relative(base, source))) continue;
     names.add(entry);
     const target = join(to, entry);
     const stat = lstatSync(source, { bigint: true });
@@ -84,7 +118,7 @@ export function mirror(from, to, skip = new Set(), base = from) {
       if (existing && !existing.isDirectory()) {
         rmSync(target, { recursive: true, force: true });
       }
-      mirror(source, target, skip, base);
+      mirror(source, target, isSkipped, base);
       chmodSync(target, Number(stat.mode & 0o7777n));
     } else if (stat.isSymbolicLink()) {
       const link = readlinkSync(source);
@@ -112,13 +146,13 @@ export function mirror(from, to, skip = new Set(), base = from) {
   }
   for (const entry of readdirSync(to)) {
     const target = join(to, entry);
-    if (!names.has(entry) && !skip.has(relative(base, join(from, entry)))) {
+    if (!names.has(entry) && !isSkipped(relative(base, join(from, entry)))) {
       rmSync(target, { recursive: true, force: true });
     }
   }
 }
 
-export function restore(cache, build, roots, now = Date.now()) {
+export function restore(cache, build, roots, now = Date.now(), options = {}) {
   mkdirSync(cache, { recursive: true });
   const committedPath = join(cache, COMMITTED);
   const committed = existsSync(committedPath)
@@ -139,17 +173,19 @@ export function restore(cache, build, roots, now = Date.now()) {
     }
   }
   writeFileSync(join(cache, PENDING), JSON.stringify(sources));
-  if (committed) mirror(join(cache, BUILD), build, BUILD_SKIP);
+  const umbrellaApps = options.appsDir ? readUmbrellaApps(options.appsDir) : null;
+  if (committed) mirror(join(cache, BUILD), build, makeSkipPredicate(umbrellaApps));
   return { restored: committed !== null, kept, changed };
 }
 
-export function save(cache, build) {
+export function save(cache, build, options = {}) {
   const pending = join(cache, PENDING);
   if (!existsSync(pending)) throw new Error(`no restored source state in ${cache}`);
   // The build directory and the source state change together: until the new
   // state is committed, restore treats the cache as empty.
   rmSync(join(cache, COMMITTED), { force: true });
-  mirror(build, join(cache, BUILD), BUILD_SKIP);
+  const umbrellaApps = options.appsDir ? readUmbrellaApps(options.appsDir) : null;
+  mirror(build, join(cache, BUILD), makeSkipPredicate(umbrellaApps));
   renameSync(pending, join(cache, COMMITTED));
 }
 
@@ -167,28 +203,46 @@ export function prune(parent, keep, max) {
   }
 }
 
-function main([command, ...args]) {
-  if (command === "restore" && args.length >= 3) {
-    const [cache, build, ...roots] = args;
-    const result = restore(cache, build, roots);
-    console.log(
-      `mix build cache: ${result.restored ? "restored" : "empty"}, ` +
-        `${result.kept} unchanged and ${result.changed} changed source files`
-    );
-  } else if (command === "save" && args.length === 2) {
-    save(args[0], args[1]);
+function parseAppsOption(rawArgs) {
+  if (rawArgs[0] === "--apps") {
+    if (rawArgs.length < 2) return null;
+    return { appsDir: rawArgs[1], rest: rawArgs.slice(2) };
+  }
+  return { appsDir: null, rest: rawArgs };
+}
+
+function main([command, ...rawArgs]) {
+  if (command === "restore") {
+    const parsed = parseAppsOption(rawArgs);
+    if (parsed && parsed.rest.length >= 3) {
+      const [cache, build, ...roots] = parsed.rest;
+      const result = restore(cache, build, roots, Date.now(), {
+        appsDir: parsed.appsDir,
+      });
+      console.log(
+        `mix build cache: ${result.restored ? "restored" : "empty"}, ` +
+          `${result.kept} unchanged and ${result.changed} changed source files`
+      );
+      return;
+    }
+  } else if (command === "save") {
+    const parsed = parseAppsOption(rawArgs);
+    if (parsed && parsed.rest.length === 2) {
+      save(parsed.rest[0], parsed.rest[1], { appsDir: parsed.appsDir });
+      return;
+    }
   } else if (
     command === "prune" &&
-    args.length === 3 &&
-    /^[1-9][0-9]*$/.test(args[2])
+    rawArgs.length === 3 &&
+    /^[1-9][0-9]*$/.test(rawArgs[2])
   ) {
-    prune(args[0], args[1], Number(args[2]));
-  } else {
-    console.error(
-      "usage: mix-build-cache.mjs restore CACHE BUILD SOURCE... | save CACHE BUILD | prune PARENT KEEP MAX"
-    );
-    process.exit(2);
+    prune(rawArgs[0], rawArgs[1], Number(rawArgs[2]));
+    return;
   }
+  console.error(
+    "usage: mix-build-cache.mjs restore [--apps APPS_DIR] CACHE BUILD SOURCE... | save [--apps APPS_DIR] CACHE BUILD | prune PARENT KEEP MAX"
+  );
+  process.exit(2);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

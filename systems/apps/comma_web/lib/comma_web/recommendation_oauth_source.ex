@@ -1102,7 +1102,8 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   defp github_list(_response, _key), do: []
 
-  defp github_items(id, issues, reviews, mention_items, authored, notified) do
+  @doc false
+  def github_items(id, issues, reviews, mention_items, authored, notified) do
     assigned =
       issues
       |> Enum.filter(fn issue ->
@@ -1116,7 +1117,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
       |> Enum.map(fn item ->
         item
         |> CommaWeb.RecommendationSourceContext.attach(~w(state body))
-        |> Map.take(~w(id number title html_url state updated_at pull_request context))
+        |> Map.take(~w(id number title html_url state updated_at draft pull_request context))
         |> Map.put("memberRelation", "assigned_to_you")
         |> RecommendationSourceQuote.put(title: item["title"], body: {:markdown, item["body"]})
       end)
@@ -1131,20 +1132,53 @@ defmodule CommaWeb.RecommendationOAuthSource do
       |> Enum.map(fn item ->
         item
         |> CommaWeb.RecommendationSourceContext.attach(~w(state body))
-        |> Map.take(~w(id number title html_url state updated_at pull_request context))
+        |> Map.take(~w(id number title html_url state updated_at draft pull_request context))
         |> Map.put("memberRelation", "review_requested_from_you")
         |> RecommendationSourceQuote.put(title: item["title"], body: {:markdown, item["body"]})
       end)
 
     # A direct request leads. A pull request or issue reached through several
-    # reads keeps its first, most specific relationship.
+    # reads keeps its first, most specific relationship, while merging draft=true
+    # if any read reports the same PR as a draft.
+    all_items = review_items ++ mention_items ++ authored ++ assigned ++ notified
+
+    draft_ids =
+      for item <- all_items,
+          item["draft"] == true,
+          not is_nil(item["id"]),
+          into: MapSet.new(),
+          do: item["id"]
+
+    draft_urls =
+      for item <- all_items,
+          item["draft"] == true,
+          is_binary(item["html_url"]),
+          into: MapSet.new(),
+          do: github_base_url(item["html_url"])
+
+    merged_issues =
+      all_items
+      |> Enum.uniq_by(& &1["id"])
+      |> Enum.uniq_by(& &1["html_url"])
+      |> Enum.map(fn item ->
+        if item["draft"] == true or
+             MapSet.member?(draft_ids, item["id"]) or
+             (is_binary(item["html_url"]) and
+                MapSet.member?(draft_urls, github_base_url(item["html_url"]))) do
+          Map.put(item, "draft", true)
+        else
+          item
+        end
+      end)
+
     %{
-      "issues" =>
-        (review_items ++ mention_items ++ authored ++ assigned ++ notified)
-        |> Enum.uniq_by(& &1["id"])
-        |> Enum.uniq_by(& &1["html_url"]),
+      "issues" => merged_issues,
       "memberRelation" => "assigned_review_requested_mentioned_authored_or_notified"
     }
+  end
+
+  defp github_base_url(url) when is_binary(url) do
+    url |> String.split("#", parts: 2) |> hd()
   end
 
   # The last day's failed Actions runs of the repositories where the owner's
@@ -1317,7 +1351,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
         "review" => pr["reviewDecision"]
       }
       |> CommaWeb.RecommendationSourceContext.attach(~w(state draft checks review))
-      |> Map.take(~w(id number title html_url state updated_at context))
+      |> Map.take(~w(id number title html_url state updated_at draft context))
       |> Map.put("pull_request", %{})
       |> Map.put("memberRelation", "authored_by_you")
       |> RecommendationSourceQuote.put(
@@ -1355,7 +1389,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
   # notification without them.
   @github_subject_fragment """
   fragment CommaSubject on IssueOrPullRequest {
-    ... on PullRequest { state comments(last: 1) { nodes { author { login } body } } }
+    ... on PullRequest { state isDraft comments(last: 1) { nodes { author { login } body } } }
     ... on Issue { state comments(last: 1) { nodes { author { login } body } } }
   }
   """
@@ -1403,12 +1437,13 @@ defmodule CommaWeb.RecommendationOAuthSource do
           "type" => subject["type"],
           "repository" => repository["full_name"],
           "state" => if(is_binary(found["state"]), do: String.downcase(found["state"])),
+          "draft" => found["isDraft"],
           "latest_comment" => github_comment_context(latest, login)
         }
         |> CommaWeb.RecommendationSourceContext.attach(
           ~w(reason type repository state latest_comment)
         )
-        |> Map.take(~w(id title html_url updated_at context))
+        |> Map.take(~w(id title html_url updated_at draft context))
         |> Map.put("memberRelation", "notified_you")
         |> RecommendationSourceQuote.put(
           title: subject["title"],
@@ -1600,7 +1635,8 @@ defmodule CommaWeb.RecommendationOAuthSource do
     {Enum.reverse(mentions), Enum.reverse(failures)}
   end
 
-  defp github_mention(item, comment) do
+  @doc false
+  def github_mention(item, comment) do
     comment = if is_map(comment) and is_integer(comment["id"]), do: comment, else: %{}
 
     item
@@ -1610,7 +1646,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
       "mention" => comment["body"] || item["body"]
     })
     |> CommaWeb.RecommendationSourceContext.attach(~w(state mention))
-    |> Map.take(~w(id number title html_url state updated_at pull_request context))
+    |> Map.take(~w(id number title html_url state updated_at draft pull_request context))
     |> Map.put("memberRelation", "mentioned_you")
     |> RecommendationSourceQuote.put(
       title: item["title"],

@@ -13,6 +13,7 @@
 // - People (`task-requests.ts`): the grants the person gave, the targets they may ask, the people blocked in a Team
 //   workspace, and the changes the People menu makes (a grant's mode, a grant revoked, a block, a request sent).
 
+import "ecma_string"
 import "json"
 
 // --- Profile -----------------------------------------------------------------------------------------------------
@@ -1198,6 +1199,7 @@ pub struct BriefingSource {
 
 #derive(Eq)
 pub struct BriefingSettings {
+  pub sources_checked : Bool
   pub member_mode : Bool
   pub auto_sources : Bool
   pub schedule_on : Bool
@@ -1234,6 +1236,7 @@ pub fn decode_briefing_settings(v : json::Json, path : String) -> Result[Briefin
     })
   }
   Ok(BriefingSettings::{
+    sources_checked: nullish_str(s, "sourcesCheckedAt", p)?.unwrap_or("") != "",
     member_mode: opt_enum(s, "relevanceMode", p, ["generic", "member"])? == Some("member"),
     auto_sources: req_bool(s, "autoEnableNewSources", p)?,
     schedule_on: req_bool(sch, "enabled", sp)?,
@@ -1242,6 +1245,10 @@ pub fn decode_briefing_settings(v : json::Json, path : String) -> Result[Briefin
     timezone: req_str(sch, "timezone", sp)?,
     sources,
   })
+}
+
+pub fn browser_clear_storage_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/browsers/clear-storage"
 }
 
 // --- Voice -------------------------------------------------------------------------------------------------------
@@ -1806,6 +1813,7 @@ pub enum AcceptPlace {
   PlaceCloudImplicit
   // Cloud catalog model (`model`, `effort`: "" = default; `model == ""` = explicit built-in `{kind: platform, tier: worker}`).
   PlaceCloud(String, String)
+  PlaceStation(String, String, String, String)
 }
 
 // `taskRequests.accept`'s body (task-requests.ts:716): `to: "task"` and the placement.
@@ -1813,6 +1821,13 @@ pub fn accept_task_request_body_on(place : AcceptPlace, personal_billing : Bool)
   let pairs = [("to", jstr("task"))]
   match place {
     AcceptPlace::PlaceDefault => ()
+    AcceptPlace::PlaceStation(device, provider, model, effort) => {
+      pairs.push(("runs_on", jobj([("kind", jstr("station")), ("device_id", jstr(device))])))
+      let runtime = [("kind", jstr("runtime")), ("provider", jstr(provider))]
+      if model != "" { runtime.push(("model", jstr(model))) }
+      if effort != "" { runtime.push(("reasoning_effort", jstr(effort))) }
+      pairs.push(("model", jobj(runtime)))
+    }
     AcceptPlace::PlaceCloudImplicit => pairs.push(("runs_on", jobj([("kind", jstr("salix"))])))
     AcceptPlace::PlaceCloud(model, effort) =>
     if model == "" {
@@ -2741,7 +2756,7 @@ pub fn servable_request(m : CatalogModel, p : ModelProfile, c : ModelCatalog) ->
 /// lower case, no router `vendor/` prefix, no Vertex `@date`, no Bedrock region or `-v1:0`, no release date; its
 /// `[context]` kept.
 pub fn model_key(spelled : String) -> String {
-  let id = unicode_lower(js_trim(spelled))
+  let id = ecma_string::to_lower_case(ecma_string::trim(spelled))
   let at = id.index_of("[")
   let context = if at >= 0 { id.slice(at, id.length()).to_string() } else { "" }
   let base = if at >= 0 { id.slice(0, at).to_string() } else { id }

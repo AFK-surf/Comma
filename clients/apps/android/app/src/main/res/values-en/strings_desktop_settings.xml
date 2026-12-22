@@ -293,16 +293,6 @@
     <string name="ds_plugins_stations">Workspaces</string>
     <string name="ds_plugins_stations_load_failed">Couldn’t read the connected Monoid workspaces.</string>
     <string name="ds_plugins_stations_none">No workspaces are connected yet. Connect one to get a line to paste into its Monoid station.</string>
-    <string name="ds_plugins_stillfail_notifications">Notifications</string>
-    <string name="ds_plugins_stillfail_notifications_action_needed">When action is needed</string>
-    <string name="ds_plugins_stillfail_notifications_action_needed_description">When a chat needs your approval, a sign-in, a choice, or a reply.</string>
-    <string name="ds_plugins_stillfail_notifications_all">All updates</string>
-    <string name="ds_plugins_stillfail_notifications_all_description">Also when a chat finishes and stays unread for 3 minutes.</string>
-    <string name="ds_plugins_stillfail_notifications_issues">Action needed and failures</string>
-    <string name="ds_plugins_stillfail_notifications_issues_description">Also when a chat stops with an error.</string>
-    <string name="ds_plugins_stillfail_notifications_off">Off</string>
-    <string name="ds_plugins_stillfail_notifications_off_description">No reminders for Monoid chats. You can still ask Comma about them anytime.</string>
-    <string name="ds_plugins_stillfail_notifications_save_failed">Couldn’t save notification level. Try again.</string>
     <string name="ds_plugins_account_ending">Account ending in %1$s</string>
     <string name="ds_plugins_add_account">Add account</string>
     <string name="ds_plugins_remove_account">Remove</string>
@@ -315,7 +305,7 @@
     <string name="ds_rename">Rename</string>
     <string name="ds_requests">Task requests</string>
     <string name="ds_requests_accept">Create task</string>
-    <string name="ds_requests_accept_note">Creates a new task in your workspace. You can edit the title or content before accepting.</string>
+    <string name="ds_requests_accept_note">Creates a new task in your workspace.</string>
     <string name="ds_requests_accept_invite">Accept an invitation</string>
     <string name="ds_requests_accept_invite_action">Accept invitation</string>
     <string name="ds_requests_accept_invite_footer">An invitation can be used once and expires after seven days.</string>

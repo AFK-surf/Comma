@@ -539,7 +539,7 @@ defmodule SalixIM.ProactiveScopeMuteTest do
              )
 
       # tr_dismiss stamps resolution="dismissed" and changed_at=now, and integrates with
-      # tr_dismissed_recently?, scope_muted_or_brief_only?, and should_prompt_scope_mute?
+      # tr_dismissed_canonical_keys, scope_muted_or_brief_only?, and should_prompt_scope_mute?
       root_key = "rk1:" <> String.duplicate("1", 32)
       mail_key = MailInteraction.tr_key(root_key)
       slack_url = "https://acme.slack.com/archives/C012345678/p1700000000000100"
@@ -586,17 +586,17 @@ defmodule SalixIM.ProactiveScopeMuteTest do
       assert dismissed["resolution"] == "dismissed"
       assert dismissed["changed_at"] == @now_ms + 1_000
 
-      assert MailInteraction.tr_dismissed_recently?(conv, @owner, root_key, @now_ms)
-      assert MailInteraction.tr_dismissed_recently?(conv, @owner, slack_url, @now_ms)
+      dismissed_keys = MailInteraction.tr_dismissed_canonical_keys(conv, @owner, @now_ms)
+      assert SalixStore.ProactiveKernel.canonical_identity_match?(dismissed_keys, root_key)
+      assert SalixStore.ProactiveKernel.canonical_identity_match?(dismissed_keys, slack_url)
 
-      assert MailInteraction.tr_dismissed_recently?(
-               conv,
-               @owner,
-               slack_url <> "?thread_ts=1700000000.000100",
-               @now_ms
+      assert SalixStore.ProactiveKernel.canonical_identity_match?(
+               dismissed_keys,
+               slack_url <> "?thread_ts=1700000000.000100"
              )
 
-      refute MailInteraction.tr_dismissed_recently?(conv, @owner, root_key, @now_ms + 5_000)
+      expired_keys = MailInteraction.tr_dismissed_canonical_keys(conv, @owner, @now_ms + 5_000)
+      refute SalixStore.ProactiveKernel.canonical_identity_match?(expired_keys, root_key)
 
       # Configure muted rule -> scope_muted_or_brief_only? returns true; clear -> false
       muted_conv =
@@ -661,9 +661,10 @@ defmodule SalixIM.ProactiveScopeMuteTest do
                "tr" => %{"anchor" => "slack:acme/D012345678/1700000000.000100"}
              }) == nil
 
-      # B1: Feishu openChatId and Gmail fragment distinguish items on the same platform
-      feishu_a = "https://applink.feishu.cn/client/chat/open?openChatId=oc_aaa111"
-      feishu_b = "https://applink.feishu.cn/client/chat/open?openChatId=oc_bbb222"
+      # B1: Feishu message ID (`om_*`) and Gmail fragment distinguish items on the same platform;
+      # chat-level `oc_*` links never cross-source suppress sibling messages.
+      feishu_a = "https://applink.feishu.cn/client/message/open?id=om_aaa111"
+      feishu_b = "https://applink.feishu.cn/client/message/open?id=om_bbb222"
       gmail_a = "https://mail.google.com/mail/u/0/#inbox/msg_aaa111"
       gmail_b = "https://mail.google.com/mail/u/0/#inbox/msg_bbb222"
 
@@ -714,10 +715,11 @@ defmodule SalixIM.ProactiveScopeMuteTest do
           end
         )
 
-      assert MailInteraction.tr_dismissed_recently?(url_conv, @owner, feishu_a, @now_ms)
-      refute MailInteraction.tr_dismissed_recently?(url_conv, @owner, feishu_b, @now_ms)
-      assert MailInteraction.tr_dismissed_recently?(url_conv, @owner, gmail_a, @now_ms)
-      refute MailInteraction.tr_dismissed_recently?(url_conv, @owner, gmail_b, @now_ms)
+      url_dismissed_keys = MailInteraction.tr_dismissed_canonical_keys(url_conv, @owner, @now_ms)
+      assert SalixStore.ProactiveKernel.canonical_identity_match?(url_dismissed_keys, feishu_a)
+      refute SalixStore.ProactiveKernel.canonical_identity_match?(url_dismissed_keys, feishu_b)
+      assert SalixStore.ProactiveKernel.canonical_identity_match?(url_dismissed_keys, gmail_a)
+      refute SalixStore.ProactiveKernel.canonical_identity_match?(url_dismissed_keys, gmail_b)
 
       # N5: reopen clears resolution and dismissed_at so reopened topic is no longer treated as dismissed
       rk_reopen = "rk1:" <> String.duplicate("a", 32)
@@ -745,7 +747,14 @@ defmodule SalixIM.ProactiveScopeMuteTest do
       reopened_entry = MailInteraction.tr_entries(reopened_conv)[mk_reopen]
       refute Map.has_key?(reopened_entry, "resolution")
       refute Map.has_key?(reopened_entry, "dismissed_at")
-      refute MailInteraction.tr_dismissed_recently?(reopened_conv, @owner, feishu_a, @now_ms)
+
+      reopened_dismissed_keys =
+        MailInteraction.tr_dismissed_canonical_keys(reopened_conv, @owner, @now_ms)
+
+      refute SalixStore.ProactiveKernel.canonical_identity_match?(
+               reopened_dismissed_keys,
+               feishu_a
+             )
 
       # B2: steering 3 times uses tr["steered"] and does NOT consume automatic tr["drafted"] rerun quota
       steer_conv =
@@ -931,6 +940,242 @@ defmodule SalixIM.ProactiveScopeMuteTest do
   end
 
   describe "MailInteraction.configure_quiet_window/5" do
+    test "keeps up to 8 separate windows, replaces overlapped ones and reads rows of other releases" do
+      hour = 3_600_000
+
+      set = fn conversation, from_h, until_h, request ->
+        MailInteraction.configure_quiet_window(
+          conversation,
+          @owner,
+          %{
+            "from_ms" => @now_ms + from_h * hour,
+            "until_ms" => @now_ms + until_h * hour,
+            "request_id" => request
+          },
+          @now_ms
+        )
+      end
+
+      spans = fn conversation, at_h ->
+        for qw <- MailInteraction.quiet_windows(conversation, @owner, @now_ms + at_h * hour),
+            do: {div(qw["from_ms"] - @now_ms, hour), div(qw["until_ms"] - @now_ms, hour)}
+      end
+
+      stored = &get_in(&1, ["metadata", "proactive", @owner])
+
+      # A single window is stored as before.
+      one = set.(%{"metadata" => %{}}, 24, 28, "r1")
+      refute Map.has_key?(stored.(one), "quiet_windows")
+
+      two = set.(one, 0, 2, "r2")
+      assert spans.(two, 0) == [{0, 2}, {24, 28}]
+      assert spans.(two, 2) == [{24, 28}]
+      assert MailInteraction.quiet_window(two, @owner, @now_ms)["until_ms"] == @now_ms + 2 * hour
+
+      assert MailInteraction.quiet_window(two, @owner, @now_ms + 25 * hour)["until_ms"] ==
+               @now_ms + 28 * hour
+
+      # A retried request changes nothing.
+      assert set.(two, 0, 2, "r2") == two
+      assert {:error, :mail_request_conflict} = set.(two, 0, 3, "r2")
+
+      # The owner shortens the current window; tomorrow's stays.
+      assert spans.(set.(two, 0, 1, "r3"), 0) == [{0, 1}, {24, 28}]
+
+      # Of overlapping stored windows the one that ends last is in effect.
+      overlapping =
+        update_in(two, ["metadata", "proactive", @owner, "quiet_windows"], fn windows ->
+          windows ++ [%{"from_ms" => @now_ms, "until_ms" => @now_ms + 5 * hour}]
+        end)
+
+      assert MailInteraction.quiet_window(overlapping, @owner, @now_ms)["until_ms"] ==
+               @now_ms + 5 * hour
+
+      # A release without the list replaced or cleared `quiet_window`.
+      single = %{"from_ms" => @now_ms, "until_ms" => @now_ms + 3 * hour, "reason" => nil}
+
+      replaced = put_in(two, ["metadata", "proactive", @owner, "quiet_window"], single)
+      assert spans.(replaced, 0) == [{0, 3}]
+
+      {_, dropped} = pop_in(two, ["metadata", "proactive", @owner, "quiet_window"])
+      assert spans.(dropped, 0) == []
+
+      # At most eight; ended ones make room, and clear removes all.
+      full = Enum.reduce(1..8, %{"metadata" => %{}}, &set.(&2, &1 * 10, &1 * 10 + 1, "f#{&1}"))
+      assert length(spans.(full, 0)) == 8
+      assert {:error, :proactive_quiet_window_capacity} = set.(full, 90, 91, "f9")
+
+      after_first =
+        MailInteraction.configure_quiet_window(
+          full,
+          @owner,
+          %{"from_ms" => @now_ms + 90 * hour, "until_ms" => @now_ms + 91 * hour},
+          @now_ms + 12 * hour
+        )
+
+      assert length(stored.(after_first)["quiet_windows"]) == 8
+
+      cleared =
+        MailInteraction.configure_quiet_window(full, @owner, %{"clear" => true}, @now_ms)
+
+      assert spans.(cleared, 0) == []
+      refute Map.has_key?(stored.(cleared), "quiet_windows")
+    end
+
+    test "a replayed request never undoes later ones, and one window can be cleared alone" do
+      hour = 3_600_000
+
+      apply_at = fn conversation, at_h, params ->
+        MailInteraction.configure_quiet_window(
+          conversation,
+          @owner,
+          params,
+          @now_ms + at_h * hour
+        )
+      end
+
+      windows = &MailInteraction.quiet_windows(&1, @owner, @now_ms)
+      long = %{"until_ms" => @now_ms + 8 * hour, "request_id" => "long"}
+      short = %{"until_ms" => @now_ms + 2 * hour, "request_id" => "short"}
+      clear = %{"clear" => true, "request_id" => "clear"}
+
+      trip = %{
+        "from_ms" => @now_ms + 24 * hour + 250,
+        "until_ms" => @now_ms + 30 * hour + 250,
+        "reason" => "Trip",
+        "request_id" => "trip"
+      }
+
+      base = %{"metadata" => %{}}
+      shortened = base |> apply_at.(0, long) |> apply_at.(0, short)
+
+      # Out of order, and after the window it asked for ended.
+      assert apply_at.(shortened, 1, long) == shortened
+      assert apply_at.(shortened, 9, long) == shortened
+
+      assert {:error, :mail_request_conflict} =
+               apply_at.(shortened, 1, %{long | "until_ms" => @now_ms + 7 * hour})
+
+      cleared = apply_at.(shortened, 0, clear)
+      assert windows.(cleared) == []
+      assert apply_at.(cleared, 0, short) == cleared
+      set_again = apply_at.(cleared, 0, trip)
+      assert apply_at.(set_again, 0, clear) == set_again
+
+      # Only the named window goes, also when its times lost their milliseconds.
+      both = apply_at.(set_again, 0, %{short | "request_id" => "short-2"})
+
+      named = %{
+        "clear_window" => %{
+          "from_ms" => trip["from_ms"] - 250,
+          "until_ms" => trip["until_ms"] - 250
+        },
+        "request_id" => "end-trip"
+      }
+
+      assert [%{"until_ms" => until_ms}] = windows.(apply_at.(both, 0, named))
+      assert until_ms == short["until_ms"]
+
+      # A window that is not there, or half a name, clears nothing.
+      assert {:error, :proactive_quiet_window_not_found} =
+               apply_at.(
+                 both,
+                 0,
+                 put_in(named, ["clear_window", "until_ms"], @now_ms + 40 * hour)
+               )
+
+      for half <- [%{}, %{"from_ms" => trip["from_ms"]}, %{"until_ms" => trip["until_ms"]}] do
+        assert {:error, :invalid_proactive_quiet_window} =
+                 apply_at.(both, 0, %{named | "clear_window" => half})
+      end
+
+      # The record of requests stays bounded.
+      many =
+        Enum.reduce(1..12, base, &apply_at.(&2, 0, %{long | "request_id" => "r#{&1}"}))
+
+      assert length(many["metadata"]["proactive"][@owner]["quiet_window_requests"]) == 8
+
+      # A request that a release without the record applied is still a replay.
+      legacy = %{
+        "metadata" => %{
+          "proactive" => %{
+            @owner => %{
+              "quiet_window" => %{"from_ms" => @now_ms, "until_ms" => long["until_ms"]},
+              "quiet_window_request_id" => "long"
+            }
+          }
+        }
+      }
+
+      assert apply_at.(legacy, 0, long) == legacy
+
+      explicit = Map.put(long, "from_ms", @now_ms)
+      moved_on = apply_at.(legacy, 0, trip)
+      assert apply_at.(moved_on, 0, long) == moved_on
+      assert apply_at.(moved_on, 0, explicit) == moved_on
+
+      assert {:error, :mail_request_conflict} =
+               apply_at.(moved_on, 0, %{long | "until_ms" => @now_ms + 3 * hour})
+
+      # So is its clear, after a newer request set a window.
+      legacy_clear = %{
+        "metadata" => %{"proactive" => %{@owner => %{"quiet_window_request_id" => "clear"}}}
+      }
+
+      set_later = apply_at.(legacy_clear, 0, trip)
+      assert apply_at.(set_later, 0, clear) == set_later
+
+      assert {:error, :mail_request_conflict} =
+               apply_at.(set_later, 0, %{short | "request_id" => "clear"})
+    end
+
+    test "clearing one of two windows within the same second needs its exact times" do
+      second = div(@now_ms, 1_000) * 1_000 + 3_600_000
+
+      set = fn conversation, from_ms, until_ms ->
+        MailInteraction.configure_quiet_window(
+          conversation,
+          @owner,
+          %{"from_ms" => second + from_ms, "until_ms" => second + until_ms},
+          @now_ms
+        )
+      end
+
+      clear = fn conversation, from_ms, until_ms ->
+        MailInteraction.configure_quiet_window(
+          conversation,
+          @owner,
+          %{
+            "clear_window" => %{
+              "from_ms" => second + from_ms,
+              "until_ms" => second + until_ms
+            }
+          },
+          @now_ms
+        )
+      end
+
+      both = %{"metadata" => %{}} |> set.(100, 300) |> set.(500, 800)
+
+      assert [%{"from_ms" => kept}] =
+               MailInteraction.quiet_windows(clear.(both, 100, 300), @owner, @now_ms)
+
+      assert kept == second + 500
+      assert {:error, :proactive_quiet_window_ambiguous} = clear.(both, 0, 0)
+
+      # Exact times of a window that another one replaced do not name the new one.
+      nine_hours = 9 * 3_600_000
+      replaced = %{"metadata" => %{}} |> set.(100, nine_hours + 300)
+      current = set.(replaced, 500, nine_hours + 800)
+
+      assert {:error, :proactive_quiet_window_not_found} =
+               clear.(current, 100, nine_hours + 300)
+
+      assert [_kept] = MailInteraction.quiet_windows(current, @owner, @now_ms)
+      cleared = clear.(current, 0, nine_hours)
+      assert MailInteraction.quiet_windows(cleared, @owner, @now_ms) == []
+    end
+
     test "supports active, future scheduled, clear, 7-day cap, reason truncation, idempotency, and rejects invalid inputs" do
       base = %{"metadata" => %{}}
       two_hours = 2 * 3_600_000
@@ -1122,6 +1367,82 @@ defmodule SalixIM.ProactiveScopeMuteTest do
                  %{"until_ms" => "not-an-int"},
                  @now_ms
                )
+    end
+  end
+
+  describe "Feishu and Lark group chat scopes" do
+    for {provider, host} <- [
+          {"feishu", "applink.feishu.cn"},
+          {"lark", "applink.larksuite.com"}
+        ] do
+      @provider provider
+      @host host
+
+      test "#{provider}: accepts verified group chats with human labels and fails closed on p2p, unknown chatType, and raw IDs" do
+        url = "https://#{@host}/client/chat/open?openChatId=oc_release01"
+        scope_key = "#{@provider}_chat:oc_release01"
+
+        group_item = %{
+          "toolkit" => @provider,
+          "url" => url,
+          "facts" => %{"chatType" => "group", "channelName" => "Release War Room"}
+        }
+
+        assert ProactiveScope.from_item(group_item) == %{
+                 "key" => scope_key,
+                 "label" => "Release War Room"
+               }
+
+        assert ProactiveScope.key_from_item(%{
+                 "toolkit" => @provider,
+                 "url" => url,
+                 "facts" => %{"chatType" => "group"}
+               }) == scope_key
+
+        assert ProactiveScope.from_item(%{
+                 "toolkit" => @provider,
+                 "url" => url,
+                 "facts" => %{"chatType" => "group"}
+               }) == nil
+
+        # Fail closed on p2p DMs and missing/unknown chatType.
+        for bad_facts <- [
+              %{"chatType" => "p2p", "channelName" => "Alice"},
+              %{"channelName" => "Unknown"},
+              %{}
+            ] do
+          bad_item = %{"toolkit" => @provider, "url" => url, "facts" => bad_facts}
+          assert ProactiveScope.from_item(bad_item) == nil
+          assert ProactiveScope.key_from_item(bad_item) == nil
+        end
+
+        # Raw provider IDs and labels containing chat_id are rejected.
+        for bad_label <- ["oc_release01", "ou_123456", "om_998877", "Chat oc_release01"] do
+          assert ProactiveScope.compact(%{"key" => scope_key, "label" => bad_label}) == nil
+
+          assert ProactiveScope.from_item(%{
+                   "toolkit" => @provider,
+                   "url" => url,
+                   "facts" => %{"chatType" => "group", "channelName" => bad_label}
+                 }) == nil
+        end
+
+        # Fallback entry lookup requires verified group chat_type; persisted scope passes via compact/1.
+        assert ProactiveScope.from_entry(%{
+                 "source_url" => url,
+                 "channel" => "Release War Room",
+                 "chat_type" => "group"
+               }) == %{"key" => scope_key, "label" => "Release War Room"}
+
+        assert ProactiveScope.key_from_entry(%{"source_url" => url}) == nil
+
+        assert ProactiveScope.key_from_entry(%{
+                 "source_url" => url,
+                 "chat_type" => "p2p"
+               }) == nil
+
+        assert ProactiveScope.doc_site_key_from_url(url) == nil
+      end
     end
   end
 

@@ -1,0 +1,191 @@
+// The toolbar over a selection in a document's page (document_format.pion; FormatToolbar in DocumentEditor.tsx):
+// nothing over the page till words are selected, over them then, gone with the selection; each form put on what is
+// selected and taken off again, the words staying selected; the same on words of more than one byte a letter.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "utf16"
+import "view"
+
+// (the toolbar's place, where it stands)
+fn dft_bar(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Toolbar, label=msg("file_preview_document_format")) { Some(n) => Some(n.rect); None => None }
+}
+
+// (block `at`'s words selected with the pointer, all of them, right to left where `back`)
+fn dft_drag(t : ui::Tester, at : Int, back~ : Bool = false) -> Unit {
+  let r = t.all(view::Role::TextField)[at].rect
+  let y = r.1 + 10.0
+  let (a, z) = if back { (r.0 + r.2 - 2.0, r.0) } else { (r.0, r.0 + r.2 - 2.0) }
+  t.drag(a, y, z, y)
+  t.run_for(300.0)
+}
+
+// (`a`..`z` of field `at` selected at the keyboard)
+fn dft_pick(t : ui::Tester, at : Int, a : Int, z : Int) -> Unit {
+  let r = t.all(view::Role::TextField)[at].rect
+  t.tap(r.0 + 4.0, r.1 + 8.0)
+  t.run_for(500.0)
+  t.ime_select(a, z)
+  t.run_for(300.0)
+}
+
+fn dft_press(t : ui::Tester, name : String) -> Unit {
+  t.click(view::Role::Button, label=msg(name))
+  t.run_for(300.0)
+}
+
+fn dft_on(t : ui::Tester, name : String) -> Bool {
+  t.get(view::Role::Button, label=msg(name)).pressed == Some(true)
+}
+
+fn dft_same(got : (String, Int, Int), words : String, picked : String) -> Unit {
+  let said = utf16::slice(got.0, got.1, got.2)
+  debug_assert(got.0 == words && said == picked, "[\{got.0}] with [\{said}] selected, not [\{words}] with [\{picked}]")
+}
+
+test "document format: no toolbar over a page nothing is selected in; over the words once they are, from where they start; gone as the selection is" {
+  let (e, t) = de_tree("df-bar", "First words\n\nSecond words here\n\nThird\n")
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  debug_assert(dft_bar(t) is None, "none as the page opens")
+  let top = t.all(view::Role::TextField)[0].rect.1
+  debug_assert(top < 40.0, "nothing kept over the first block: \{top}")
+  let r = t.all(view::Role::TextField)[1].rect
+  t.tap(r.0 + 4.0, r.1 + 8.0)
+  t.run_for(300.0)
+  debug_assert(dft_bar(t) is None, "none for a caret")
+  // (while the pointer draws the selection it waits)
+  t.run_for(600.0)
+  t.press_at(r.0, r.1 + 10.0)
+  t.move_to(r.0 + 60.0, r.1 + 10.0)
+  t.run_for(300.0)
+  debug_assert(dft_bar(t) is None, "none while it is drawn")
+  t.release(r.0 + 60.0, r.1 + 10.0)
+  t.run_for(300.0)
+  let b = match dft_bar(t) { Some(b) => b; None => abort("the toolbar over the selection") }
+  debug_assert((b.1 + b.3 - (r.1 - comma_tokens::space_md)).abs() < 3.0, "its foot space-md over the line: \{b.1 + b.3} over \{r.1}")
+  match signals::untracked(fn() { e.focused.get() }) {
+    Some(p) => { let (x, z) = p.field.selection(); debug_assert(x == 0 && z > 3 && z < 12, "the words drawn over alone: \{x} to \{z}") }
+    None => abort("a field written in")
+  }
+  debug_assert((b.0 - r.0).abs() < 2.0, "from where the words start: \{b.0} at \{r.0}")
+  t.tap(r.0 + 4.0, r.1 + 8.0)
+  t.run_for(300.0)
+  debug_assert(dft_bar(t) is None, "gone with the selection")
+  // (selected from its end, and gone as another block takes the caret)
+  dft_drag(t, 1, back=true)
+  debug_assert(dft_bar(t) is Some(_), "drawn backward too")
+  let r2 = t.all(view::Role::TextField)[2].rect
+  t.tap(r2.0 + 4.0, r2.1 + 8.0)
+  t.run_for(300.0)
+  debug_assert(dft_bar(t) is None, "gone with the caret elsewhere")
+  ui::set_pointing(None)
+  t.dispose()
+  doc_editing_close("df-bar")
+}
+
+test "document format: it stays in the window: under words at its top, back from its right edge; it follows the selection's start" {
+  let (_, t) = de_tree("df-edge", "First words\n\nA line long enough that its last word stands near the right edge of the page the reader has open now\n")
+  t.resize(660.0, 500.0)
+  t.run_for(300.0)
+  dft_pick(t, 0, 0, 5)
+  let r = t.all(view::Role::TextField)[0].rect
+  let b = match dft_bar(t) { Some(b) => b; None => abort("the toolbar") }
+  debug_assert(b.1 >= r.1 + 18.0, "no room over the first line: under it, not on it: \{b.1} at \{r.1}")
+  // (the toolbar put away first: it stands over the next line)
+  t.tap(r.0 + 4.0, r.1 + 8.0)
+  t.run_for(300.0)
+  dft_pick(t, 1, 72, 84)
+  let b1 = match dft_bar(t) { Some(b) => b; None => abort("the toolbar in the second block") }
+  debug_assert(b1.0 >= 8.0 && b1.0 + b1.2 <= 652.5 && b1.1 >= 8.0, "in the window: \{b1.0} \{b1.2} \{b1.1}")
+  t.ime_select(2, 84)
+  t.run_for(300.0)
+  let b2 = match dft_bar(t) { Some(b) => b; None => abort("the toolbar still") }
+  debug_assert(b2.0 < b1.0, "it goes with the start: \{b2.0} from \{b1.0}")
+  t.dispose()
+  doc_editing_close("df-edge")
+}
+
+test "document format: a form put on by its button is on, its words still selected and the toolbar where it was; again takes it off" {
+  let (e, t) = de_tree("df-mark", "First\n\n改成 粗体 的字\n")
+  dft_pick(t, 1, 3, 5)
+  let b = match dft_bar(t) { Some(b) => b; None => abort("the toolbar") }
+  debug_assert(!dft_on(t, "file_preview_document_format_bold"), "not bold yet")
+  dft_press(t, "file_preview_document_format_bold")
+  debug_assert(e.markdown().contains("改成 **粗体** 的字"), "bold round the words selected: \{e.markdown()}")
+  debug_assert(dft_on(t, "file_preview_document_format_bold"), "said to be on")
+  match dft_bar(t) {
+    Some(n) => debug_assert((n.0 - b.0).abs() < 0.6 && (n.1 - b.1).abs() < 0.6, "it stays under the pointer: \{n.0} from \{b.0}")
+    None => abort("the toolbar stays")
+  }
+  dft_press(t, "file_preview_document_format_italic")
+  debug_assert(e.markdown().contains("改成 ***粗体*** 的字"), "italic too: \{e.markdown()}")
+  dft_press(t, "file_preview_document_format_bold")
+  debug_assert(e.markdown().contains("改成 *粗体* 的字"), "bold alone taken off: \{e.markdown()}")
+  dft_press(t, "file_preview_document_format_italic")
+  debug_assert(e.markdown().contains("改成 粗体 的字"), "as it was: \{e.markdown()}")
+  dft_press(t, "file_preview_document_format_strike")
+  dft_press(t, "file_preview_document_format_code")
+  debug_assert(e.markdown().contains("~~`粗体`~~"), "struck, and code: \{e.markdown()}")
+  t.dispose()
+  doc_editing_close("df-mark")
+}
+
+test "document format: a link's address is written in the toolbar; Escape leaves the words; an empty one takes the link off" {
+  let (e, t) = de_tree("df-link", "First\n\nSee the spec now\n")
+  let link = msg("file_preview_document_format_link")
+  dft_pick(t, 1, 4, 12)
+  dft_press(t, "file_preview_document_format_link")
+  debug_assert(t.query(view::Role::TextField, label=link) is Some(_), "its field in the toolbar")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TextField, label=link) is None && dft_bar(t) is Some(_), "put away, the forms back")
+  debug_assert(e.markdown().contains("See the spec now"), "nothing written: \{e.markdown()}")
+  dft_press(t, "file_preview_document_format_link")
+  t.type_text("https://example.com/a")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(e.markdown().contains("See [the spec](https://example.com/a) now"), "the link: \{e.markdown()}")
+  debug_assert(dft_bar(t) is Some(_) && dft_on(t, "file_preview_document_format_link"), "its words selected, a link")
+  dft_press(t, "file_preview_document_format_link")
+  t.ime_select(0, 21)
+  t.key(ui::key_code_backspace)
+  dft_press(t, "file_preview_document_format_apply")
+  debug_assert(e.markdown().contains("See the spec now"), "taken off: \{e.markdown()}")
+  t.dispose()
+  doc_editing_close("df-link")
+}
+
+test "document format: a list item goes in and out, still selected; no list takes neither, and code takes no form" {
+  let (e, t) = de_tree("df-list", "Words\n\n- One\n- Two\n\n```\ncode\n```\n")
+  let off = fn(name : String) -> Bool { t.get(view::Role::Button, label=msg(name)).disabled }
+  dft_pick(t, 0, 0, 5)
+  debug_assert(off("file_preview_document_format_indent") && off("file_preview_document_format_outdent"), "words are no list")
+  dft_pick(t, 2, 0, 3)
+  debug_assert(off("file_preview_document_format_outdent") && !off("file_preview_document_format_indent"), "an item not in goes in alone")
+  dft_press(t, "file_preview_document_format_indent")
+  debug_assert(e.blocks.v[2].depth == 1, "in")
+  debug_assert(dft_bar(t) is Some(_) && !off("file_preview_document_format_outdent"), "still selected")
+  dft_press(t, "file_preview_document_format_outdent")
+  debug_assert(e.blocks.v[2].depth == 0 && dft_bar(t) is Some(_), "out again")
+  dft_pick(t, 3, 0, 4)
+  debug_assert(dft_bar(t) is None, "none over code")
+  t.dispose()
+  doc_editing_close("df-list")
+}
+
+test "document format: forms as marks: blanks out of them, several lines each its own, a part of a form taken out, stretches joined" {
+  let bold = DocMark::MarkBold
+  dft_same(doc_mark_toggled("a word here", 1, 7, bold), "a **word** here", "word")
+  dft_same(doc_mark_toggled("one\ntwo", 0, 7, bold), "**one**\n**two**", "one**\n**two")
+  dft_same(doc_mark_toggled("**one**\n**two**", 0, 15, bold), "one\ntwo", "one\ntwo")
+  dft_same(doc_mark_toggled("**one two six**", 6, 9, bold), "**one** two **six**", "two")
+  dft_same(doc_mark_toggled("**one** two", 2, 11, bold), "**one two**", "one two")
+  dft_same(doc_mark_toggled("**a *b c* d**", 5, 6, bold), "a *b c* d", "b")
+  dft_same(doc_mark_toggled("a   b", 1, 4, bold), "a   b", "   ")
+  dft_same(doc_link_put("[a](https://x.y/z) b", 1, 2, "https://q.r/a (b)"), "[a](https://q.r/a%20%28b%29) b", "a")
+  dft_same(doc_link_put("[a](https://x.y/w_(z)) b", 1, 2, "https://x.y/w_(z)"), "[a](https://x.y/w_(z)) b", "a")
+  dft_same(doc_link_put("[a](https://x.y/w_(z)) b", 1, 2, ""), "a b", "a")
+}

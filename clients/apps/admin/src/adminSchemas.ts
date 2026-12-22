@@ -191,8 +191,10 @@ export const AdminWorkspaceAgentModel = Schema.Struct({
   name: Schema.optional(Schema.String),
   scope: nullish(Schema.Literals(["platform", "global", "tenant"])),
   role: AdminWorkspaceAgentRole,
-  // Whether the agent chose its model or follows the platform model.
-  source: Schema.optional(Schema.Literals(["pinned", "platform_default"])),
+  // Whether the agent chose its model, follows the platform model, or runs the model the product's model policy sets.
+  source: Schema.optional(
+    Schema.Literals(["pinned", "platform_default", "org_policy"])
+  ),
   model: Schema.String,
   model_display_name: nullish(Schema.String),
   model_vendor: nullish(Schema.String),

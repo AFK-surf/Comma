@@ -425,7 +425,11 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
             "decision" => decision(level),
             "reason" => "From the evidence.",
             "message" =>
-              "Milo is waiting for your launch approval today. Want me to draft the reply?",
+              if(candidate["excerpt"] =~ "verification code",
+                do: candidate["excerpt"],
+                else:
+                  "Milo is waiting for your launch approval today. Want me to draft the reply?"
+              ),
             "cost" => "",
             "due" => nil,
             "reversible" => true
@@ -6917,6 +6921,12 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
         changed_at: now
       })
 
+    # The T-35 wake and the delivery commit both run during local night.
+    profile = Comma.Repo.update!(Ecto.Changeset.change(profile, timezone: night_zone(now)))
+
+    assert Comma.MemberSourceItems.next_wakeup_at(profile.id, now_ms - 20 * 60_000) ==
+             upcoming_start_ms - 35 * 60_000
+
     [prep_cand] = CommaWeb.ProactiveMeetingPrep.candidates(profile.id, now_ms)
 
     assert {:ok, {:handoff, prep_item, prep_msg}} =
@@ -7590,6 +7600,92 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
              CommaWeb.MemberPortrait.filter_feedback_signals_with_jev(signals, decide_ctx)
 
     assert_received {:meter_before, %{entrypoint: "portrait_feedback_gate", settlement: "record"}}
+  end
+
+  test "a fresh code that reaches its commit too late in the job stays pending for the next check" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    gmail_source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
+
+    prev_decide = SystemsRuntime.get_env(:salix_agent, :decide)
+    prev_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    prev_owner = SystemsRuntime.get_env(:comma_web, :record_only_meter_owner)
+
+    on_exit(fn ->
+      restore_env(:salix_agent, :decide, prev_decide)
+      restore_env(:salix_agent, :llm_metering_mod, prev_meter)
+      restore_env(:comma_web, :record_only_meter_owner, prev_owner)
+    end)
+
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(RecordSettlementDecidePlug, [])
+
+    SystemsRuntime.put_env(:salix_agent, :decide,
+      endpoint: base <> "/decide",
+      api_key: "fixture",
+      model: "fixture"
+    )
+
+    SystemsRuntime.put_env(:comma_web, :record_only_meter_owner, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, RecordOnlyZeroBalanceMeter)
+
+    now = SystemsClock.utc_now()
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+      profile_id: profile.id,
+      source_id: gmail_source["connectionId"],
+      toolkit: "gmail",
+      current_keys: ["gmail:otp-late"],
+      attempted_at: now,
+      collected_at: now,
+      baseline_at: now
+    })
+
+    code =
+      Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+        profile_id: profile.id,
+        source_id: gmail_source["connectionId"],
+        toolkit: "gmail",
+        item_key: "gmail:otp-late",
+        title: "Example Login Verification Code",
+        excerpt: "Your verification code is: 4756CF",
+        url: "https://mail.google.com/mail/u/0/#inbox/otplate",
+        relationship: "awaiting_your_reply",
+        facts: %{
+          "messageTimestamp" => DateTime.add(now, -60, :second) |> DateTime.to_iso8601()
+        },
+        context: %{
+          "text" => "sender: Example <no-reply@example.com>\nYour verification code is: 4756CF"
+        },
+        quote: %{"author" => "Example"},
+        provider_ids: %{"threadId" => "otp-late", "messageId" => "msg-otp-late"},
+        fingerprint: "fp-otp-late",
+        baseline: false,
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+    {:ok, workspace, ctx, home} =
+      CommaWeb.HomeMail.context(user, %{}, workspace["default_group_id"])
+
+    check = fn opts, left_ms ->
+      deadline_ms = SystemsClock.monotonic_time(:millisecond) + left_ms
+      opts = Keyword.put(opts, :job_deadline_ms, deadline_ms)
+      result = CommaWeb.ProactiveCheck.consume(workspace, ctx, home, profile, opts)
+
+      {:ok, conversation} =
+        SalixIM.Conversations.get_group_conversation_record(ctx.group_id, home)
+
+      {result, Comma.Repo.reload!(code).attention["outcome"],
+       map_size(SalixIM.MailInteraction.entries(conversation))}
+    end
+
+    # The dedicated code check and the ordinary one alike.
+    assert {{:ok, :deferred}, nil, 0} = check.([otp_only: true], 4_000)
+    assert {{:ok, :deferred}, nil, 0} = check.([], 4_000)
+    assert Comma.MemberSourceItems.ready_followup_pending?(profile.id)
+
+    assert {{:ok, :routed}, "routed", 1} = check.([otp_only: true], 60_000)
   end
 
   test "ProactiveCheck.enqueue/1 cools down for 2 hours after a billing-denied cancel and resumes once the cooldown passes" do
@@ -10438,6 +10534,251 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert hm_threads["ca-out-pool"] == "resolved"
     assert hm_threads["ca-out-pool-2"] == "open"
+  end
+
+  defp night_zone(now) do
+    Enum.find(["Asia/Tokyo", "Europe/London", "America/Los_Angeles"], fn zone ->
+      DateTime.shift_zone!(now, zone).hour in [22, 23, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+    end)
+  end
+
+  test "failed billing probes notify at T+8h even though the cooldown blocks enqueue between probes" do
+    f = withdrawal_fixture!()
+    f.collect.([f.approval.("901")])
+    id = profile_id(f)
+    previous = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    on_exit(fn -> restore_env(:salix_agent, :llm_metering_mod, previous) end)
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, NoCredits)
+
+    for hours <- [2, 6] do
+      assert {:ok, %Oban.Job{} = job} = CommaWeb.ProactiveCheck.enqueue(id)
+      assert {:cancel, :insufficient_credits} = run_probe(job)
+      assert {:ok, :billing_cooldown} = CommaWeb.ProactiveCheck.enqueue(id)
+      assert stall_notices(f) == []
+      SystemsClock.advance(hours * 3_600_000)
+    end
+
+    assert {:ok, %Oban.Job{} = job} = CommaWeb.ProactiveCheck.enqueue(id)
+    assert {:cancel, :insufficient_credits} = run_probe(job)
+    assert [%{"metadata" => %{"proactive_stall_kind" => "billing"}}] = stall_notices(f)
+    assert :ok = f.check.()
+    assert [_] = stall_notices(f)
+    assert DraftLLM.requests() == []
+  end
+
+  test "transport retries stay ungated and the exhausted probe notifies from the original enqueue time" do
+    f = withdrawal_fixture!()
+    f.collect.([f.approval.("902")])
+    id = profile_id(f)
+    DraftLLM.mode({:error_meta, %{"category" => "transport_error"}})
+    assert {:ok, %Oban.Job{id: job_id} = job} = CommaWeb.ProactiveCheck.enqueue(id)
+
+    for minutes <- [15, 30, 60, 120, 240, 360] do
+      assert {:snooze, seconds} = run_probe(job)
+      assert seconds == minutes * 60
+      assert :none = CommaWeb.ProactiveCheck.provider_cooldown_state(id)
+      assert {:ok, %Oban.Job{id: ^job_id}} = CommaWeb.ProactiveCheck.enqueue(id)
+      assert stall_notices(f) == []
+      SystemsClock.advance(seconds * 1000)
+    end
+
+    assert {:cancel, {:model_error, "transport_error"}} = run_probe(job)
+    assert {:ok, :provider_cooldown} = CommaWeb.ProactiveCheck.enqueue(id)
+    assert [%{"metadata" => %{"proactive_stall_kind" => "provider"}}] = stall_notices(f)
+
+    assert %{"stalled_seconds" => elapsed} =
+             CommaWeb.ProactiveCheck.Cooldowns.proactive_health(f.workspace, id)
+
+    assert elapsed >= 825 * 60
+  end
+
+  test "a provider snooze carries an expired job's outage past pruning until a successful check" do
+    f = withdrawal_fixture!()
+    f.collect.([f.approval.("903")])
+    id = profile_id(f)
+    now = SystemsClock.utc_now()
+    start_ms = DateTime.to_unix(DateTime.add(now, -30 * 3600), :millisecond)
+
+    prior =
+      Comma.Repo.insert!(%Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.ProactiveCheck",
+        args: %{"profile_id" => id},
+        state: "cancelled",
+        cancelled_at: DateTime.add(now, -3 * 3600),
+        meta: %{"provider_cancel_reason" => "http_401", "provider_since_ms" => start_ms}
+      })
+
+    DraftLLM.mode(
+      {:error_meta, %{"status" => 503, "body" => "subscription accounts unavailable"}}
+    )
+
+    assert {:ok, %Oban.Job{} = job} = CommaWeb.ProactiveCheck.enqueue(id)
+    assert {:snooze, 3600} = run_probe(job)
+    assert [%{"metadata" => %{"proactive_stall_kind" => "provider"}}] = stall_notices(f)
+    Comma.Repo.delete!(prior)
+
+    assert %{since_at: since, state: "scheduled"} =
+             CommaWeb.ProactiveCheck.provider_cooldown_state(id)
+
+    assert DateTime.to_unix(since, :millisecond) == start_ms
+
+    SystemsClock.advance(60_000)
+
+    Comma.Repo.insert!(%Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => id},
+      state: "completed",
+      completed_at: SystemsClock.utc_now()
+    })
+
+    SystemsClock.advance(3_540_000)
+    assert {:snooze, 3600} = run_probe(job)
+    assert %{since_at: restarted} = CommaWeb.ProactiveCheck.provider_cooldown_state(id)
+    assert DateTime.compare(restarted, now) == :gt
+  end
+
+  # Oban's test queue does not run a producer. Persist its claim and result on
+  # the actual enqueued row, with the same virtual clock as the worker.
+  defp run_probe(job) do
+    row = Comma.Repo.get!(Oban.Job, job.id)
+    now = SystemsClock.utc_now()
+
+    running =
+      row
+      |> Ecto.Changeset.change(
+        state: "executing",
+        attempted_at: now,
+        attempt: row.attempt + 1,
+        inserted_at: if(row.attempt == 0, do: now, else: row.inserted_at)
+      )
+      |> Comma.Repo.update!()
+
+    result = CommaWeb.ProactiveCheck.perform(running)
+
+    updates =
+      case result do
+        {:cancel, reason} ->
+          [
+            state: "cancelled",
+            cancelled_at: SystemsClock.utc_now(),
+            errors: [%{"error" => inspect(reason)}]
+          ]
+
+        {:snooze, seconds} ->
+          [
+            state: "scheduled",
+            max_attempts: row.max_attempts + 1,
+            scheduled_at: DateTime.add(now, seconds)
+          ]
+      end
+
+    Comma.Repo.update!(Ecto.Changeset.change(running, updates))
+    result
+  end
+
+  defp stall_notices(f) do
+    group = f.workspace["default_group_id"]
+    {:ok, _, _, home} = CommaWeb.HomeMail.context(f.user, %{}, group)
+    {:ok, messages} = SalixIM.Conversations.list_group_conversation_messages(group, home)
+    Enum.filter(messages, &(get_in(&1, ["metadata", "proactive_stall_notice"]) == true))
+  end
+
+  test "billing stalls are read-only in state and Notebook and notify Home once after six hours without a model call" do
+    {user, workspace, profile, _} = generation_fixture!()
+    group = workspace["default_group_id"]
+    {:ok, workspace, ctx, home} = CommaWeb.HomeMail.context(user, %{}, group)
+    now = SystemsClock.utc_now()
+
+    check = fn ->
+      CommaWeb.ProactiveCheck.perform(%Oban.Job{args: %{"profile_id" => profile.id}, attempt: 1})
+    end
+
+    notices = fn ->
+      {:ok, messages} = SalixIM.Conversations.list_group_conversation_messages(group, home)
+      Enum.filter(messages, &(get_in(&1, ["metadata", "proactive_stall_notice"]) == true))
+    end
+
+    deny = fn seconds ->
+      Comma.Repo.insert!(%Oban.Job{
+        worker: "CommaWeb.ProactiveCheck",
+        queue: "comma_external",
+        args: %{"profile_id" => profile.id},
+        state: "cancelled",
+        cancelled_at: DateTime.add(now, -seconds),
+        errors: [%{"error" => "insufficient_credits"}]
+      })
+    end
+
+    deny.(300)
+    assert :ok = check.()
+    assert notices.() == []
+
+    first = deny.(6 * 3600)
+    {:ok, status} = CommaWeb.HomeMail.status(user, %{}, group)
+
+    assert %{
+             "status" => "stalled",
+             "kind" => "billing",
+             "reason" => "insufficient_credits",
+             "since_at" => since
+           } = status["proactive_health"]
+
+    assert since == DateTime.to_iso8601(first.cancelled_at)
+    {:ok, en} = CommaWeb.ProactiveNotebook.render_for(workspace, user["id"], %{})
+    assert en =~ "out of credits"
+    assert en =~ Calendar.strftime(first.cancelled_at, "%m-%d %H:%M")
+    {:ok, _} = Comma.Accounts.update_user(user["id"], %{"locale" => "zh-CN"})
+    {:ok, zh} = CommaWeb.ProactiveNotebook.render_for(workspace, user["id"], %{})
+    assert zh =~ "额度不足"
+    assert notices.() == []
+
+    profile = Comma.Repo.update!(Ecto.Changeset.change(profile, timezone: night_zone(now)))
+    assert :ok = check.()
+    assert notices.() == []
+    Comma.Repo.update!(Ecto.Changeset.change(profile, timezone: "UTC"))
+
+    assert {:ok, _} =
+             CommaWeb.Proactive.act(
+               %{
+                 "action" => "quiet_window",
+                 "quiet_until_at" => DateTime.to_unix(now, :millisecond) + 600_000,
+                 "request_id" => "hold-stall"
+               },
+               ctx
+             )
+
+    assert :ok = check.()
+    assert notices.() == []
+
+    assert {:ok, _} =
+             CommaWeb.Proactive.act(
+               %{"action" => "quiet_window", "clear" => true, "request_id" => "release-stall"},
+               ctx
+             )
+
+    workers = for _ <- 1..2, do: SystemsRuntime.Task.async(check)
+    assert [:ok, :ok] = SystemsRuntime.Task.await_many(workers, :infinity)
+    assert [notice] = notices.()
+    assert notice["metadata"]["proactive_stall_kind"] == "billing"
+    assert notice["metadata"]["proactive_owner"] == user["id"]
+    assert notice["delivery_filter"] == %{"participant_ids" => []}
+    assert hd(notice["content"])["text"] =~ "充值"
+    {:ok, _} = Comma.Accounts.update_user(user["id"], %{"locale" => "en"})
+    assert :ok = check.()
+    assert [_] = notices.()
+    assert DraftLLM.requests() == []
+
+    previous = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    on_exit(fn -> restore_env(:salix_agent, :llm_metering_mod, previous) end)
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, AllowedCredits)
+
+    assert {:ok, %{"proactive_health" => %{"status" => "ok"}}} =
+             CommaWeb.HomeMail.status(user, %{}, group)
+
+    {:ok, recovered} = CommaWeb.ProactiveNotebook.render_for(workspace, user["id"], %{})
+    refute recovered =~ "out of credits"
   end
 
   test "ProactiveCheck stepped billing cooldown backs off 2h/6h/20h, blocks downstream enqueues and ingest, and resumes on verified credit recovery" do

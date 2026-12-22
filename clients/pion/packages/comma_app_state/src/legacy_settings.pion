@@ -327,14 +327,14 @@ fn ls_global_shortcut(v : json::Json) -> Bool {
   }
 }
 
-// (`commaClientAppearancePreferencesSchema`, strict; `partial`: its patch, every field optional)
+// (Ignore future fields only on import. A partial settings patch remains strict.)
 fn ls_appearance(v : Option[json::Json], partial~ : Bool = false) -> Bool {
   let a = match v {
     Some(a) if ls_obj(a) => a
     _ => return false
   }
   let required = !partial
-  ls_strict(a, ["customChroma", "customHue", "customLightness", "customScheme", "fontFamily", "fontSize", "pointerCursors", "reducedMotion", "theme", "windowTranslucency", "windowTransparency"]) &&
+  (!partial || ls_strict(a, ["customChroma", "customHue", "customLightness", "customScheme", "fontFamily", "fontSize", "pointerCursors", "reducedMotion", "theme", "windowTranslucency", "windowTransparency"])) &&
   ls_range(a.get("customChroma"), 0.0, 0.16, required~) &&
   ls_range(a.get("customHue"), 0.0, 360.0, required~) &&
   ls_range(a.get("customLightness"), 0.36, 0.64, required~) &&
@@ -352,12 +352,11 @@ fn ls_appearance(v : Option[json::Json], partial~ : Bool = false) -> Bool {
   ls_range(a.get("windowTransparency"), 0.0, 100.0, int=true)
 }
 
-// (`proactivitySettingsSchema`, strict, every field defaulted)
+// (Imported proactivity settings: every known field defaulted.)
 fn ls_proactivity(v : Option[json::Json]) -> Bool {
   match v {
     None => true
     Some(p) if ls_obj(p) =>
-      ls_strict(p, ["sensorEnabled", "fileLocalMatchEnabled", "fileCloudRankEnabled", "blockedAppBundleIds", "blockedWindowPatterns", "authorizedDocRoots"]) &&
       ls_bool(p.get("sensorEnabled")) &&
       ls_bool(p.get("fileLocalMatchEnabled")) &&
       ls_bool(p.get("fileCloudRankEnabled")) &&
@@ -368,13 +367,13 @@ fn ls_proactivity(v : Option[json::Json]) -> Bool {
   }
 }
 
-// (`commaClientAppShortcutOverridesSchema`: strict, each id a binding or null)
-fn ls_app_overrides(v : Option[json::Json]) -> Bool {
+// (Each known shortcut is a binding or null. Patches must also use known ids.)
+fn ls_app_overrides(v : Option[json::Json], importing~ : Bool = false) -> Bool {
   let o = match v {
-    Some(o) if ls_obj(o) && ls_strict(o, ls_app_shortcut_ids) => o
+    Some(o) if ls_obj(o) && (importing || ls_strict(o, ls_app_shortcut_ids)) => o
     _ => return false
   }
-  for k in ls_keys(o) {
+  for k in ls_app_shortcut_ids {
     match o.get(k) {
       Some(json::Json::Null) | None => ()
       Some(b) => if !ls_app_binding(b) { return false }
@@ -399,26 +398,20 @@ fn ls_quick_chat(v : Option[json::Json]) -> Bool {
   }
 }
 
-// (`commaClientSettingsSchema`, strict, after `withoutRetiredCommaClientSettings`)
+// Ignore newer top-level and client fields. Only these switches are copied
+// verbatim. Consent has its own default and is validated separately.
+let ls_client_switches : Array[String] = ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", quick_cua_unrestricted_pref, "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "routerProfileNoticeSeen", router_threads_pref, thread_replies_in_main_pref]
+
 fn ls_client_settings(c : json::Json) -> Bool {
   match c {
     json::Json::Object(_) => ()
     _ => return false
   }
-  let allowed = [
-    "appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "sessionHistoryEnabled",
-    "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled",
-    "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerEngine", "quickControlComputerReasoning", "quickControlComputerDryRun", "computerMesh", "meetingStartRecording", "meetingHideRecorder", "meetingSmartSummary",
-    "requestSound", "slashNewTaskRemember", "openCommaShortcut", "pointToAskShortcut", "quickControlComputerShortcut", "quickChatShortcut", "sidebarNavOrder",
-    "onboardingCompletedUserIds", "routerProfileNoticeSeen", "usageAnalyticsEnabled", "proactivity",
-  ]
-  if !ls_strict(c, allowed) {
+  if !ls_app_overrides(c.get("appShortcutOverrides"), importing=true) {
     return false
   }
-  if !ls_app_overrides(c.get("appShortcutOverrides")) {
-    return false
-  }
-  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "routerProfileNoticeSeen", "usageAnalyticsEnabled"] {
+  if !ls_bool(c.get("usageAnalyticsEnabled")) { return false }
+  for k in ls_client_switches {
     if !ls_bool(c.get(k)) {
       return false
     }
@@ -439,18 +432,8 @@ fn ls_client_settings(c : json::Json) -> Bool {
   ls_proactivity(c.get("proactivity"))
 }
 
-// (`appPreferencesSchema`, strict, after `withoutRetiredAppPreferences` and without `defaultsRevision`)
+// (`appPreferencesSchema`, known fields, after `withoutRetiredAppPreferences` and without `defaultsRevision`)
 fn ls_app_preferences(p : json::Json) -> Bool {
-  let allowed = [
-    "airDropName", "clientSettings", "keepAwakeWhenLidClosed", "launchAtLogin", "notchSideWidth", "notificationSound",
-    "notifyRouterMessages", "showInAirDrop", "showInDock", "showInMenuBar", "showInNotch",
-    "quickChatEnabled", "systemNotifications", "openCommaShortcutStatus", "pointToAskShortcutStatus", "quickControlComputerShortcutStatus", "quickChatShortcutStatus", "quickChatSupported",
-    "computerMeshAtLaunch", "launchAtLoginStatus", "keepAwakeWhenLidClosedStatus", "revision",
-    "systemNotificationsStatus", "systemLocationStatus", "systemMicrophoneStatus",
-  ]
-  if !ls_strict(p, allowed) {
-    return false
-  }
   let shortcut_status = ["registered", "unset", "unavailable"]
   let permission = ["authorized", "notDetermined", "denied", "unknown"]
   ls_bool(p.get("launchAtLogin"), required=true) &&
@@ -693,6 +676,7 @@ pub fn legacy_settings(text : String) -> LegacySettings {
         Some(o) => {
           let parts : Array[String] = []
           for id in ls_keys(o) {
+            if !ls_app_shortcut_ids.contains(id) { continue }
             match o.get(id) {
               Some(b) =>
                 match ls_app_binding_text(b) {
@@ -767,7 +751,7 @@ pub fn legacy_settings(text : String) -> LegacySettings {
       // (usage analytics said always for a file the old app read (`.default(true)` where it has none): the analytics'
       // consent reads a done import without it as a file not to rely on)
       prefs.push(("usageAnalyticsEnabled", match c.get("usageAnalyticsEnabled") { Some(json::Json::Bool(false)) => "false"; _ => "true" }))
-      for k in ["requestSound", "meetingHideRecorder", "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "slashNewTaskRemember"] {
+      for k in ls_client_switches {
         put_bool(c.get(k), k)
       }
       match c.get_str("quickControlComputerReasoning") {
@@ -814,11 +798,7 @@ pub fn legacy_settings(text : String) -> LegacySettings {
         Some(json::Json::Str("salix")) => prefs.push(("computerMesh", "salix"))
         _ => ()
       }
-      for k in ["voiceLabsEnabled", "routerProfileNoticeSeen", "proactivity"] {
-        if c.get(k) is Some(_) {
-          skipped.push(k)
-        }
-      }
+      if c.get("proactivity") is Some(_) { skipped.push("proactivity") }
     }
     // (no client settings: every one the old app's default, usage analytics on)
     None => prefs.push(("usageAnalyticsEnabled", "true"))
@@ -933,7 +913,8 @@ pub fn global_settings_patch_ok(v : json::Json) -> Bool {
 ///|
 /// Whether `v` is a patch of the client settings an agent may change (`clientSettingsPatchSchema`: strict, at least one
 /// key; what the person has already seen (`onboardingCompletedUserIds`, `routerProfileNoticeSeen`) and their analytics
-/// consent (`usageAnalyticsEnabled`) are not among them). `appearance` and `proactivity` name only what they change.
+/// consent (`usageAnalyticsEnabled`) are not among them, nor is `quickControlComputerUnrestricted`, which only the
+/// person turns on past its warning). `appearance` and `proactivity` name only what they change.
 pub fn client_settings_patch_ok(v : json::Json) -> Bool {
   let bools = ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"]
   let allowed = ["appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "quickControlComputerEngine", "quickControlComputerReasoning", "computerMesh", "meetingStartRecording", "openCommaShortcut", "pointToAskShortcut", "quickControlComputerShortcut", "quickChatShortcut", "sidebarNavOrder", "proactivity"]

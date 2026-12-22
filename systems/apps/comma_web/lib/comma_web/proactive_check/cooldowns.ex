@@ -32,7 +32,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
   @billing_cooldown_short_s 2 * 60 * 60
   @billing_cooldown_medium_s 6 * 60 * 60
   @billing_cooldown_long_s 20 * 60 * 60
-  @billing_cooldown_lookback_s 24 * 60 * 60
+  @cooldown_lookback_s 24 * 60 * 60
   @billing_cooldown_scan_limit 50
   @billing_streak_cap 100
   @provider_cancel_cooldown_s 2 * 60 * 60
@@ -48,6 +48,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     "provider_cancel_reason" => nil,
     "provider_cancel_model" => nil,
     "provider_cancel_at_ms" => nil,
+    "provider_since_ms" => nil,
     "provider_primary_reason" => nil
   }
 
@@ -68,7 +69,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
   @doc false
   def billing_cooldown_state(profile_id, now \\ SystemsClock.utc_now())
       when is_binary(profile_id) and is_struct(now, DateTime) do
-    cutoff = DateTime.add(now, -@billing_cooldown_lookback_s, :second)
+    cutoff = DateTime.add(now, -@cooldown_lookback_s, :second)
     cutoff_ms = DateTime.to_unix(cutoff, :millisecond)
 
     rows =
@@ -128,14 +129,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
            {id, attempt, "executing", _ca, _errors, meta}, acc ->
              case meta_billing_denied_at(meta) do
                %DateTime{} = denied_at ->
-                 {:cont,
-                  accumulate_billing_cancel(
-                    acc,
-                    id,
-                    attempt,
-                    denied_at,
-                    meta_billing_streak(meta)
-                  )}
+                 {:cont, accumulate_billing_cancel(acc, id, attempt, denied_at, meta)}
 
                nil ->
                  {:cont, acc}
@@ -143,14 +137,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
 
            {id, attempt, "cancelled", cancelled_at, errors, meta}, acc ->
              if ProactiveSourceError.billing_cancel_errors?(errors) do
-               {:cont,
-                accumulate_billing_cancel(
-                  acc,
-                  id,
-                  attempt,
-                  cancelled_at,
-                  meta_billing_streak(meta)
-                )}
+               {:cont, accumulate_billing_cancel(acc, id, attempt, cancelled_at, meta)}
              else
                {:cont, acc}
              end
@@ -158,37 +145,35 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
       nil ->
         :none
 
-      {denial_id, latest_at, count, max_meta} ->
+      {denial_id, latest_at, since_at, count, max_meta} ->
         streak = max(count, max_meta)
         duration_s = billing_cooldown_duration_s(streak)
         expires_at = DateTime.add(latest_at, duration_s, :second)
-        remaining_us = DateTime.diff(expires_at, now, :microsecond)
-        remaining_s = if remaining_us > 0, do: div(remaining_us + 999_999, 1_000_000), else: 0
-        %{streak: streak, remaining_s: remaining_s, denial_id: denial_id}
+        remaining_s = remaining_seconds(expires_at, now)
+        %{streak: streak, remaining_s: remaining_s, denial_id: denial_id, since_at: since_at}
     end
   end
 
-  defp accumulate_billing_cancel(nil, id, attempt, at, meta_streak),
-    do: {"#{id}:#{attempt}", at, 1, meta_streak}
+  defp remaining_seconds(expires, now),
+    do: max(0, div(DateTime.diff(expires, now, :microsecond) + 999_999, 1_000_000))
+
+  defp accumulate_billing_cancel(nil, id, attempt, at, meta),
+    do:
+      {"#{id}:#{attempt}", at, cooldown_time(meta["billing_since_ms"], at), 1,
+       meta_billing_streak(meta)}
 
   defp accumulate_billing_cancel(
-         {denial_id, latest_at, count, max_meta},
+         {denial_id, latest_at, _since, count, max_meta},
          _id,
          _attempt,
-         _at,
-         meta_streak
+         at,
+         meta
        ),
-       do: {denial_id, latest_at, count + 1, max(max_meta, meta_streak)}
+       do:
+         {denial_id, latest_at, cooldown_time(meta["billing_since_ms"], at), count + 1,
+          max(max_meta, meta_billing_streak(meta))}
 
-  defp meta_billing_denied_at(%{"billing_denied_at_ms" => ms})
-       when is_integer(ms) and ms >= 0 do
-    case DateTime.from_unix(ms, :millisecond) do
-      {:ok, dt} -> dt
-      _ -> nil
-    end
-  end
-
-  defp meta_billing_denied_at(_meta), do: nil
+  defp meta_billing_denied_at(meta), do: cooldown_time(meta["billing_denied_at_ms"], nil)
 
   defp meta_billing_streak(%{"billing_streak" => n}) when is_integer(n) and n > 0, do: n
   defp meta_billing_streak(_meta), do: 0
@@ -255,7 +240,14 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
   @doc false
   def provider_cooldown_state(profile_id, now \\ SystemsClock.utc_now())
       when is_binary(profile_id) and is_struct(now, DateTime) do
-    cutoff = DateTime.add(now, -@provider_cancel_cooldown_s, :second)
+    provider_history(profile_id, now).active
+  end
+
+  # Keep expired failures for the next probe without extending the enqueue gate.
+  @doc false
+  def provider_history(profile_id, now) do
+    cutoff = DateTime.add(now, -@cooldown_lookback_s, :second)
+    active_from = DateTime.add(now, -@provider_cancel_cooldown_s, :second)
 
     rows =
       from(j in Oban.Job,
@@ -291,46 +283,110 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
           desc: j.id
         ],
         limit: 20,
-        select: {j.id, j.state, j.cancelled_at, j.discarded_at, j.inserted_at, j.errors, j.meta}
+        select: %{
+          job_id: j.id,
+          state: j.state,
+          meta: j.meta,
+          errors: j.errors,
+          at: coalesce(j.cancelled_at, coalesce(j.discarded_at, j.inserted_at)),
+          scheduled_at: j.scheduled_at,
+          completed_at: j.completed_at
+        }
       )
       |> Repo.all()
 
-    Enum.reduce_while(rows, :none, fn
-      {_id, "completed", _ca, _da, _ia, _errors, _meta}, _acc ->
-        {:halt, :none}
+    {recent, completed} = Enum.split_while(rows, &(&1.state != "completed"))
+    reset_at = get_in(List.first(completed), [:completed_at])
 
-      {id, "scheduled", _ca, _da, inserted_at, errors, meta}, _acc ->
-        meta_map = if is_map(meta), do: meta, else: %{}
+    failures =
+      for row <- recent,
+          is_binary(row.meta["provider_cancel_reason"]) or
+            (row.state != "scheduled" and ProactiveSourceError.provider_cancel_errors?(row.errors)) do
+        if row.state == "scheduled",
+          do: %{row | at: cooldown_time(row.meta["provider_cancel_at_ms"], row.at || now)},
+          else: row
+      end
 
-        if is_binary(meta_map["provider_cancel_reason"]) do
-          at =
-            case meta_map["provider_cancel_at_ms"] do
-              ms when is_integer(ms) -> DateTime.from_unix!(ms, :millisecond)
-              _ -> inserted_at || now
-            end
+    since =
+      failures
+      |> Enum.flat_map(&[&1.at, cooldown_time(&1.meta["provider_since_ms"], nil)])
+      |> earliest_since(reset_at)
 
-          {:halt, %{job_id: id, state: "scheduled", at: at, meta: meta_map, errors: errors}}
+    latest =
+      Enum.find(
+        failures,
+        &(&1.state == "scheduled" or DateTime.compare(&1.at, active_from) != :lt)
+      )
+
+    active =
+      if latest do
+        expires =
+          if latest.state == "scheduled",
+            do: latest.scheduled_at,
+            else: DateTime.add(latest.at, @provider_cancel_cooldown_s, :second)
+
+        latest
+        |> Map.drop([:scheduled_at, :completed_at])
+        |> Map.merge(%{
+          since_at: since || latest.at,
+          remaining_s: remaining_seconds(expires, now)
+        })
+      else
+        :none
+      end
+
+    %{active: active, since_at: since, reset_at: reset_at}
+  end
+
+  defp earliest_since(times, reset_at) do
+    times
+    |> Enum.filter(&(&1 && (is_nil(reset_at) or DateTime.compare(&1, reset_at) == :gt)))
+    |> Enum.min(DateTime, fn -> nil end)
+  end
+
+  defp cooldown_time(ms, fallback) do
+    with true <- is_integer(ms) and ms >= 0,
+         {:ok, time} <- DateTime.from_unix(ms, :millisecond) do
+      time
+    else
+      _ -> fallback
+    end
+  end
+
+  def proactive_health(workspace, profile_id, now \\ SystemsClock.utc_now()) do
+    with %{remaining_s: seconds} = billing when seconds > 0 <-
+           billing_cooldown_state(profile_id, now),
+         false <- billing_recovered?(workspace) do
+      stalled("billing", "insufficient_credits", billing, now)
+    else
+      _ ->
+        with %{} = state <- provider_cooldown_state(profile_id, now),
+             false <- provider_recovered?(workspace, state) do
+          stalled(
+            "provider",
+            state.meta["provider_cancel_reason"] || "provider_unavailable",
+            state,
+            now
+          )
         else
-          {:cont, :none}
+          _ -> %{"status" => "ok"}
         end
+    end
+  catch
+    kind, _ ->
+      Logger.warning("proactive health lookup failed (#{kind})")
+      %{"status" => "unknown"}
+  end
 
-      {id, state_name, cancelled_at, discarded_at, _ia, errors, meta}, _acc ->
-        meta_map = if is_map(meta), do: meta, else: %{}
-
-        if ProactiveSourceError.provider_cancel_errors?(errors) or
-             is_binary(meta_map["provider_cancel_reason"]) do
-          {:halt,
-           %{
-             job_id: id,
-             state: state_name,
-             at: cancelled_at || discarded_at,
-             meta: meta_map,
-             errors: errors
-           }}
-        else
-          {:cont, :none}
-        end
-    end)
+  defp stalled(kind, reason, state, now) do
+    %{
+      "status" => "stalled",
+      "kind" => kind,
+      "reason" => reason,
+      "since_at" => DateTime.to_iso8601(state.since_at),
+      "stalled_seconds" => max(0, DateTime.diff(now, state.since_at, :second)),
+      "remaining_s" => state.remaining_s
+    }
   end
 
   @doc false
@@ -556,8 +612,30 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
         router_choice,
         cancel_reason,
         primary_reason \\ nil,
-        failing_choice \\ nil
+        failing_choice \\ nil,
+        history \\ nil
       ) do
+    now = SystemsClock.utc_now()
+    prior = history || provider_history(job.args["profile_id"], now)
+    # Ordinary retries have no cooldown metadata. Count them only on cancellation.
+    retry_start =
+      if effective_attempt(job.attempt, lock_snooze_count(job.meta)) > 1 and
+           is_nil(job.meta["provider_since_ms"]) and
+           not provider_cooldown_snooze_reason?(cancel_reason, primary_reason),
+         do: job.inserted_at
+
+    since =
+      earliest_since(
+        [
+          prior.since_at,
+          cooldown_time(job.meta["provider_since_ms"], nil),
+          cooldown_time(job.meta["provider_cancel_at_ms"], nil),
+          retry_start,
+          now
+        ],
+        prior.reset_at
+      ) || now
+
     model_id =
       case model_choice_identifier(router_choice) do
         id when is_binary(id) and id != "" ->
@@ -593,7 +671,8 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     attrs =
       %{
         "provider_cancel_reason" => reason_code(cancel_reason),
-        "provider_cancel_at_ms" => SystemsClock.system_time(:millisecond),
+        "provider_cancel_at_ms" => DateTime.to_unix(now, :millisecond),
+        "provider_since_ms" => DateTime.to_unix(since, :millisecond),
         "provider_primary_reason" => primary_code,
         "provider_failed_fallback_model" => failed_fallback_model
       }
@@ -602,9 +681,9 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
       )
 
     _ = put_job_meta(job, attrs)
-    :ok
+    since
   rescue
-    _ -> :ok
+    _ -> nil
   end
 
   @doc false
@@ -774,18 +853,26 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
 
   @doc false
   def record_billing_cancel_streak(job, profile_id) do
+    record_billing_denial(job, profile_id)
+    :ok
+  end
+
+  @doc false
+  def record_billing_denial(job, profile_id) do
     now = SystemsClock.utc_now()
     now_ms = DateTime.to_unix(now, :millisecond)
 
-    prev_streak =
+    # Carry the start with the streak when Oban prunes the first denial.
+    {prev_streak, since} =
       case billing_cooldown_state(profile_id, now) do
-        %{streak: streak} -> streak
-        :none -> 0
+        %{streak: streak, since_at: since} -> {streak, Enum.min([since, now], DateTime)}
+        :none -> {0, now}
       end
 
     attrs =
       %{
         "billing_streak" => min(prev_streak + 1, @billing_streak_cap),
+        "billing_since_ms" => DateTime.to_unix(since, :millisecond),
         "billing_denied_at_ms" => now_ms
       }
       |> then(fn map ->
@@ -806,6 +893,8 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
         Logger.warning("proactive_check billing_streak_meta_failed reason=#{inspect(reason)}")
         :ok
     end
+
+    since
   end
 
   @doc false
@@ -834,6 +923,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
 
   @doc false
   def failed_judgment?(:model_timed_out), do: true
+  def failed_judgment?(:screen_task_crashed), do: true
   def failed_judgment?({:model_error, "permanent_provider_error"}), do: true
   def failed_judgment?(_reason), do: false
 
@@ -884,7 +974,8 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
       not batch_fatal_error?(reason) ->
         nil
 
-      item_or_account_provider_error?(reason) and any_provider_succeeded? ->
+      any_provider_succeeded? and not account_error?(reason) ->
+        # The model answered a peer, so this failure belongs to its item.
         nil
 
       ProactiveSourceError.billing_denied?(reason) ->
@@ -903,11 +994,15 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     end
   end
 
-  defp item_or_account_provider_error?({:provider_unavailable, reason, _retry_after_ms})
-       when reason in ["http_403", "http_404"],
-       do: true
+  @doc false
+  # Billing denials and account-level provider outages hold for every matter in
+  # the batch, whatever a peer's call returned. A 403/404 may be one item's
+  # content.
+  def account_error?({:provider_unavailable, reason, _retry_after_ms}),
+    do: reason not in ["http_403", "http_404"]
 
-  defp item_or_account_provider_error?(_reason), do: false
+  def account_error?({:billing_unavailable, _}), do: true
+  def account_error?(reason), do: ProactiveSourceError.billing_denied?(reason)
 
   @doc false
   def batch_permanent_provider_outage?(screened) do
@@ -939,24 +1034,26 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
   end
 
   @doc false
-  def retryable_with_fallback?({:error, :batch_aborted}), do: true
-
-  def retryable_with_fallback?({:error, {:model_error, reason}})
+  def transient_model_error?({:model_error, reason})
       when reason in ["retryable_provider_error", "transport_error"],
       do: true
 
+  def transient_model_error?(_reason), do: false
+
+  @doc false
+  def retryable_with_fallback?({:error, :batch_aborted}), do: true
+
   def retryable_with_fallback?({:error, reason}),
-    do: subscription_fallback_reason?(reason)
+    do: transient_model_error?(reason) or subscription_fallback_reason?(reason)
 
   def retryable_with_fallback?(_result), do: false
 
   @doc false
+  # Stops the matters not yet started. A transient model error is one call's
+  # failure and leaves its peers running (`select_batch_fatal/2` decides after
+  # the batch whether every matter failed).
   def abort_batch_error?({:error, :insufficient_credits}), do: true
   def abort_batch_error?({:error, {:billing_unavailable, _}}), do: true
-
-  def abort_batch_error?({:error, {:model_error, reason}})
-      when reason in ["retryable_provider_error", "transport_error"],
-      do: true
 
   def abort_batch_error?({:error, {:provider_unavailable, reason, _}}),
     do: reason not in ["http_403", "http_404"]
@@ -1031,6 +1128,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
       "isolated" => isolated?,
       "at" => now
     }
+    |> preserve_wakeup_state(attention)
   end
 
   @doc false
@@ -1041,11 +1139,46 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     base =
       if attempts >= MemberSourceItems.judge_attempts(),
         do: %{"outcome" => "invalid", "at" => now},
-        else: %{"outcome" => "retry", "attempts" => attempts, "at" => now}
+        else:
+          %{"outcome" => "retry", "attempts" => attempts, "at" => now}
+          |> preserve_wakeup_state(prev)
 
     prev
     |> Map.take(~w(failures isolated))
     |> Map.merge(base)
+  end
+
+  defp preserve_wakeup_state(retry_att, prev) when is_map(prev) do
+    waiting_anchor =
+      cond do
+        is_integer(prev["waiting_anchor"]) -> prev["waiting_anchor"]
+        prev["outcome"] == "waiting" and is_integer(prev["next_at"]) -> prev["next_at"]
+        true -> nil
+      end
+
+    waiting_since =
+      cond do
+        is_integer(prev["waiting_since"]) -> prev["waiting_since"]
+        prev["outcome"] == "waiting" and is_integer(prev["at"]) -> prev["at"]
+        true -> nil
+      end
+
+    retry_att
+    |> then(
+      &if(is_integer(prev["waiting_checks"]),
+        do: Map.put(&1, "waiting_checks", prev["waiting_checks"]),
+        else: &1
+      )
+    )
+    |> then(
+      &if(is_integer(waiting_since), do: Map.put(&1, "waiting_since", waiting_since), else: &1)
+    )
+    |> then(
+      &if(is_integer(waiting_anchor),
+        do: Map.put(&1, "waiting_anchor", waiting_anchor),
+        else: &1
+      )
+    )
   end
 
   @doc false

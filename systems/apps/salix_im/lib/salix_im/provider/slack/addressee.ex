@@ -8,6 +8,8 @@ defmodule SalixIM.Provider.Slack.Addressee do
   explicit foreign-only recipient. An App Home DM already addresses this app.
   """
 
+  alias SalixIM.Provider.Slack.InboundEvent
+
   @doc "Classifies provider IDs or projected principal refs in the same identity space."
   def classify(self_ref, mentioned_refs) do
     mentioned_refs = Enum.filter(mentioned_refs, &(is_binary(&1) and &1 != ""))
@@ -43,6 +45,27 @@ defmodule SalixIM.Provider.Slack.Addressee do
     event["type"] in ["message", "app_mention"] and event["channel_type"] != "im" and
       for_event(connect, event) == "other"
   end
+
+  @doc """
+  The one Slack user a person addressed in a channel message that names nobody
+  else and not this app. An app-authored message addresses nobody here.
+  """
+  def sole_foreign_recipient(connect, event) do
+    with true <- directed_elsewhere?(connect, event),
+         true <- InboundEvent.user_id(event) != "",
+         false <- InboundEvent.bot_authored?(event) or InboundEvent.app_authored?(event),
+         [recipient_id] <-
+           event |> mention_selectors() |> Map.keys() |> Enum.filter(&valid_provider_user_id?/1),
+         true <- slack_user_id?(recipient_id) do
+      {:ok, recipient_id}
+    else
+      _none_or_several -> :error
+    end
+  end
+
+  @doc "True for a Slack user or bot-user ID (`U…`, `W…`), not a bot (`B…`) or app ID."
+  def slack_user_id?(value),
+    do: valid_provider_user_id?(value) and String.starts_with?(value, ["U", "W"])
 
   @doc "Returns each mentioned provider ID with its source selectors for identity projection."
   def mention_selectors(message) do

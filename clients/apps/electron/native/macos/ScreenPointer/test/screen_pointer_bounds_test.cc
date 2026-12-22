@@ -295,8 +295,11 @@ int main() {
     Check(screen_pointer::RefocusedSelectionSafe(true, true, 5, 10, true, 5, 10), __LINE__);
     Check(!screen_pointer::RefocusedSelectionSafe(true, true, 5, 10, true, 0, 48), __LINE__);
     Check(!screen_pointer::RefocusedSelectionSafe(true, true, 5, 10, true, 6, 10), __LINE__);
-    // Unreadable selection range -> fail closed.
+    // Unreadable selection range -> fail closed when range was previously readable or in replace mode;
+    // AXValue-only insert controls (no range at pick or paste time) stay insertable.
     Check(!screen_pointer::RefocusedSelectionSafe(false, true, 12, 0, false, 0, 0), __LINE__);
+    Check(screen_pointer::RefocusedSelectionSafe(false, false, 0, 0, false, 0, 0), __LINE__);
+    Check(!screen_pointer::RefocusedSelectionSafe(true, false, 0, 0, false, 0, 0), __LINE__);
     Check(!screen_pointer::RefocusedSelectionSafe(true, false, 0, 0, true, 5, 10), __LINE__);
   }
 
@@ -404,6 +407,50 @@ int main() {
     Check(!screen_pointer::IsEnhancedAXAllowlistedBundle("com.apple.dt.Xcode"), __LINE__);
     Check(!screen_pointer::IsEnhancedAXAllowlistedBundle("com.tencent.xinWeChat.helper"), __LINE__);
     Check(!screen_pointer::IsEnhancedAXAllowlistedBundle(""), __LINE__);
+  }
+
+  // 22. External fill-back key-window handoff & fail-closed AX window attribute classification.
+  {
+    // Yield ONLY visible key non-activating panels; regular/alwaysOnTop windows, hidden, and non-key panels stay untouched.
+    Check(screen_pointer::ShouldYieldSelfKeyWindowForExternalFill(true, true, true), __LINE__);
+    Check(!screen_pointer::ShouldYieldSelfKeyWindowForExternalFill(true, true, false), __LINE__);
+    Check(!screen_pointer::ShouldYieldSelfKeyWindowForExternalFill(true, false, true), __LINE__);
+    Check(!screen_pointer::ShouldYieldSelfKeyWindowForExternalFill(false, true, true), __LINE__);
+
+    using screen_pointer::AxWindowAttrState;
+    using screen_pointer::FocusedWindowCheck;
+
+    // ClassifyAxWindowAttr separates Resolved, benign Absent, and Unresolvable (hard AX error or _AXUIElementGetWindow error).
+    Check(screen_pointer::ClassifyAxWindowAttr(0, true, true, 0) == AxWindowAttrState::Resolved, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowAttr(0, true, true, -25204) == AxWindowAttrState::Unresolvable, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowAttr(0, false, true, 0) == AxWindowAttrState::Unresolvable, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowAttr(0, true, false, 0) == AxWindowAttrState::Unresolvable, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowAttr(-25212, false, true, 0) == AxWindowAttrState::Absent, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowAttr(-25205, false, true, 0) == AxWindowAttrState::Absent, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowAttr(-25208, false, true, 0) == AxWindowAttrState::Absent, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowAttr(-25204, false, true, 0) == AxWindowAttrState::Unresolvable, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowAttr(-25211, false, true, 0) == AxWindowAttrState::Unresolvable, __LINE__);
+
+    // ClassifyFocusedWindow: strict kAXFocusedWindow precedence; never fall back to kAXMainWindow when focused is Unresolvable.
+    Check(screen_pointer::ClassifyFocusedWindow(AxWindowAttrState::Resolved, 100, AxWindowAttrState::Resolved, 100, 100) == FocusedWindowCheck::FocusedMatches, __LINE__);
+    Check(screen_pointer::ClassifyFocusedWindow(AxWindowAttrState::Resolved, 900, AxWindowAttrState::Resolved, 100, 100) == FocusedWindowCheck::Mismatch, __LINE__);
+    Check(screen_pointer::ClassifyFocusedWindow(AxWindowAttrState::Unresolvable, 0, AxWindowAttrState::Resolved, 100, 100) == FocusedWindowCheck::Unresolvable, __LINE__);
+    Check(screen_pointer::ClassifyFocusedWindow(AxWindowAttrState::Absent, 0, AxWindowAttrState::Resolved, 100, 100) == FocusedWindowCheck::MainMatchesNeedsKey, __LINE__);
+    Check(screen_pointer::ClassifyFocusedWindow(AxWindowAttrState::Absent, 0, AxWindowAttrState::Resolved, 200, 100) == FocusedWindowCheck::Mismatch, __LINE__);
+    Check(screen_pointer::ClassifyFocusedWindow(AxWindowAttrState::Absent, 0, AxWindowAttrState::Absent, 0, 100) == FocusedWindowCheck::Pending, __LINE__);
+    Check(screen_pointer::ClassifyFocusedWindow(AxWindowAttrState::Absent, 0, AxWindowAttrState::Unresolvable, 0, 100) == FocusedWindowCheck::Unresolvable, __LINE__);
+    Check(screen_pointer::ClassifyFocusedWindow(AxWindowAttrState::Resolved, 0, AxWindowAttrState::Resolved, 0, 0) == FocusedWindowCheck::Mismatch, __LINE__);
+
+    // Only FocusedMatches and MainMatchesNeedsKey are paste-ready; Pending, Unresolvable, and Mismatch fail closed.
+    Check(screen_pointer::IsFocusedWindowReadyForPaste(FocusedWindowCheck::FocusedMatches), __LINE__);
+    Check(screen_pointer::IsFocusedWindowReadyForPaste(FocusedWindowCheck::MainMatchesNeedsKey), __LINE__);
+    Check(!screen_pointer::IsFocusedWindowReadyForPaste(FocusedWindowCheck::Pending), __LINE__);
+    Check(!screen_pointer::IsFocusedWindowReadyForPaste(FocusedWindowCheck::Unresolvable), __LINE__);
+    Check(!screen_pointer::IsFocusedWindowReadyForPaste(FocusedWindowCheck::Mismatch), __LINE__);
+    Check(screen_pointer::IsFocusedWindowTransient(FocusedWindowCheck::Pending), __LINE__);
+    Check(screen_pointer::IsFocusedWindowTransient(FocusedWindowCheck::Unresolvable), __LINE__);
+    Check(!screen_pointer::IsFocusedWindowTransient(FocusedWindowCheck::Mismatch), __LINE__);
+    Check(!screen_pointer::IsFocusedWindowTransient(FocusedWindowCheck::FocusedMatches), __LINE__);
   }
 
   std::puts("screen_pointer_bounds_test: PASS");

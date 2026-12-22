@@ -30,6 +30,7 @@ import "crypto"
 import "hostapi"
 import "json"
 import "psl"
+import "sqlite"
 import "ui"
 
 extern "C" fn comma_browser_probe_file_under(root : Ptr, rel_path : Ptr) -> Int
@@ -41,48 +42,9 @@ extern "C" fn comma_browser_mkdir_private(path : Ptr) -> Int
 extern "C" fn comma_browser_unlink(path : Ptr) -> Int
 extern "C" fn comma_browser_rmdir(path : Ptr) -> Int
 extern "C" fn comma_browser_chmod_path(path : Ptr, mode : Int) -> Int
-extern "C" fn comma_browser_snapshot_sqlite(root : Ptr, rel_path : Ptr, dst_db_path : Ptr) -> Int
-extern "C" fn comma_browser_read_sqlite(db_path : Ptr, max_rows : Int, out_version : Ptr, out_truncated : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_browser_dpapi_unprotect(data : Ptr, len : Int64, out_len : Ptr) -> Ptr
 extern "C" fn comma_browser_dpapi_protect(data : Ptr, len : Int64, out_len : Ptr) -> Ptr
 extern "C" fn comma_browser_macos_app_icon_png(bundle_path : Ptr, out_len : Ptr) -> Ptr
-extern "C" fn comma_browser_sqlite_init_test_db(db_path : Ptr, version : Int, wal_mode : Int) -> Int
-extern "C" fn comma_browser_sqlite_insert_test_cookie(
-  db_path : Ptr,
-  host_key : Ptr,
-  top_frame_site_key : Ptr,
-  name : Ptr,
-  value : Ptr,
-  encrypted_value : Ptr,
-  encrypted_len : Int64,
-  path : Ptr,
-  expires_utc : Int64,
-  last_access_utc : Int64,
-  is_secure : Int64,
-  is_httponly : Int64,
-  has_expires : Int64,
-  is_persistent : Int64,
-  samesite : Int64,
-) -> Int
-extern "C" fn comma_browser_sqlite_open_live_wal(db_path : Ptr, version : Int) -> Ptr
-extern "C" fn comma_browser_sqlite_insert_live_cookie(
-  handle : Ptr,
-  host_key : Ptr,
-  top_frame_site_key : Ptr,
-  name : Ptr,
-  value : Ptr,
-  encrypted_value : Ptr,
-  encrypted_len : Int64,
-  path : Ptr,
-  expires_utc : Int64,
-  last_access_utc : Int64,
-  is_secure : Int64,
-  is_httponly : Int64,
-  has_expires : Int64,
-  is_persistent : Int64,
-  samesite : Int64,
-) -> Int
-extern "C" fn comma_browser_sqlite_close_live_wal(handle : Ptr) -> Unit
 extern "C" fn comma_browser_symlink_test(target : Ptr, link_path : Ptr) -> Int
 extern "C" fn comma_browser_exec_capture_posix(
   args_nul : Ptr,
@@ -219,6 +181,7 @@ pub enum KeychainRead {
 ///|
 /// Platform environment for browser discovery & cookie import (injectable for deterministic cross-platform tests).
 pub struct BrowserImportEnv {
+  pub world : World
   pub os : DesktopOs
   // macOS: ~/Library/Application Support, Windows: %LOCALAPPDATA%, Linux: ~/.config
   pub data_root : String
@@ -569,6 +532,7 @@ pub fn real_browser_import_env(w : World, os : DesktopOs) -> BrowserImportEnv {
     }
   }
   BrowserImportEnv::{
+    world: w,
     os,
     data_root,
     temp_dir: comma_store::temp_dir(),
@@ -627,44 +591,10 @@ pub fn browser_profile_dir_ok(dir : String) -> Bool {
 }
 
 ///|
-/// PBKDF2-HMAC-SHA1 (RFC 2898) for `dk_len <= 20` (Chromium uses `dk_len = 16`, salt = `"saltysalt"`,
-/// iterations = 1003 on macOS / 1 on Linux).
-pub fn pbkdf2_hmac_sha1(password : Bytes, salt : Bytes, iterations : Int, dk_len : Int) -> Bytes {
-  let out_len = if dk_len < 0 { 0 } else if dk_len > 20 { 20 } else { dk_len }
-  if iterations <= 0 || out_len == 0 {
-    return Bytes::new(0)
-  }
-  // U_1 = HMAC-SHA1(password, salt || INT(1))
-  let s1 = Bytes::new(salt.length() + 4)
-  for i in 0..<salt.length() {
-    s1[i] = salt[i]
-  }
-  s1[salt.length() + 3] = 1.to_byte()
-  let mut u = crypto::hmac_sha1(password, s1)
-  let acc = FixedArray::make(20, 0)
-  for i in 0..<20 {
-    acc[i] = u[i].to_int() & 0xFF
-  }
-  let mut iter = 1
-  while iter < iterations {
-    u = crypto::hmac_sha1(password, u)
-    for i in 0..<20 {
-      acc[i] = acc[i] ^ (u[i].to_int() & 0xFF)
-    }
-    iter = iter + 1
-  }
-  let out = Bytes::new(out_len)
-  for i in 0..<out_len {
-    out[i] = (acc[i] & 0xFF).to_byte()
-    acc[i] = 0
-  }
-  out
-}
-
-///|
-/// Derive the 16-byte AES-128 key for Chromium cookies (`iterations = 1003` on macOS, `1` on Linux).
+/// Derive the 16-byte AES-128 key for Chromium cookies (`iterations = 1003` on macOS, `1` on Linux), empty for no
+/// iterations.
 pub fn chromium_cookie_key(password : String, iterations~ : Int = 1003) -> Bytes {
-  pbkdf2_hmac_sha1(password.to_bytes(), "saltysalt".to_bytes(), iterations, 16)
+  crypto::pbkdf2_hmac_sha1(password.to_bytes(), "saltysalt".to_bytes(), iterations, 16).unwrap_or(Bytes::new(0))
 }
 
 fn zero_bytes(b : Bytes) -> Unit {
@@ -1110,7 +1040,7 @@ pub fn list_browser_import_profiles(env : BrowserImportEnv) -> Array[comma_app::
   out
 }
 
-// --- SQLite binary stream decoding & private copy ---------------------------------------------------------------------
+// --- Pure Pion SQLite snapshot, bounded cookie reading & test fixture helpers -----------------------------------------
 
 pub struct RawCookieRow {
   pub host_key : String
@@ -1128,74 +1058,36 @@ pub struct RawCookieRow {
   pub samesite : Int64
 }
 
-fn read_u32_le(b : Bytes, off : Int) -> Int {
-  (b[off].to_int() & 0xFF) |
-    ((b[off + 1].to_int() & 0xFF) << 8) |
-    ((b[off + 2].to_int() & 0xFF) << 16) |
-    ((b[off + 3].to_int() & 0xFF) << 24)
+let bi_max_stream_bytes : Int = 32 * 1024 * 1024
+
+fn parse_ascii_int(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  while i < n && (s.code_unit_at(i) == 0x20 || s.code_unit_at(i) == 0x09 || s.code_unit_at(i) == 0x0A || s.code_unit_at(i) == 0x0D) {
+    i = i + 1
+  }
+  let mut sign = 1
+  if i < n && s.code_unit_at(i) == 0x2D {
+    sign = -1
+    i = i + 1
+  } else if i < n && s.code_unit_at(i) == 0x2B {
+    i = i + 1
+  }
+  let mut acc = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      break
+    }
+    acc = acc * 10 + (c - 0x30)
+    i = i + 1
+  }
+  sign * acc
 }
 
-fn read_i64_le(b : Bytes, off : Int) -> Int64 {
-  let mut v = 0L
-  for i in 0..<8 {
-    v = v | ((b[off + i].to_int() & 0xFF).to_int64() << (i * 8))
-  }
-  v
-}
-
-fn decode_cookie_stream(data : Bytes) -> Option[Array[RawCookieRow]] {
-  if data.length() < 4 {
-    return None
-  }
-  let count = read_u32_le(data, 0)
-  if count < 0 || count > 100000 {
-    return None
-  }
-  let rows : Array[RawCookieRow] = []
-  let mut off = 4
-  let n = data.length()
-  for _ in 0..<count {
-    let fields : Array[Bytes] = []
-    for _c in 0..<6 {
-      if off + 4 > n {
-        return None
-      }
-      let flen = read_u32_le(data, off)
-      off = off + 4
-      if flen < 0 || off + flen > n {
-        return None
-      }
-      fields.push(bytes_slice(data, off, off + flen))
-      off = off + flen
-    }
-    if off + 56 > n {
-      return None
-    }
-    let expires_utc = read_i64_le(data, off)
-    let last_access_utc = read_i64_le(data, off + 8)
-    let is_secure = read_i64_le(data, off + 16)
-    let is_httponly = read_i64_le(data, off + 24)
-    let has_expires = read_i64_le(data, off + 32)
-    let is_persistent = read_i64_le(data, off + 40)
-    let samesite = read_i64_le(data, off + 48)
-    off = off + 56
-    rows.push(RawCookieRow::{
-      host_key: fields[0].to_string(),
-      top_frame_site_key: fields[1].to_string(),
-      name: fields[2].to_string(),
-      value: fields[3].to_string(),
-      encrypted_value: fields[4],
-      path: fields[5].to_string(),
-      expires_utc,
-      last_access_utc,
-      is_secure,
-      is_httponly,
-      has_expires,
-      is_persistent,
-      samesite,
-    })
-  }
-  Some(rows)
+fn sqlite_is_busy_or_locked(code : Int) -> Bool {
+  let base = code & 0xFF
+  base == sqlite::SQLITE_BUSY || base == sqlite::SQLITE_LOCKED
 }
 
 fn hex_u64(v : Int64) -> String {
@@ -1240,61 +1132,310 @@ fn cleanup_snapshot_temp(folder : String, copy_main : String) -> Bool {
   ok
 }
 
-// Take a transactionally consistent SQLite Online Backup snapshot of `rel_db_path` under `browser_root` into an
-// exclusively-created owner-only temp folder, read bounded rows (flagging truncation), and strictly clean up.
+fn read_cookies_from_db(db : sqlite::Db, max_rows : Int) -> Option[(Int, Array[RawCookieRow], Bool)] {
+  let limit = if max_rows > 0 && max_rows <= default_max_rows_per_profile {
+    max_rows
+  } else {
+    default_max_rows_per_profile
+  }
+  let mut version = 0
+  match db.prepare("SELECT value FROM meta WHERE key = 'version'") {
+    Ok(meta_st) => {
+      match meta_st.step() {
+        Ok(sqlite::StepResult::Row) =>
+          match meta_st.column_text(0) {
+            Ok(txt) => version = parse_ascii_int(txt)
+            Err(_) => ()
+          }
+        _ => ()
+      }
+      let _ = meta_st.finalize()
+    }
+    Err(_) => ()
+  }
+  let mut has_top_frame = false
+  match db.prepare("PRAGMA table_info(cookies)") {
+    Ok(info_st) => {
+      while info_st.step() is Ok(sqlite::StepResult::Row) {
+        match info_st.column_text(1) {
+          Ok("top_frame_site_key") => has_top_frame = true
+          _ => ()
+        }
+      }
+      let _ = info_st.finalize()
+    }
+    Err(_) => ()
+  }
+  let sql = if has_top_frame {
+    "SELECT host_key, top_frame_site_key, name, value, encrypted_value, path, expires_utc, last_access_utc, is_secure, is_httponly, has_expires, is_persistent, samesite FROM cookies"
+  } else {
+    "SELECT host_key, '', name, value, encrypted_value, path, expires_utc, last_access_utc, is_secure, is_httponly, has_expires, is_persistent, samesite FROM cookies"
+  }
+  let st = match db.prepare(sql) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let rows : Array[RawCookieRow] = []
+  let mut total_bytes = 4
+  let mut truncated = false
+  let mut failed = false
+  while true {
+    match st.step() {
+      Ok(sqlite::StepResult::Row) => {
+        if rows.length() >= limit {
+          truncated = true
+          break
+        }
+        let host_key = match st.column_text(0) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let top_frame_site_key = match st.column_text(1) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let name = match st.column_text(2) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let value = match st.column_text(3) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let encrypted_value = match st.column_blob(4) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let path = match st.column_text(5) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let expires_utc = match st.column_int64(6) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let last_access_utc = match st.column_int64(7) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let is_secure = match st.column_int64(8) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let is_httponly = match st.column_int64(9) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let has_expires = match st.column_int64(10) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let is_persistent = match st.column_int64(11) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let samesite = match st.column_int64(12) { Ok(v) => v; Err(_) => { failed = true; break } }
+        let row_bytes = 6 * 4 + 7 * 8 +
+          host_key.to_bytes().length() +
+          top_frame_site_key.to_bytes().length() +
+          name.to_bytes().length() +
+          value.to_bytes().length() +
+          encrypted_value.length() +
+          path.to_bytes().length()
+        if row_bytes > bi_max_stream_bytes || total_bytes > bi_max_stream_bytes - row_bytes {
+          truncated = true
+          break
+        }
+        total_bytes = total_bytes + row_bytes
+        rows.push(RawCookieRow::{
+          host_key,
+          top_frame_site_key,
+          name,
+          value,
+          encrypted_value,
+          path,
+          expires_utc,
+          last_access_utc,
+          is_secure,
+          is_httponly,
+          has_expires,
+          is_persistent,
+          samesite,
+        })
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(_) => {
+        failed = true
+        break
+      }
+    }
+  }
+  let _ = st.finalize()
+  if failed {
+    None
+  } else {
+    Some((version, rows, truncated))
+  }
+}
+
+// Take a transactionally consistent pure-Pion SQLite Online Backup snapshot (`Db::backup_from`) of `rel_db_path`
+// under `browser_root` into an exclusively-created owner-only temp folder, read bounded rows (flagging truncation),
+// and strictly clean up.
 fn read_cookie_rows_isolated(
+  w : World,
   browser_root : String,
   rel_db_path : String,
   temp_dir : String,
   max_rows~ : Int = default_max_rows_per_profile,
 ) -> Result[(Int, Array[RawCookieRow], Bool), String] {
+  let probe = native_probe_file_under(browser_root, rel_db_path)
+  if probe != 0 {
+    return Err(if probe == 2 { "permission-required" } else if probe == 1 { "not-found" } else { "failed" })
+  }
   let folder = match create_exclusive_temp_dir(temp_dir) {
     Some(f) => f
     None => return Err("failed")
   }
   let copy_main = join_path(folder, "Cookies")
-
-  let snap_rc = comma_browser_snapshot_sqlite(browser_root.as_cstr(), rel_db_path.as_cstr(), copy_main.as_cstr())
-  let _ = browser_root.length()
-  let _ = rel_db_path.length()
+  let create_rc = comma_browser_create_exclusive_file(copy_main.as_cstr())
   let _ = copy_main.length()
-  if snap_rc != 0 {
+  if create_rc != 0 {
     let _ = cleanup_snapshot_temp(folder, copy_main)
-    return Err(if snap_rc == 2 { "permission-required" } else if snap_rc == 1 { "not-found" } else { "failed" })
-  }
-
-  let vb = ptr_alloc(4L)
-  let tb = ptr_alloc(4L)
-  let lb = ptr_alloc(8L)
-  ptr_write_i32(vb, 0L, 0)
-  ptr_write_i32(tb, 0L, 0)
-  ptr_write_i64(lb, 0L, -1L)
-  let p = comma_browser_read_sqlite(copy_main.as_cstr(), max_rows, vb, tb, lb)
-  let _ = copy_main.length()
-  let version = ptr_read_i32(vb, 0L)
-  let truncated = ptr_read_i32(tb, 0L) != 0
-  let n = ptr_read_i64(lb, 0L)
-  ptr_free(vb)
-  ptr_free(tb)
-  ptr_free(lb)
-
-  let cleaned = cleanup_snapshot_temp(folder, copy_main)
-  if ptr_is_null(p) || n < 0L {
-    if !ptr_is_null(p) {
-      comma_browser_free(p)
-    }
     return Err("failed")
   }
-  let raw = if n > 0L { bytes_from_ptr(p, n.to_int()) } else { Bytes::new(0) }
-  comma_browser_free(p)
+
+  let src_path = join_path(browser_root, rel_db_path)
+  let src = match sqlite::Db::open_with_flags(w, src_path, sqlite::OPEN_READONLY | sqlite::OPEN_FULLMUTEX, busy_timeout_ms=2000) {
+    Ok(db) => db
+    Err(_) => {
+      let _ = cleanup_snapshot_temp(folder, copy_main)
+      return Err("failed")
+    }
+  }
+  let dst = match sqlite::Db::open_with_flags(w, copy_main, sqlite::OPEN_READWRITE | sqlite::OPEN_FULLMUTEX, busy_timeout_ms=2000) {
+    Ok(db) => db
+    Err(_) => {
+      let _ = src.close()
+      let _ = cleanup_snapshot_temp(folder, copy_main)
+      return Err("failed")
+    }
+  }
+
+  let mut backup_ok = false
+  for _attempt in 0..<40 {
+    match dst.backup_from(src) {
+      Ok(_) => {
+        backup_ok = true
+        break
+      }
+      Err(e) =>
+        if sqlite_is_busy_or_locked(e.code) {
+          sleep_ms(w, 50)
+          continue
+        } else {
+          break
+        }
+    }
+  }
+  let _ = src.close()
+  if !backup_ok {
+    let _ = dst.close()
+    let _ = cleanup_snapshot_temp(folder, copy_main)
+    return Err("failed")
+  }
+
+  let read_res = read_cookies_from_db(dst, max_rows)
+  let _ = dst.close()
+  let cleaned = cleanup_snapshot_temp(folder, copy_main)
   if !cleaned {
     return Err("failed")
   }
-
-  match decode_cookie_stream(raw) {
-    Some(rows) => Ok((version, rows, truncated))
+  match read_res {
+    Some(r) => Ok(r)
     None => Err("failed")
   }
+}
+
+let bi_test_ddl : String =
+  "CREATE TABLE IF NOT EXISTS meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);" +
+  "CREATE TABLE IF NOT EXISTS cookies(" +
+  "host_key TEXT NOT NULL, top_frame_site_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, " +
+  "encrypted_value BLOB NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL, " +
+  "last_access_utc INTEGER NOT NULL, is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, " +
+  "has_expires INTEGER NOT NULL, is_persistent INTEGER NOT NULL, samesite INTEGER NOT NULL);"
+
+pub fn browser_sqlite_init_test_db(w : World, db_path : String, version : Int, wal_mode : Bool) -> Bool {
+  if db_path == "" {
+    return false
+  }
+  let flags = sqlite::OPEN_READWRITE | sqlite::OPEN_CREATE | sqlite::OPEN_FULLMUTEX
+  let db = match sqlite::Db::open_with_flags(w, db_path, flags, busy_timeout_ms=2000) {
+    Ok(d) => d
+    Err(_) => return false
+  }
+  if wal_mode {
+    let _ = db.exec("PRAGMA journal_mode=WAL;")
+  }
+  let ok = db.exec_all(bi_test_ddl) is Ok(_) &&
+    db.exec("INSERT OR REPLACE INTO meta VALUES ('version', '" + version.to_string() + "');") is Ok(_)
+  let _ = db.close()
+  ok
+}
+
+pub fn browser_sqlite_insert_live_cookie(
+  db : sqlite::Db,
+  host_key : String,
+  top_frame_site_key : String,
+  name : String,
+  value : String,
+  encrypted_value : Bytes,
+  path : String,
+  expires_utc : Int64,
+  last_access_utc : Int64,
+  is_secure : Int64,
+  is_httponly : Int64,
+  has_expires : Int64,
+  is_persistent : Int64,
+  samesite : Int64,
+) -> Bool {
+  let st = match db.prepare("INSERT INTO cookies VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)") {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let ok = st.bind_text(1, host_key) is Ok(_) &&
+    st.bind_text(2, top_frame_site_key) is Ok(_) &&
+    st.bind_text(3, name) is Ok(_) &&
+    st.bind_text(4, value) is Ok(_) &&
+    st.bind_blob(5, encrypted_value) is Ok(_) &&
+    st.bind_text(6, path) is Ok(_) &&
+    st.bind_int64(7, expires_utc) is Ok(_) &&
+    st.bind_int64(8, last_access_utc) is Ok(_) &&
+    st.bind_int64(9, is_secure) is Ok(_) &&
+    st.bind_int64(10, is_httponly) is Ok(_) &&
+    st.bind_int64(11, has_expires) is Ok(_) &&
+    st.bind_int64(12, is_persistent) is Ok(_) &&
+    st.bind_int64(13, samesite) is Ok(_) &&
+    st.step() is Ok(sqlite::StepResult::Done)
+  let _ = st.finalize()
+  ok
+}
+
+pub fn browser_sqlite_insert_test_cookie(
+  w : World,
+  db_path : String,
+  host_key : String,
+  top_frame_site_key : String,
+  name : String,
+  value : String,
+  encrypted_value : Bytes,
+  path : String,
+  expires_utc : Int64,
+  last_access_utc : Int64,
+  is_secure : Int64,
+  is_httponly : Int64,
+  has_expires : Int64,
+  is_persistent : Int64,
+  samesite : Int64,
+) -> Bool {
+  if db_path == "" {
+    return false
+  }
+  let db = match sqlite::Db::open_with_flags(w, db_path, sqlite::OPEN_READWRITE | sqlite::OPEN_FULLMUTEX, busy_timeout_ms=2000) {
+    Ok(d) => d
+    Err(_) => return false
+  }
+  let ok = browser_sqlite_insert_live_cookie(
+    db, host_key, top_frame_site_key, name, value, encrypted_value, path,
+    expires_utc, last_access_utc, is_secure, is_httponly, has_expires, is_persistent, samesite,
+  )
+  let _ = db.close()
+  ok
+}
+
+pub fn browser_sqlite_open_live_wal(w : World, db_path : String, version : Int) -> Option[sqlite::Db] {
+  if db_path == "" {
+    return None
+  }
+  let flags = sqlite::OPEN_READWRITE | sqlite::OPEN_CREATE | sqlite::OPEN_FULLMUTEX
+  let db = match sqlite::Db::open_with_flags(w, db_path, flags, busy_timeout_ms=2000) {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  if db.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;") is Err(_) ||
+    db.exec_all(bi_test_ddl) is Err(_) ||
+    db.exec("INSERT OR REPLACE INTO meta VALUES ('version', '" + version.to_string() + "');") is Err(_) {
+    let _ = db.close()
+    return None
+  }
+  Some(db)
+}
+
+pub fn browser_sqlite_close_live_wal(db : sqlite::Db) -> Unit {
+  let _ = db.close()
 }
 
 // --- Decrypted cookie candidate & preparation -------------------------------------------------------------------------
@@ -1531,7 +1672,7 @@ fn read_single_profile(
   }
 
   let row_cap = if env.max_rows_per_profile > 0 { env.max_rows_per_profile } else { default_max_rows_per_profile }
-  match read_cookie_rows_isolated(root, rel_db_path, env.temp_dir, max_rows=row_cap) {
+  match read_cookie_rows_isolated(env.world, root, rel_db_path, env.temp_dir, max_rows=row_cap) {
     Ok((version, rows, truncated)) => Ok(ReadProfileData::{ ref_info: prof, keys, rows, version, truncated })
     Err(code) => {
       zero_profile_keys(keys)

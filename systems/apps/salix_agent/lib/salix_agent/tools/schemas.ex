@@ -1425,7 +1425,7 @@ defmodule SalixAgent.Tools.Schemas do
         "alias" => %{
           "type" => "string",
           "description" =>
-            "Short label for this connected account, unique within (group, provider). Used later in env.exec.credential_env. Optional for feishu or lark in a Team Workspace (defaults to feishu-member / lark-member); required for all other providers and workspaces."
+            "Short label for this connected account, unique within (group, provider). Used later in env.exec.credential_env. Optional for personal feishu or lark accounts (omitting it or passing feishu/lark resolves to feishu-member / lark-member, the alias Routine reads; Team Workspaces allow only that canonical alias); required for all other providers and shared accounts."
         },
         "scopes" => %{
           "type" => "array",

@@ -181,3 +181,56 @@ test "team seats: a change under way without its key is checked too (the organiz
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::CheckSeatChange), "asked: the core reads the organization again where the change has no key")
   t.dispose()
 }
+
+test "team seats: preview uses the overview period for charges and renewal" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::TeamMembers, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  tmg_seats(m, 3, 3, 1)
+  let start = "2026-01-01T00:00:00Z"
+  let end = "2026-01-03T00:00:00Z"
+  let period = fn(a : String, b : String) {
+    st_team_admin(m, comma_app_state::TeamAdminView::{ ..comma_app_state::team_admin_none, workspace: "ws-team", loaded: true, period_start: a, period_end: b })
+  }
+  period(start, end)
+  let first = comma_app_state::iso_ms(start)
+  m.act(comma_app_state::AppAction::Clock(first + 86400000L))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("team_settings_seats_change"))
+  t.run_for(350.0)
+  t.act(view::Role::TextField, view::Action::SetText("4"), label=msg("team_settings_seats_quantity"))
+  t.run_for(100.0)
+  let increase = fn(amount : String) {
+    debug_assert(shows(t, msg("team_settings_seats_increase_summary", args=[("count", "1"), ("amount", amount), ("total", "$320")]) + " " + msg("team_settings_seats_increase_note")), "expected " + amount + ": " + joined(drawn_words(t)))
+  }
+  increase("$40.00")
+  for delta in [-1L, 0L, 172800000L, 172800001L] {
+    m.act(comma_app_state::AppAction::Clock(first + delta))
+    t.run_for(50.0)
+    increase(if delta <= 0L { "$80.00" } else { "$0.00" })
+  }
+  for bad in ["", "invalid", end, "2026-02-01"] {
+    period(bad, end)
+    t.run_for(50.0)
+    debug_assert(shows(t, msg("team_settings_seats_increase_summary_unknown", args=[("count", "1"), ("total", "$320")]) + " " + msg("team_settings_seats_increase_note")), "unknown charge")
+  }
+  t.act(view::Role::TextField, view::Action::SetText("2"), label=msg("team_settings_seats_quantity"))
+  t.run_for(100.0)
+  let note = " " + msg("team_settings_seats_decrease_note", args=[("count", "2")])
+  let date = comma_app_state::medium_date(first + 172800000L, false)
+  debug_assert(shows(t, msg("team_settings_seats_decrease_summary", args=[("count", "1"), ("date", date), ("total", "$160")]) + note), "renewal only needs the end")
+  period(start, "")
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("team_settings_seats_decrease_summary_unknown", args=[("count", "1"), ("total", "$160")]) + note), "unknown renewal")
+  t.dispose()
+}
+
+test "team seats: USD groups thousands and rounds the combined amount once in either locale" {
+  let t = comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team" }
+  let admin = comma_app_state::TeamAdminView::{ ..comma_app_state::team_admin_none, workspace: "ws-team", period_start: "2026-01-01T08:00:00.000+08:00", period_end: "2026-01-01T00:00:00.003Z" }
+  let start = comma_app_state::iso_ms("2026-01-01")
+  for lang in [comma_i18n::Locale::ZhCn, comma_i18n::Locale::En] {
+    set_locale(lang)
+    debug_assert(seat_proration(t, admin, 25, start) == Some("$2,000.00"), "USD narrow symbol")
+    debug_assert(seat_proration(t, admin, 2, start + 2L) == Some("$53.33"), "round once after multiplying")
+  }
+  debug_assert(seat_proration(comma_app_state::team_none, admin, 1, start) is None, "another workspace's period cannot quote this change")
+}

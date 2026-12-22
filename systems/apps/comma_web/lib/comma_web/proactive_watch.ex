@@ -31,6 +31,13 @@ defmodule CommaWeb.ProactiveWatch do
     "notion" => "Notion"
   }
 
+  @managed_im_providers %{
+    "feishu" => "Feishu",
+    "lark" => "Lark"
+  }
+
+  @managed_im_ops ~w(get_chat_history get_thread_replies get_message)
+
   def install(args, ctx) do
     with {:ok, workspace, user} <- CommaWeb.Proactive.scope(ctx),
          :ok <- router(ctx, workspace),
@@ -425,14 +432,13 @@ defmodule CommaWeb.ProactiveWatch do
   def current_consent(%{"kind" => "managed_oauth"} = binding) do
     expected = Map.take(binding, ~w(binding_id connection_id))
 
-    case managed_binding(binding["group_id"], binding["toolkit"]) do
-      {:ok, current} when map_size(expected) == 2 ->
-        if Map.take(current, ~w(binding_id connection_id)) == expected,
-          do: :ok,
-          else: {:error, :proactive_source_revoked}
-
-      _ ->
-        {:error, :proactive_source_revoked}
+    with {:ok, current} when map_size(expected) == 2 <-
+           managed_binding(binding["group_id"], binding["toolkit"]),
+         true <- Map.take(current, ~w(binding_id connection_id)) == expected,
+         :ok <- managed_im_policy_ok(binding["toolkit"], binding["group_id"]) do
+      :ok
+    else
+      _ -> {:error, :proactive_source_revoked}
     end
   end
 
@@ -446,6 +452,20 @@ defmodule CommaWeb.ProactiveWatch do
        do: :ok,
        else: {:error, :proactive_source_revoked}
   end
+
+  defp managed_im_policy_ok(provider, group_id)
+       when is_map_key(@managed_im_providers, provider) do
+    case SalixIM.Provider.LarkSuite.Operations.check_member_capability_for_group(
+           provider,
+           group_id,
+           provider <> ".get_chat_history"
+         ) do
+      :ok -> :ok
+      _ -> {:error, :proactive_source_revoked}
+    end
+  end
+
+  defp managed_im_policy_ok(_provider, _group_id), do: :ok
 
   def source_binding(%{"tool" => "recommendation.read", "arguments" => args}, workspace, user)
       when is_map(args) do
@@ -501,6 +521,43 @@ defmodule CommaWeb.ProactiveWatch do
   # A managed MCP watch reads through the plugin's MCP with the owner's managed
   # user token. The binding pins the Group's active grant and the owner's member
   # identity on it; the Loop may call only this exact tool and arguments.
+  def source_binding(%{"tool" => "im_api." <> _ = tool, "arguments" => args}, workspace, user)
+      when is_map(args) do
+    group = workspace["default_group_id"]
+
+    with {:ok, provider, op} <- managed_im_read(tool),
+         true <- bounded_im_read?(provider, op, args),
+         :ok <-
+           SalixIM.Provider.LarkSuite.Operations.check_member_capability_for_group(
+             provider,
+             group,
+             provider <> "." <> op
+           ),
+         {:ok, binding} <- managed_binding(group, provider),
+         source = %{
+           "kind" => "managed_oauth",
+           "appId" => provider,
+           "connectionId" => binding["binding_id"]
+         },
+         {:ok, identity} <- CommaWeb.RecommendationMemberIdentity.resolve(workspace, user, source),
+         true <- identity["connection_id"] == binding["connection_id"] do
+      {:ok,
+       %{
+         "kind" => "managed_oauth",
+         "toolkit" => provider,
+         "binding_id" => binding["binding_id"],
+         "connection_id" => binding["connection_id"],
+         "group_id" => group,
+         "workspace_id" => workspace["id"],
+         "user_id" => user
+       }}
+    else
+      :error -> {:error, :proactive_source_required}
+      false -> {:error, :proactive_source_required}
+      {:error, _} -> {:error, :consented_source_required}
+    end
+  end
+
   def source_binding(%{"tool" => "mcp." <> _ = tool, "arguments" => args}, workspace, user)
       when is_map(args) do
     group = workspace["default_group_id"]
@@ -763,11 +820,48 @@ defmodule CommaWeb.ProactiveWatch do
 
   defp managed_toolkit(_tool), do: {:error, :proactive_source_required}
 
+  defp managed_im_read("im_api." <> rest) do
+    case String.split(rest, ".", parts: 2) do
+      [provider, op]
+      when is_map_key(@managed_im_providers, provider) and op in @managed_im_ops ->
+        {:ok, provider, op}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp managed_im_read(_tool), do: :error
+
+  defp bounded_im_read?(provider, op, args) do
+    expected_connect = CommaWeb.RecommendationPreviewCatalog.binding_alias(provider)
+
+    args["connect_id"] == expected_connect and
+      case op do
+        "get_chat_history" ->
+          is_binary(args["chat_id"]) and String.starts_with?(args["chat_id"], "oc_") and
+            byte_size(args["chat_id"]) in 4..128 and
+            (is_nil(args["page_size"]) or args["page_size"] in 1..20)
+
+        "get_thread_replies" ->
+          is_binary(args["thread_id"]) and byte_size(args["thread_id"]) in 1..128 and
+            (is_nil(args["page_size"]) or args["page_size"] in 1..20)
+
+        "get_message" ->
+          is_binary(args["message_id"]) and byte_size(args["message_id"]) in 1..128
+
+        _ ->
+          false
+      end
+  end
+
   defp managed_binding(group, provider) when is_binary(group) and is_binary(provider) do
+    expected_alias = CommaWeb.RecommendationPreviewCatalog.binding_alias(provider)
+
     group
     |> Salix.Control.OAuthBindings.list()
     |> Enum.find(fn binding ->
-      binding["provider"] == provider and binding["alias"] == provider and
+      binding["provider"] == provider and binding["alias"] == expected_alias and
         binding["status"] == "active" and binding["enabled"] != false and
         is_binary(binding["connection_id"]) and binding["connection_id"] != ""
     end)
@@ -807,13 +901,20 @@ defmodule CommaWeb.ProactiveWatch do
           []
       end
 
+    im_entries =
+      SalixAgent.Tools.ImRouter.internal_read_disclosure_entries(ctx) ++
+        if(match?({:ok, _, _}, managed_im_read(spec["tool"])),
+          do: SalixAgent.Tools.ImRouter.loop_read_disclosure_entries(ctx, spec["tool"]),
+          else: []
+        )
+
     ctx =
       Map.put_new_lazy(ctx, :tool_disclosure, fn ->
         SalixAgent.ToolDisclosure.materialize_prepared(
           "router",
           :internal,
           ctx,
-          SalixAgent.Tools.ImRouter.internal_read_disclosure_entries(ctx),
+          im_entries,
           mcp_entries
         )
       end)
@@ -845,21 +946,35 @@ defmodule CommaWeb.ProactiveWatch do
     do: {:ok, %{"text" => String.slice(content, 0, 12_000)}}
 
   defp decode_read(tool, content) do
-    case managed_toolkit(tool) do
-      {:ok, _} -> {:ok, CommaWeb.ProactiveSourceProjection.project(content)}
-      _ -> Jason.decode(content)
+    cond do
+      match?({:ok, _}, managed_toolkit(tool)) ->
+        {:ok, CommaWeb.ProactiveSourceProjection.project(content)}
+
+      match?({:ok, _, _}, managed_im_read(tool)) ->
+        {:ok, loop_projection(tool, content)}
+
+      true ->
+        Jason.decode(content)
     end
   end
 
   @doc """
-  The Loop host's result hook: a pinned plugin MCP or proactive web watch read
-  reaches the watch program as one bounded JSON object. Other results pass
-  unchanged.
+  The Loop host's result hook: a pinned plugin MCP, managed Feishu/Lark
+  read, or proactive web watch read reaches the watch program as one bounded
+  JSON object. Other results pass unchanged.
   """
   def project_result(row, tool, content) do
-    if tool in pinned_tools(row) or (web_watch?(row) and tool in ~w(web.search web.read_pages)),
-      do: Jason.encode!(loop_projection(tool, content)),
-      else: content
+    if tool in pinned_tools(row) or (web_watch?(row) and tool in ~w(web.search web.read_pages)) or
+         managed_im_watch_tool?(row, tool),
+       do: Jason.encode!(loop_projection(tool, content)),
+       else: content
+  end
+
+  defp managed_im_watch_tool?(row, tool) do
+    config = row["config"] || %{}
+
+    is_map(config["comma_proactive"]) and match?({:ok, _, _}, managed_im_read(tool)) and
+      Enum.any?([config["source"], config["related"]], &(is_map(&1) and &1["tool"] == tool))
   end
 
   defp web_watch?(row),
@@ -868,6 +983,16 @@ defmodule CommaWeb.ProactiveWatch do
   # A thread grows at its end, where a reply must stay visible to the watch.
   defp loop_projection("mcp.slack.slack_read_thread", content),
     do: CommaWeb.ProactiveSourceProjection.newest(content)
+
+  defp loop_projection("im_api." <> _ = tool, content) do
+    case managed_im_read(tool) do
+      {:ok, _provider, op} when op in ~w(get_chat_history get_thread_replies) ->
+        CommaWeb.ProactiveSourceProjection.newest(content)
+
+      _ ->
+        CommaWeb.ProactiveSourceProjection.project(content)
+    end
+  end
 
   # Strip per-request Exa metadata so unchanged web pages match the previous
   # observation byte-for-byte in `watch.c`, and attach a full-content SHA-256
@@ -928,6 +1053,14 @@ defmodule CommaWeb.ProactiveWatch do
   def provider(%{"tool" => "recommendation.read"}), do: "Routine"
   def provider(nil), do: "Gmail"
   def provider(%{"tool" => "im_api.internal.read_conversation"}), do: "Comma"
+
+  def provider(%{"tool" => "im_api." <> _ = tool}) do
+    case managed_im_read(tool) do
+      {:ok, provider, _op} -> @managed_im_providers[provider]
+      :error -> "Comma"
+    end
+  end
+
   def provider(%{"tool" => tool}) when tool in ~w(web.search web.read_pages), do: "Web"
 
   def provider(%{"tool" => "mcp." <> _ = tool}) do

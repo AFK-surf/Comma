@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type {
   McpServersValue,
   PluginsValue,
@@ -15,7 +16,15 @@ import { act, render, screen, within } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { jsonResponse, WebSettings } from "./settingsHarness";
+import { useChannelsCategory } from "../components/channels/useChannelsCategory";
+import { teamCategoryIds } from "../components/team-settings/teamSettingsPrimitives";
+import { useTeamWorkspaceSettingsGroup } from "../components/team-settings/useTeamWorkspaceSettings";
+import {
+  jsonResponse,
+  SettingsCategory,
+  SettingsGroups,
+  WebSettings,
+} from "./settingsHarness";
 
 beforeEach(() => {
   installNativeBridgeMock({ platform: "web" });
@@ -194,11 +203,35 @@ function members(page: Partial<TeamAdminMemberPage> = {}): TeamAdminMembersValue
 }
 
 const sidebar = () => screen.getByRole("complementary", { name: "Settings sections" });
-// Account & General's General comes first in the sidebar; the organization's is the second.
 const orgGeneral = () =>
-  within(sidebar()).getAllByRole("button", { name: "General" })[1]!;
+  within(sidebar()).getAllByRole("button", { name: "General" }).at(-1)!;
 
-function teamSettings({
+function TeamGroupHarness() {
+  const [activeCategoryId, setActiveCategoryId] = useState<string>(
+    teamCategoryIds.general
+  );
+  const group = useTeamWorkspaceSettingsGroup({
+    activeCategoryId,
+    openCategory: setActiveCategoryId,
+  });
+  return (
+    <SettingsGroups
+      activeCategoryId={activeCategoryId}
+      groups={group ? [group] : []}
+      onActiveCategoryChange={setActiveCategoryId}
+    />
+  );
+}
+
+function TeamChannelsPage() {
+  return (
+    <SettingsCategory
+      category={useChannelsCategory({ active: true, personalChannels: false })}
+    />
+  );
+}
+
+function makeTeamCore({
   overview,
   active = team,
   calls = () => null,
@@ -246,8 +279,25 @@ function teamSettings({
         : calls(name, params),
   });
   const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-  render(<WebSettings core={core} />);
   return { core, user };
+}
+
+function teamSettings(options: Parameters<typeof makeTeamCore>[0]) {
+  const result = makeTeamCore(options);
+  render(<WebSettings core={result.core} />);
+  return result;
+}
+
+function teamGroupSettings(options: Parameters<typeof makeTeamCore>[0]) {
+  const result = makeTeamCore(options);
+  render(result.core.wrap(<TeamGroupHarness />));
+  return result;
+}
+
+function teamChannelsSettings(options: Parameters<typeof makeTeamCore>[0]) {
+  const result = makeTeamCore(options);
+  render(result.core.wrap(<TeamChannelsPage />));
+  return result;
 }
 
 describe("Settings › Team Workspace", () => {
@@ -323,7 +373,7 @@ describe("Settings › Team Workspace", () => {
   });
 
   it("lets an owner edit the org and shows a member the same facts read-only", async () => {
-    const owner = teamSettings({ overview: teamOverview("owner") });
+    const owner = teamGroupSettings({ overview: teamOverview("owner") });
     await flush();
     await owner.user.click(orgGeneral());
     await flush();
@@ -340,7 +390,9 @@ describe("Settings › Team Workspace", () => {
 
   it("puts the SSO setup on the SSO row for an admin, with the domains listed in full", async () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
-    const { user } = teamSettings({ overview: teamOverview("admin", { sso: true }) });
+    const { user } = teamGroupSettings({
+      overview: teamOverview("admin", { sso: true }),
+    });
     await flush();
     await user.click(within(sidebar()).getByRole("button", { name: "Security" }));
     await flush();
@@ -359,7 +411,7 @@ describe("Settings › Team Workspace", () => {
   });
 
   it("shows a member the org read-only", async () => {
-    const member = teamSettings({ overview: teamOverview("member") });
+    const member = teamGroupSettings({ overview: teamOverview("member") });
     await flush();
     await member.user.click(orgGeneral());
     await flush();
@@ -379,7 +431,7 @@ describe("Settings › Team Workspace", () => {
   });
 
   it("says a taken team URL is taken before it is saved", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("owner"),
       calls: (name, params) =>
         name === "teamAdmin.checkSlug"
@@ -412,7 +464,7 @@ describe("Settings › Team Workspace", () => {
   });
 
   it("explains leaving, and sends an owner the server finds to be the only one to Members", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("owner"),
       calls: (name) => {
         if (name === "teamAdmin.leave")
@@ -447,7 +499,7 @@ describe("Settings › Team Workspace", () => {
   });
 
   it("offers the only owner a hand-over to Members in place of Leave", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("owner", { soleOwner: true }),
     });
     await flush();
@@ -565,7 +617,7 @@ const writeError = (code: string) => () => {
 
 describe("Settings › Team Workspace › Members", () => {
   it("shows the seat count, warns an admin past the bought seats, and states usage on one line", async () => {
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("owner", { overSeats: true }),
       page: adminPage("owner"),
     });
@@ -589,7 +641,7 @@ describe("Settings › Team Workspace › Members", () => {
 
   it("shows no seat count for an org without purchased seats", async () => {
     const overview = teamOverview("owner");
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: {
         ...overview,
         general: { ...overview.general, billing_tier: "self_serve", seat_limit: null },
@@ -609,7 +661,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("shows a member the directory with join dates and the seat count, with nothing to manage", async () => {
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("member", { overSeats: true }),
       page: () => {
         const page = members();
@@ -649,7 +701,7 @@ describe("Settings › Team Workspace › Members", () => {
       bytes: new Uint8Array([1]),
       type: "image/png",
     }));
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("member"),
       calls: (name, params) => (name === "files.read" ? read(params) : null),
       page: () => {
@@ -669,7 +721,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("says when the directory could not be read, and reads it again", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("owner"),
       page: () => ({
         status: "error",
@@ -690,7 +742,7 @@ describe("Settings › Team Workspace › Members", () => {
 
   it("searches the directory once typing pauses, from its first page", async () => {
     const reads = new Set<string>();
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("owner"),
       page: (topic) => {
         reads.add(`${String(topic.offset ?? 0)} ${String(topic.query ?? "")}`.trim());
@@ -729,7 +781,7 @@ describe("Settings › Team Workspace › Members", () => {
       name: "Kai",
       binding: binding("suspended"),
     };
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("owner"),
       page: (topic) => {
         const offset = Number(topic.offset ?? 0);
@@ -808,7 +860,7 @@ describe("Settings › Team Workspace › Members", () => {
       location: { href: "" },
       close: vi.fn(),
     } as never);
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: seatOverview({ status: null, paid: 0, limit: 0, occupied: 1 }),
       page: adminPage("owner"),
       calls: (name) =>
@@ -843,7 +895,7 @@ describe("Settings › Team Workspace › Members", () => {
 
   it("adds seats with a key kept for a retry, and keeps the seats under the members", async () => {
     let answer: () => unknown = seatChangeUnknown;
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: seatOverview({ status: "active", paid: 3, limit: 3, occupied: 3 }),
       page: adminPage("owner"),
       calls: (name) => (name === "teamAdmin.changeSeats" ? answer() : null),
@@ -896,7 +948,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("shows an increase waiting for payment and checks it with the same key", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: seatOverview({
         status: "active",
         paid: 3,
@@ -927,7 +979,7 @@ describe("Settings › Team Workspace › Members", () => {
 
   it("starts a change from the seats in effect after a decrease, and charges only what is above the seats paid", async () => {
     // Paid 3 this period, decreased to 1 (the limit narrows at once), one member.
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: seatOverview({ status: "active", paid: 3, limit: 1, occupied: 1 }),
       page: adminPage("owner"),
     });
@@ -964,7 +1016,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("takes no other change while one is under way, and checks any change under its own key", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: seatOverview({
         status: "active",
         paid: 3,
@@ -993,7 +1045,7 @@ describe("Settings › Team Workspace › Members", () => {
 
   it("keeps a change's key only while its outcome is unknown: settled under the server's key, a new count and back take new keys", async () => {
     let answer: (params: unknown) => unknown = seatChangeUnknown;
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: seatOverview({ status: "active", paid: 3, limit: 3, occupied: 2 }),
       page: adminPage("owner"),
       calls: (name, params) =>
@@ -1086,7 +1138,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("offers to add seats when an invitation finds every seat taken", async () => {
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: seatOverview({ status: "active", paid: 4, limit: 4, occupied: 3 }),
       page: adminPage("owner"),
       calls: (name) => {
@@ -1117,7 +1169,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("invites in one step, with role and limit, and words a refusal", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("owner"),
       page: adminPage("owner"),
       calls: (name) =>
@@ -1153,7 +1205,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("lets an admin invite only members and manage only members", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("admin"),
       page: adminPage("admin"),
     });
@@ -1181,7 +1233,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("confirms making an owner, and keeps the only owner from stepping down", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("owner", { soleOwner: true }),
       page: adminPage("owner"),
       calls: (name, params) =>
@@ -1228,7 +1280,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("sets a monthly limit in dollars, or puts it back to the org default", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("owner"),
       page: adminPage("owner"),
     });
@@ -1265,7 +1317,7 @@ describe("Settings › Team Workspace › Members", () => {
   });
 
   it("tells pausing a workspace apart from removing the member", async () => {
-    const { user, core } = teamSettings({
+    const { user, core } = teamGroupSettings({
       overview: teamOverview("owner"),
       page: adminPage("owner"),
     });
@@ -1364,12 +1416,11 @@ describe("Team Workspace Linear", () => {
   ] as const)(
     "a %s is offered removing Comma from the Linear organization: %s",
     async (role, offered) => {
-      const { user } = teamSettings({
+      const { user } = teamChannelsSettings({
         active: { ...team, orgRole: role },
         topics: { linear },
       });
       await flush();
-      await user.click(within(sidebar()).getByRole("button", { name: "Channels" }));
       await user.click(screen.getByRole("button", { name: "Manage" }));
       expect(screen.getByRole("menuitem", { name: "Disconnect" })).toBeVisible();
       if (offered)
@@ -1388,7 +1439,7 @@ describe("Team Workspace MCP", () => {
   it.each(["owner", "admin"] as const)(
     "lets an %s add and edit a definition, then confirms its organization-wide removal",
     async (role) => {
-      const { core, user } = teamSettings({
+      const { core, user } = teamGroupSettings({
         overview: teamOverview(role),
         topics: { mcpServers },
         calls: (name) => (name === "mcpServer.add" ? {} : null),
@@ -1458,7 +1509,7 @@ describe("Team Workspace MCP", () => {
   it("keeps organization definitions read-only for a member who enables and connects servers in their workspace", async () => {
     const authorization = "https://auth.example.com/mcp";
     const open = vi.spyOn(window, "open").mockReturnValue(null);
-    const { core, user } = teamSettings({
+    const { core, user } = teamGroupSettings({
       overview: teamOverview("member"),
       topics: { mcpServers },
       calls: (name) =>
@@ -1508,7 +1559,7 @@ describe("Team Workspace MCP", () => {
   });
 
   it("keeps the other rows live while one server connects", async () => {
-    const { core, user } = teamSettings({
+    const { core, user } = teamGroupSettings({
       overview: teamOverview("member"),
       topics: { mcpServers },
       calls: (name) =>
@@ -1531,7 +1582,7 @@ describe("Team Workspace MCP", () => {
   });
 
   it("shows a live 403 inline after an administrator opens the add form", async () => {
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("admin"),
       topics: { mcpServers },
       calls: (name) => {
@@ -1560,7 +1611,7 @@ describe("Team Workspace MCP", () => {
   });
 
   it("keeps workspace connections available when the server has no organization catalog", async () => {
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("owner"),
       topics: { mcpServers: { servers: mcpServers.servers, error: null } },
     });
@@ -1608,7 +1659,7 @@ describe("Team Workspace plugins", () => {
 
   it("lets a member install, configure and uninstall workspace plugins and respects the Team catalog projection", async () => {
     const subscribe = vi.fn();
-    const { core, user } = teamSettings({
+    const { core, user } = teamGroupSettings({
       overview: teamOverview("member"),
       topics: { plugins, pluginToolGroups },
       subscribe,
@@ -1647,7 +1698,7 @@ describe("Team Workspace plugins", () => {
   });
 
   it("shows an empty catalog as empty lists", async () => {
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("member"),
       topics: { plugins: { status: "empty" } satisfies PluginsValue },
     });
@@ -1659,7 +1710,7 @@ describe("Team Workspace plugins", () => {
   });
 
   it("says what an install in progress is doing", async () => {
-    const { user } = teamSettings({
+    const { user } = teamGroupSettings({
       overview: teamOverview("member"),
       topics: {
         plugins: {
@@ -1678,7 +1729,7 @@ describe("Team Workspace plugins", () => {
   });
 
   it("lets a member retry a catalog read for the same workspace", async () => {
-    const { core, user } = teamSettings({
+    const { core, user } = teamGroupSettings({
       overview: teamOverview("member"),
       topics: {
         plugins: {

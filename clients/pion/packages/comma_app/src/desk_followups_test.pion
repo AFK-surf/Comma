@@ -406,3 +406,100 @@ test "Tasks: a long list scrolled to its last row reads its next page by itself"
   debug_assert(fx.contains(comma_app_state::Effect::LoadMoreTasks) && t.query(view::Role::Button, label=msg("common_load_more")) is None, "the next page asked for without a press")
   t.dispose()
 }
+
+test "Chat: Tab and Right acceptance play once in the owning composer and cancel on edit" {
+  ui::set_reduced_motion(Some(false))
+  for thread in ["home", "t-smoke", "rt:home/root"] {
+    for key in [ui::key_tab, ui::key_code_right] {
+      let m = comma_app_state::AppModel::new()
+      let field = ui::Field::new()
+      let t = ui::Tester::tree(fn(root : view::View) {
+        let _ = root.keymap(accept_suggestion_keys())
+        let _ = compact_composer(root, field, fn(_s : String) { () }, model=m, thread~, placeholder="Compose")
+      }, w=580.0, h=190.0, theme=comma_ui::ui_theme, platform=0)
+      m.act(comma_app_state::AppAction::SuggestionsLoaded(thread, "turn", [sug("x", "Ship")]))
+      t.run_for(300.0)
+      t.click(view::Role::TextField, label="Compose")
+      t.key(key)
+      t.run_for(180.0)
+      debug_assert(t.field_words() == "Ship please", "accepted")
+      debug_assert(t.query(view::Role::Group, label="composer-glint").is_some(), "wave active")
+      debug_assert(drawn_words(t).contains("S"), "first glyph drawn")
+      t.type_text("!")
+      t.run_for(32.0)
+      debug_assert(t.field_words() == "Ship please!" && t.query(view::Role::Group, label="composer-glint").is_none(), "edit cancels")
+      t.dispose()
+    }
+  }
+  ui::set_reduced_motion(None)
+}
+
+test "Chat: acceptance belongs to its field and ends on time, pointer down or resize" {
+  ui::set_reduced_motion(Some(false))
+  for action in ["timeout", "pointer", "resize"] {
+    let m = comma_app_state::AppModel::new()
+    let field = ui::Field::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.keymap(accept_suggestion_keys())
+      let _ = compact_composer(root, field, fn(_s : String) { () }, model=m, thread="t-smoke", placeholder="Compose")
+    }, w=580.0, h=190.0, theme=comma_ui::ui_theme, platform=0)
+    let active = fn() { t.query(view::Role::Group, label="composer-glint").is_some() }
+    m.act(comma_app_state::AppAction::SuggestionsLoaded("t-smoke", "turn", [sug("x", "Ship")]))
+    t.run_for(300.0)
+    t.click(view::Role::TextField, label="Compose")
+    t.key(ui::key_tab)
+    t.run_for(180.0)
+    debug_assert(active() && drawn_words(t).contains("S"), "glyphs in motion")
+    if action == "pointer" {
+      match field.lines() {
+        Some(lines) => {
+          let (x, y) = lines.place(2)
+          t.press_at(x, y + lines.line_h() * 0.5)
+          t.run_for(16.0)
+          debug_assert(!active(), "pointer down restores the field before release")
+          t.release(x, y + lines.line_h() * 0.5)
+        }
+        None => debug_assert(false, "missing field layout")
+      }
+    } else if action == "resize" {
+      t.resize(400.0, 190.0)
+      t.run_for(48.0)
+    } else {
+      t.run_for(900.0)
+    }
+    debug_assert(!active() && field.text() == "Ship please", "field restored on \{action}")
+    m.act(comma_app_state::AppAction::SuggestionsLoaded("t-other", "turn", [sug("y", "Other")]))
+    m.act(comma_app_state::AppAction::AcceptSuggestion("t-other", ""))
+    t.run_for(120.0)
+    debug_assert(!active() && m.ui.glint.get() > 0, "other thread retains its own wave")
+    t.dispose()
+  }
+  ui::set_reduced_motion(None)
+}
+
+test "New task: scroll a long machine popup to its final station on short and regular windows" {
+  for height in [600.0, 800.0] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+    let t = page(m, w=1280.0, h=height)
+    m.act(comma_app_state::AppAction::OpenNewTask)
+    let stations : Array[(String, String)] = []
+    for i in 10..<40 { stations.push(("st-\{i}", "Studio \{i}")) }
+    m.act(comma_app_state::AppAction::NewTaskDevicesLoaded([
+      comma_app_state::NewTaskDevice::{ id: "lab", name: "Lab", own_station: "st-10", stations, task_models: [] },
+    ]))
+    m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([]), true))
+    t.run_shown(400.0)
+    t.click(view::Role::Button, label=msg("station_task_machine"))
+    t.run_shown(400.0)
+    let r = t.get(view::Role::Dialog, label=msg("station_task_machine")).rect
+    debug_assert(r.1 > 0.0 && r.1 + r.3 < height, "popup stays within window")
+    t.wheel(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 3000.0)
+    t.run_shown(600.0)
+    let last = t.get(view::Role::Button, label="Lab · Studio 39").rect
+    debug_assert(last.1 >= r.1 && last.1 + last.3 <= r.1 + r.3, "last station visible")
+    t.click(view::Role::Button, label="Lab · Studio 39")
+    t.run_shown(400.0)
+    debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetStation("lab", "st-39")), "last station chosen")
+    t.dispose()
+  }
+}

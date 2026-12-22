@@ -1,0 +1,80 @@
+// A picture's bytes as the preview can draw them (TiffFilePreview.tsx over tiff.ts, FilePreviewContent.tsx's image
+// kinds): a TIFF, which no host draws everywhere, decoded to RGBA (pion-packages' `tiff`: a baseline first image, its
+// strips and its memory bounded) and made a PNG; the rest (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) drawn by the host as
+// they are, their sides read from their headers. Here are the preview's own bounds: the file at most
+// `tiff_preview_max_bytes` (`tiffPreviewMaxBytes`) and its sides at most `tiff_side_max`.
+
+import "image_probe"
+import "pixels"
+import "tiff"
+
+///|
+/// The largest TIFF read whole to be drawn (`tiffPreviewMaxBytes`: 32 MB).
+pub let tiff_preview_max_bytes : Int = 33554432
+
+///|
+/// The longest side a TIFF is drawn at.
+pub let tiff_side_max : Int = 32768
+
+///|
+/// Why a TIFF was not decoded.
+#derive(Eq)
+pub enum TiffRefused {
+  // Not a TIFF (its first bytes say neither `II*\0` nor `MM\0*`).
+  NotTiff
+  // Past `tiff_preview_max_bytes`, or a strip of it past what one may take.
+  TiffTooLarge
+  // Its header or a tag points past its bytes, or says sides that are none or past the bounds.
+  TiffBroken
+  // A kind this does not read (its compression, its samples, its planes).
+  TiffUnsupported
+}
+
+///|
+/// The first image of the TIFF `b` as RGBA (straight alpha), or why it was not decoded.
+pub fn decode_tiff(b : Bytes) -> Result[tiff::TiffImage, TiffRefused] {
+  if b.length() > tiff_preview_max_bytes {
+    return Err(TiffRefused::TiffTooLarge)
+  }
+  match tiff::decode(b) {
+    Ok(img) => if img.width > tiff_side_max || img.height > tiff_side_max { Err(TiffRefused::TiffBroken) } else { Ok(img) }
+    Err(tiff::TiffError::NotTiff) => Err(TiffRefused::NotTiff)
+    Err(tiff::TiffError::Unsupported(_)) => Err(TiffRefused::TiffUnsupported)
+    Err(tiff::TiffError::LimitExceeded("strip bytes")) => Err(TiffRefused::TiffTooLarge)
+    Err(_) => Err(TiffRefused::TiffBroken)
+  }
+}
+
+///|
+/// A picture's bytes as the host draws them: a TIFF decoded and made a PNG (Err: why not), any other as it is.
+pub fn drawable_picture(b : Bytes) -> Result[Bytes, TiffRefused] {
+  if !is_tiff(b) {
+    return Ok(b)
+  }
+  let img = decode_tiff(b)?
+  let rgba = FixedArray::make(img.rgba.length(), 0.to_byte())
+  for i in 0..<rgba.length() {
+    rgba[i] = img.rgba[i]
+  }
+  Ok(pixels::png(img.width, img.height, rgba))
+}
+
+///|
+/// Whether `b` begins as a TIFF does (`II*\0` or `MM\0*`).
+pub fn is_tiff(b : Bytes) -> Bool {
+  b.length() >= 4 && (b.read_u32_be(0) == 0x49492A00U || b.read_u32_be(0) == 0x4D4D002AU)
+}
+
+///|
+/// The width and height a picture's header says: as the hosts show it (`pixels::image_size`), else as a BMP, an ICO
+/// (its largest picture) or a TIFF stores it; None where it says none.
+pub fn picture_sides(b : Bytes) -> Option[(Int, Int)] {
+  match pixels::image_size(b) {
+    Some(s) => Some(s)
+    None => match image_probe::probe(b) {
+      image_probe::ProbeResult::Verified(meta) => Some((meta.raw_width, meta.raw_height))
+      image_probe::ProbeResult::PixelBomb(w, h) => Some((w, h))
+      _ => None
+    }
+  }
+}

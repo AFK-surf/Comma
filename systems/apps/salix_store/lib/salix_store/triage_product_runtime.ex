@@ -6,7 +6,14 @@ defmodule SalixStore.TriageProductRuntime do
   (`SalixIM.GroupTriage.Knowledge`) and project Knowledge.
   """
 
-  alias SalixStore.{Crypto, Repo, TriageContextQuery}
+  import SalixStore.TriageContextCandidate,
+    only: [
+      extract_evidence_timestamp_bounds: 1,
+      parse_next_check_at: 1,
+      prepare_context_candidate: 3
+    ]
+
+  alias SalixStore.{CredentialRedaction, Repo, TriageContextCandidate, TriageContextQuery}
 
   @max_recent 100
   @max_group_triage_candidates 3
@@ -15,9 +22,6 @@ defmodule SalixStore.TriageProductRuntime do
   @max_resolution_note_chars 500
   @resolve_reasons ~w(evidenced_completion obsolete cancelled follow_up_expired)
   @retired_watermark_page_size 200
-  @max_seconds_epoch 10_000_000_000
-  @max_millis_epoch 100_000_000_000_000
-  @max_micros_epoch 100_000_000_000_000_000
 
   @doc """
   Records durable `project_fact`, `decision`, and `follow_up` context candidates
@@ -205,6 +209,124 @@ defmodule SalixStore.TriageProductRuntime do
       :invalid -> Repo.rollback(:invalid)
       {:ok, %{rows: []}} -> Repo.rollback(:not_found)
       {:error, _} -> Repo.rollback(:unavailable)
+    end
+  end
+
+  @doc """
+  Moves a due active `project`-scoped `follow_up` to a later future `next_check_at`.
+
+  The replacement entry keeps the content, sources, and evidence watermark of the
+  locked entry, so it is not new evidence. An exact replay returns `duplicate`.
+  A missing, retired, or not yet due target returns `stale_ignored`. A malformed or
+  credential-bearing entry returns `{:error, :invalid}` and stays unchanged.
+  """
+  @spec reschedule_due_follow_up(
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          DateTime.t() | String.t() | integer(),
+          keyword()
+        ) :: {:ok, map()} | {:error, :invalid | :unavailable}
+  def reschedule_due_follow_up(project_id, agent_id, obligation_id, entry_id, next_at, opts \\ [])
+
+  def reschedule_due_follow_up(pid, aid, obligation_id, eid, next_at, []) do
+    with true <- Enum.all?([pid, aid, obligation_id, eid], &nonempty?/1),
+         true <- byte_size(eid) <= 256,
+         {:ok, next_at} <- parse_next_check_at(next_at) do
+      case Repo.transaction(fn -> do_reschedule!(pid, aid, obligation_id, eid, next_at) end) do
+        {:ok, result} -> {:ok, result}
+        {:error, :invalid} -> {:error, :invalid}
+        {:error, _reason} -> {:error, :unavailable}
+      end
+    else
+      _ -> {:error, :invalid}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  def reschedule_due_follow_up(_pid, _aid, _obligation_id, _eid, _next_at, _opts),
+    do: {:error, :invalid}
+
+  defp do_reschedule!(pid, aid, obligation_id, eid, next_at) do
+    from =
+      "FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND kind = 'follow_up' AND payload->>'knowledge_scope' = 'project'"
+
+    # Same order as record and resolve: slot advisory lock first, then the row lock.
+    with {:ok, %{rows: [[sk]]}} <- Repo.query("SELECT subject_key #{from}", [pid, eid]),
+         :ok <- lock_subject_xact!(pid, "follow_up", sk),
+         {:ok, %{rows: [[state, payload, due_at, sup_by]]}} <-
+           Repo.query(
+             "SELECT state, payload, next_check_at, superseded_by #{from} FOR UPDATE",
+             [pid, eid]
+           ) do
+      now = SystemsClock.utc_now()
+
+      cond do
+        state == "superseded" and is_binary(sup_by) ->
+          replayed_reschedule(pid, sk, obligation_id, eid, sup_by, next_at)
+
+        state == "active" and due_at != nil and DateTime.compare(due_at, now) != :gt and
+          DateTime.compare(next_at, now) == :gt and DateTime.compare(next_at, due_at) == :gt ->
+          unless reschedulable_payload?(payload), do: Repo.rollback(:invalid)
+          candidate = Map.merge(payload, %{"kind" => "follow_up", "next_check_at" => next_at})
+          item = prepare_context_candidate(pid, candidate, 0)
+          # The replacement must stay in the slot this transaction locked.
+          if item.subject_key != sk, do: Repo.rollback(:invalid)
+
+          next_payload =
+            Map.merge(payload, %{
+              "entry_id" => item.entry_id,
+              "obligation_id" => obligation_id,
+              "last_obligation_id" => obligation_id
+            })
+
+          %{entry_id: eid}
+          |> replace_context_entries(pid, aid, item, next_payload)
+          |> Map.put("subject", payload["subject"])
+
+        true ->
+          stale_ignored(eid)
+      end
+    else
+      {:ok, _} -> stale_ignored(eid)
+      {:error, _} -> Repo.rollback(:unavailable)
+    end
+  end
+
+  defp reschedulable_payload?(%{"subject" => s, "value" => v, "source_refs" => [_ | _] = refs}) do
+    Enum.all?([s, v | refs], &nonempty?/1) and
+      not CredentialRedaction.contains_credential?([s, v, "#{s}: #{v}" | refs])
+  end
+
+  defp reschedulable_payload?(_payload), do: false
+
+  # Reinforcement changes last_obligation_id, so only the original obligation_id
+  # proves that this same request made the successor.
+  defp replayed_reschedule(pid, sk, obligation_id, eid, successor_id, next_at) do
+    sql =
+      "SELECT payload FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND kind = 'follow_up' AND subject_key = $3 AND state = 'active' AND next_check_at = $4 AND payload->>'obligation_id' = $5 AND payload->>'knowledge_scope' = 'project'"
+
+    case Repo.query(sql, [pid, successor_id, sk, next_at, obligation_id]) do
+      {:ok, %{rows: [[payload]]}} ->
+        unless reschedulable_payload?(payload), do: Repo.rollback(:invalid)
+
+        %{
+          "entry_id" => successor_id,
+          "state" => "active",
+          "disposition" => "duplicate",
+          "subject" => payload["subject"],
+          "next_check_at" => DateTime.to_iso8601(next_at)
+        }
+
+      {:ok, %{rows: []}} ->
+        stale_ignored(eid)
+
+      {:error, _} ->
+        Repo.rollback(:unavailable)
     end
   end
 
@@ -412,114 +534,12 @@ defmodule SalixStore.TriageProductRuntime do
   defp valid_follow_up_fields?(_kind, candidate),
     do: is_nil(candidate["next_check_at"]) and is_nil(candidate["follow_up_basis"])
 
-  defp parse_next_check_at(%DateTime{} = dt) do
-    ms = DateTime.to_unix(dt, :millisecond)
-
-    if ms >= 0 and ms < @max_millis_epoch,
-      do: DateTime.from_unix(div(ms, 1000), :second),
-      else: :error
-  end
-
-  defp parse_next_check_at(raw) when is_binary(raw) do
-    case DateTime.from_iso8601(String.trim(raw)) do
-      {:ok, dt, _offset} -> parse_next_check_at(dt)
-      _ -> :error
-    end
-  end
-
-  defp parse_next_check_at(ms) when is_integer(ms) and ms >= 0 and ms < @max_millis_epoch,
-    do: DateTime.from_unix(div(ms, 1000), :second)
-
-  defp parse_next_check_at(_), do: :error
-
   defp valid_supersedes_entry_id?(nil), do: true
 
   defp valid_supersedes_entry_id?(id) when is_binary(id),
     do: nonempty?(id) and byte_size(id) <= 256
 
   defp valid_supersedes_entry_id?(_other), do: false
-
-  defp prepare_context_candidate(project_id, candidate, idx) do
-    kind = candidate["kind"]
-
-    next_check_at =
-      if kind == "follow_up", do: elem(parse_next_check_at(candidate["next_check_at"]), 1)
-
-    follow_up_basis =
-      if kind == "follow_up", do: candidate["follow_up_basis"] || "agent_owned"
-
-    scope = if candidate["knowledge_scope"] == "unattributed", do: "unattributed", else: "project"
-
-    normalized =
-      candidate
-      |> Map.take(~w(kind subject value confidence source_refs source_attribution))
-      |> then(
-        &if(kind == "follow_up",
-          do: Map.put(&1, "follow_up_basis", follow_up_basis),
-          else: &1
-        )
-      )
-      |> Map.put("knowledge_scope", scope)
-      |> Map.put("scope_owner", %{"kind" => scope, "id" => project_id})
-
-    subject = String.trim(normalized["subject"])
-    value = String.trim(normalized["value"])
-    source_refs = normalized["source_refs"] |> Enum.uniq() |> Enum.sort()
-
-    subject_identity = [
-      normalized["knowledge_scope"],
-      get_in(normalized, ["scope_owner", "id"]) || "",
-      String.downcase(subject)
-    ]
-
-    subject_key =
-      Crypto.hex([
-        "triage-context-subject-v1",
-        <<0>>,
-        kind,
-        <<0>>,
-        Enum.intersperse(subject_identity, <<0>>)
-      ])
-
-    value_key =
-      Crypto.hex(
-        ["triage-context-value-v1", <<0>>, value] ++
-          if(kind == "follow_up",
-            do: [<<0>>, DateTime.to_iso8601(next_check_at), <<0>>, follow_up_basis],
-            else: []
-          )
-      )
-
-    evidence_key = Crypto.hex(["triage-context-evidence-v1", <<0>>, framed(source_refs)])
-
-    entry_id =
-      "triage-context-" <>
-        Crypto.hex([
-          project_id,
-          <<0>>,
-          kind,
-          <<0>>,
-          subject_key,
-          <<0>>,
-          value_key,
-          <<0>>,
-          evidence_key
-        ])
-
-    %{
-      idx: idx,
-      candidate: normalized,
-      kind: kind,
-      subject_key: subject_key,
-      value_key: value_key,
-      evidence_key: evidence_key,
-      entry_id: entry_id,
-      source_refs: source_refs,
-      next_check_at: next_check_at,
-      evidence_bounds: extract_evidence_timestamp_bounds(normalized),
-      supersedes_entry_id: candidate["supersedes_entry_id"]
-    }
-  end
 
   defp valid_source_attribution?(nil, _source_refs), do: true
 
@@ -884,8 +904,6 @@ defmodule SalixStore.TriageProductRuntime do
          item,
          evidence_ts
        ) do
-    [primary | _] = list = List.wrap(targets)
-
     payload =
       build_entry_payload(
         item.entry_id,
@@ -895,6 +913,12 @@ defmodule SalixStore.TriageProductRuntime do
         item.source_refs,
         evidence_ts
       )
+
+    replace_context_entries(targets, project_id, agent_id, item, payload)
+  end
+
+  defp replace_context_entries(targets, project_id, agent_id, item, payload) do
+    [primary | _] = list = List.wrap(targets)
 
     row =
       {item.entry_id, project_id, agent_id, item.kind, item.subject_key, item.value_key,
@@ -1187,110 +1211,8 @@ defmodule SalixStore.TriageProductRuntime do
 
   defp maybe_advance_evidence_ts(payload, _active, :none), do: payload
 
-  defp attribution_ts_verified?(%{"sent_at_synthetic" => true}), do: false
-
-  defp attribution_ts_verified?(%{"source_ref" => ref} = attr) when is_binary(ref) do
-    attr["ts_verified"] == true or String.starts_with?(ref, "slack://")
-  end
-
-  defp attribution_ts_verified?(_attr), do: false
-
-  defp extract_evidence_timestamp_bounds(container) when is_map(container) do
-    attrs = container["source_attribution"] || []
-    unique_refs = container["source_refs"] |> List.wrap() |> Enum.uniq()
-
-    by_ref =
-      Enum.reduce(attrs, %{}, fn
-        %{"source_ref" => ref} = item, acc when is_binary(ref) ->
-          Map.put_new(acc, ref, item)
-
-        _other, acc ->
-          acc
-      end)
-
-    {timestamps, attrs_complete?} =
-      Enum.reduce(attrs, {[], attrs != []}, fn
-        %{"message_ts" => raw} = item, {acc, ok?} ->
-          if attribution_ts_verified?(item) do
-            case parse_message_ts_ms(raw) do
-              {:ok, ms} -> {[ms | acc], ok?}
-              :error -> {acc, false}
-            end
-          else
-            {acc, false}
-          end
-
-        _other, {acc, _ok?} ->
-          {acc, false}
-      end)
-
-    refs_complete? =
-      unique_refs != [] and
-        length(attrs) == length(unique_refs) and
-        Enum.all?(unique_refs, fn ref ->
-          case Map.get(by_ref, ref) do
-            %{"message_ts" => raw} = item ->
-              attribution_ts_verified?(item) and match?({:ok, _}, parse_message_ts_ms(raw))
-
-            _ ->
-              false
-          end
-        end)
-
-    case timestamps do
-      [] ->
-        :none
-
-      list ->
-        {:ok,
-         %{
-           max_ms: Enum.max(list),
-           complete?: attrs_complete? and refs_complete?
-         }}
-    end
-  end
-
   @doc false
-  def parse_message_ts_ms(n) when is_integer(n) and n >= 0 do
-    cond do
-      n < @max_seconds_epoch -> {:ok, n * 1000}
-      n < @max_millis_epoch -> {:ok, n}
-      n < @max_micros_epoch -> {:ok, div(n, 1000)}
-      true -> :error
-    end
-  end
-
-  def parse_message_ts_ms(f) when is_float(f) and f >= 0.0 and f < 10_000_000_000.0 do
-    {:ok, trunc(f * 1000)}
-  end
-
-  def parse_message_ts_ms(raw) when is_binary(raw) do
-    trimmed = String.trim(raw)
-
-    cond do
-      trimmed == "" ->
-        :error
-
-      match?({:ok, _, _}, DateTime.from_iso8601(trimmed)) ->
-        {:ok, dt, _offset} = DateTime.from_iso8601(trimmed)
-        ms = DateTime.to_unix(dt, :millisecond)
-        if ms >= 0 and ms < @max_millis_epoch, do: {:ok, ms}, else: :error
-
-      Regex.match?(~r/^\d+$/, trimmed) ->
-        trimmed |> String.to_integer() |> parse_message_ts_ms()
-
-      Regex.match?(~r/^\d{1,10}\.\d{1,9}$/, trimmed) ->
-        [sec_str, frac_str] = String.split(trimmed, ".", parts: 2)
-        sec = String.to_integer(sec_str)
-        ms3 = frac_str |> String.pad_trailing(3, "0") |> binary_part(0, 3) |> String.to_integer()
-        {:ok, sec * 1000 + ms3}
-
-      true ->
-        :error
-    end
-  end
-
-  def parse_message_ts_ms(_other), do: :error
+  defdelegate parse_message_ts_ms(raw), to: TriageContextCandidate
 
   defp build_entry_payload(entry_id, obligation_id, kind, candidate, source_refs, evidence_ts) do
     base =
@@ -1417,9 +1339,6 @@ defmodule SalixStore.TriageProductRuntime do
       updated_at: decimal_millis(updated_at)
     }
   end
-
-  defp framed(parts),
-    do: Enum.map(parts, fn part -> [Integer.to_string(byte_size(part)), ":", part, ";"] end)
 
   defp state_atom(value)
        when value in [

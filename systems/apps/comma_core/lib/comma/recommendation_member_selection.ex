@@ -65,6 +65,9 @@ defmodule Comma.RecommendationMemberSelection do
                 record,
                 ~w(identifier number dueDate priority start end attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus channelName userNames botUserIds channelNames groupDm updated_at updatedAt modifiedTime ts messageTimestamp)
               )
+              |> then(fn m ->
+                if record["draft"] == true, do: Map.put(m, "draft", true), else: m
+              end)
 
             facts =
               Map.merge(

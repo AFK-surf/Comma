@@ -10,7 +10,6 @@ defmodule SalixAgent.RoundRuntimeTest do
   """
   use SystemsClock.Case, async: false
   use SalixAgent.TestSupport.Settle
-  require OpenTelemetry.Tracer, as: Tracer
 
   alias SalixAgent.{
     AsyncToolResults,
@@ -21,7 +20,7 @@ defmodule SalixAgent.RoundRuntimeTest do
     ToolResultProjection
   }
 
-  alias SalixStore.{Agent.Owned, Keys, S3}
+  alias SalixStore.S3
 
   defmodule FunLLM do
     @moduledoc "Scriptable LLM where each turn is a fun of (messages, tools)."
@@ -234,50 +233,6 @@ defmodule SalixAgent.RoundRuntimeTest do
          %{protocol: "chat_completions", model: "gemini-2.5-pro", credential_scope: "tenant"}}
   end
 
-  defmodule ProjectKnowledgeProvider do
-    @moduledoc false
-
-    def retrieve(agent_id, question, context) do
-      test_pid = SystemsRuntime.fetch_env!(:salix_agent, :metering_test_pid)
-
-      SystemsRuntime.Proc.send(
-        test_pid,
-        {:project_knowledge_retrieved, agent_id, question, context}
-      )
-
-      delay_ms = SystemsRuntime.get_env(:salix_agent, :project_knowledge_round_delay_ms, 0)
-
-      # On the test's clock, as the sleep below and the provider timeout are.
-      if delay_ms > 0 do
-        SystemsClock.send_after(
-          test_pid,
-          {:project_knowledge_provider_delay_elapsed, context.session_id},
-          delay_ms
-        )
-      end
-
-      SystemsClock.sleep(delay_ms)
-
-      :salix_agent
-      |> SystemsRuntime.get_env(:project_knowledge_round_result, :none)
-      |> with_default_subject()
-    end
-
-    defp with_default_subject({:ok, %{status: :resolved, facts: facts} = result})
-         when not is_map_key(result, :entities) do
-      subject = {:project, "project-test"}
-
-      {:ok,
-       result
-       |> Map.put(:entities, [
-         %{kind: :project, id: "project-test", matched_alias: "Test Project"}
-       ])
-       |> Map.put(:facts, Enum.map(facts, &Map.put_new(&1, :about, [subject])))}
-    end
-
-    defp with_default_subject(result), do: result
-  end
-
   defmodule BlockingEnvDispatch do
     @moduledoc false
     @behaviour SalixAgent.EnvDispatch
@@ -365,15 +320,6 @@ defmodule SalixAgent.RoundRuntimeTest do
     prev_observability = SystemsRuntime.get_env(:salix_agent, :agent_observability_mod)
     prev_metering_pid = SystemsRuntime.get_env(:salix_agent, :metering_test_pid)
 
-    prev_knowledge_provider =
-      SystemsRuntime.get_env(:salix_agent, :project_knowledge_provider_mod)
-
-    prev_knowledge_result = SystemsRuntime.get_env(:salix_agent, :project_knowledge_round_result)
-    prev_knowledge_delay = SystemsRuntime.get_env(:salix_agent, :project_knowledge_round_delay_ms)
-
-    prev_knowledge_timeout =
-      SystemsRuntime.get_env(:salix_agent, :project_knowledge_provider_timeout_ms)
-
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     start_supervised!(SalixStore.S3.Fake)
     start_supervised!(FunLLM)
@@ -381,14 +327,6 @@ defmodule SalixAgent.RoundRuntimeTest do
     SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, MeteringFake)
     SystemsRuntime.put_env(:salix_agent, :agent_observability_mod, ObservabilityFake)
     SystemsRuntime.put_env(:salix_agent, :metering_test_pid, SystemsRuntime.Proc.self())
-
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :project_knowledge_provider_mod,
-      ProjectKnowledgeProvider
-    )
-
-    SystemsRuntime.put_env(:salix_agent, :project_knowledge_round_result, :none)
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
@@ -409,42 +347,6 @@ defmodule SalixAgent.RoundRuntimeTest do
       if prev_metering_pid,
         do: SystemsRuntime.put_env(:salix_agent, :metering_test_pid, prev_metering_pid),
         else: SystemsRuntime.delete_env(:salix_agent, :metering_test_pid)
-
-      if prev_knowledge_provider,
-        do:
-          SystemsRuntime.put_env(
-            :salix_agent,
-            :project_knowledge_provider_mod,
-            prev_knowledge_provider
-          ),
-        else: SystemsRuntime.delete_env(:salix_agent, :project_knowledge_provider_mod)
-
-      if prev_knowledge_result,
-        do:
-          SystemsRuntime.put_env(
-            :salix_agent,
-            :project_knowledge_round_result,
-            prev_knowledge_result
-          ),
-        else: SystemsRuntime.delete_env(:salix_agent, :project_knowledge_round_result)
-
-      if prev_knowledge_delay,
-        do:
-          SystemsRuntime.put_env(
-            :salix_agent,
-            :project_knowledge_round_delay_ms,
-            prev_knowledge_delay
-          ),
-        else: SystemsRuntime.delete_env(:salix_agent, :project_knowledge_round_delay_ms)
-
-      if prev_knowledge_timeout,
-        do:
-          SystemsRuntime.put_env(
-            :salix_agent,
-            :project_knowledge_provider_timeout_ms,
-            prev_knowledge_timeout
-          ),
-        else: SystemsRuntime.delete_env(:salix_agent, :project_knowledge_provider_timeout_ms)
     end)
 
     agent = SalixAgent.TestSupport.new_agent_id()
@@ -630,73 +532,40 @@ defmodule SalixAgent.RoundRuntimeTest do
     )
   end
 
-  test "a resolved project fact reaches the LLM and is committed with its source evidence", %{
+  test "knowledge usage reads historical evidence without fetching archived objects", %{
     agent: agent,
     context: context
   } do
-    ack_setup_input!(agent, "ses1_0000000000000000902")
+    sid = context.session_id
 
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :project_knowledge_round_result,
-      {:ok,
-       %{
-         status: :resolved,
-         facts: [
-           %{
-             id: "assertion-atlas-owner",
-             kind: :decision,
-             content: "Lin owns the Atlas launch checklist.",
-             source_refs: [
-               %{type: "slack_receipt", ref: "s3://triage/receipts/atlas-owner.json"}
-             ]
-           }
-         ]
-       }}
-    )
-
-    test_pid = SystemsRuntime.Proc.self()
-
-    FunLLM.script([
-      fn messages, _tools ->
-        SystemsRuntime.Proc.send(test_pid, {:knowledge_llm_messages, messages})
-        {:final, "Lin owns it."}
-      end
-    ])
-
-    assert {:ok, _context, :final} = Round.run(context, "ses1_0000000000000000902")
-
-    settle_receive(
-      {:project_knowledge_retrieved, ^agent, "do the long task",
-       %{
-         session_id: "ses1_0000000000000000902"
-       }}
-    )
-
-    settle_receive({:knowledge_llm_messages, messages})
-
-    assert %{role: "runtime", type: "project_knowledge", source_refs: source_refs} =
-             Enum.find(messages, &(&1[:type] == "project_knowledge"))
-
-    assert source_refs["assertions"] == [
-             %{
-               "id" => "assertion-atlas-owner",
-               "sources" => [
-                 %{
-                   "type" => "slack_receipt",
-                   "ref" => "s3://triage/receipts/atlas-owner.json"
+    assert {:ok, _} =
+             SalixAgent.TestSupport.SessionFixture.commit(agent, sid, [
+               %{
+                 "type" => "runtime_message",
+                 "session_id" => sid,
+                 "message_id" => 2,
+                 "from_context_provider" => true,
+                 "no_wake" => true,
+                 "runtime_message_type" => "project_knowledge",
+                 "runtime_message_id" => "project-knowledge:atlas",
+                 "summary" => "Atlas launch owner",
+                 "content" => "Lin owns the launch checklist.",
+                 "source_refs" => %{
+                   "assertions" => [
+                     %{
+                       "id" => "assertion-atlas-owner",
+                       "sources" => [%{"type" => "slack_receipt", "ref" => "receipt-atlas"}]
+                     }
+                   ]
                  }
-               ]
-             }
-           ]
-
-    session = read_session!(agent, "ses1_0000000000000000902")
-
-    assert Enum.any?(SalixAgent.InternalSession.get(session, :messages), fn message ->
-             message.role == "runtime" and message.type == "project_knowledge" and
-               get_in(message.source_refs, ["assertions", Access.at(0), "id"]) ==
-                 "assertion-atlas-owner"
-           end)
+               },
+               %{
+                 "type" => "assistant",
+                 "session_id" => sid,
+                 "message_id" => 3,
+                 "content" => "Lin owns it."
+               }
+             ])
 
     :ok = S3.Fake.reset_read_log()
 

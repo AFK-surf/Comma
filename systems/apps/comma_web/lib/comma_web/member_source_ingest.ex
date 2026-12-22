@@ -1100,7 +1100,7 @@ defmodule CommaWeb.MemberSourceIngest do
   defp item(candidate, fact) do
     prompt_context = RecommendationDraft.prompt_context(candidate)
 
-    provider_ids = provider_ids(fact, candidate["url"])
+    provider_ids = provider_ids(fact, candidate)
 
     %{
       "item_key" => digest(candidate["url"]),
@@ -1120,14 +1120,29 @@ defmodule CommaWeb.MemberSourceIngest do
   end
 
   @doc false
-  # Preserve a Graph id only when the original, collected resource's webUrl
-  # exactly matches the admitted candidate. Never decode an id from the URL.
-  def provider_ids(fact, url) do
+  # Preserve a Graph/Lark id only when the original, collected resource's URL
+  # (and for shared-permalink Lark chats, messageTimestamp/excerpt) uniquely
+  # matches the admitted candidate. Never decode an id from the URL or guess
+  # a sibling message's id.
+  def provider_ids(fact, %{} = candidate) do
+    do_provider_ids(fact, candidate["url"], candidate)
+  end
+
+  def provider_ids(fact, url) when is_binary(url) do
+    do_provider_ids(fact, url, nil)
+  end
+
+  defp do_provider_ids(fact, url, candidate) do
     data = mail_data(fact["data"])
 
     mail =
       if fact["toolkit"] in ~w(gmail outlook),
         do: Enum.find(data["messages"] || [], &(is_map(&1) and &1["webUrl"] == url)) || %{},
+        else: %{}
+
+    lark =
+      if fact["toolkit"] in ~w(feishu lark),
+        do: match_lark_record(get_in(data, ["messages", "matches"]) || [], url, candidate),
         else: %{}
 
     event =
@@ -1136,8 +1151,48 @@ defmodule CommaWeb.MemberSourceIngest do
         else: %{}
 
     Map.take(mail, ~w(threadId messageId))
+    |> Map.merge(Map.take(lark, ~w(threadId messageId)))
     |> Map.merge(if(is_binary(event["id"]), do: %{"eventId" => event["id"]}, else: %{}))
   end
+
+  defp match_lark_record(matches, url, candidate) when is_list(matches) do
+    same_url = Enum.filter(matches, &(is_map(&1) and &1["permalink"] == url))
+
+    case same_url do
+      [] ->
+        %{}
+
+      [only] ->
+        only
+
+      several when is_map(candidate) ->
+        cand_ts = get_in(candidate, ["facts", "messageTimestamp"])
+        cand_excerpt = candidate["excerpt"]
+
+        by_ts =
+          if is_binary(cand_ts) and cand_ts != "",
+            do: Enum.filter(several, &(&1["messageTimestamp"] == cand_ts)),
+            else: several
+
+        by_excerpt =
+          if is_binary(cand_excerpt) and cand_excerpt != "" do
+            Enum.filter(by_ts, &(String.slice(&1["text"] || "", 0, 1_200) == cand_excerpt))
+          else
+            by_ts
+          end
+
+        case {by_excerpt, by_ts} do
+          {[exact], _} -> exact
+          {_, [exact_ts]} when is_binary(cand_ts) and cand_ts != "" -> exact_ts
+          _ -> %{}
+        end
+
+      _several ->
+        %{}
+    end
+  end
+
+  defp match_lark_record(_matches, _url, _candidate), do: %{}
 
   # A bounded collection wraps large source data; the mail list is inside.
   defp mail_data(%{"_comma" => %{}, "value" => %{} = value}), do: value

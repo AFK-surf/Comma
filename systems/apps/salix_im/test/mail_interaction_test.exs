@@ -268,72 +268,6 @@ defmodule SalixIM.MailInteractionTest do
              )
   end
 
-  test "stillfail notification level defaults to action_needed, filters kinds monotonically, and persists independently of enabled" do
-    conversation = %{"metadata" => %{}}
-    assert MailInteraction.stillfail_notification_level(conversation, @owner) == "action_needed"
-
-    refute MailInteraction.stillfail_notification_allows?("off", "need")
-    refute MailInteraction.stillfail_notification_allows?("off", "failed")
-    refute MailInteraction.stillfail_notification_allows?("off", "done")
-
-    assert MailInteraction.stillfail_notification_allows?("action_needed", "need")
-    refute MailInteraction.stillfail_notification_allows?("action_needed", "failed")
-    refute MailInteraction.stillfail_notification_allows?("action_needed", "done")
-
-    assert MailInteraction.stillfail_notification_allows?("issues", "need")
-    assert MailInteraction.stillfail_notification_allows?("issues", "failed")
-    refute MailInteraction.stillfail_notification_allows?("issues", "done")
-
-    assert MailInteraction.stillfail_notification_allows?("all", "need")
-    assert MailInteraction.stillfail_notification_allows?("all", "failed")
-    assert MailInteraction.stillfail_notification_allows?("all", "done")
-
-    updated =
-      MailInteraction.configure_stillfail_notifications(
-        conversation,
-        @owner,
-        "issues",
-        "req-1",
-        "t1"
-      )
-
-    assert MailInteraction.stillfail_notification_level(updated, @owner) == "issues"
-    assert MailInteraction.enabled?(updated, @owner)
-
-    # Idempotent replay with same request_id succeeds; conflicting level is rejected.
-    assert updated ==
-             MailInteraction.configure_stillfail_notifications(
-               updated,
-               @owner,
-               "issues",
-               "req-1",
-               "t2"
-             )
-
-    assert {:error, :mail_request_conflict} =
-             MailInteraction.configure_stillfail_notifications(
-               updated,
-               @owner,
-               "all",
-               "req-1",
-               "t2"
-             )
-
-    assert {:error, :invalid_proactive_settings} =
-             MailInteraction.configure_stillfail_notifications(
-               updated,
-               @owner,
-               "bogus",
-               "req-2",
-               "t2"
-             )
-
-    # Toggling enabled preserves stillfail_notification_level and uses its own request_id.
-    toggled = MailInteraction.configure(updated, @owner, false, "req-1", "t3")
-    refute MailInteraction.enabled?(toggled, @owner)
-    assert MailInteraction.stillfail_notification_level(toggled, @owner) == "issues"
-  end
-
   test "signal and prep never qualify for reserve, admit without caps, and direct_home records custom decision reasons" do
     now = 1_000_000_000
 
@@ -1705,6 +1639,87 @@ defmodule SalixIM.MailInteractionTest do
     assert snoozed["schedule_id"] == "sched-1"
   end
 
+  test "a quiet-hours snooze keeps the reminder's own reason and leaves with the snooze" do
+    now = 1_796_640_000_000
+    key = MailInteraction.key("ca_gmail", "quiet-cause")
+
+    snooze = fn conversation, generation, attrs ->
+      command =
+        Map.merge(
+          %{
+            "action" => "snooze",
+            "key" => key,
+            "generation" => generation,
+            "request_id" => "snooze-#{generation}",
+            "run_at" => now + 60 * @minute
+          },
+          attrs
+        )
+
+      run(conversation, now, command)
+    end
+
+    entry = &MailInteraction.entries(&1)[key]
+
+    reminder =
+      %{"metadata" => %{}}
+      |> run(now, %{
+        "action" => "present",
+        "automatic" => true,
+        "key" => key,
+        "request_id" => "present-0",
+        "account_id" => "ca_gmail",
+        "thread_id" => "quiet-cause",
+        "message_id" => "m-1",
+        "subject" => "Contract",
+        "text" => "Please sign"
+      })
+      |> snooze.(1, %{"reason" => "Ask again before the launch"})
+
+    refute MailInteraction.quiet_snooze?(entry.(reminder))
+
+    quiet = snooze.(reminder, 2, %{"snooze_cause" => "quiet_hours"})
+    assert MailInteraction.quiet_snooze?(entry.(quiet))
+    assert MailInteraction.followup_reason(entry.(quiet)) == "Ask again before the launch"
+
+    # Linking a Task keeps the pending recheck, so it keeps its cause too.
+    linked =
+      run(quiet, now, %{
+        "action" => "link_task",
+        "key" => key,
+        "generation" => 3,
+        "request_id" => "link-3",
+        "task_id" => "conv_1"
+      })
+
+    assert MailInteraction.quiet_snooze?(entry.(linked))
+
+    manual = snooze.(quiet, 3, %{})
+    refute Map.has_key?(entry.(manual), "snooze_cause")
+    assert MailInteraction.followup_reason(entry.(manual)) == "Ask again before the launch"
+
+    handled =
+      run(quiet, now, %{
+        "action" => "handled",
+        "key" => key,
+        "generation" => 3,
+        "request_id" => "handled-3"
+      })
+
+    refute Map.has_key?(entry.(handled), "snooze_cause")
+
+    # Rows stored before `snooze_cause` carry the code in place of the reason.
+    legacy = %{
+      "state" => "snoozed",
+      "followup_reason" => "quiet_hours",
+      "request_id" => "quiet:sch_1"
+    }
+
+    assert MailInteraction.quiet_snooze?(legacy)
+    refute MailInteraction.quiet_snooze?(%{legacy | "request_id" => "manual-1"})
+    assert MailInteraction.followup_reason(legacy) == nil
+  end
+
   test "close_advice transitions a notified active automatic entry to handled once and rejects ineligible entries" do
     now = 1_796_640_000_000
     key = MailInteraction.key("ca_outlook", "testflight-105")
@@ -1993,5 +2008,94 @@ defmodule SalixIM.MailInteractionTest do
 
     assert MailInteraction.entries(conv2)[key]["home_message_id"] == "msg_station_card_1"
     assert MailInteraction.entries(conv2)[key]["state"] == "snoozed"
+  end
+
+  test "direct_message flag persists across updates and 7-day compaction preserves dismissed resolution" do
+    day = 24 * 60 * @minute
+    now = 20 * day
+    dm_key = MailInteraction.key("ca_feishu", "p2p-thread-1")
+    dismissed_key = MailInteraction.key("ca_gh", "pr-dismissed-1")
+
+    conv1 =
+      run(%{"metadata" => %{}}, now - 10 * day, %{
+        "action" => "present",
+        "automatic" => true,
+        "direct_message" => true,
+        "key" => dm_key,
+        "request_id" => "req-dm-present",
+        "account_id" => "ca_feishu",
+        "channel" => "feishu",
+        "thread_id" => "p2p-thread-1",
+        "message_id" => "m-dm-1",
+        "text" => "Direct message from colleague"
+      })
+
+    assert MailInteraction.entries(conv1)[dm_key]["direct_message"] == true
+
+    conv2 =
+      run(conv1, now - 10 * day + @minute, %{
+        "action" => "notify",
+        "key" => dm_key,
+        "generation" => 1,
+        "request_id" => "req-dm-notify",
+        "reason" => "DM notify"
+      })
+
+    assert MailInteraction.entries(conv2)[dm_key]["direct_message"] == true
+
+    conv3 =
+      run(conv2, now - 10 * day + 2 * @minute, %{
+        "action" => "present",
+        "automatic" => true,
+        "key" => dismissed_key,
+        "request_id" => "req-dism-present",
+        "account_id" => "ca_gh",
+        "channel" => "github",
+        "thread_id" => "pr-dismissed-1",
+        "message_id" => "m-dism-1",
+        "text" => "Noisy PR update"
+      })
+
+    conv4 =
+      run(conv3, now - 10 * day + 3 * @minute, %{
+        "action" => "handled",
+        "key" => dismissed_key,
+        "generation" => 1,
+        "request_id" => "req-dism-handle",
+        "resolution" => %{"kind" => "card_dismissed", "reason" => "user dismissed"}
+      })
+
+    # Trigger compaction > 7 days later (day 10 -> now)
+    conv5 =
+      run(conv4, now, %{
+        "action" => "present",
+        "automatic" => false,
+        "key" => MailInteraction.key("ca_gh", "trigger-compact"),
+        "request_id" => "req-trigger-compact",
+        "account_id" => "ca_gh",
+        "thread_id" => "trigger-compact",
+        "message_id" => "m-trigger",
+        "text" => "Trigger compaction"
+      })
+
+    entries5 = MailInteraction.entries(conv5)
+    assert entries5[dm_key]["direct_message"] == true
+    assert entries5[dismissed_key]["state"] == "handled"
+    assert entries5[dismissed_key]["resolution"] == %{"dismissed" => true}
+
+    # Re-compacting again preserves %{"dismissed" => true} map (never nil or bare string)
+    conv6 =
+      run(conv5, now + @minute, %{
+        "action" => "present",
+        "automatic" => false,
+        "key" => MailInteraction.key("ca_gh", "trigger-compact-2"),
+        "request_id" => "req-trigger-compact-2",
+        "account_id" => "ca_gh",
+        "thread_id" => "trigger-compact-2",
+        "message_id" => "m-trigger-2",
+        "text" => "Trigger second compaction"
+      })
+
+    assert MailInteraction.entries(conv6)[dismissed_key]["resolution"] == %{"dismissed" => true}
   end
 end

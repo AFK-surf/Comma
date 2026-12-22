@@ -5734,24 +5734,6 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/stillfail-notifications" do
-    with_user(conn, fn user, session ->
-      with :ok <- full_workspace_session(session),
-           {:ok, stations} <-
-             CommaWeb.PluginConnections.set_stillfail_notification_level(
-               user,
-               session,
-               workspace_id,
-               plugin_id,
-               conn.body_params["level"]
-             ) do
-        send_json(conn, 200, stations)
-      else
-        {:error, reason} -> comma_error(conn, reason)
-      end
-    end)
-  end
-
   put "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/tool-groups/:tool_group",
     workspace_policy: :operation do
     with_user(conn, fn user, session ->
@@ -7637,6 +7619,37 @@ defmodule CommaWeb.Router do
            ) do
         {:ok, messages} -> send_json_with_etag(conn, 200, %{"data" => messages})
         {:error, reason} -> conversation_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/groups/:group_id/conversations/:conversation_id/messages/:message_id/interactions" do
+    with_user(conn, fn user, session ->
+      case CommaWeb.Proactive.record_interaction_receipt(
+             user,
+             session,
+             group_id,
+             conversation_id,
+             message_id,
+             conn.body_params
+           ) do
+        :ok ->
+          send_resp(conn, 204, "")
+
+        {:error, {:bad_request, _reason}} ->
+          send_error(conn, 400, :invalid_proactive_interaction)
+
+        {:error, :interaction_not_applicable} ->
+          send_error(conn, 422, :interaction_not_applicable)
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+
+        {:error, :not_found} ->
+          send_error(conn, 404, :not_found)
+
+        {:error, reason} ->
+          conversation_error(conn, reason)
       end
     end)
   end

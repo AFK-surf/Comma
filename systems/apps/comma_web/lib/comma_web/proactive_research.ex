@@ -2261,6 +2261,8 @@ defmodule CommaWeb.ProactiveResearch do
       comments_truncated? or length(valid_comments) > @max_github_issue_comments or
         (is_integer(total_comments) and total_comments > length(recent_comments))
 
+    assignees = github_issue_assignees(obj)
+
     %{
       "kind" => if(pr?, do: "github_pull_request", else: "github_issue"),
       "url" => obj["html_url"] || obj["url"],
@@ -2269,6 +2271,7 @@ defmodule CommaWeb.ProactiveResearch do
       "merged" => if(pr?, do: obj["merged"] == true or is_binary(merged_at)),
       "draft" => if(Map.has_key?(obj, "draft"), do: obj["draft"] == true),
       "author" => get_in(obj, ["user", "login"]) || obj["author"],
+      "assignees" => assignees,
       "head_sha" => get_in(obj, ["head", "sha"]) || obj["head_sha"],
       "comments_count" => total_comments,
       "review_comments" =>
@@ -2289,6 +2292,37 @@ defmodule CommaWeb.ProactiveResearch do
     }
     |> Enum.reject(fn {_k, v} -> v in [nil, "", []] end)
     |> Map.new()
+  end
+
+  defp github_issue_assignees(obj) when is_map(obj) do
+    from_list =
+      case obj["assignees"] do
+        list when is_list(list) ->
+          list
+          |> Enum.map(fn
+            %{"login" => login} when is_binary(login) -> String.trim(login)
+            login when is_binary(login) -> String.trim(login)
+            _ -> nil
+          end)
+          |> Enum.reject(&(&1 in [nil, ""]))
+          |> Enum.uniq()
+
+        _ ->
+          []
+      end
+
+    if from_list != [] do
+      from_list
+    else
+      case get_in(obj, ["assignee", "login"]) || obj["assignee_login"] do
+        login when is_binary(login) ->
+          trimmed = String.trim(login)
+          if trimmed != "", do: [trimmed], else: []
+
+        _ ->
+          []
+      end
+    end
   end
 
   @doc false

@@ -1045,4 +1045,126 @@ defmodule SalixAgent.LarkSuiteOAuthAndHttpIsolationTest do
       assert msg =~ "belongs to another person"
     end
   end
+
+  for provider <- ~w(feishu lark) do
+    @provider provider
+
+    test "#{provider}: Personal Workspace normalizes omitted/provider alias to #{provider}-member and keeps shared/custom aliases",
+         %{ctx: ctx} do
+      provider = @provider
+      canonical = "#{provider}-member"
+
+      SystemsRuntime.put_env(:salix_store, :lark_app_scopes_fn, fn ^provider, _app ->
+        {:ok, ScopeCatalog.desired_default_user_scopes() -- ["offline_access"]}
+      end)
+
+      for args <- [
+            %{"provider" => provider, "reason" => "personal routine"},
+            %{"provider" => provider, "alias" => provider, "reason" => "personal routine"}
+          ] do
+        {content, _events} = OAuth.request_oauth_authorization(args, ctx)
+        decoded = Jason.decode!(content)
+        assert decoded["alias"] == canonical
+        assert {:ok, state_rec} = AuthState.get(decoded["state"])
+        assert state_rec["alias"] == canonical
+        assert is_nil(state_rec["expected_open_id"])
+      end
+
+      {custom_content, _events} =
+        OAuth.request_oauth_authorization(
+          %{
+            "provider" => provider,
+            "alias" => "#{provider}-script",
+            "reason" => "non-routine script"
+          },
+          ctx
+        )
+
+      assert Jason.decode!(custom_content)["alias"] == "#{provider}-script"
+
+      {shared_content, _events} =
+        OAuth.request_oauth_authorization(
+          %{
+            "provider" => provider,
+            "alias" => provider,
+            "shared" => true,
+            "reason" => "shared group app"
+          },
+          ctx
+        )
+
+      assert Jason.decode!(shared_content)["alias"] == provider
+    end
+
+    test "#{provider}: oauth.list_credentials flags routine_alias_mismatch only for caller's unshadowed personal non-canonical binding",
+         %{ctx: ctx} do
+      provider = @provider
+      canonical = "#{provider}-member"
+      owner = SalixAgent.OAuthCredentials.acting_for(ctx)
+      other_owner = SalixAgent.Principal.encode!({:comma_user, "usr_other"})
+
+      FakeStore.put_state(
+        Map.put(FakeStore.get_state(), :bindings, [
+          %{
+            "provider" => provider,
+            "alias" => provider,
+            "owner" => owner,
+            "enabled" => true,
+            "status" => "reauthorization_required"
+          },
+          %{
+            "provider" => provider,
+            "alias" => "#{provider}-other",
+            "owner" => other_owner,
+            "enabled" => true,
+            "status" => "active"
+          },
+          %{
+            "provider" => provider,
+            "alias" => "#{provider}-shared",
+            "owner" => nil,
+            "enabled" => true,
+            "status" => "active"
+          }
+        ])
+      )
+
+      %{"credentials" => entries} = OAuth.list_oauth_credentials(%{}, ctx) |> Jason.decode!()
+      mine = Enum.find(entries, &(&1["alias"] == provider))
+      other = Enum.find(entries, &(&1["alias"] == "#{provider}-other"))
+      shared = Enum.find(entries, &(&1["alias"] == "#{provider}-shared"))
+
+      assert mine["routine_alias_mismatch"] == true
+      assert mine["expected_routine_alias"] == canonical
+      assert mine["usable"] == false
+      refute Map.has_key?(other, "routine_alias_mismatch")
+      refute Map.has_key?(shared, "routine_alias_mismatch")
+
+      # Once canonical binding exists for the same owner (even if disabled/expired),
+      # the mismatch warning clears.
+      FakeStore.put_state(
+        Map.put(FakeStore.get_state(), :bindings, [
+          %{
+            "provider" => provider,
+            "alias" => provider,
+            "owner" => owner,
+            "enabled" => true,
+            "status" => "active"
+          },
+          %{
+            "provider" => provider,
+            "alias" => canonical,
+            "owner" => owner,
+            "enabled" => false,
+            "status" => "reauthorization_required"
+          }
+        ])
+      )
+
+      %{"credentials" => cleared} = OAuth.list_oauth_credentials(%{}, ctx) |> Jason.decode!()
+      legacy = Enum.find(cleared, &(&1["alias"] == provider))
+      refute Map.has_key?(legacy, "routine_alias_mismatch")
+      refute Map.has_key?(legacy, "expected_routine_alias")
+    end
+  end
 end

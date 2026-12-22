@@ -6,6 +6,7 @@
 
 import "comma_app_state"
 import "comma_core"
+import "ecma_string"
 import "json"
 import "signals"
 
@@ -810,7 +811,27 @@ fn Bridge::analytics_identified_keep(self : Bridge) -> Unit {
 }
 
 
-// (nothing but white space, as JavaScript's `trim` takes it: comma_app_state `js_trim`)
+// (nothing but white space, as JavaScript's `trim` takes it)
 fn analytics_blank(t : String) -> Bool {
-  comma_app_state::js_trim(t) == ""
+  ecma_string::trim(t) == ""
+}
+
+///|
+/// True only after consent and the initial session have both settled.
+pub fn Bridge::analytics_ready(self : Bridge) -> Bool {
+  match self.analytics.reporter {
+    Some(r) => r.resolved()
+    None => false
+  }
+}
+
+///|
+/// Desktop diagnostics use the active reporter only. True means handed to its sink.
+pub fn Bridge::analytics_summary(self : Bridge, event : comma_app_state::AnalyticsEvent) -> Bool {
+  if !comma_app_state::analytics_is_summary(event.name) || self.model.analytics_consent() != comma_app_state::AnalyticsConsent::ConsentOn {
+    return false
+  }
+  if !self.analytics_ready() { return false }
+  self.analytics_note(event.name, event.props)
+  true
 }

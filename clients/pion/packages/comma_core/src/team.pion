@@ -124,7 +124,7 @@ enum TeamReq {
   TaskShare(String, String)
   DocShare(String, String)
   DocList(String, Bool)
-  Slug(String)
+  Slug(String, Int)
   Create(String)
   Invitations
   Invitation(String, String)
@@ -175,7 +175,10 @@ struct TeamState {
   mut doc_group : String
   // (the Group's document links' last read failed: said, with a way to read them again)
   mut doc_failed : Bool
-  slugs : Map[String, comma_protocol::SlugAvailability]
+  // Only the latest input can update the helper, including when a person types A, B, A.
+  mut slug_generation : Int
+  mut slug_answer : Option[comma_protocol::SlugAvailability]
+  mut slug_failed : String
   // The last create that did not succeed: (name, slug, key), sent again as it was.
   mut last_create : Option[(String, String, String)]
   mut created : Option[(comma_protocol::Workspace, comma_protocol::TeamOrg)]
@@ -221,7 +224,9 @@ fn new_team_state() -> TeamState {
     doc_cursor: None,
     doc_group: "",
     doc_failed: false,
-    slugs: Map::new(),
+    slug_generation: 0,
+    slug_answer: None,
+    slug_failed: "",
     last_create: None,
     created: None,
     invitations: None,
@@ -335,7 +340,14 @@ pub fn Core::document_shares_failed(self : Core) -> Bool {
 }
 
 pub fn Core::slug_availability(self : Core, slug : String) -> Option[comma_protocol::SlugAvailability] {
-  self.team.slugs.get(slug)
+  match self.team.slug_answer {
+    Some(answer) if answer.slug == slug => Some(answer)
+    _ => None
+  }
+}
+
+pub fn Core::failed_slug(self : Core) -> String {
+  self.team.slug_failed
 }
 
 pub fn Core::created_team(self : Core) -> Option[(comma_protocol::Workspace, comma_protocol::TeamOrg)] {
@@ -627,11 +639,17 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
     }
     TeamCmd::CheckTeamSlug(raw) => {
       let slug = comma_protocol::ascii_lower(raw.trim())
+      t.slug_generation = t.slug_generation + 1
+      t.slug_answer = None
+      t.slug_failed = ""
       if !comma_protocol::team_slug_valid(slug) {
-        t.slugs.set(slug, comma_protocol::SlugAvailability::{ slug, available: false, reason: Some("invalid_format") })
+        t.slug_answer = Some(comma_protocol::SlugAvailability::{ slug, available: false, reason: Some("invalid_format") })
         return self.bump_team()
       }
-      let _ = self.team_request("GET", comma_protocol::slug_availability_path(slug), None, TeamReq::Slug(slug))
+      if !self.team_request("GET", comma_protocol::slug_availability_path(slug), None, TeamReq::Slug(slug, t.slug_generation)) {
+        t.slug_failed = slug
+      }
+      self.bump_team()
     }
     TeamCmd::CreateTeam(name, slug) => {
       let n = name.trim()
@@ -953,14 +971,16 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
         Err(_) => t.doc_failed = true
       }
     }
-    TeamReq::Slug(slug) =>
-      match r {
-        Ok(v) =>
-          match comma_protocol::decode_slug_availability(v, "$") {
-            Ok(a) => t.slugs.set(slug, a)
-            Err(_) => ()
-          }
-        Err(_) => ()
+    TeamReq::Slug(slug, generation) =>
+      if generation == t.slug_generation {
+        match r {
+          Ok(v) =>
+            match comma_protocol::decode_slug_availability(v, "$") {
+              Ok(a) if a.slug == slug => t.slug_answer = Some(a)
+              _ => t.slug_failed = slug
+            }
+          Err(_) => t.slug_failed = slug
+        }
       }
     TeamReq::Create(key) =>
       match r {
@@ -985,7 +1005,24 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
             }
             Err(_) => t.changes.set("create-team", SendState::SendFailed("bad_response"))
           }
-        Err((c, _)) => t.changes.set("create-team", SendState::SendFailed(c))
+        Err((c, _)) => {
+          let reason = match c {
+            "slug_taken" => "taken"
+            "reserved_slug" => "reserved"
+            "invalid_slug" => "invalid_format"
+            _ => ""
+          }
+          match t.last_create {
+            Some((_, slug, attempt)) if attempt == key && slug != "" && reason != "" => {
+              // An availability response sent before the create cannot undo its refusal.
+              t.slug_generation = t.slug_generation + 1
+              t.slug_failed = ""
+              t.slug_answer = Some(comma_protocol::SlugAvailability::{ slug, available: false, reason: Some(reason) })
+            }
+            _ => ()
+          }
+          t.changes.set("create-team", SendState::SendFailed(c))
+        }
       }
     TeamReq::Invitations =>
       match r {

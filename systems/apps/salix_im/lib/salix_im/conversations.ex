@@ -232,7 +232,8 @@ defmodule SalixIM.Conversations do
 
   def list_group_activity_tasks(group_id) do
     with {:ok, _group} <- GroupDirectory.get_group(group_id),
-         {:ok, %{"data" => data}} <- SalixIM.TaskActivityProjection.list(group_id) do
+         {:ok, %{"data" => data}} <-
+           SalixIM.TaskActivityProjection.list(group_id, 2, exclude_recurring: true) do
       {:ok, %{"data" => Enum.map(data, &project_conversation/1)}}
     end
   end
@@ -528,6 +529,15 @@ defmodule SalixIM.Conversations do
       do: true
 
   def quick_cua_task?(_conversation), do: false
+
+  @doc """
+  Whether `conversation` is a scheduled Task with a non-empty `schedule.schedule_id`.
+  """
+  def scheduled_task?(%{"schedule" => %{"schedule_id" => schedule_id}})
+      when is_binary(schedule_id),
+      do: String.trim(schedule_id) != ""
+
+  def scheduled_task?(_conversation), do: false
 
   @doc """
   Whether `conversation` is the Task the Workspace owner made by accepting

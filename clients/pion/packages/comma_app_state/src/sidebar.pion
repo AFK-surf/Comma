@@ -4,6 +4,7 @@
 // Each conversation keeps a sidebar of its own (`chatSidebarHostKey`): whether it is open, its tabs, the one shown and
 // the ones pinned. `AppModel`'s signals hold the one beside the route now; the others are kept here, the latest 32.
 
+import "comma_protocol"
 import "comma_workspace"
 import "signals"
 
@@ -31,6 +32,7 @@ pub struct HistoryTab {
 /// none: the list names it).
 #derive(Eq)
 pub struct TaskTab {
+  group : String
   task : String
   title : String
 }
@@ -85,6 +87,7 @@ pub struct AppTab {
 /// file's id), opened from Drive and kept beside the browser's pages until closed.
 #derive(Eq)
 pub enum SideTab {
+  Asc(String, String)
   Task(TaskTab)
   Drive(String)
   App(AppTab)
@@ -100,6 +103,7 @@ pub fn SideTab::id(self : SideTab) -> String {
   match self {
     SideTab::Task(t) => "task:" + t.task
     SideTab::Drive(f) => "drive:" + f
+    SideTab::Asc(ws, name) => "asc:" + ws + ":" + name
     SideTab::App(a) => "app:" + a.app
     SideTab::Screen(s) => "screen:" + s.device + (if s.screen == "display" { "" } else { "/" + s.screen }) + (if s.apps.length() > 0 { "/" + s.apps.join("\n") } else { "" })
     SideTab::Changes(c) => "changes:" + c.task
@@ -114,6 +118,7 @@ fn SideTab::kind(self : SideTab) -> Int {
   match self {
     SideTab::Task(_) => 0
     SideTab::AgentBrowser(_) => 1
+    SideTab::Asc(_, _) => 8
     SideTab::Drive(_) => 2
     SideTab::App(_) => 3
     SideTab::Screen(_) => 4
@@ -153,14 +158,10 @@ pub fn SidebarItem::id(self : SidebarItem) -> String {
 }
 
 ///|
-/// What the sidebar shows under its strip: a tab's, the Task's context, its files or the workers running, or nothing
-/// open (ChatSidebarEmptyState).
+/// What the sidebar shows under its strip: a tab's, or nothing open (ChatSidebarEmptyState).
 #derive(Eq)
 pub enum SidebarPanel {
   PanelItem(SidebarItem)
-  PanelContext
-  PanelFiles
-  PanelWorkers
   PanelEmpty
 }
 
@@ -187,6 +188,11 @@ pub fn SidebarView::active(self : SidebarView) -> String {
 /// What is done to the sidebar's tabs, each by its id.
 #derive(Eq)
 pub enum SidebarAct {
+  OpenAsc(String, String)
+  AscFeed(comma_protocol::AscSnapshot)
+  AscDo(String, String)
+  AscTask(String, String, String)
+  AscDraft(String)
   SelectTab(String)
   CloseTab(String)
   CloseOtherTabs(String)
@@ -245,7 +251,7 @@ struct SidebarSession {
 }
 
 fn sidebar_session_new() -> SidebarSession {
-  SidebarSession::{ open: false, tab: SidebarTab::Context, files: PreviewTabs::new(), pages: [], page_at: 0, histories: [], history_at: "", tabs: [], tab_at: "", pinned: [] }
+  SidebarSession::{ open: false, tab: SidebarTab::Browser, files: PreviewTabs::new(), pages: [], page_at: 0, histories: [], history_at: "", tabs: [], tab_at: "", pinned: [] }
 }
 
 ///|
@@ -267,13 +273,10 @@ pub struct SidebarBook {
   // the pages gone, `AppModel::browser_pages_all`)
   pages_rev : signals::Signal[Int]
   priv mut kept : Array[(String, SidebarSession)]
-  // (the hosts whose sidebar has been opened: each holds a session from then on (ChatSidebarContext.tsx `sessions`), so
-  // ⌥⌘B opens it again as it was; a host with none yet opens on a blank browser page, `toggleActive`)
-  priv mut opened : Array[String]
 }
 
 fn SidebarBook::new(host : String) -> SidebarBook {
-  SidebarBook::{ host: signals::signal(host), histories: signals::signal([]), history_at: signals::signal(""), tabs: signals::signal([]), tab_at: signals::signal(""), pinned: signals::signal([]), terminals: signals::signal([]), control: signals::signal([]), pages_rev: signals::signal(0), kept: [], opened: [] }
+  SidebarBook::{ host: signals::signal(host), histories: signals::signal([]), history_at: signals::signal(""), tabs: signals::signal([]), tab_at: signals::signal(""), pinned: signals::signal([]), terminals: signals::signal([]), control: signals::signal([]), pages_rev: signals::signal(0), kept: [] }
 }
 
 ///|
@@ -332,7 +335,7 @@ pub fn AppModel::sidebar_items(self : AppModel) -> Array[SidebarItem] {
       all.push(SidebarItem::SideHistory(h))
     }
   }
-  of_kinds(5, 7)
+  of_kinds(5, 8)
   for p in self.ui.browser_tabs.get() {
     all.push(SidebarItem::SidePage(p))
   }
@@ -355,7 +358,7 @@ pub fn AppModel::sidebar_items(self : AppModel) -> Array[SidebarItem] {
 
 ///|
 /// The sidebar beside the route now. What is chosen and has nothing to show falls to the first tab there is, so it is
-/// never empty beside open tabs; with none, the Task's context beside a Task, else nothing open.
+/// never empty beside open tabs; with none, nothing open.
 pub fn AppModel::sidebar_view(self : AppModel) -> SidebarView {
   let items = self.sidebar_items()
   let host = self.sidebar.host.get()
@@ -364,7 +367,6 @@ pub fn AppModel::sidebar_view(self : AppModel) -> SidebarView {
     SidebarTab::History => self.sidebar.history_at.get()
     SidebarTab::Browser => "page:\{self.ui.browser_at.get()}"
     SidebarTab::Tabs => self.sidebar.tab_at.get()
-    _ => ""
   }
   let mut panel = if items.length() > 0 { SidebarPanel::PanelItem(items[0]) } else { SidebarPanel::PanelEmpty }
   for i in items {
@@ -372,18 +374,7 @@ pub fn AppModel::sidebar_view(self : AppModel) -> SidebarView {
       panel = SidebarPanel::PanelItem(i)
     }
   }
-  match self.sidebar_tab.get() {
-    SidebarTab::Files => if want == "" { panel = SidebarPanel::PanelFiles }
-    SidebarTab::Workers => panel = SidebarPanel::PanelWorkers
-    SidebarTab::Context => if find_task(self.tasks.get(), host) != None { panel = SidebarPanel::PanelContext }
-    _ => ()
-  }
   SidebarView::{ host, items, pinned: self.sidebar.pinned.get(), panel }
-}
-
-// (whether the sidebar beside the route has been opened on its host before: it holds a session)
-fn AppModel::sidebar_has_session(self : AppModel) -> Bool {
-  self.sidebar.opened.contains(signals::untracked(fn() { self.sidebar.host.get() }))
 }
 
 fn AppModel::sidebar_now(self : AppModel) -> SidebarView {
@@ -415,16 +406,6 @@ fn AppModel::sidebar_read(self : AppModel) -> Array[Effect] {
 }
 
 fn AppModel::sidebar_opened(self : AppModel, open : Bool) -> Unit {
-  if open {
-    let host = signals::untracked(fn() { self.sidebar.host.get() })
-    if !self.sidebar.opened.contains(host) {
-      // (as many as the sessions kept, the oldest let go first)
-      if self.sidebar.opened.length() >= sidebar_hosts_kept {
-        let _ = self.sidebar.opened.remove(0)
-      }
-      self.sidebar.opened.push(host)
-    }
-  }
   if signals::untracked(fn() { self.right_sidebar_open.get() }) != open {
     self.right_sidebar_open.set(open)
     self.refold()
@@ -479,7 +460,12 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
     }
     closed = true
     match i {
-      SidebarItem::SideFile(k) => self.more.preview_tabs.set(signals::untracked(fn() { self.more.preview_tabs.get() }).close(k))
+      SidebarItem::SideFile(k) => {
+        self.more.preview_tabs.set(signals::untracked(fn() { self.more.preview_tabs.get() }).close(k))
+        if k.starts_with("att:station:") {
+          for e in self.apply_more(MoreAct::Do(MoreCmd::CancelStationPreview(k))) { fx.push(e) }
+        }
+      }
       SidebarItem::SideHistory(h) => {
         let keep : Array[HistoryTab] = []
         let mut at = 0
@@ -556,7 +542,7 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
     return fx
   }
   if self.sidebar_now().items.length() == 0 {
-    self.sidebar_tab.set(SidebarTab::Context)
+    self.sidebar_tab.set(SidebarTab::Browser)
     self.sidebar_opened(false)
     return fx
   }
@@ -569,7 +555,6 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
       SidebarTab::History => histories
       SidebarTab::Browser => pages
       SidebarTab::Tabs => signals::untracked(fn() { self.sidebar.tab_at.get() }) != ""
-      _ => false
     }
     if !stays {
       if pages || histories || files {
@@ -693,7 +678,7 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
         return []
       }
       let title = match find_task(signals::untracked(fn() { self.tasks.get() }), id) { Some(t) => t.title; None => signals::untracked(fn() { self.thread_title(id) }) }
-      self.sidebar_open_tab(SideTab::Task(TaskTab::{ task: id, title }))
+      self.sidebar_open_tab(SideTab::Task(TaskTab::{ task: id, title, group: "" }))
     }
     SidebarAct::ExpandTask(id) => {
       let fx = self.sidebar_close(["task:" + id])
@@ -744,6 +729,18 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
         }
       }
       self.sidebar_open_tab(SideTab::Link(LinkTab::{ kind, href: at, title }))
+    }
+    SidebarAct::OpenAsc(ws, name) => self.open_asc(ws, name)
+    SidebarAct::AscFeed(value) => { self.asc.set(value); [] }
+    SidebarAct::AscDo(op, arg) => [Effect::Asc(self.asc.untracked().workspace, op, arg)]
+    SidebarAct::AscTask(group, task, title) => self.sidebar_open_tab(SideTab::Task(TaskTab::{ group, task, title }))
+    SidebarAct::AscDraft(prompt) => {
+      let thread = sidebar_host(self.route.untracked())
+      if thread.starts_with("place:") || thread == "" { return [] }
+      let next = router_draft_with(self.draft_for(thread), prompt)
+      let effects = self.apply_more(MoreAct::Do(MoreCmd::SetDraft(thread, next)))
+      self.fill_composer(thread, next)
+      effects
     }
     SidebarAct::OpenApp(a) => self.sidebar_open_tab(SideTab::App(a))
     SidebarAct::PageAt(id, url, title) => {
@@ -1298,7 +1295,6 @@ fn AppModel::sidebar_pages_held(self : AppModel) -> Unit {
 // (another account or workspace: no conversation's sidebar kept, no page an Agent's)
 fn AppModel::sidebar_forget(self : AppModel) -> Unit {
   self.sidebar.kept.clear()
-  self.sidebar.opened.clear()
   self.sidebar_put(sidebar_session_new())
   self.sidebar.control.set([])
   self.sidebar.terminals.set([])
@@ -1334,6 +1330,9 @@ pub fn ScreenChoice::actions(self : ScreenChoice, control : Bool, pose : String)
       }
     }
   }
+  for p in duo_postures {
+    if self.poses.contains(p.0) && p.0 != pose { out.push(p.1) }
+  }
   let now = if pose == "" { "open" } else { pose }
   for pair in screen_poses {
     if self.poses.contains(pair.0) && pair.0 != now { out.push(pair.1) }
@@ -1342,3 +1341,33 @@ pub fn ScreenChoice::actions(self : ScreenChoice, control : Bool, pose : String)
 }
 
 pub let screen_poses : Array[(String, String)] = [("closed", "fold"), ("book", "half_fold"), ("open", "unfold")]
+
+// screen-postures.ts: id, action/message suffix, panel, orientation, hinge opening.
+pub let duo_postures : Array[(String, String, String, Int, Int)] = [
+  ("coverPortrait", "posture_cover_portrait", "cover", 0, 0),
+  ("coverLandscape", "posture_cover_landscape", "cover", 90, 0),
+  ("tent", "posture_tent", "cover", 90, 60),
+  ("laptop", "posture_laptop", "inner", 0, 110),
+  ("innerLandscape", "posture_inner_landscape", "inner", 90, 180),
+  ("innerPortrait", "posture_inner_portrait", "inner", 0, 180),
+]
+
+pub fn duo_standing(pose : String, orientation : Int, hinge : Option[Int]) -> String {
+  let wide = orientation == 90 || orientation == 270
+  if pose == "closed" || pose == "" {
+    if !wide { "coverPortrait" } else if hinge.unwrap_or(0) > 30 { "tent" } else { "coverLandscape" }
+  } else if wide { "innerLandscape" } else if hinge.unwrap_or(180) <= 145 { "laptop" } else { "innerPortrait" }
+}
+
+// duoPostureShown: keep a choice through the sweep, then follow another
+// fold or a measured angle. A locked picture need not turn with the device.
+pub fn duo_posture_shown(chosen : String, reached : Bool, pose : String, orientation : Int, hinge : Option[Int]) -> String {
+  let standing = duo_standing(pose, orientation, hinge)
+  for p in duo_postures {
+    if p.0 == chosen {
+      let same = pose == "" || (pose == "closed") == (p.2 == "cover")
+      if !reached || (same && (hinge is None || standing == chosen)) { return chosen }
+    }
+  }
+  standing
+}

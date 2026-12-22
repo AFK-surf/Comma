@@ -220,4 +220,70 @@ defmodule CommaWeb.ProactiveOtpFastPathTest do
 
     assert msg =~ "Linear Security 验证码：654321"
   end
+
+  test "verification_code_payload builds structured payload when unique code matches text" do
+    matter =
+      fresh_mail(%{
+        "title" => "Acme Cloud verification code 482910",
+        "facts" => %{
+          "messageTimestamp" =>
+            DateTime.from_unix!(@now_ms - 90_000, :millisecond) |> DateTime.to_iso8601(),
+          "sender" => "Acme Cloud <no-reply@acme.example>"
+        },
+        "context" => %{"text" => "Your Acme Cloud verification code is 482910."}
+      })
+
+    assert %{"code" => "482910", "service" => "Acme Cloud"} ==
+             ProactiveOtpFastPath.verification_code_payload(
+               matter,
+               "Acme Cloud 验证码：482910。如果不是你本人操作，请忽略并检查账号安全。"
+             )
+
+    # When no sender exists and title contains the code, omit service so it never leaks plaintext code.
+    no_sender =
+      fresh_mail(%{
+        "title" => "Verification code 482910",
+        "context" => %{"text" => "Your verification code is 482910."}
+      })
+
+    payload =
+      ProactiveOtpFastPath.verification_code_payload(
+        no_sender,
+        "Your verification code is 482910."
+      )
+
+    assert payload == %{"code" => "482910"}
+
+    # Fail-closed when code is missing from text or ambiguous.
+    assert is_nil(ProactiveOtpFastPath.verification_code_payload(matter, "No code here."))
+
+    ambiguous =
+      put_in(matter, ["context", "text"], "Verification code: 482910\nBackup code: 112233")
+
+    assert is_nil(ProactiveOtpFastPath.verification_code_payload(ambiguous, "482910"))
+  end
+
+  test "Proactive.inline_source_link appends localized inline link only for valid absent http(s) URLs" do
+    url = "https://mail.example.com/inbox/msg-1"
+
+    assert CommaWeb.Proactive.inline_source_link("Acme Cloud 验证码：482910。", url, "zh-CN") ==
+             "Acme Cloud 验证码：482910。 [原邮件](https://mail.example.com/inbox/msg-1)"
+
+    assert CommaWeb.Proactive.inline_source_link("Your code is 482910.", url, "en-US") ==
+             "Your code is 482910. [Original email](https://mail.example.com/inbox/msg-1)"
+
+    assert CommaWeb.Proactive.inline_source_link("Your code is 482910.", url, nil) ==
+             "Your code is 482910. [Original email](https://mail.example.com/inbox/msg-1)"
+
+    # Already present in body -> no duplicate
+    existing = "Your code is 482910. [Original email](#{url})"
+    assert CommaWeb.Proactive.inline_source_link(existing, url, "en") == existing
+
+    # Invalid or missing URL -> unchanged
+    assert CommaWeb.Proactive.inline_source_link("Code 482910.", "javascript:alert(1)", "en") ==
+             "Code 482910."
+
+    assert CommaWeb.Proactive.inline_source_link("Code 482910.", "", "zh-CN") == "Code 482910."
+    assert CommaWeb.Proactive.inline_source_link("Code 482910.", nil, "zh-CN") == "Code 482910."
+  end
 end

@@ -1433,6 +1433,10 @@ defmodule CommaWeb.ProactiveMailTest do
   end
 
   test "mail one-shot uses fresh evidence and the shared test clock", f do
+    alias SalixAgent.DecideFixture
+    DecideFixture.put_env(:llm_metering_mod, DecideFixture.Meter)
+    DecideFixture.put_env(:decide_test_pid, SystemsRuntime.Proc.self())
+
     decision!()
     run_at = SystemsClock.utc_now() |> DateTime.add(3600) |> DateTime.to_iso8601()
 
@@ -1456,6 +1460,13 @@ defmodule CommaWeb.ProactiveMailTest do
 
     assert_received {:mail_decision, _, request}
 
+    assert_received {:decision_meter_after,
+                     %{
+                       entrypoint: "home_mail_followup_recheck",
+                       settlement: "record",
+                       actor_type: "system"
+                     }}
+
     assert request["state"]["source"]["messages"] |> hd() |> Map.fetch!("body") =~
              "Please approve"
 
@@ -1464,6 +1475,22 @@ defmodule CommaWeb.ProactiveMailTest do
     assert reminder =~ "A reminder: "
     assert {:error, :not_found} = SalixCluster.Schedules.get(id)
     assert {:ok, %{fired: []}} = SalixCluster.Schedules.run_once(now: scheduled["run_at"] + 1)
+  end
+
+  test "a recheck never asks about the stored quiet-hours code", f do
+    decision!()
+    run_at = SystemsClock.utc_now() |> DateTime.add(3600) |> DateTime.to_iso8601()
+
+    # Rows written before `snooze_cause` hold the code as their reason.
+    assert {:ok, scheduled} =
+             ProactiveMail.schedule(
+               %{"message_id" => "m1", "run_at" => run_at, "reason" => "quiet_hours"},
+               f.ctx
+             )
+
+    assert {:ok, %{failed: []}} = SalixCluster.Schedules.run_once(now: scheduled["run_at"])
+    assert_received {:mail_decision, _, request}
+    refute Jason.encode!(request["state"]) =~ "quiet_hours"
   end
 
   defp linked_task!(f) do
@@ -1808,14 +1835,6 @@ defmodule CommaWeb.ProactiveMailTest do
     now = SystemsClock.system_time(:millisecond)
     {:ok, workspace} = Comma.Workspaces.get_by_group(f.ctx.group_id)
     {:ok, _, _ctx, _home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
-
-    assert {:ok, %{"level" => "all"}} =
-             CommaWeb.Proactive.set_stillfail_notification_level(
-               f.user,
-               %{},
-               f.ctx.group_id,
-               "all"
-             )
 
     {:ok, token} =
       SalixEnv.ConnectorTokens.create_group_connector_token(

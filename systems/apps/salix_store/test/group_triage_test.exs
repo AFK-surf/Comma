@@ -280,6 +280,25 @@ defmodule SalixStore.GroupTriageTest do
     end
   end
 
+  test "a database that does not answer neither grants nor refuses the write" do
+    down =
+      start_supervised!(
+        {Repo, name: nil, port: 1, pool_size: 1, queue_target: 1, queue_interval: 1, log: false}
+      )
+
+    live = Repo.put_dynamic_repo(down)
+
+    try do
+      for store <- [GroupTriage, SalixStore.SlackGroupTriage],
+          grant <- [[], [handoff: true, check_superseded: true]] do
+        assert {:error, %DBConnection.ConnectionError{reason: :queue_timeout}} =
+                 store.confirm_send_authority(%{id: "ltb_1", lease_holder: "w1"}, grant)
+      end
+    after
+      Repo.put_dynamic_repo(live)
+    end
+  end
+
   test "the write to the chat is granted under the batch's lock, to its claim holder only" do
     source("grp_rd", "con_rd", %{provider: "lark"})
     {:ok, _chat} = add("grp_rd", "con_rd", "oc_rd", "lark")

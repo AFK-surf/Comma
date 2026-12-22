@@ -210,13 +210,11 @@ test "Command palette: ⌘K opens it over the page, words filter it, Enter runs 
   t.dispose()
 }
 
-test "Chat Sidebar and cards: the tabs, the question answered into its receipt, the request's fields" {
+test "chat cards: the question answered into its receipt, the request's fields" {
   let m = comma_app_state::AppModel::new(chat=comma_app_state::fixture_card_chat())
-  let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
   let t = page(m)
   t.run_for(300.0)
   debug_assert(shows(t, "这个版本要怎么发布？") && shows(t, msg("chat_question_recommended")) && shows(t, "release/1.4 发布进度") && shows(t, "外滩智选假日酒店") && shows(t, "Linear API key"), "the cards: \{joined(drawn_words(t))}")
-  debug_assert(shows(t, "整理 Q4 季度报告") && shows(t, "预订下周上海出差行程"), "the workers running")
   // (the conversation opens at its newest message: the question, above it, scrolled into sight first)
   let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
   // (the card's own words in the thread, not the dock's line naming the same open question under it)
@@ -232,9 +230,6 @@ test "Chat Sidebar and cards: the tabs, the question answered into its receipt, 
   t.tap_text(msg("chat_question_send"))
   t.run_for(600.0)
   debug_assert(m.card_state(comma_app_state::sample_question).answer == comma_app_state::CardAnswer::Picked("now") && shows(t, "直接发布生产"), "the receipt")
-  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
-  t.run_for(400.0)
-  debug_assert(shows(t, "smoke-brief.md"), "the task's files")
   t.dispose()
 }
 

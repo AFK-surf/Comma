@@ -3,8 +3,9 @@ import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { jsonResponse, WebSettings } from "./settingsHarness";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { useChannelsCategory } from "../components/channels/useChannelsCategory";
+import { SettingsCategory } from "./settingsHarness";
 
 const workspaceId = "wsp_signal";
 const platform = "+15550100001";
@@ -13,14 +14,10 @@ const command = "comma connect ABCD-EFGH";
 
 beforeEach(() => {
   installNativeBridgeMock({ platform: "web" });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => jsonResponse({ data: [] }))
-  );
 });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 const setting = (id: string) =>
@@ -56,6 +53,14 @@ function value(
   };
 }
 
+function ChannelsPage() {
+  return (
+    <SettingsCategory
+      category={useChannelsCategory({ active: true, personalChannels: true })}
+    />
+  );
+}
+
 /** Settings › Channels over a core whose Signal is `signal`; the calls it gets are noted. */
 async function channels(signal: SignalValue) {
   const calls: [string, unknown][] = [];
@@ -84,8 +89,7 @@ async function channels(signal: SignalValue) {
     },
   });
   const user = userEvent.setup();
-  render(<WebSettings core={core} />);
-  await user.click(await screen.findByRole("button", { name: "Channels" }));
+  render(core.wrap(<ChannelsPage />));
   await waitFor(() => expect(setting("signal.connection")).not.toBeNull());
   const named = (name: string) => calls.filter(([n]) => n === name).map(([, p]) => p);
   return { core, user, named };

@@ -1,0 +1,92 @@
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+test "P-380 a second window pauses and replaces the first, disposal releases the last" {
+  let a = player::Media::new(key="pip-first")
+  let b = player::Media::new(key="pip-last")
+  let first = signals::signal(false)
+  let last = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = media_player_node(p, layer, a, pip=first)
+    let _ = media_player_node(p, layer, b, pip=last)
+  })
+  let nv = opened_video(t, a, 640.0, 360.0)
+  t.set_player(nv.id(), playing=true)
+  t.run_for(200.0)
+  first.set(true)
+  t.run_shown(400.0)
+  debug_assert(first.get() && a.status().playing, "first playing")
+  last.set(true)
+  t.run_shown(400.0)
+  debug_assert(!first.get() && last.get(), "only the second remains")
+  debug_assert(t.views().contains("control \{nv.id()} 2 0"), "native pause requested")
+  t.dispose()
+  debug_assert(!last.get(), "owner released")
+}
+
+test "P-380 automatic window, sticky on scroll back, suppress reopening until seen" {
+  let m = player::Media::new(key="pip-scroll")
+  let pip = signals::signal(false)
+  let seen = signals::signal(false)
+  let returns = signals::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(440.0)))
+      let _ = media_player_node(row, layer, m, pip~, seen=fn() { seen.get() }, return_to=fn() { returns.v = returns.v + 1 })
+    })
+  })
+  let nv = opened_video(t, m, 640.0, 360.0)
+  debug_assert(!pip.get(), "paused outside")
+  seen.set(true)
+  t.set_player(nv.id(), playing=true)
+  t.run_shown(200.0)
+  debug_assert(!pip.get(), "playing in view")
+  for action in ["Play here", "Back to video", "Full window", "Close"] {
+    seen.set(false)
+    t.run_shown(500.0)
+    debug_assert(pip.get(), "floats when scrolled out")
+    seen.set(true)
+    t.run_shown(200.0)
+    debug_assert(pip.get(), "stays after scrolling back")
+    seen.set(false)
+    hover(t, rect_of(t, view::Role::Region, "Picture in picture"))
+    t.click(view::Role::Button, label=action)
+    t.run_shown(500.0)
+    debug_assert(!pip.get(), "stays closed while outside: " + action)
+    if action == "Play here" { debug_assert(returns.v == 0, "no scroll") }
+    if action == "Full window" {
+      debug_assert(t.query(view::Role::Group, label="Video") is Some(_), "expanded")
+      t.key(ui::key_escape)
+      t.run_shown(500.0)
+      debug_assert(!pip.get(), "no reopening until visible")
+    }
+    seen.set(true)
+    t.run_shown(200.0)
+  }
+  debug_assert(returns.v == 2, "only Return and Full window reveal the player")
+  t.set_player(nv.id(), playing=false)
+  t.run_for(200.0)
+  t.set_player(nv.id(), playing=true)
+  t.run_for(200.0)
+  seen.set(false)
+  t.run_for(500.0)
+  debug_assert(pip.get(), "pause acknowledged, subsequent playback can float again")
+  t.dispose()
+}
+
+test "P-380 replacement calls the outgoing pause callback once" {
+  let first = signals::signal(true)
+  let last = signals::signal(false)
+  let pauses = signals::ref_new(0)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    own_pip(p, first, fn() { pauses.v = pauses.v + 1; first.set(false) })
+    own_pip(p, last, fn() { last.set(false) })
+  })
+  last.set(true)
+  t.run_shown(200.0)
+  debug_assert(pauses.v == 1 && !first.get() && last.get(), "paused once")
+  t.dispose()
+  debug_assert(active_pip.v is None, "no stale callback")
+}

@@ -341,7 +341,7 @@ pub struct LocalDroppedFile {
 
 ///|
 /// Admit local disk paths against the 512 MiB per-file ceiling and 50-file per-message cap.
-pub fn admit_local_paths(already : Int, files : Array[LocalDroppedFile]) -> (Array[LocalDroppedFile], Array[Refusal]) {
+pub fn admit_local_paths(already : Int, files : Array[LocalDroppedFile], max_bytes~ : Int64 = ATTACH_STREAM_MAX) -> (Array[LocalDroppedFile], Array[Refusal]) {
   let taken : Array[LocalDroppedFile] = []
   let refused : Array[Refusal] = []
   let mut count = if already < 0 { 0 } else { already }
@@ -354,7 +354,7 @@ pub fn admit_local_paths(already : Int, files : Array[LocalDroppedFile]) -> (Arr
       refused.push(Refusal::Empty(f.name))
       continue
     }
-    if f.size > ATTACH_STREAM_MAX {
+    if f.size > max_bytes {
       refused.push(Refusal::TooLarge(f.name, f.size))
     } else if count >= ATTACH_FILES_MAX {
       refused.push(Refusal::TooMany(f.name))
@@ -1070,7 +1070,7 @@ pub fn take_dropped_paths(bridge : comma_bridge::Bridge, thread : String, paths 
     let name = if p.dir && !base.ends_with("/") { base + "/" } else { base }
     locals.push(LocalDroppedFile::{ name, path: p.path, size: p.size.to_int64(), dir: p.dir })
   }
-  let (admitted, refused) = admit_local_paths(thread_attach_count(m, thread) + files_host_pending_count(thread), locals)
+  let (admitted, refused) = admit_local_paths(thread_attach_count(m, thread) + files_host_pending_count(thread), locals, max_bytes=if bridge.attachment_station(thread) != "" { comma_app_state::station_file_limit } else { ATTACH_STREAM_MAX })
   if admitted.length() == 0 {
     ended(false, refused)
     return

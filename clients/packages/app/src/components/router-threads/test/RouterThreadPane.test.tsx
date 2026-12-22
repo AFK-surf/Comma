@@ -2,7 +2,15 @@ import type { ChatThreadSummary } from "@comma/chat-contract";
 import type { ChatMessage } from "@comma/core/chat";
 import type { RouterThreadMessagesValue } from "@comma/core/contract";
 import type { ResolvedConversationRef } from "@comma/core/chat";
-import { act, cleanup, render, screen, waitFor } from "@comma/test-utils/render";
+import { messageMarkdown } from "@comma/core/markdown";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@comma/test-utils/render";
 import {
   Outlet,
   RouterProvider,
@@ -12,6 +20,7 @@ import {
   createRouter,
 } from "@tanstack/react-router";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
+import { stubProperty } from "@comma/test-utils/stub-property";
 import { testEpoch } from "@comma/test-utils/test-clock";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
@@ -27,6 +36,7 @@ afterEach(() => {
   olderLoaded = false;
   announcesTask = false;
   sendGate = undefined;
+  codeEligible = undefined;
 });
 
 const target = { conversationId: "cnv_router", groupId: "grp_1", workspaceId: "wsp_1" };
@@ -69,6 +79,27 @@ let failSend = false;
 let olderLoaded = false;
 let announcesTask = false;
 let sendGate: Promise<never> | undefined;
+let codeEligible: ChatMessage["proactiveReceiptEligible"];
+
+/** A proactive message with a code and a link, as the thread's own reply. */
+function codeMessage(id: string): ChatMessage {
+  const parts: NonNullable<ChatMessage["parts"]> = [
+    { kind: "markdown", text: "Code " },
+    {
+      kind: "verification-code",
+      code: "482910",
+      matchedText: "482910",
+      messageId: id,
+    },
+    { kind: "markdown", text: ". [Mail](https://mail.example.com/1)" },
+  ];
+  return {
+    ...message(id, "assistant", "Code 482910. [Mail](https://mail.example.com/1)"),
+    markdown: messageMarkdown(parts) as ChatMessage["markdown"],
+    parts,
+    ...(codeEligible ? { proactiveReceiptEligible: codeEligible } : {}),
+  };
+}
 
 function detail(rootMessageId: string): RouterThreadMessagesValue {
   return {
@@ -80,6 +111,7 @@ function detail(rootMessageId: string): RouterThreadMessagesValue {
         ? [message(`${rootMessageId}_r0`, "user", "Which machines are in scope?")]
         : []),
       message(`${rootMessageId}_r1`, "assistant", "Checked the three machines."),
+      ...(codeEligible ? [codeMessage(`${rootMessageId}_code`)] : []),
       ...(announcesTask
         ? [
             {
@@ -174,6 +206,31 @@ function setup({
 }
 
 describe("RouterThreadPane", () => {
+  it("says a proactive reply's code was copied and its link opened", async () => {
+    codeEligible = "code";
+    stubProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    const { core } = setup();
+    fireEvent.click(await screen.findByTestId("chat-verification-code"));
+    const used = {
+      groupId: "grp_1",
+      conversationId: "cnv_router",
+      messageId: "root_b_code",
+    };
+    await waitFor(() =>
+      expect(core.sentTo("chat.recordProactiveInteraction")).toEqual([
+        { ...used, action: "copied" },
+      ])
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Mail" }));
+    expect(core.sentTo("chat.recordProactiveInteraction")).toEqual([
+      { ...used, action: "copied" },
+      { ...used, action: "link_opened" },
+    ]);
+  });
+
   it("gives a reply that failed to send back to the composer", async () => {
     failSend = true;
     const { core } = setup();

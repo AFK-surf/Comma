@@ -96,6 +96,30 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
               }
             }
 
+          # A handoff reply that names only a bot ID resolves it here.
+          "/api/bots.info" ->
+            {:ok, raw, _conn} = read_body(conn)
+            bot_id = URI.decode_query(raw)["bot"]
+
+            SystemsRuntime.Proc.send(
+              SystemsRuntime.fetch_env!(:salix_im, :triage_route_test_pid),
+              {:bots_info, bot_id}
+            )
+
+            cond do
+              SystemsRuntime.get_env(:salix_im, :triage_route_bots_info_down) ->
+                :server_error
+
+              bot_id == "B_HANDOFF_APP" ->
+                %{"ok" => true, "bot" => %{"user_id" => "U_HANDOFF_APP"}}
+
+              bot_id == "B_OTHER_BOT" ->
+                %{"ok" => true, "bot" => %{"user_id" => "U_RELAY_BOT"}}
+
+              true ->
+                %{"ok" => false, "error" => "bot_not_found"}
+            end
+
           # Ingress marks every delivered @-mention with :eyes:; an answered
           # question card swaps :bell: for :white_check_mark:.
           path when path in ["/api/reactions.add", "/api/reactions.remove"] ->
@@ -120,7 +144,8 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
             %{"ok" => false, "error" => "unexpected_test_request"}
         end
 
-      conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(body))
+      status = if body == :server_error, do: 503, else: 200
+      conn |> put_resp_content_type("application/json") |> send_resp(status, Jason.encode!(body))
     end
   end
 
@@ -378,6 +403,262 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
 
     assert Repo.query!("SELECT thread_key, message_ids FROM slack_group_triage_batches").rows ==
              [["", ["1787019050.000001"]]]
+  end
+
+  test "directed_elsewhere double callback (message + app_mention / retry) stores once with directed_elsewhere flag and never delivers directly",
+       %{connect: connect} do
+    on_group_slack_triage!(connect)
+    ts = "1787019300.000001"
+
+    msg_env =
+      connect
+      |> root_envelope("Ev-de-msg-1")
+      |> put_in(["event", "ts"], ts)
+      |> put_in(["event", "event_ts"], ts)
+      |> put_in(["event", "text"], "<@U_ALICE> we decided to freeze deploys on Fridays")
+
+    mention_env =
+      msg_env
+      |> Map.put("event_id", "Ev-de-mention-1")
+      |> put_in(["event", "type"], "app_mention")
+
+    retry_env = Map.put(msg_env, "event_id", "Ev-de-msg-retry")
+
+    assert callback(connect, msg_env) == {:error, :ignored}
+    assert callback(connect, mention_env) == {:error, :ignored}
+    assert callback(connect, retry_env) == {:error, :ignored}
+    refute_received {:explicit_mention_delivery, _, _, _}
+
+    assert [[["1787019300.000001"], [stored]]] =
+             Repo.query!("SELECT message_ids, messages_json FROM slack_group_triage_batches").rows
+
+    assert stored["message_id"] == ts
+    assert stored["directed_elsewhere"] == true
+    assert stored["text"] =~ "freeze deploys on Fridays"
+  end
+
+  test "directed_elsewhere skips task-bound, participating, left, legacy-owned, and unavailable-owner threads, while legacy connect without generation observes enabled channels only",
+       %{connect: connect} do
+    on_group_slack_triage!(connect)
+    channel = connect["approved_channel_id"]
+
+    # 1. Task-bound thread -> skipped
+    task_root = "1787019400.000001"
+
+    {:ok, _binding} =
+      CasRecord.create(
+        Keys.ctl_im_slack_thread_binding(
+          connect["group_id"],
+          connect["connect_id"],
+          channel,
+          task_root
+        ),
+        %{
+          "version" => 3,
+          "provider" => "slack",
+          "binding_type" => "task",
+          "binding_status" => "active",
+          "group_id" => connect["group_id"],
+          "connect_id" => connect["connect_id"],
+          "channel_id" => channel,
+          "thread_ts" => task_root,
+          "conversation_id" => SalixStore.Ids.new_conversation_id()
+        }
+      )
+
+    task_reply =
+      connect
+      |> root_envelope("Ev-de-task-bound")
+      |> put_in(["event", "ts"], "1787019401.000001")
+      |> put_in(["event", "event_ts"], "1787019401.000001")
+      |> put_in(["event", "thread_ts"], task_root)
+      |> put_in(["event", "text"], "<@U_ALICE> task thread note")
+
+    assert callback(connect, task_reply) == {:error, :ignored}
+
+    # 2. Router participating thread -> skipped
+    part_root = "1787019410.000001"
+
+    assert :ok =
+             SalixStore.SlackRouterThreadParticipations.mark_participating(
+               connect["group_id"],
+               connect["connect_id"],
+               connect["workspace_id"],
+               connect["bot_user_id"],
+               channel,
+               part_root
+             )
+
+    part_reply =
+      connect
+      |> root_envelope("Ev-de-participating")
+      |> put_in(["event", "ts"], "1787019411.000001")
+      |> put_in(["event", "event_ts"], "1787019411.000001")
+      |> put_in(["event", "thread_ts"], part_root)
+      |> put_in(["event", "text"], "<@U_ALICE> participating thread note")
+
+    assert callback(connect, part_reply) == {:error, :ignored}
+
+    # 3. Router left thread -> skipped
+    left_root = "1787019420.000001"
+
+    assert :ok =
+             SalixStore.SlackRouterThreadParticipations.mark_left(
+               connect["group_id"],
+               connect["connect_id"],
+               connect["workspace_id"],
+               connect["bot_user_id"],
+               channel,
+               left_root
+             )
+
+    left_reply =
+      connect
+      |> root_envelope("Ev-de-left")
+      |> put_in(["event", "ts"], "1787019421.000001")
+      |> put_in(["event", "event_ts"], "1787019421.000001")
+      |> put_in(["event", "thread_ts"], left_root)
+      |> put_in(["event", "text"], "<@U_ALICE> left thread note")
+
+    assert callback(connect, left_reply) == {:error, :ignored}
+
+    # 4. Legacy-owned command thread -> skipped
+    cmd_root = human_mention_envelope(connect, "Ev-de-cmd-root", "1787019430.000001")
+    assert callback(connect, cmd_root) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, _, _})
+
+    cmd_reply =
+      connect
+      |> root_envelope("Ev-de-cmd-reply")
+      |> put_in(["event", "ts"], "1787019431.000001")
+      |> put_in(["event", "event_ts"], "1787019431.000001")
+      |> put_in(["event", "thread_ts"], "1787019430.000001")
+      |> put_in(["event", "text"], "<@U_ALICE> command thread note")
+
+    assert callback(connect, cmd_reply) == {:error, :ignored}
+
+    # 5. Provisioned connect with missing connect_generation (owner lookup :unavailable) -> skipped
+    bad_gen_connect = update_connect!(connect, %{"connect_generation" => ""})
+
+    bad_gen_msg =
+      bad_gen_connect
+      |> root_envelope("Ev-de-bad-gen")
+      |> put_in(["event", "ts"], "1787019440.000001")
+      |> put_in(["event", "event_ts"], "1787019440.000001")
+      |> put_in(["event", "text"], "<@U_ALICE> unreadable owner")
+
+    assert callback(bad_gen_connect, bad_gen_msg) == {:error, :ignored}
+
+    refute_received {:explicit_mention_delivery, _, _, _}
+    assert Repo.query!("SELECT message_ids FROM slack_group_triage_batches").rows == []
+
+    # 6. Legacy connect without connect_generation observes enabled channel, skips unwatched channel
+    legacy_connect =
+      update_connect!(connect, %{
+        "triage_provisioned_at" => 0,
+        "approved_channel_id" => "",
+        "connect_generation" => ""
+      })
+
+    legacy_unwatched =
+      legacy_connect
+      |> root_envelope("Ev-de-legacy-unwatched")
+      |> put_in(["event", "channel"], "C_NOT_WATCHED")
+      |> put_in(["event", "ts"], "1787019450.000001")
+      |> put_in(["event", "event_ts"], "1787019450.000001")
+      |> put_in(["event", "text"], "<@U_ALICE> unwatched channel note")
+
+    assert callback(legacy_connect, legacy_unwatched) == {:error, :ignored}
+    assert Repo.query!("SELECT message_ids FROM slack_group_triage_batches").rows == []
+
+    legacy_watched =
+      legacy_connect
+      |> root_envelope("Ev-de-legacy-watched")
+      |> put_in(["event", "channel"], channel)
+      |> put_in(["event", "ts"], "1787019451.000001")
+      |> put_in(["event", "event_ts"], "1787019451.000001")
+      |> put_in(["event", "text"], "<@U_ALICE> legacy watched note")
+
+    assert callback(legacy_connect, legacy_watched) == {:error, :ignored}
+    refute_received {:explicit_mention_delivery, _, _, _}
+
+    assert [[["1787019451.000001"], [%{"directed_elsewhere" => true}]]] =
+             Repo.query!("SELECT message_ids, messages_json FROM slack_group_triage_batches").rows
+  end
+
+  test "directed_elsewhere allows unjoined thread ({:ok, :unknown}) and stays retryable when participation lookup times out on a participating thread",
+       %{connect: connect} do
+    on_group_slack_triage!(connect)
+    channel = connect["approved_channel_id"]
+
+    # 1. Unjoined thread reply ({:ok, :unknown}) is observed with directed_elsewhere: true.
+    unjoined_reply =
+      connect
+      |> root_envelope("Ev-de-unjoined-thread")
+      |> put_in(["event", "ts"], "1787019501.000001")
+      |> put_in(["event", "event_ts"], "1787019501.000001")
+      |> put_in(["event", "thread_ts"], "1787019500.000001")
+      |> put_in(["event", "text"], "<@U_ALICE> unjoined thread decision")
+
+    assert callback(connect, unjoined_reply) == {:error, :ignored}
+    refute_received {:explicit_mention_delivery, _, _, _}
+
+    assert [[["1787019501.000001"], [%{"directed_elsewhere" => true}]]] =
+             Repo.query!("SELECT message_ids, messages_json FROM slack_group_triage_batches").rows
+
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+
+    # 2. A participating thread whose participation lookup times out stores
+    # zero rows. The message may hand the thread over, so Slack must retry it.
+    part_root = "1787019510.000001"
+
+    assert :ok =
+             SalixStore.SlackRouterThreadParticipations.mark_participating(
+               connect["group_id"],
+               connect["connect_id"],
+               connect["workspace_id"],
+               connect["bot_user_id"],
+               channel,
+               part_root
+             )
+
+    part_reply =
+      connect
+      |> root_envelope("Ev-de-part-timeout")
+      |> put_in(["event", "ts"], "1787019511.000001")
+      |> put_in(["event", "event_ts"], "1787019511.000001")
+      |> put_in(["event", "thread_ts"], part_root)
+      |> put_in(["event", "text"], "<@U_ALICE> participating thread during timeout")
+
+    parent = SystemsRuntime.Proc.self()
+
+    locker =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          Repo.query!("LOCK TABLE slack_router_thread_participations IN ACCESS EXCLUSIVE MODE")
+          SystemsRuntime.Proc.send(parent, :callback_participation_locked)
+
+          receive do
+            :unlock_callback_participation -> :ok
+          end
+        end)
+      end)
+
+    receive do
+      :callback_participation_locked -> :ok
+    end
+
+    callback_result =
+      try do
+        callback(connect, part_reply)
+      after
+        SystemsRuntime.Proc.send(locker.pid, :unlock_callback_participation)
+        Task.await(locker, :infinity)
+      end
+
+    assert callback_result == {:error, :slack_route_unavailable}
+    refute_received {:explicit_mention_delivery, _, _, _}
+    assert Repo.query!("SELECT message_ids FROM slack_group_triage_batches").rows == []
   end
 
   for family <- [:provisioned, :legacy] do
@@ -1413,6 +1694,592 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
       assert callback(connect, continuation) == {:ok, :accepted}
       settle_receive({:explicit_mention_delivery, _, _, _})
     end
+  end
+
+  # The production incident: a person hands a thread this Router speaks in to
+  # another app, that app posts 17 replies, and people ask follow-ups without
+  # a mention. Every reply and follow-up used to reach the Router.
+  for path <- [:legacy_owner, :participating_triage, :participating_unbound, :non_provisioned],
+      shape <- [:named, :bot_id] do
+    @tag handoff_path: path, handoff_shape: shape
+    test "#{path}/#{shape}: a thread handed to another app is quiet from that app's first reply",
+         %{connect: connect, handoff_path: path, handoff_shape: shape} do
+      on_group_slack_triage!(connect)
+      {connect, root_ts, identity} = handoff_thread!(connect, path)
+      ts = fn offset -> "1787020#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+
+      # Before the handoff, an unmentioned reply continues the thread.
+      before = thread_reply(connect, "Ev-handoff-before", ts.(1), root_ts, "先补充一个背景")
+      assert callback(connect, before) == {:ok, :accepted}
+      settle_receive({:explicit_mention_delivery, _, _, _})
+
+      address =
+        thread_reply(connect, "Ev-handoff-address", ts.(2), root_ts, "<@U_HANDOFF_APP> 这个线程交给你")
+
+      assert callback(connect, address) == {:error, :ignored}
+      assert participation(identity, :status) == :participating
+
+      for index <- 1..17 do
+        form =
+          if shape == :named, do: Enum.at([:user, :bot_profile], rem(index, 2)), else: :bot_id
+
+        reply =
+          handoff_app_reply(connect, "Ev-handoff-app-#{index}", ts.(10 + index), root_ts, form)
+
+        reply_ts = reply["event"]["ts"]
+        assert callback(connect, reply) == {:error, :ignored}
+        settle_receive({:mirrored, %{"message_ts" => ^reply_ts}})
+        assert participation(identity, :status) == :yielded
+      end
+
+      for index <- 1..3 do
+        follow_up =
+          thread_reply(
+            connect,
+            "Ev-handoff-follow-#{index}",
+            ts.(40 + index),
+            root_ts,
+            "那第 #{index} 步呢"
+          )
+
+        assert callback(connect, follow_up) == {:error, :ignored}
+      end
+
+      settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+
+      # Group triage could hand a batch to the Router, so it reads none of the
+      # yielded thread: no follow-up and no app reply.
+      assert triage_batch_count() == 0
+
+      # One bounded `bots.info` read resolves a bare bot ID while the handoff is
+      # pending. A reply that names its bot user needs none.
+      bot_reads = if shape == :bot_id, do: [{:bots_info, "B_HANDOFF_APP"}], else: []
+      assert bots_info_reads() == bot_reads
+
+      # The other app's mention still arrives, and restores nothing.
+      app_mention =
+        connect
+        |> handoff_app_reply("Ev-handoff-app-mention", ts.(50), root_ts, :user)
+        |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> 需要你确认一下")
+
+      assert callback(connect, app_mention) == {:ok, :accepted}
+      settle_receive({:explicit_mention_delivery, _, _, _})
+      assert participation(identity, :status) == :yielded
+
+      quiet = handoff_app_reply(connect, "Ev-handoff-app-quiet", ts.(51), root_ts, :user)
+      assert callback(connect, quiet) == {:error, :ignored}
+      settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+    end
+  end
+
+  test "addressing a colleague, an app that never replies, a relay, or the Router too hands nothing over",
+       %{connect: connect} do
+    {connect, root_ts, identity} = handoff_thread!(connect, :legacy_owner)
+    ts = fn offset -> "1787021#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+
+    accepted = fn envelope ->
+      assert callback(connect, envelope) == {:ok, :accepted}
+      settle_receive({:explicit_mention_delivery, _, _, _})
+      assert participation(identity, :status) == :participating
+    end
+
+    # A person asks a colleague, the colleague answers, and the thread goes on.
+    colleague = thread_reply(connect, "Ev-colleague-ask", ts.(1), root_ts, "<@U_COLLEAGUE> 你怎么看")
+    assert callback(connect, colleague) == {:error, :ignored}
+    assert participation(identity, :pending_recipient_id) == "U_COLLEAGUE"
+
+    connect
+    |> thread_reply("Ev-colleague-answer", ts.(2), root_ts, "我觉得可以")
+    |> put_in(["event", "user"], "U_COLLEAGUE")
+    |> accepted.()
+
+    accepted.(thread_reply(connect, "Ev-colleague-follow", ts.(3), root_ts, "好，那继续"))
+
+    # An app that was addressed and has not replied took nothing over. A relay
+    # that is not that app, and a bot nobody can verify, confirm nothing.
+    app_ask = thread_reply(connect, "Ev-app-ask", ts.(4), root_ts, "<@U_HANDOFF_APP> 你来看看")
+    assert callback(connect, app_ask) == {:error, :ignored}
+    assert participation(identity, :pending_recipient_id) == "U_HANDOFF_APP"
+    accepted.(thread_reply(connect, "Ev-app-unanswered", ts.(5), root_ts, "先不等它了"))
+    accepted.(bot_reply_envelope(connect, "Ev-relay", ts.(6), root_ts))
+
+    connect
+    |> bot_reply_envelope("Ev-unverifiable", ts.(7), root_ts)
+    |> put_in(["event", "bot_id"], "B_UNVERIFIABLE")
+    |> accepted.()
+
+    assert bots_info_reads() == [
+             {:bots_info, "B_OTHER_BOT"},
+             {:bots_info, "B_UNVERIFIABLE"}
+           ]
+
+    # An earlier reply of the addressed app, delivered late, is not an answer.
+    accepted.(handoff_app_reply(connect, "Ev-app-earlier", "1787021003.500000", root_ts, :user))
+
+    # Naming the Router too keeps the thread with it: the pending handoff ends,
+    # and the app's reply is ordinary input again.
+    connect
+    |> human_mention_envelope("Ev-mixed", ts.(8))
+    |> put_in(["event", "thread_ts"], root_ts)
+    |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> <@U_HANDOFF_APP> 你们一起看")
+    |> accepted.()
+
+    assert participation(identity, :pending_recipient_id) == nil
+    accepted.(handoff_app_reply(connect, "Ev-app-after-mixed", ts.(9), root_ts, :user))
+  end
+
+  test "a yield survives late and repeated callbacks, and only a later human mention ends it",
+       %{connect: connect} do
+    {connect, root_ts, identity} = handoff_thread!(connect, :participating_unbound)
+    ts = fn offset -> "1787022#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+    address = thread_reply(connect, "Ev-yield-address", ts.(10), root_ts, "<@U_HANDOFF_APP> 你接手")
+    reply = handoff_app_reply(connect, "Ev-yield-reply", ts.(20), root_ts, :user)
+
+    assert callback(connect, address) == {:error, :ignored}
+    assert callback(connect, reply) == {:error, :ignored}
+    assert participation(identity, :status) == :yielded
+
+    # Slack redelivers the address and the reply; an earlier reply and an
+    # earlier human mention arrive late. None restores the Router.
+    for {envelope, result} <- [
+          {Map.put(address, "event_id", "Ev-yield-address-retry"), {:error, :ignored}},
+          {Map.put(reply, "event_id", "Ev-yield-reply-retry"), {:error, :ignored}},
+          {handoff_app_reply(connect, "Ev-yield-early-reply", ts.(5), root_ts, :user),
+           {:error, :ignored}},
+          {connect
+           |> human_mention_envelope("Ev-yield-early-mention", ts.(15))
+           |> put_in(["event", "thread_ts"], root_ts), {:ok, :accepted}}
+        ] do
+      assert callback(connect, envelope) == result
+      assert participation(identity, :status) == :yielded
+    end
+
+    settle_receive({:explicit_mention_delivery, _, _, _})
+    late = thread_reply(connect, "Ev-yield-still-quiet", ts.(25), root_ts, "还在吗")
+    assert callback(connect, late) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+
+    # A person mentions the Router after the yield: it continues again.
+    mention =
+      connect
+      |> human_mention_envelope("Ev-yield-return", ts.(30))
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, mention) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, _, _})
+    assert participation(identity, :status) == :participating
+
+    # The old address, redelivered after that mention, cannot hand over again.
+    assert callback(connect, Map.put(address, "event_id", "Ev-yield-address-late")) ==
+             {:error, :ignored}
+
+    assert participation(identity, :pending_recipient_id) == nil
+    after_return = handoff_app_reply(connect, "Ev-yield-after-return", ts.(40), root_ts, :user)
+    assert callback(connect, after_return) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, _, _})
+    assert participation(identity, :status) == :participating
+  end
+
+  # The addressed app often answers the person first ("<@asker> on it"), or
+  # posts only a card. Neither is delivered here, and each confirms the handoff.
+  for path <- [:participating_triage, :non_provisioned],
+      first <- [:addresses_asker, :blocks_only] do
+    @tag handoff_path: path, first_reply: first
+    test "#{path}/#{first}: the app's first post confirms the handoff though nothing delivers it",
+         %{connect: connect, handoff_path: path, first_reply: first} do
+      on_group_slack_triage!(connect)
+      {connect, root_ts, identity} = handoff_thread!(connect, path)
+      ts = fn offset -> "1787025#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+
+      address =
+        thread_reply(connect, "Ev-first-address", ts.(1), root_ts, "<@U_HANDOFF_APP> 这个线程交给你")
+
+      assert callback(connect, address) == {:error, :ignored}
+      reply = handoff_app_reply(connect, "Ev-first-reply", ts.(2), root_ts, :user)
+
+      reply =
+        case first do
+          :addresses_asker ->
+            put_in(reply, ["event", "text"], "<@#{address["event"]["user"]}> 已开始处理")
+
+          :blocks_only ->
+            reply
+            |> put_in(["event", "text"], "")
+            |> put_in(["event", "blocks"], [
+              %{"type" => "section", "text" => %{"type" => "mrkdwn", "text" => "处理中"}}
+            ])
+        end
+
+      parent = SystemsRuntime.Proc.self()
+      previous_sink = SystemsRuntime.get_env(:salix_im, :diagnostic_sink)
+      on_exit(fn -> restore_env(:salix_im, :diagnostic_sink, previous_sink) end)
+
+      SystemsRuntime.put_env(
+        :salix_im,
+        :diagnostic_sink,
+        &SystemsRuntime.Proc.send(parent, {:slack_diagnostic, &1})
+      )
+
+      # The confirming post ends at the yield it made, not at the rule that
+      # dropped such a post before.
+      assert callback(connect, reply) == {:error, :ignored}
+      settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diagnostic})
+      assert diagnostic.reason_class == "thread_yielded"
+      assert participation(identity, :status) == :yielded
+
+      follow_up = thread_reply(connect, "Ev-first-follow", ts.(3), root_ts, "那下一步呢")
+      assert callback(connect, follow_up) == {:error, :ignored}
+      settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diagnostic})
+      # The provisioned route ends at the yield too, short of group triage.
+      if path == :participating_triage, do: assert(diagnostic.reason_class == "thread_yielded")
+
+      # A person's card has no Router content. Group triage reads such a
+      # message, and reads none of a yielded thread.
+      card = fn event_id, at, thread_ts ->
+        connect
+        |> thread_reply(event_id, at, thread_ts, "")
+        |> put_in(["event", "blocks"], [
+          %{"type" => "section", "text" => %{"type" => "mrkdwn", "text" => "进度表"}}
+        ])
+      end
+
+      assert callback(connect, card.("Ev-first-card", ts.(4), root_ts)) == {:error, :ignored}
+      settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+      assert triage_batch_count() == 0
+
+      # The same card in a thread nobody yielded is read.
+      assert callback(connect, card.("Ev-other-card", ts.(6), ts.(5))) == {:error, :ignored}
+      assert triage_batch_count() == 1
+    end
+  end
+
+  test "group triage stores nothing of a thread whose participation it cannot read", %{
+    connect: connect
+  } do
+    on_group_slack_triage!(connect)
+
+    reply =
+      thread_reply(connect, "Ev-observe-locked", "1787029002.000001", "1787029001.000001", "谁看一下")
+
+    assert :ok =
+             while_participations_locked(fn ->
+               SalixIM.GroupTriage.Slack.observe_slack(connect, reply["event"])
+             end)
+
+    # The thread may be one the Router left or yielded.
+    assert triage_batch_count() == 0
+
+    # The same message is stored when the row can be read.
+    assert :ok = SalixIM.GroupTriage.Slack.observe_slack(connect, reply["event"])
+    assert triage_batch_count() == 1
+  end
+
+  test "a `bots.info` read that fails in transit leaves the reply for the retry",
+       %{connect: connect} do
+    {connect, root_ts, identity} = handoff_thread!(connect, :participating_unbound)
+    ts = fn offset -> "1787026#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+    address = thread_reply(connect, "Ev-down-address", ts.(1), root_ts, "<@U_HANDOFF_APP> 你接手")
+    assert callback(connect, address) == {:error, :ignored}
+
+    reply = handoff_app_reply(connect, "Ev-down-reply", ts.(2), root_ts, :bot_id)
+    on_exit(fn -> restore_env(:salix_im, :triage_route_bots_info_down, nil) end)
+    SystemsRuntime.put_env(:salix_im, :triage_route_bots_info_down, true)
+
+    # Slack could not say who posted: neither delivered nor dropped.
+    assert callback(connect, reply) == {:error, :slack_route_unavailable}
+    refute_received {:explicit_mention_delivery, _, _, _}
+    assert participation(identity, :status) == :participating
+
+    SystemsRuntime.put_env(:salix_im, :triage_route_bots_info_down, false)
+    assert callback(connect, reply) == {:error, :ignored}
+    assert participation(identity, :status) == :yielded
+    assert bots_info_reads() == List.duplicate({:bots_info, "B_HANDOFF_APP"}, 2)
+  end
+
+  test "an unreadable legacy owner fails the address so Slack retries it", %{connect: connect} do
+    {connect, root_ts, identity} = handoff_thread!(connect, :legacy_owner)
+    ts = fn offset -> "1787027#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+    address = thread_reply(connect, "Ev-owner-address", ts.(1), root_ts, "<@U_HANDOFF_APP> 你接手")
+
+    owner_key =
+      Keys.ctl_im_slack_thread_route_owner(
+        connect["group_id"],
+        connect["workspace_id"],
+        connect["approved_channel_id"],
+        root_ts
+      )
+
+    assert {:ok, owner} = CasRecord.get(owner_key)
+    assert {:ok, _} = CasRecord.update(owner_key, fn _record -> %{"schema" => "unreadable"} end)
+
+    # Only the owner says this Router continues the thread, and it cannot be
+    # read: the address is neither recorded nor dropped.
+    assert callback(connect, address) == {:error, :slack_route_unavailable}
+    assert participation(identity, :pending_recipient_id) == nil
+
+    assert {:ok, _} = CasRecord.update(owner_key, fn _record -> owner end)
+    assert callback(connect, address) == {:error, :ignored}
+    assert participation(identity, :pending_recipient_id) == "U_HANDOFF_APP"
+
+    reply = handoff_app_reply(connect, "Ev-owner-reply", ts.(2), root_ts, :user)
+    assert callback(connect, reply) == {:error, :ignored}
+    assert participation(identity, :status) == :yielded
+  end
+
+  test "an address that arrives after the Router's later reply hands nothing over",
+       %{connect: connect} do
+    {connect, root_ts, identity} = handoff_thread!(connect, :participating_unbound)
+    ts = fn offset -> "1787028#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+    address = thread_reply(connect, "Ev-late-address", ts.(10), root_ts, "<@U_HANDOFF_APP> 你接手")
+    assert callback(connect, address) == {:error, :ignored}
+    assert participation(identity, :pending_recipient_id) == "U_HANDOFF_APP"
+
+    # The Router replies after the address: its send records the reply's time.
+    {:ok, reply_ts_us} = SalixIM.SlackMessageMirror.Row.slack_ts_micros(ts.(20))
+
+    assert :ok =
+             apply(
+               SalixStore.SlackRouterThreadParticipations,
+               :mark_participating,
+               identity ++ [reply_ts_us]
+             )
+
+    # Slack delivers the address again, late. The addressed app then posts.
+    assert callback(connect, Map.put(address, "event_id", "Ev-late-address-again")) ==
+             {:error, :ignored}
+
+    assert participation(identity, :pending_recipient_id) == nil
+    app_reply = handoff_app_reply(connect, "Ev-late-app-reply", ts.(30), root_ts, :user)
+    assert callback(connect, app_reply) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, _, _})
+    assert participation(identity, :status) == :participating
+  end
+
+  test "a handoff never overrides a leave, a Task thread, or another channel", %{connect: connect} do
+    {connect, root_ts, identity} = handoff_thread!(connect, :participating_unbound)
+    channel = connect["approved_channel_id"]
+    ts = fn offset -> "1787023#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+
+    # The same thread timestamp in another channel is another thread.
+    for {event_id, at, build} <- [
+          {"Ev-other-channel-address", ts.(1),
+           &thread_reply(&1, &2, &3, root_ts, "<@U_HANDOFF_APP> 你接手")},
+          {"Ev-other-channel-reply", ts.(2), &handoff_app_reply(&1, &2, &3, root_ts, :user)}
+        ] do
+      envelope =
+        connect |> build.(event_id, at) |> put_in(["event", "channel"], "C_OTHER_CHANNEL")
+
+      assert callback(connect, envelope) == {:error, :ignored}
+    end
+
+    assert participation(identity, :status) == :participating
+    assert participation(identity, :pending_recipient_id) == nil
+
+    # A Task owns its thread: the address records no handoff there.
+    task_root = "1787023100.000001"
+    task_identity = List.replace_at(identity, 5, task_root)
+
+    assert :ok =
+             apply(SalixStore.SlackRouterThreadParticipations, :mark_participating, task_identity)
+
+    {:ok, _binding} =
+      CasRecord.create(
+        Keys.ctl_im_slack_thread_binding(
+          connect["group_id"],
+          connect["connect_id"],
+          channel,
+          task_root
+        ),
+        %{
+          "version" => 3,
+          "provider" => "slack",
+          "binding_type" => "task",
+          "binding_status" => "active",
+          "group_id" => connect["group_id"],
+          "connect_id" => connect["connect_id"],
+          "channel_id" => channel,
+          "thread_ts" => task_root,
+          "conversation_id" => SalixStore.Ids.new_conversation_id()
+        }
+      )
+
+    task_address =
+      thread_reply(connect, "Ev-task-address", ts.(110), task_root, "<@U_HANDOFF_APP> 你接手")
+
+    assert callback(connect, task_address) == {:error, :ignored}
+    assert participation(task_identity, :pending_recipient_id) == nil
+
+    # A leave stays a leave: sends stay blocked, and no yield replaces it.
+    assert :ok = apply(SalixStore.SlackRouterThreadParticipations, :mark_left, identity)
+    address = thread_reply(connect, "Ev-left-address", ts.(10), root_ts, "<@U_HANDOFF_APP> 你接手")
+    assert callback(connect, address) == {:error, :ignored}
+    reply = handoff_app_reply(connect, "Ev-left-reply", ts.(11), root_ts, :user)
+    assert callback(connect, reply) == {:error, :ignored}
+    assert participation(identity, :status) == :left
+    refute_received {:explicit_mention_delivery, _, _, _}
+  end
+
+  for path <- [:participating_unbound, :non_provisioned] do
+    @tag handoff_path: path
+    test "#{path}: an unreadable participation store fails the callback so Slack retries it",
+         %{connect: connect, handoff_path: path} do
+      {connect, root_ts, identity} = handoff_thread!(connect, path)
+      ts = fn offset -> "1787024#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+
+      address =
+        thread_reply(connect, "Ev-locked-address", ts.(1), root_ts, "<@U_HANDOFF_APP> 你接手")
+
+      reply = handoff_app_reply(connect, "Ev-locked-reply", ts.(2), root_ts, :user)
+      follow_up = thread_reply(connect, "Ev-locked-follow", ts.(3), root_ts, "然后呢")
+
+      locked_results =
+        while_participations_locked(fn ->
+          Enum.map([address, reply, follow_up], &callback(connect, &1))
+        end)
+
+      # Neither delivered nor dropped: each callback is left for the retry.
+      assert locked_results == List.duplicate({:error, :slack_route_unavailable}, 3)
+      refute_received {:explicit_mention_delivery, _, _, _}
+      assert participation(identity, :status) == :participating
+
+      assert Enum.map([address, reply, follow_up], &callback(connect, &1)) ==
+               List.duplicate({:error, :ignored}, 3)
+
+      assert participation(identity, :status) == :yielded
+      settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+    end
+  end
+
+  # Runs `fun` while another transaction holds the participation table, so no
+  # read or write of it can answer.
+  defp while_participations_locked(fun) do
+    parent = SystemsRuntime.Proc.self()
+
+    locker =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          Repo.query!("LOCK TABLE slack_router_thread_participations IN ACCESS EXCLUSIVE MODE")
+          SystemsRuntime.Proc.send(parent, :handoff_participation_locked)
+
+          receive do
+            :unlock_handoff_participation -> :ok
+          end
+        end)
+      end)
+
+    receive do
+      :handoff_participation_locked -> :ok
+    end
+
+    try do
+      fun.()
+    after
+      SystemsRuntime.Proc.send(locker.pid, :unlock_handoff_participation)
+      Task.await(locker, :infinity)
+    end
+  end
+
+  # A thread this Router continues, by each eligibility the ingress knows.
+  defp handoff_thread!(connect, path) do
+    channel = connect["approved_channel_id"]
+    root_ts = if path == :legacy_owner, do: "1787019900.000001", else: "1787019000.000001"
+
+    identity = [
+      connect["group_id"],
+      connect["connect_id"],
+      connect["workspace_id"],
+      connect["bot_user_id"],
+      channel,
+      root_ts
+    ]
+
+    connect =
+      case path do
+        # Only the legacy command owner continues it: no participation row.
+        :legacy_owner ->
+          root = human_mention_envelope(connect, "Ev-handoff-root", root_ts)
+          assert callback(connect, root) == {:ok, :accepted}
+          settle_receive({:explicit_mention_delivery, _, _, _})
+
+          Repo.query!("DELETE FROM slack_router_thread_participations WHERE connect_id = $1", [
+            connect["connect_id"]
+          ])
+
+          connect
+
+        :participating_triage ->
+          projected_triage_thread!(connect)
+          connect
+
+        :participating_unbound ->
+          connect
+
+        :non_provisioned ->
+          update_connect!(connect, %{"triage_provisioned_at" => nil, "triage_enabled" => false})
+          |> then(&update_connect!(&1, %{"approved_channel_id" => nil}))
+          |> Map.put("approved_channel_id", channel)
+      end
+
+    if path != :legacy_owner do
+      assert :ok =
+               apply(SalixStore.SlackRouterThreadParticipations, :mark_participating, identity)
+    end
+
+    {connect, root_ts, identity}
+  end
+
+  defp thread_reply(connect, event_id, ts, thread_ts, text) do
+    connect
+    |> root_envelope(event_id)
+    |> put_in(["event", "ts"], ts)
+    |> put_in(["event", "event_ts"], ts)
+    |> put_in(["event", "thread_ts"], thread_ts)
+    |> put_in(["event", "text"], text)
+  end
+
+  # The three shapes Slack gives an app's post: its bot user in `user`, in
+  # `bot_profile`, or a bare `bot_id` that only `bots.info` resolves.
+  defp handoff_app_reply(connect, event_id, ts, thread_ts, form) do
+    reply =
+      connect
+      |> bot_reply_envelope(event_id, ts, thread_ts)
+      |> put_in(["event", "app_id"], "A_HANDOFF_APP")
+      |> put_in(["event", "bot_id"], "B_HANDOFF_APP")
+
+    case form do
+      :user ->
+        reply
+        |> put_in(["event", "user"], "U_HANDOFF_APP")
+        |> update_in(["event"], &Map.delete(&1, "subtype"))
+
+      :bot_profile ->
+        put_in(reply, ["event", "bot_profile"], %{
+          "id" => "B_HANDOFF_APP",
+          "app_id" => "A_HANDOFF_APP",
+          "user_id" => "U_HANDOFF_APP"
+        })
+
+      :bot_id ->
+        reply
+    end
+  end
+
+  defp participation(identity, field) do
+    assert {:ok, state} =
+             SalixStore.SlackRouterThreadParticipations.lookup_state(identity)
+
+    Map.fetch!(state, field)
+  end
+
+  defp triage_batch_count do
+    [[count]] = Repo.query!("SELECT count(*) FROM slack_group_triage_batches").rows
+    count
+  end
+
+  # The `bots.info` reads the Slack stub has answered so far, oldest first.
+  defp bots_info_reads do
+    {:messages, messages} = Process.info(self(), :messages)
+    Enum.filter(messages, &match?({:bots_info, _bot_id}, &1))
   end
 
   defp incident_connect!(connect, route_attrs) do

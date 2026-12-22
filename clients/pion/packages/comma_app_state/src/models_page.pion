@@ -72,6 +72,7 @@ fn AppModel::models_profile_settled(self : AppModel, was : SettingsFeed, f : Set
       }
     ModelsPage::ModelsTokenDance =>
       if was.token_dance == "pending" && f.token_dance == "" {
+        self.notice_added_profile(was, f)
         self.models_page.set(ModelsPage::ModelsRoot)
       }
     _ => ()
@@ -146,6 +147,30 @@ fn AppModel::models_local_settled(self : AppModel, was : LocalModelsFeed, fed : 
       let on_server = match runtime_of(rt) { Some(r) => r.source == "endpoint"; None => false }
       if !on_server {
         self.models_page.set(ModelsPage::ModelsRoot)
+      }
+    }
+    _ => ()
+  }
+}
+
+pub fn AppModel::profile_notice_seen(self : AppModel) -> Bool {
+  self.pref("routerProfileNoticeSeen", "false") == "true"
+}
+
+// Only the successful Connect transition may offer consent for a new, already enabled account.
+fn AppModel::notice_added_profile(self : AppModel, was : SettingsFeed, now : SettingsFeed) -> Unit {
+  if signals::untracked(fn() { self.profile_notice_seen() }) { return }
+  match (was.models, now.models) {
+    (Some(before), Some(after)) => {
+      for p in after.profiles {
+        let mut known = false
+        for old in before.profiles {
+          if old.id == p.id { known = true; break }
+        }
+        if !known && !p.disabled && p.status != "expired" {
+          self.settings_dialog.set(SettingsDialog::EnableProfile(p.id, true))
+          return
+        }
       }
     }
     _ => ()

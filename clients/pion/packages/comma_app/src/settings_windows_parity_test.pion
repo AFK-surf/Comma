@@ -7,6 +7,10 @@ test "Briefing: Proactive messages show the owner's switch and change it; anothe
   let briefing = comma_app_state::BriefingView::{ member: true, auto_sources: true, schedule_on: true, hour: 9, minute: 0, timezone: "Asia/Shanghai", sources: [] }
   let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, briefing: Some(briefing), proactive: "on" }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Briefing, feed~)
+  debug_assert(shows(t, msg("settings_recommendations_discovering_sources")), "unchecked empty sources still discovering")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, briefing_sources_checked: true })))
+  t.run_for(250.0)
+  debug_assert(shows(t, msg("settings_recommendations_no_sources")) && !shows(t, msg("settings_recommendations_discovering_sources")), "checked and empty")
   debug_assert(shows(t, msg("settings_routine_proactive_help")) && !shows(t, msg("settings_routine_proactive_load_failed")), "the help, not a failure: \{joined(drawn_words(t))}")
   match t.query(view::Role::Switch, label=msg("settings_routine_proactive")) {
     Some(n) => debug_assert(n.check == Some(view::Check::On) && !n.disabled, "on and enabled")
@@ -172,4 +176,39 @@ test "Team Permissions: Add model's one family is still a named group, its name 
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Group, label="Solo") is Some(_) && !shows(t, "Solo"), "named, unseen")
   t.dispose()
+}
+
+test "Models identifies the member's only serving pay-per-use account" {
+  let v = comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, router: ("api", "", "", false),
+    profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p", name: "Studio key" }],
+    models: [comma_app_state::PickModel::{ listed: true, id: "api", name: "Studio", family: "", vendor: "other", efforts: [], serving: ["p"] }] }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(v) }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Models, feed~)
+  let warning = msg("settings_providers_allow_paid_none", args=[("names", "Studio key")])
+  debug_assert(shows(t, warning), "name the key")
+  debug_assert(warning_ink(t, warning), "pay-per-use warning ink")
+  let paid = comma_app_state::ModelsView::{ ..v, router: ("api", "", "", true) }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, models: Some(paid) })))
+  t.run_for(300.0)
+  debug_assert(!shows(t, warning), "paid use allowed")
+  t.dispose()
+}
+
+test "Models: missing accounts and unavailable pins are warnings even with paid use allowed" {
+  let v = comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true,
+    router: ("api", "", "", true), task: ("api", "gone", "", true),
+    models: [comma_app_state::PickModel::{ listed: true, id: "api", name: "Studio", family: "", vendor: "other", efforts: [], serving: [] }] }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(v) }
+  let (_, t, _) = opened(comma_app_state::SettingsTab::Models, feed~)
+  for warning in [msg("settings_providers_no_profile"), msg("settings_providers_pinned_unavailable")] {
+    debug_assert(shows(t, warning) && warning_ink(t, warning), "warning: " + warning)
+  }
+  t.dispose()
+}
+
+fn warning_ink(t : ui::Tester, warning : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == warning && d.ink == comma_ui::colors().text_warning_primary { return true }
+  }
+  false
 }

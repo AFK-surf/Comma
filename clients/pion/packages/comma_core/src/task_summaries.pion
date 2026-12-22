@@ -1,0 +1,128 @@
+// Task references in chat can outlive the task list. Keep this projection off the board
+// and out of persistent storage. A workspace change replaces the entire cache.
+import "comma_protocol"
+import "json"
+
+struct SummaryCache {
+  // false while queued, in flight or unanswered after failure, true once answered (including omissions).
+  known : Map[String, Bool]
+  rows : Map[String, comma_protocol::TaskConversation]
+  mut queued : Array[(String, String)]
+  mut serial : Int
+  mut revision : Int
+  mut listed_version : Int
+  listed : Map[String, comma_protocol::TaskConversation]
+}
+
+fn new_summary_cache() -> SummaryCache {
+  SummaryCache::{ known:Map::new(), rows:Map::new(), queued:[], serial:0, revision:0, listed_version:-1, listed:Map::new() }
+}
+
+fn summary_key(group : String, id : String) -> String {
+  group.length().to_string() + ":" + group + id
+}
+
+pub fn Core::task_summary_version(self : Core) -> Int { self.tasks.summaries.revision }
+
+pub fn Core::task_summary_requested(self : Core, group : String, id : String) -> Bool {
+  self.tasks.summaries.known.contains(summary_key(group, id))
+}
+
+pub fn Core::task_summary_answered(self : Core, group : String, id : String) -> Bool {
+  self.tasks.summaries.known.get(summary_key(group, id)).unwrap_or(false)
+}
+
+pub fn Core::task_summary(self : Core, group : String, id : String) -> Option[comma_protocol::TaskConversation] {
+  self.tasks.summaries.rows.get(summary_key(group,id))
+}
+
+// A list reload makes previous answers stale. Keep their words until the next answer,
+// invalidate old completions and let open chats request their references again.
+fn Core::refresh_task_summaries(self : Core) -> Unit {
+  let c = self.tasks.summaries
+  if c.known.length() == 0 { return }
+  c.known.clear()
+  c.rows.clear()
+  c.revision += 1
+  c.queued = []
+  c.serial = 0
+  c.listed_version = -1
+  self.ver_chats += 1
+}
+
+fn Core::ask_task_summaries(self : Core, group : String, ids : Array[String]) -> Unit {
+  if group == "" || self.current_group() == "" { return }
+  let c = self.tasks.summaries
+  if c.listed_version != self.ver_tasks {
+    c.listed_version = self.ver_tasks
+    c.listed.clear()
+    for t in self.tasks.items { if t.kind == "agent_task" { c.listed.set(summary_key(t.group_id, t.id), t) } }
+  }
+  for id in ids {
+    if comma_protocol::is_station_hosted_task_id(id) || id == "" || id.contains(",") || id.length() > 256 { continue }
+    let key = summary_key(group,id)
+    if c.known.contains(key) { continue }
+    if c.known.length() >= 1000 { break }
+    c.known.set(key,true)
+    match c.listed.get(key) {
+      Some(t) if t.title != "" => {
+        c.rows.set(key,t)
+        c.revision += 1
+      }
+      _ => {
+        c.known.set(key, false)
+        c.queued.push((group, id))
+      }
+    }
+  }
+  self.drain_task_summaries()
+}
+
+fn Core::drain_task_summaries(self : Core) -> Unit {
+  let c = self.tasks.summaries
+  while c.serial == 0 && c.queued.length() > 0 {
+    let group = c.queued[0].0
+    let ids : Array[String] = []
+    let rest : Array[(String,String)] = []
+    for pair in c.queued {
+      if pair.0 == group && ids.length() < 50 { ids.push(pair.1) } else { rest.push(pair) }
+    }
+    c.queued = rest
+    c.serial = self.fresh_id()
+    let path = "/v1/comma/groups/" + comma_protocol::enc(group) + "/task-summaries?ids=" + comma_protocol::enc(ids.join(","))
+    let p = Pending::TaskSummaries(self.lease_gen(), c.serial, group, ids)
+    if self.api_request_within("GET",path,None,p,15000L) is None {
+      c.serial = 0
+      // A dispatch failure leaves these IDs unanswered until the next list refresh.
+    }
+  }
+}
+
+fn Core::finish_task_summaries(self : Core, serial : Int, group : String, ids : Array[String], answer : Option[Array[json::Json]]) -> Unit {
+  let c = self.tasks.summaries
+  if serial != c.serial { return }
+  c.serial = 0
+  // Only a successful page can tell us that an ID was omitted. Keep failed
+  // requests registered so the bridge will not immediately retry them.
+  let rows = match answer {
+    Some(page) => page
+    None => {
+      self.drain_task_summaries()
+      return
+    }
+  }
+  for id in ids { c.known.set(summary_key(group, id), true) }
+  for row in rows {
+    if comma_protocol::decode_task(row,"$.data") is Ok(t) {
+      if t.kind != "agent_task" || !ids.contains(t.id) || (t.group_id != group && t.together.length() == 0) { continue }
+      let key = summary_key(group,t.id)
+      match c.rows.get(key) {
+        Some(old) if old.updated_at.unwrap_or(0.0) > t.updated_at.unwrap_or(0.0) => continue
+        _ => c.rows.set(key,t)
+      }
+    }
+  }
+  c.revision += 1
+  self.ver_chats += 1
+  self.drain_task_summaries()
+}

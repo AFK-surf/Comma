@@ -6,8 +6,9 @@ import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock, type VirtualUiClock } from "@comma/ui/clock/virtual";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { useChannelsCategory } from "../components/channels/useChannelsCategory";
 import { messagesLink } from "../components/imessage/IMessageSettings";
-import { jsonResponse, WebSettings } from "./settingsHarness";
+import { SettingsCategory } from "./settingsHarness";
 
 const workspaceId = "wsp_imessage";
 const phone = "+14155550123";
@@ -20,10 +21,6 @@ let opened: string[];
 
 beforeEach(() => {
   installNativeBridgeMock({ platform: "web" });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => jsonResponse({ data: [] }))
-  );
   opened = [];
   vi.stubGlobal("open", (url: string) => {
     opened.push(url);
@@ -36,6 +33,7 @@ beforeEach(() => {
 afterEach(() => {
   restoreClock();
   vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 const setting = (id: string) =>
@@ -84,6 +82,14 @@ function value({
 const needsHandle = (params: { handle?: string }) =>
   params.handle ? undefined : "imessage_handle_required";
 
+function ChannelsPage() {
+  return (
+    <SettingsCategory
+      category={useChannelsCategory({ active: true, personalChannels: true })}
+    />
+  );
+}
+
 /** Settings › Channels over a core whose iMessage is `imessage`; `refuse` names the code that fails an `imessage.start`. */
 async function channels(
   imessage: IMessageValue,
@@ -116,8 +122,7 @@ async function channels(
     },
   });
   const user = userEvent.setup();
-  render(<WebSettings core={core} />);
-  await user.click(await screen.findByRole("button", { name: "Channels" }));
+  render(core.wrap(<ChannelsPage />));
   const named = (name: string) => calls.filter(([n]) => n === name).map(([, p]) => p);
   return { core, user, named };
 }
@@ -266,7 +271,13 @@ it("shows the line, the code and the time left, opens Messages with the code, ex
 it("cancels an attempt and disconnects a connection", async () => {
   const t = await channels(value({ attempt: { expiresInSeconds: 600 } }));
   await t.user.click(
-    within(await waitFor(() => setting("imessage.connection")!)).getByRole("button", {
+    within(
+      await waitFor(() => {
+        const card = setting("imessage.connection");
+        expect(card).not.toBeNull();
+        return card!;
+      })
+    ).getByRole("button", {
       name: "Cancel connection",
     })
   );

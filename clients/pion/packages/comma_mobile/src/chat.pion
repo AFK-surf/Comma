@@ -105,6 +105,7 @@ pub fn md_slots(blocks : Array[markdown::Block]) -> Array[Array[markdown::Block]
 pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model : comma_app_state::AppModel, open : (String) -> Unit) -> view::View {
   parent.box(fn(col : view::View) -> Unit {
     let _ = col.gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+    comma_app::proactive_scope(col, model, msg)
     for p in msg.parts {
       match p {
         comma_app_state::Part::Markdown(src) => {
@@ -119,8 +120,8 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
                 })
               }
               // (MarkdownTableView: no bubble, compact tables keep their intrinsic width)
-              markdown::Block::Table(_, head, rows) => { let _ = comma_app::table_node(col, head, rows) }
-              _ => { let _ = agent_bubble(col, fn(b : view::View) { comma_app::md_blocks(b, slot, role=md_role(), heading_role=type_title3) }) }
+              markdown::Block::Table(_, head, rows) => { let _ = comma_app::table_node(col, head, rows, model~) }
+              _ => { let _ = agent_bubble(col, fn(b : view::View) { comma_app::md_blocks(b, slot, role=md_role(), heading_role=type_title3, model~) }) }
             }
           }
         }
@@ -168,6 +169,7 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
         comma_app_state::Part::Quote(q) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { q }, md_role(), ink_tertiary, wrap=true) }) }
         comma_app_state::Part::AttachedText(_src, txt) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { txt }, md_role(), ink_primary, wrap=true) }) }
         comma_app_state::Part::Card(c) => chat_card(col, model, c)
+        comma_app_state::Part::Proactive(_) => ()
         comma_app_state::Part::MemberChange(status, user) => comma_app::member_change_line(col, model, "", status, user)
         comma_app_state::Part::TurnFailed(tf) => {
           let _ = col.box(fn(c : view::View) -> Unit {

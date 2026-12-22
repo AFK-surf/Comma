@@ -9,6 +9,7 @@
 // comes back as `Effect::Surface`.
 
 import "comma_workspace"
+import "ecma_string"
 import "signals"
 import "url"
 
@@ -513,8 +514,9 @@ pub struct SurfaceState {
   mut request_seen : Int
   // What the Router chat's composer is to hold (one more `serial` each time), taken once.
   draft : signals::Signal[(Int, String)]
-  // The draft's serial whose arrival the composer marks (New app's request): its wave played once, the caret at its end.
+  // One composer takes the wave for an accepted suggestion or New app request.
   glint : signals::Signal[Int]
+  glint_thread : signals::Signal[String]
   // A screenshot asked about from its notice (one more serial each time, the screen panel it was taken in, the PNG):
   // that panel holds it to mark (ScreenStreamPanel.tsx `holdPicture`) and lets its bytes go; nothing else takes it.
   screen_asked : signals::Signal[(Int, Int, Bytes)]
@@ -589,6 +591,7 @@ pub fn SurfaceState::new() -> SurfaceState {
     request_seen: 0,
     draft: signals::signal((0, "")),
     glint: signals::signal(0),
+    glint_thread: signals::signal("home"),
     screen_asked: signals::signal((0, 0, Bytes::new(0))),
     app_run_link: signals::signal(None),
     pending_task_request_link: signals::signal(None),
@@ -1635,6 +1638,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         ui.draft_queue.push(words)
       }
       ui.draft.set((n, words))
+      ui.glint_thread.set("home")
       ui.glint.set(n)
       self.set_router_open(true)
       none
@@ -1788,7 +1792,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
 }
 
 ///|
-/// Whether the composer holding draft `serial` marks its arrival (New app's request), taken once.
+/// Take the pending acceptance wave once.
 pub fn AppModel::take_glint(self : AppModel, serial : Int) -> Bool {
   if serial <= 0 || signals::untracked(fn() { self.ui.glint.get() }) != serial {
     return false
@@ -1803,8 +1807,8 @@ pub fn AppModel::take_glint(self : AppModel, serial : Int) -> Bool {
 /// parses it (`new URL`) and serialized; only `http:` and `https:`. Anything else, an empty address included, is none
 /// (""): the bar says "Enter a valid http or https address." and goes nowhere.
 pub fn browser_address(typed : String) -> String {
-  // (`value.trim()`: followups.pion's `js_trim`, JavaScript's white space and line terminators)
-  let candidate = js_trim(typed)
+  // (`value.trim()`)
+  let candidate = ecma_string::trim(typed)
   if candidate == "" {
     return ""
   }

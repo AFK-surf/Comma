@@ -8,7 +8,7 @@
 import "comma_app_state"
 import "comma_i18n"
 import "comma_ui"
-import "ooxml_zip"
+import "zip"
 import "signals"
 import "ui"
 import "view"
@@ -348,7 +348,7 @@ test "Drive P2-031: a picture scrolled out of sight asks for no thumbnail" {
 }
 
 fn dpp_zip(parts : Array[(String, String)]) -> Bytes {
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   for p in parts {
     match z.add_file_stored(p.0, p.1.to_bytes()) {
       Ok(_) => ()

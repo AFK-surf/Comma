@@ -1748,40 +1748,6 @@ defmodule SalixIM.ConversationActor do
   end
 
   defp handle_command(
-         {:configure_stillfail_notifications, owner_id, level, request_id},
-         _from,
-         state
-       ) do
-    reply =
-      with {:ok, group} <- SalixIM.GroupDirectory.get_group(state.group_id),
-           {:ok, home} <- SalixIM.ConversationIds.group_router(group),
-           true <- home == state.conversation_id,
-           {:ok, previous, updated} <-
-             ConversationStore.update_with_previous(state.store_pid, fn current ->
-               SalixIM.MailInteraction.configure_stillfail_notifications(
-                 current,
-                 owner_id,
-                 level,
-                 request_id,
-                 next_updated_at(current)
-               )
-             end) do
-        publish_conversation_status(state, updated)
-
-        {:ok,
-         %{
-           "level" => SalixIM.MailInteraction.stillfail_notification_level(updated, owner_id),
-           "was_level" => SalixIM.MailInteraction.stillfail_notification_level(previous, owner_id)
-         }}
-      else
-        false -> {:error, :comma_home_required}
-        error -> error
-      end
-
-    {:reply, reply, state}
-  end
-
-  defp handle_command(
          {:configure_proactive_scope_rule, owner_id, scope_key, mode, label, request_id, opts},
          _from,
          state
@@ -1811,6 +1777,20 @@ defmodule SalixIM.ConversationActor do
          state
        ) do
     {reply, state} = apply_configure_proactive_quiet_window(state, owner_id, params)
+    {:reply, reply, state}
+  end
+
+  defp handle_command(
+         {:mail_interaction, owner_id, _agent_id,
+          %{
+            :internal_interaction_receipt => true,
+            "action" => "record_interaction_receipt",
+            "params" => params
+          }},
+         _from,
+         state
+       ) do
+    {reply, state} = apply_record_proactive_interaction_receipt(state, owner_id, params)
     {:reply, reply, state}
   end
 
@@ -4079,13 +4059,24 @@ defmodule SalixIM.ConversationActor do
                   "content" => [],
                   "idempotency_key" =>
                     "mail-interaction:" <> command["key"] <> ":" <> command["request_id"],
-                  "metadata" => %{
-                    "event_type" => "mail." <> command["action"],
-                    "mail_source" => command["key"],
-                    "generation" => value["generation"],
-                    "proactive_owner" => owner_id,
-                    "proactive_automatic" => command["automatic"] == true
-                  },
+                  "metadata" =>
+                    %{
+                      "event_type" => "mail." <> command["action"],
+                      "mail_source" => command["key"],
+                      "generation" => value["generation"],
+                      "proactive_owner" => owner_id,
+                      "proactive_automatic" => command["automatic"] == true
+                    }
+                    |> then(fn map ->
+                      case command["pool"] do
+                        pool when is_binary(pool) ->
+                          trimmed = String.trim(pool)
+                          if trimmed == "", do: map, else: Map.put(map, "proactive_pool", trimmed)
+
+                        _ ->
+                          map
+                      end
+                    end),
                   "delivery_filter" => %{"participant_ids" => []}
                 }
 
@@ -4122,6 +4113,28 @@ defmodule SalixIM.ConversationActor do
             _ -> nil
           end
 
+        command_decision =
+          case command["decision"] do
+            %{"decision" => d} -> d
+            d when is_binary(d) -> d
+            _ -> nil
+          end
+
+        command_assessment =
+          if is_map(command["assessment"]), do: command["assessment"], else: %{}
+
+        committed_advised_text =
+          if command["action"] == "present" and is_map(command["direct_home"]) and
+               command["direct_home"]["kind"] != "code" and
+               command["pool"] != "code" and
+               command_decision not in ["code", "agent_code"] and
+               command_assessment["code"] != true and
+               command_assessment["code_expiry_guard"] != true do
+            MailInteraction.extract_advised_text(command["direct_home"]["content"])
+          else
+            nil
+          end
+
         reply =
           with {:ok, _} <- result,
                {:ok, _, updated} <-
@@ -4145,6 +4158,11 @@ defmodule SalixIM.ConversationActor do
                      |> then(fn map ->
                        if is_integer(presented_seq),
                          do: Map.put(map, "presented_seq", presented_seq),
+                         else: map
+                     end)
+                     |> then(fn map ->
+                       if is_binary(committed_advised_text) and committed_advised_text != "",
+                         do: Map.put(map, "advised_text", committed_advised_text),
                          else: map
                      end)
 
@@ -4606,8 +4624,33 @@ defmodule SalixIM.ConversationActor do
       {{:ok,
         %{
           "quiet_window" =>
-            MailInteraction.upcoming_or_active_quiet_window(updated, owner_id, now_ms)
+            MailInteraction.upcoming_or_active_quiet_window(updated, owner_id, now_ms),
+          "quiet_windows" => MailInteraction.quiet_windows(updated, owner_id, now_ms)
         }}, state}
+    else
+      false -> {{:error, :comma_home_required}, state}
+      {:error, reason} -> {{:error, reason}, state}
+    end
+  end
+
+  defp apply_record_proactive_interaction_receipt(state, owner_id, params) do
+    alias SalixIM.MailInteraction
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    with {:ok, group} <- SalixIM.GroupDirectory.get_group(state.group_id),
+         {:ok, home} <- SalixIM.ConversationIds.group_router(group),
+         true <- home == state.conversation_id,
+         {:ok, _previous, _updated} <-
+           ConversationStore.update_with_previous(state.store_pid, fn current ->
+             MailInteraction.record_interaction_receipt(
+               current,
+               owner_id,
+               params,
+               now_ms,
+               next_updated_at(current)
+             )
+           end) do
+      {{:ok, :recorded}, state}
     else
       false -> {{:error, :comma_home_required}, state}
       {:error, reason} -> {{:error, reason}, state}
@@ -4717,20 +4760,28 @@ defmodule SalixIM.ConversationActor do
           event_type = direct_string(direct["event_type"], default_event_type)
           ctx_key_prefix = direct_string(direct["context_key_prefix"], "station-ctx:")
 
-          base_ctx = %{
-            "event" => event_type,
-            "key" => command["key"],
-            "generation" => value["generation"],
-            "ref" => value["thread_id"],
-            "kind" => direct["kind"] || "need",
-            "obs" => value["message_id"],
-            "msg_id" => home_msg_id,
-            "title" => value["subject"]
-          }
+          direct_code? = direct["kind"] == "code" or router_context["pool"] == "code"
+
+          base_ctx =
+            %{
+              "event" => event_type,
+              "key" => command["key"],
+              "generation" => value["generation"],
+              "ref" => value["thread_id"],
+              "kind" => direct["kind"] || "need",
+              "obs" => value["message_id"],
+              "msg_id" => home_msg_id
+            }
+            |> then(fn map ->
+              if direct_code?, do: map, else: Map.put(map, "title", value["subject"])
+            end)
 
           ctx_map =
             router_context
             |> Map.merge(base_ctx)
+            |> then(fn map ->
+              if direct_code?, do: Map.delete(map, "title"), else: map
+            end)
             |> then(fn map ->
               if advise_router? do
                 Map.put(

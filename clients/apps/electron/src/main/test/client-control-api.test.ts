@@ -276,7 +276,7 @@ describe("Comma Main client-control API", () => {
         ],
         id: "client-settings",
       });
-      // What the user has already seen, and their analytics consent, are not the agent's to rewrite.
+      // What the user has already seen, their analytics consent and unrestricted control are not the agent's to rewrite.
       expect(
         Object.keys(
           clientSettings.apis.find((api) => api.id === "update")!.inputSchema.properties
@@ -286,6 +286,7 @@ describe("Comma Main client-control API", () => {
           "onboardingCompletedUserIds",
           "routerProfileNoticeSeen",
           "usageAnalyticsEnabled",
+          "quickControlComputerUnrestricted",
         ])
       );
 
@@ -423,11 +424,12 @@ describe("Comma Main client-control API", () => {
         harness.registry.invoke({ api: "update", input, module: "global-settings" })
       ).rejects.toThrow(/invalid/i);
     }
-    // What the user has already seen, and their analytics consent, are not the agent's to rewrite.
+    // What the user has already seen, their analytics consent and unrestricted control are not the agent's to rewrite.
     for (const input of [
       { onboardingCompletedUserIds: [] },
       { routerProfileNoticeSeen: true },
       { usageAnalyticsEnabled: true },
+      { quickControlComputerUnrestricted: true },
       {},
     ]) {
       await expect(

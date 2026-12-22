@@ -472,7 +472,8 @@ defmodule CommaWeb.ProactiveQuietHoursEgressTest do
     after_entry = MailInteraction.entries(after_conv)[auto_key]
     assert after_entry["state"] == "snoozed"
     assert after_entry["run_at"] == morning_ms
-    assert after_entry["followup_reason"] == "quiet_hours"
+    assert after_entry["followup_reason"] == "budget closed"
+    assert after_entry["snooze_cause"] == "quiet_hours"
 
     # Explicit user-requested reminder (automatic: false) pierces quiet hours.
     user_key = MailInteraction.key("ca_gmail", "user-snooze-1")

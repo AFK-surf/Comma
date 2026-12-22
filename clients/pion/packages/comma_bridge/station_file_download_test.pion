@@ -18,7 +18,7 @@ fn sf_station_requests(host : comma_core::FakeHost, from : Int) -> Array[String]
 }
 
 fn sf_station_file(b : Bridge) -> String {
-  let f = comma_app_state::ChatFile::{ message: "m1", index: 0, name: "clip.mp4", mime: "video/mp4", path: "", size: 451694249L, local: false, kind: "video", hosted: false }
+  let f = comma_app_state::ChatFile::{ message: "m1", index: 0, name: "clip.mp4", mime: "video/mp4", path: "", size: 451694249L, local: false, kind: "video", hosted: true }
   b.wire.work.side = "station:device1:task1"
   b.wire.work.side_files = [f]
   comma_app_state::chat_file_key(f)
@@ -27,7 +27,7 @@ fn sf_station_file(b : Bridge) -> String {
 fn sf_failed_said(b : Bridge) -> Option[Int] {
   match b.model.ui.notice.get() {
     Some(n) =>
-      if n.tone == comma_app_state::NoticeTone::NoticeFailed && n.said == "file_download_failed_title" && n.detail == comma_app::msg("file_download_network_description", args=[("fileName", "clip.mp4")]) {
+      if n.tone == comma_app_state::NoticeTone::NoticeFailed && n.said == "file_download_failed_title" && n.detail == comma_app::msg("file_download_unavailable_description", args=[("fileName", "clip.mp4")]) {
         Some(n.serial)
       } else {
         None
@@ -69,3 +69,77 @@ test "a station-hosted Task's file: Download on a host that reads files whole as
   let asked = sf_station_requests(host, from)
   debug_assert(asked.length() == 0, "asked the server: " + asked.join(", "))
 }
+
+test "station composer: picking bytes calls the station, never the group upload endpoint" {
+  let (host, b, settle) = signed_in_fake()
+  let conv = "station:lab:7"
+  host.cmd(comma_core::CoreCmd::OpenChat("g_p", conv))
+  debug_assert(host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_sd\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"relay-first\"}"), "mesh identity")
+  host.mesh_opened(host.mesh_opens[0].0, Ok(("ep", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_personal/station-credential", 200, "{\"credential\":\"test\",\"expires_at\":9999999999}"), "workspace credential")
+  let before = host.sent.length()
+  b.attach(conv, [("file1", "a+b.png", "png".to_bytes())], true)
+  let (id, req) = host.mesh_asks[host.mesh_asks.length() - 1]
+  debug_assert(req.station == "lab" && req.path == "/uploads?name=a%2Bb.png", "picked file on its station")
+  for i in before..<host.sent.length() { debug_assert(!host.sent[i].req.path.contains("/uploads"), "no group upload") }
+  host.mesh_done(id, comma_core::MeshResult::MeshFailed("timeout", ""))
+  settle()
+  b.retry_attachment("file1")
+  let retry = host.mesh_asks[host.mesh_asks.length() - 1]
+  debug_assert(retry.0 != id && retry.1.path == req.path && retry.1.body == Some("png"), "retry keeps the original bytes")
+}
+
+fn station_edit_upload() -> (comma_core::FakeHost, Bridge, Int) {
+  let (host, b, _) = signed_in_fake()
+  let conv = "station:lab:7"
+  host.cmd(comma_core::CoreCmd::OpenChat("g_p", conv))
+  debug_assert(host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_sd\"},\"workspaces\":[],\"relay_urls\":[]}"), "mesh identity")
+  host.mesh_opened(host.mesh_opens[0].0, Ok(("ep", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_personal/station-credential", 200, "{\"credential\":\"test\",\"expires_at\":9999999999}"), "credential")
+  b.effect(comma_app_state::Effect::More(comma_app_state::MoreCmd::UploadCarried(conv, [("doc", "plan.md", "# Edited".to_bytes())])))
+  let upload = host.mesh_asks[host.mesh_asks.length() - 1]
+  debug_assert(upload.1.path == "/uploads?name=plan.md" && upload.1.body == Some("# Edited"), "edited bytes on the mesh")
+  b.effect(comma_app_state::Effect::SendAfterUploads(conv, "hello", [("plan.md", "doc")]))
+  (host, b, upload.0)
+}
+
+test "station edits: Markdown bytes go to the station and its receipt travels with hello" {
+  let (host, _, upload) = station_edit_upload()
+  let file = "{\"name\":\"plan.md\",\"path\":\"/uploads/edit\",\"size\":8}"
+  host.mesh_done(upload, comma_core::MeshResult::MeshAnswered(200, [], file.to_bytes()))
+  let sent = host.mesh_asks[host.mesh_asks.length() - 1].1
+  debug_assert(sent.path == "/threads/7/messages" && sent.body == Some("{\"text\":\"hello\",\"attachments\":[" + file + "]}"), "edit and text delivered together")
+}
+
+fn reselect_station_edit(disk : Bool) -> Unit {
+  let (host, b, upload) = station_edit_upload()
+  let conv = "station:lab:7"
+  host.mesh_done(upload, comma_core::MeshResult::MeshFailed("timeout", ""))
+  let view = match host.core.chat_view(conv) { Some(v) => v; None => panic("missing chat") }
+  let mut id = ""
+  for row in view.rows {
+    if row is comma_core::ChatRow::Outgoing(s) { id = s.client_request_id }
+  }
+  // Release the draft source but keep the failed message, as after workspace cleanup.
+  host.cmd(comma_core::CoreCmd::CancelGroupUpload("doc"))
+  let missing = host.core.missing_send_attachments(conv, id)
+  debug_assert(missing.length() == 1 && missing[0].1 == "plan.md", "one missing source")
+  if disk {
+    b.rebind_send_attachment_path(conv, id, missing[0].0, "plan.md", "/plan.md", 4L)
+  } else {
+    b.rebind_send_attachment_bytes(conv, id, missing[0].0, "plan.md", "edit".to_bytes())
+  }
+  let ask = host.mesh_asks[host.mesh_asks.length() - 1]
+  debug_assert(ask.1.station == "lab" && ask.1.path == "/uploads?name=plan.md", "upload on the original station")
+  debug_assert(if disk { ask.1.file.is_some() } else { ask.1.body == Some("edit") }, "replacement source")
+  let file = "{\"name\":\"plan.md\",\"path\":\"/uploads/new\",\"size\":4}"
+  host.mesh_done(ask.0, comma_core::MeshResult::MeshAnswered(200, [], file.to_bytes()))
+  let sent = host.mesh_asks[host.mesh_asks.length() - 1].1
+  debug_assert(sent.path == "/threads/7/messages" && sent.body == Some("{\"text\":\"hello\",\"attachments\":[" + file + "]}"), "replacement goes with original message")
+  for req in host.sent {
+    debug_assert(!(req.req.path.starts_with("/v1/comma/groups/") && req.req.path.contains("/files")), "no group file request")
+  }
+}
+
+test "station edits: reselect bytes without a group upload" { reselect_station_edit(false) }
+test "station edits: reselect a local file without a group upload" { reselect_station_edit(true) }

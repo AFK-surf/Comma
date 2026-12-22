@@ -49,6 +49,47 @@ defmodule CommaWeb.ProactiveReplayTest do
              Enum.find(linked, &(&1["kind"] == "github_actions_run"))
   end
 
+  test "a replayed deferral is a recheck before its due wake and a due wakeup after it" do
+    test = self()
+    next_at = DateTime.to_unix(~U[2026-12-22 09:00:00Z], :millisecond)
+    due_at = DateTime.to_unix(~U[2026-12-22 14:00:00Z], :millisecond)
+
+    entry = %{
+      "toolkit" => "outlook",
+      "app" => "Outlook",
+      "url" => "https://outlook.office.com/mail/id/msg-held",
+      "title" => "Contract needs a signature",
+      "relationship" => "direct_email",
+      "sender" => "ops@example.com",
+      "ts" => "2026-12-22T00:30:00Z",
+      "attention" => %{"outcome" => "deferred", "next_at" => next_at, "due_at" => due_at}
+    }
+
+    judge = fn messages ->
+      %{"candidates" => [candidate]} = user_input(messages)
+      send(test, {:wake, candidate["priorAttention"]["wakeReason"]})
+      {:ok, Jason.encode!(screened(candidate["id"], nil))}
+    end
+
+    for {now, wake_reason} <- [
+          {"2026-12-22T09:00:00Z", "budget_recheck"},
+          {"2026-12-22T14:00:00Z", "due_wakeup"}
+        ] do
+      ProactiveReplay.run(
+        %{
+          "owner" => %{"user" => "U1", "team" => "T1"},
+          "labels" => %{},
+          "now" => now,
+          "pending_since" => "2026-12-22T00:00:00Z",
+          "scenarios" => [%{"name" => "held", "inject" => [entry]}]
+        },
+        judge
+      )
+
+      assert_received {:wake, ^wake_reason}
+    end
+  end
+
   test "the portrait keeps only evidenced entries and reaches the judgment", %{kase: kase} do
     test = self()
 
@@ -330,14 +371,14 @@ defmodule CommaWeb.ProactiveReplayTest do
 
     assert [
              %{
-               "kind" => "duty",
-               "text" => "maintains Medalsmith in motion-space/medalsmith",
-               "watch" => ["repo:motion-space/medalsmith"]
-             },
-             %{
                "kind" => "ongoing",
                "text" =>
                  "testing Comma 1.0.4 Usage billing with cue.surf/comma.surf workspace rule"
+             },
+             %{
+               "kind" => "duty",
+               "text" => "maintains Medalsmith in motion-space/medalsmith",
+               "watch" => ["repo:motion-space/medalsmith"]
              }
            ] = entries
   end
@@ -641,7 +682,7 @@ defmodule CommaWeb.ProactiveReplayTest do
     assert Enum.sort(single["watch"]) == ["term:FluxNote", "term:desktop-shell"]
   end
 
-  test "MemberPortrait caps >55 entries keeping newest duties ahead of older ongoing work" do
+  test "MemberPortrait caps >55 entries keeping top 5 ongoing priorities and newest duties ahead of overflow ongoing and place" do
     alias CommaWeb.MemberPortrait
 
     older_statements =
@@ -683,7 +724,11 @@ defmodule CommaWeb.ProactiveReplayTest do
 
     assert {:ok, built} = MemberPortrait.build(%{"entries" => entries}, input, ~D[2026-12-02])
     assert length(built) == 55
-    assert hd(built)["text"] == "核心桌面端发版负责人"
+
+    assert Enum.map(Enum.take(built, 5), & &1["text"]) ==
+             Enum.map(1..5, &"旧进行中事项 #{&1}")
+
+    assert Enum.at(built, 5)["text"] == "核心桌面端发版负责人"
   end
 
   test "paired flat-channel replay guards both false-nag on meeting_prep and false-close on unanswered mentions" do
@@ -844,9 +889,10 @@ defmodule CommaWeb.ProactiveReplayTest do
     inputs = Agent.get(seen_inputs, & &1)
     {_, prep_input} = Enum.find(inputs, fn {id, _} -> String.starts_with?(id, "mp:") end)
 
-    # False-nag guards on meeting_prep: no unverified open thread, no 40-day episode,
-    # no 15h-old reminder, and no Comma agent self-echo.
-    refute prep_input["notebook"] =~ "把 Chromium base 传 R2"
+    # meeting_prep retains open_threads as unverified clues to verify before asserting
+    # unfinished status, while still excluding 40-day episodes, 15h-old reminders, and
+    # Comma agent self-echo.
+    assert prep_input["notebook"] =~ "把 Chromium base 传 R2"
     assert prep_input["notebook"] =~ "负责浏览器运行时"
 
     assert prep_input["conversation"] == [

@@ -14,6 +14,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   @kinds ~w(project_fact decision follow_up)
   @resolve_reasons ~w(evidenced_completion obsolete cancelled follow_up_expired)
   @follow_up_bases ~w(unconfirmed reminder_confirmed agent_owned)
+  @record_forms "Pass only 'supersedes_entry_id' and a future 'next_check_at' (optional 'kind' follow_up) to postpone a due follow_up, or pass 'kind', 'subject', 'value', and 'sources' with newer evidence to record an entry."
   @slack_permalink ~r/\/archives\/[A-Za-z0-9]+\/p(\d{16})(?:\/|\z)/
   @slack_ts ~r/\A(\d{10})\.(\d{1,9})\z/
 
@@ -45,7 +46,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
          []
        ), &__MODULE__.search/2, @auto_wait, [roles: ["router"], safety: "read"]},
       {"knowledge.record",
-       "Record or supersede a durable project_fact, decision, or follow_up with verifiable per-source timestamps (<= now + 5m). For follow_up, pass next_check_at (ISO8601 UTC or epoch ms, truncated to whole seconds, within [now - 5m, now + 90d]) and optional follow_up_basis. Use a stable entity/topic noun for subject and put changing state in value; pass supersedes_entry_id with a strictly newer verified source timestamp to update, reschedule, or reclassify an entry (supports cross-subject and cross-kind replacement). If disposition is stale_ignored, the change was NOT persisted—do not treat it as rescheduled; call knowledge.search and retry with the current active entry_id and newer evidence. Never record credentials or external customer raw emails.",
+       "Record or supersede a durable project_fact, decision, or follow_up with verifiable per-source timestamps (<= now + 5m). For Slack permalinks (/archives/.../p<16 digits> or slack://...), omit timestamp: the exact milliseconds come from the link, and a whole-second time conflicts. For follow_up, pass next_check_at (ISO8601 UTC or epoch ms, truncated to whole seconds, within [now - 5m, now + 90d]) and optional follow_up_basis. Use a stable entity/topic noun for subject and put changing state in value; pass supersedes_entry_id with a strictly newer verified source timestamp to update, reschedule, or reclassify an entry (supports cross-subject and cross-kind replacement). To only postpone a due follow_up without new evidence, pass just supersedes_entry_id and a future next_check_at (optional kind: follow_up). If disposition is stale_ignored, the change was NOT persisted—do not treat it as rescheduled; call knowledge.search and retry with the current active entry_id (a content change also needs newer evidence). Never record credentials or external customer raw emails.",
        obj.(
          %{
            "kind" => kind,
@@ -56,7 +57,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
            "next_check_at" => %{"type" => ["string", "integer"]},
            "follow_up_basis" => %{"type" => "string", "enum" => @follow_up_bases}
          },
-         ~w(kind subject value sources)
+         []
        ), &__MODULE__.record/2, @auto_wait, [roles: ["router"], safety: "write"]},
       {"knowledge.resolve",
        "Mark an active workspace knowledge entry resolved when a project_fact or follow_up is completed/expired or a decision is obsolete or cancelled. Call knowledge.search first to confirm entry_id.",
@@ -120,8 +121,42 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
   @doc false
   def record(args, ctx) when is_map(args) and is_map(ctx) do
-    {aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
+    scope = authorize_writer_scope!(ctx)
 
+    cond do
+      Map.has_key?(args, "sources") -> record_entry(args, scope)
+      reschedule_only?(args) -> reschedule(args, scope)
+      true -> raise @record_forms
+    end
+  end
+
+  # Any other key, even with a null value, is a partial full entry, not a postpone.
+  defp reschedule_only?(%{"supersedes_entry_id" => id, "next_check_at" => at} = args)
+       when not is_nil(id) and not is_nil(at),
+       do:
+         Map.drop(args, ~w(supersedes_entry_id next_check_at)) in [%{}, %{"kind" => "follow_up"}]
+
+  defp reschedule_only?(_args), do: false
+
+  defp reschedule(args, {aid, %{project_id: pid, agent_id: bft_aid}}) do
+    sup = opt_str!(args["supersedes_entry_id"], "supersedes_entry_id", 256, false)
+    eff_ms = div(parse_next_check_at_ms!(args["next_check_at"]), 1000) * 1000
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    unless eff_ms > now_ms and eff_ms <= now_ms + @max_follow_up_future_ms,
+      do: raise("'next_check_at' must be in the future and within 90d to postpone a follow_up")
+
+    iso = iso_utc(eff_ms)
+    batch = "router:" <> Crypto.hex([aid, <<0>>, "reschedule", <<0>>, sup, <<0>>, iso])
+
+    case TriageProductRuntime.reschedule_due_follow_up(pid, bft_aid, batch, sup, iso) do
+      {:ok, e} -> encode_record(e, e["subject"], iso)
+      {:error, :invalid} -> raise "Invalid workspace knowledge entry."
+      _ -> raise "Workspace knowledge write is temporarily unavailable."
+    end
+  end
+
+  defp record_entry(args, {aid, %{project_id: pid, agent_id: bft_aid}}) do
     kind =
       if args["kind"] in @kinds,
         do: args["kind"],
@@ -177,26 +212,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
     case TriageProductRuntime.record_group_triage_context(pid, bft_aid, batch, [cand]) do
       {:ok, %{"entries" => [e | _]}} when is_map(e) ->
-        %{
-          "disposition" => e["disposition"],
-          "state" => e["state"],
-          "entry_id" => e["entry_id"],
-          "subject" => subject
-        }
-        |> maybe_put("next_check_at", if(e["state"] == "active", do: next_check_at_iso))
-        |> then(
-          &if(is_binary(e["superseded_entry_id"]),
-            do: Map.put(&1, "superseded_entry_id", e["superseded_entry_id"]),
-            else: &1
-          )
-        )
-        |> then(
-          &if(is_list(e["superseded_entry_ids"]) and e["superseded_entry_ids"] != [],
-            do: Map.put(&1, "superseded_entry_ids", e["superseded_entry_ids"]),
-            else: &1
-          )
-        )
-        |> Jason.encode!()
+        encode_record(e, subject, next_check_at_iso)
 
       {:error, :invalid} ->
         raise "Invalid workspace knowledge entry."
@@ -204,6 +220,17 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
       _ ->
         raise "Workspace knowledge write is temporarily unavailable."
     end
+  end
+
+  defp encode_record(e, subject, next_check_at_iso) do
+    {old_id, old_ids} = {e["superseded_entry_id"], e["superseded_entry_ids"]}
+
+    Map.take(e, ~w(disposition state entry_id))
+    |> maybe_put("subject", subject)
+    |> maybe_put("next_check_at", if(e["state"] == "active", do: next_check_at_iso))
+    |> maybe_put("superseded_entry_id", if(is_binary(old_id), do: old_id))
+    |> maybe_put("superseded_entry_ids", if(is_list(old_ids) and old_ids != [], do: old_ids))
+    |> Jason.encode!()
   end
 
   @doc false

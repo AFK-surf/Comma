@@ -708,6 +708,19 @@ defmodule CommaWeb.ProactiveDirectHome do
       is_binary(Map.get(params, :locale)) and params[:locale] != "" ->
         params[:locale]
 
+      is_list(Map.get(params, :history)) ->
+        case CommaWeb.ProactiveOwnerContext.effective_locale(params[:history], nil) do
+          inferred when is_binary(inferred) and inferred != "" -> inferred
+          _ -> fallback_locale(profile)
+        end
+
+      true ->
+        fallback_locale(profile)
+    end
+  end
+
+  defp fallback_locale(profile) do
+    cond do
       is_binary(Map.get(profile, :locale)) and Map.get(profile, :locale) != "" ->
         Map.get(profile, :locale)
 

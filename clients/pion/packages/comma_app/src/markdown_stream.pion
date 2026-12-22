@@ -1147,7 +1147,7 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
               } else {
                 highlighting_by(part.code, fn() { let _ = code_block_node(slot, info, code, corner=20.0) })
               }
-            Some(markdown::Block::Table(_, head, rows)) => { let _ = table_node(slot, head, rows) }
+            Some(markdown::Block::Table(_, head, rows)) => { let _ = table_node(slot, head, rows, model?=model) }
             _ => ()
           }
       }
@@ -1254,7 +1254,7 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Bloc
             } else {
               let _ = code_block_node(s, info, code, corner=20.0)
             }
-          markdown::Block::Table(_, head, rows) => { let _ = table_node(s, head, rows) }
+          markdown::Block::Table(_, head, rows) => { let _ = table_node(s, head, rows, model?=model) }
           _ => ()
         }
       })
@@ -1289,9 +1289,10 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Bloc
 
 // ---- the message it grows in
 
-// Whether `m` is an agent's reply that ends in Markdown: what may be streaming in.
+// Whether `m` is an agent's reply that ends in Markdown: what may be streaming in. A proactive message comes whole, and
+// is made again as its codes change.
 fn streams(m : comma_app_state::Message) -> Bool {
-  !mine(m) && m.parts.length() > 0 && m.parts[m.parts.length() - 1] is comma_app_state::Part::Markdown(_)
+  !mine(m) && m.proactive() is None && m.parts.length() > 0 && m.parts[m.parts.length() - 1] is comma_app_state::Part::Markdown(_)
 }
 
 // The words of its last part (a Markdown one's; else "").

@@ -1,0 +1,178 @@
+// The verification codes an Agent's messages carry (a text block's `verification_code`: `code`, `service`), and whether
+// the server takes a receipt of a message's use. As `clients/packages/core/src/chat/model/verificationCodes.ts` and
+// `proactive-receipt.ts`.
+
+import "ecma_string"
+import "strs"
+
+///|
+/// A code in a message's words.
+pub struct MessageCode {
+  // As it is copied.
+  pub code : String
+  // One spelling of its service's name (`code_service_key`), "" where the message names none.
+  pub service : String
+  // How the words write it, each way once (`482910`, `482 910`).
+  pub written : Array[String]
+}
+
+fn vc_word_byte(c : Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+fn vc_alone(text : String, from : Int, to : Int) -> Bool {
+  (from == 0 || !vc_word_byte(text.code_unit_at(from - 1).to_int())) && (to >= text.length() || !vc_word_byte(text.code_unit_at(to).to_int()))
+}
+
+// The code as it is copied: without the spaces and hyphens its mail writes in it.
+fn vc_bare(code : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<code.length() {
+    let c = code.code_unit_at(i)
+    if c.to_int() != 0x20 && c.to_int() != 0x2D {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+// Where a link's address from `at` ends: at a blank (U+3000 too) or an angle bracket, a pair of parentheses within it
+// kept.
+fn vc_address_end(text : String, at : Int) -> Int {
+  let mut i = at
+  let mut depth = 0
+  while i < text.length() {
+    let (ch, len) = strs::decode_scalar(text, i)
+    let c = ch.to_int()
+    if c <= 0x20 || ecma_string::is_white_space(c) || c == 0x3C || c == 0x3E {
+      break
+    }
+    if c == 0x28 {
+      depth = depth + 1
+    } else if c == 0x29 {
+      if depth == 0 {
+        break
+      }
+      depth = depth - 1
+    }
+    i = i + len
+  }
+  i
+}
+
+fn vc_at(text : String, i : Int, word : String) -> Bool {
+  i + word.length() <= text.length() && ascii_lower(text.slice(i, i + word.length()).to_string()) == word
+}
+
+// Where `code`'s characters stand from `at`, at most one space or hyphen between two: their end, -1 where they do not.
+fn vc_match(text : String, at : Int, code : String) -> Int {
+  let mut i = at
+  let mut k = 0
+  while k < code.length() {
+    if k > 0 && i < text.length() && (text.code_unit_at(i).to_int() == 0x20 || text.code_unit_at(i).to_int() == 0x2D) {
+      i = i + 1
+    }
+    if i >= text.length() || text.code_unit_at(i) != code.code_unit_at(k) {
+      return -1
+    }
+    i = i + 1
+    k = k + 1
+  }
+  i
+}
+
+// The places of `word` in `text` (from, to), in order: never within a Markdown link's target or a bare URL, where the
+// server reads no code either.
+fn vc_places(text : String, word : String) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  if word == "" {
+    return out
+  }
+  let mut i = 0
+  while i < text.length() {
+    if vc_at(text, i, "](") {
+      let end = vc_address_end(text, i + 2)
+      if end > i + 2 && end < text.length() && text.code_unit_at(end).to_int() == 0x29 {
+        i = end + 1
+        continue
+      }
+    }
+    if vc_at(text, i, "http://") || vc_at(text, i, "https://") {
+      i = vc_address_end(text, i)
+      continue
+    }
+    let end = vc_match(text, i, word)
+    if end > i && vc_alone(text, i, end) {
+      out.push((i, end))
+      i = end
+    } else {
+      i = i + 1
+    }
+  }
+  out
+}
+
+///|
+/// The codes in an Agent's message, in order: those its words show, to be copied where they stand.
+pub fn SalixMessage::verification_codes(self : SalixMessage) -> Array[MessageCode] {
+  let out : Array[MessageCode] = []
+  if self.actor_type != "agent" {
+    return out
+  }
+  for b in self.raw.get_array("content").unwrap_or([]) {
+    let v = match b.get("verification_code") { Some(v) if b.get_str("type") == Some("text") => v; _ => continue }
+    let text = b.get_str("text").unwrap_or("")
+    let code = vc_bare(ecma_string::trim(v.get_str("code").unwrap_or("")))
+    let written : Array[String] = []
+    if code.length() <= 64 {
+      for p in vc_places(text, code) {
+        let w = text.slice(p.0, p.1).to_string()
+        if !written.contains(w) {
+          written.push(w)
+        }
+      }
+    }
+    if written.length() > 0 {
+      out.push(MessageCode::{ code, service: code_service_key(v.get_str("service").unwrap_or("")), written })
+    }
+  }
+  out
+}
+
+// One spelling for a service's name (its width, blanks and case aside), to tell its newer code from an older one.
+fn code_service_key(service : String) -> String {
+  let sb = StringBuilder::new()
+  let mut blank = false
+  let mut i = 0
+  while i < service.length() {
+    let (ch, len) = strs::decode_scalar(service, i)
+    let c = ch.to_int()
+    if (c == 0xFFFD && len == 1) || ecma_string::is_white_space(c) {
+      blank = true
+    } else {
+      if blank && !sb.is_empty() {
+        sb.write_string(" ")
+      }
+      blank = false
+      // (fullwidth ASCII is ASCII in NFKC)
+      if c >= 0xFF01 && c <= 0xFF5E { sb.write_byte((c - 0xFEE0).to_byte()) } else { sb.write_char(ch) }
+    }
+    i = i + len
+  }
+  ecma_string::to_lower_case(sb.to_string())
+}
+
+///|
+/// Whether the server takes a receipt of the use of an Agent's message in Home (`POST …/interactions`: its code copied,
+/// a link of it opened): a proactive one's, of a mail or the morning brief.
+pub fn SalixMessage::proactive_receipt(self : SalixMessage) -> Bool {
+  let md = self.raw.get("metadata").unwrap_or(json::Json::Null)
+  let named = fn(k : String) { ecma_string::trim(md.get_str(k).unwrap_or("")) != "" }
+  self.actor_type == "agent" && named("proactive_owner") && (named("mail_source") || md.get("proactive_morning_brief") is Some(json::Json::Bool(true)))
+}
+
+///|
+/// Where a receipt goes that the person used a proactive message.
+pub fn message_interactions_path(group : String, conversation : String, message : String) -> String {
+  conversation_path(group, conversation) + "/messages/" + enc(message) + "/interactions"
+}

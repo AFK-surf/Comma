@@ -563,6 +563,23 @@ export const chatMessagePartSchema = lazySchema(() =>
       text: z.never().optional(),
     }),
     z.object({
+      /**
+       * A verification code an Agent's message names, in its place in the sentence. Only a client that draws it gets
+       * it (`keepVerificationCodesInText`); in the others the code stays in the Markdown.
+       */
+      kind: z.literal("verification-code"),
+      /** What Copy copies, without the spaces or hyphens it may be written with. */
+      code: z.string().min(1).max(64),
+      /** A later message of the conversation holds a code of the same service: this one steps back, and still copies. */
+      superseded: z.literal(true).optional(),
+      service: z.string().min(1).max(100).optional(),
+      messageId: z.string(),
+      /** The code as the message writes it. */
+      matchedText: z.string().min(1),
+      task: z.never().optional(),
+      text: z.never().optional(),
+    }),
+    z.object({
       kind: z.literal("question"),
       /** The Agent message that asks; the answer replies to it. */
       messageId: z.string(),
@@ -857,6 +874,15 @@ export const chatMessageSchema = lazySchema(() =>
       /** Compact excerpt of an off-window reply target supplied by the server. */
       replyPreview: chatReplyPreviewSchema.optional(),
       parts: z.array(chatMessagePartSchema).optional(),
+      /**
+       * A proactive message of an Agent in Home, which takes a receipt when the person uses it
+       * (`chat.recordProactiveInteraction`): `code` when they copy its verification code or open its link, `link` when
+       * they open its link. Absent on every other message.
+       */
+      proactiveReceiptEligible: z
+        .enum(["code", "link"])
+        .optional()
+        .meta({ "x-comma-native-omit": true }),
       platformSource: z.string().min(1).max(64).optional(),
       /** The desktop app targeted by Point-to-Ask, for display only. */
       screenApp: z
@@ -1672,6 +1698,10 @@ export type ChatTaskActivityEntry = z.infer<typeof chatTaskActivityEntrySchema>;
 export type ChatInlineMessagePart = Exclude<ChatMessagePart, { kind: "markdown" }>;
 export type ChatInlineMessagePartKind = ChatInlineMessagePart["kind"];
 export type ChatQuestionPart = Extract<ChatMessagePart, { kind: "question" }>;
+export type ChatVerificationCodePart = Extract<
+  ChatMessagePart,
+  { kind: "verification-code" }
+>;
 export type ChatQuestionAnswerPart = Extract<
   ChatMessagePart,
   { kind: "question-answer" }

@@ -562,8 +562,18 @@ defmodule SalixIM.TaskWorkerWatch do
 
           _ ->
             case resolve_observed_epoch(state, conversation) do
-              {:ok, observed_epoch} ->
-                schedule(state, ref, kind, version, source_seq, issue, activity, observed_epoch)
+              {:ok, observed_epoch, immediate_result?} ->
+                schedule(
+                  state,
+                  ref,
+                  kind,
+                  version,
+                  source_seq,
+                  issue,
+                  activity,
+                  observed_epoch,
+                  immediate_result? and kind == :stopped
+                )
 
               :unwatch ->
                 unwatch(state)
@@ -585,7 +595,7 @@ defmodule SalixIM.TaskWorkerWatch do
   end
 
   defp resolve_observed_epoch(%{task_request?: false, quick_cua?: false}, _conversation),
-    do: {:ok, nil}
+    do: {:ok, nil, false}
 
   defp resolve_observed_epoch(state, conversation) do
     conv_result =
@@ -603,7 +613,12 @@ defmodule SalixIM.TaskWorkerWatch do
             true -> nil
           end
 
-        {:ok, observed_epoch}
+        immediate_result? =
+          state.task_request? and TaskRequestTask.tracked?(conv) and
+            TaskRequestTask.active_pending_result(conv) != nil and
+            TaskRequestTask.active_interruption(conv) == nil
+
+        {:ok, observed_epoch, immediate_result?}
 
       {:ok, _not_active} ->
         :unwatch
@@ -655,12 +670,22 @@ defmodule SalixIM.TaskWorkerWatch do
 
   defp monitored(_activity), do: :not_monitored
 
-  defp schedule(state, ref, kind, version, source_seq, issue, activity, observed_epoch) do
+  defp schedule(
+         state,
+         ref,
+         kind,
+         version,
+         source_seq,
+         issue,
+         activity,
+         observed_epoch,
+         immediate_result?
+       ) do
     worker = Map.fetch!(state.workers, ref)
     cancel_worker_stop(worker)
     token = Proc.make_ref()
 
-    delay = stop_grace(state, worker, source_seq, activity)
+    delay = stop_grace(state, worker, source_seq, activity, immediate_result?)
 
     timer =
       SystemsClock.send_after(
@@ -679,9 +704,10 @@ defmodule SalixIM.TaskWorkerWatch do
     put_worker(state, ref, Map.put(worker, :stop_source_seq, source_seq))
   end
 
-  defp stop_grace(%{quick_cua?: true}, _w, _seq, _act), do: 0
+  defp stop_grace(%{quick_cua?: true}, _w, _seq, _act, _immediate?), do: 0
+  defp stop_grace(%{task_request?: true}, _w, _seq, _act, true), do: 0
 
-  defp stop_grace(s, w, seq, act) do
+  defp stop_grace(s, w, seq, act, _immediate?) do
     if standard_router_task?(s) and is_integer(seq) and w[:last_source_seq] not in [nil, seq],
       do: grace_ms(),
       else: remaining_grace(act, s.run_started_at)

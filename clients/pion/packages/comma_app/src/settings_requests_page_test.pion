@@ -42,7 +42,7 @@ fn sr_page(view : String, c : comma_app_state::SettingsCmd) -> comma_app_state::
   comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RequestFrom(view, c))
 }
 
-test "Settings Requests: Waiting for you lists the waiting requests (From <name> · when) with Review; Review opens the request, its title to edit; Create task asks with the title as typed, as the page's (A1, B1)" {
+test "Settings Requests: Waiting for you lists the waiting requests (From <name> · when) with Review; Review opens the immutable request; Create task asks without a title override (A1, B1)" {
   let m = comma_app_state::AppModel::new()
   let fx = fs_effects(m)
   let t = sr_open(m)
@@ -50,10 +50,10 @@ test "Settings Requests: Waiting for you lists the waiting requests (From <name>
   debug_assert(sr_count(t, "Audit release notes") == 1, "the accepted one is not waiting")
   t.click(view::Role::Button, label=msg("task_requests_review"))
   t.run_for(300.0)
-  debug_assert(fs_shows(t, msg("task_requests_from", args=[("name", "Kai")])) && fs_shows(t, "Check the changelog"), "Review: from whom and its words: \{fs_all(t)}")
+  debug_assert(fs_shows(t, msg("task_requests_from", args=[("name", "Kai")])) && fs_shows(t, "Check the changelog") && fs_shows(t, "Audit release notes"), "Review: from whom, title and words: \{fs_all(t)}")
   t.click(view::Role::Button, label=msg("task_requests_accept"))
   t.run_for(200.0)
-  debug_assert(fx.contains(sr_page("settings", comma_app_state::SettingsCmd::AcceptTaskRequest("r1", "Audit release notes"))), "Create task asks as the page's, with the title")
+  debug_assert(fx.contains(sr_page("settings", comma_app_state::SettingsCmd::AcceptTaskRequest("r1", ""))), "Create task asks as the page's, without a title override")
   t.dispose()
 }
 

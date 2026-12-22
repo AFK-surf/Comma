@@ -734,7 +734,7 @@ fn models_dialogs(f : Frame) -> Unit {
   let held : signals::Signal[(String, String)] = signals::signal(("", ""))
   let held_of = fn(d : comma_app_state::SettingsDialog) -> String {
     match d {
-      comma_app_state::SettingsDialog::RenameProfile(id) | comma_app_state::SettingsDialog::RemoveProfileConfirm(id) => id
+      comma_app_state::SettingsDialog::EnableProfile(id, _) | comma_app_state::SettingsDialog::RenameProfile(id) | comma_app_state::SettingsDialog::RemoveProfileConfirm(id) => id
       _ => ""
     }
   }
@@ -750,6 +750,25 @@ fn models_dialogs(f : Frame) -> Unit {
     (fd.busy.contains(key), match fd.failed { Some((k, code)) if k == key => code; _ => "" })
   })
   let account_now = fn() { account_at.get() }
+  let decide = fn(allow : Bool) {
+    match m.settings_dialog.untracked() {
+      comma_app_state::SettingsDialog::EnableProfile(id, added) => {
+        if allow {
+          act_do(m, comma_app_state::SettingsCmd::SetPref("routerProfileNoticeSeen", "true"))
+        }
+        if added != allow {
+          act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "disabled", if allow { "false" } else { "true" }))
+        }
+        open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+      }
+      _ => ()
+    }
+  }
+  settings_dialog(f, fn(d : comma_app_state::SettingsDialog) { d is comma_app_state::SettingsDialog::EnableProfile(_, _) },
+    fn() { msg("settings_providers_enable_title", args=[("name", held.get().1)]) },
+    fn() { msg("settings_providers_enable_hint") }, fn(_b : view::View) { () },
+    fn() { msg("settings_providers_continue") }, fn() { decide(true) },
+    cancel=fn() { decide(false) }, cancel_label=fn() { msg("settings_providers_not_now") })
   let pname = ui::Field::new()
   settings_dialog(f, fn(d : comma_app_state::SettingsDialog) { d is comma_app_state::SettingsDialog::RenameProfile(_) }, fn() { msg("settings_providers_rename_title") }, fn() { "" }, fn(b : view::View) {
     let _ = comma_ui::input_node(b, pname, placeholder=msg("settings_providers_profile_name"), label=msg("settings_providers_profile_name"))

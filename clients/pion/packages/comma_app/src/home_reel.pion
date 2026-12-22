@@ -196,7 +196,7 @@ fn home_card_ask_node(
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_xs))
-    .grow(view::Live::Is(1.0))
+    .grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
     .shrink(view::Live::Is(1.0))
     .min_width(view::Live::Is(Some(0.0)))
     .height(view::Live::Is(Some(comma_tokens::space_5xl)))
@@ -240,7 +240,7 @@ fn home_card_ask_node(
         (c.text_primary, c.text_tertiary, c.fg_brand_primary)
       },
     )
-    let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).focusable(view::Live::Is(true), keys=0).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+    let _ = t.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).focusable(view::Live::Is(true), keys=0).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
     typed_view.v = Some(t)
     match view_ref {
       Some(r) => r.v = Some(t)
@@ -423,7 +423,7 @@ fn reel_peer_card_node(
           sc - (reel_peer_scale - reel_peer_enter_scale) * (1.0 - fan_progress())
         }
       }))
-      .alpha(view::Live::By(peer_k))
+      .group_alpha(view::Live::By(peer_k))
       comma_ui::face(card, fn() { reel_card_radius }, card_bg, shadow=fn() { reel_card_shadow })
       // Provenance row (32x32 circle glyph + source name)
       card.show(fn() { source_of() != "" }, at_once=true, fn(prov : view::View) -> Unit {
@@ -455,6 +455,7 @@ pub fn home_reel_node(
   close : () -> Unit,
   drafts : () -> DeckLocal,
   active_id~ : signals::Signal[String],
+  scrim~ : comma_ui::Eased,
   celebrate~ : () -> Bool = fn() { false },
 ) -> Unit {
   let m = f.model
@@ -821,7 +822,6 @@ pub fn home_reel_node(
         step_by(if delta > 0.0 { 1 } else { -1 })
       })
 
-      let scrim_e = comma_ui::opening(s, open, reel_scrim_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
       let col_e = comma_ui::opening(s, open, reel_open_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
       let peer_open_sig = signals::signal(false)
       let _ = ui::after(s, reel_peer_open_delay_ms, fn() {
@@ -834,7 +834,8 @@ pub fn home_reel_node(
 
       let _ = s
       .over(view::Live::Is(true))
-      .modal(view::Live::Is(true))
+      .modal(view::Live::By(open))
+      .points(view::Live::By(open))
       .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("home_deck_decisions")))))
       let _ = s.focus_opens_first(takes=fn(_sd : view::Said) -> Bool { false })
 
@@ -842,8 +843,9 @@ pub fn home_reel_node(
       let _ = headless::button(s, fn() { msg("home_reel_dismiss_backdrop") }, fn(_v : view::View) { shut() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
         let _ = c
         .over(view::Live::Is(true))
+        .points(view::Live::By(open)).presses(view::Live::By(open))
         .ground(view::Live::Is(reel_scrim_color))
-        .alpha(view::Live::By(fn() { scrim_e.shown(c) }))
+        .alpha(view::Live::By(fn() { scrim.shown(c) }))
       })
 
       let reel_layer = comma_ui::Layer::new()
@@ -978,7 +980,8 @@ pub fn home_reel_node(
           .width(view::Live::By(fn() { Some(card_w()) }))
           .height(view::Live::By(fn() { Some(card_h()) }))
           .shrink(view::Live::Is(0.0))
-          .alpha(view::Live::By(fn() {
+          .points(view::Live::By(open))
+          .group_alpha(view::Live::By(fn() {
             let k = col_e.shown(col)
             if signals::untracked(open) {
               let fast = k / 0.45
@@ -1547,6 +1550,8 @@ pub fn home_reel_node(
       // controls go under that row (`window_bar_height + space-xs`) so neither ever lies on a window button.
       let _ = s.box(fn(tools : view::View) -> Unit {
         let _ = tools
+        .points(view::Live::By(open))
+        .group_alpha(view::Live::By(fn() { scrim.shown(tools) }))
         .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), None))
         .offset(view::Live::By(fn() {
           if ui::window_keys_own_now() {

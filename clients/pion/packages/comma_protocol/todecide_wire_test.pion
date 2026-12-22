@@ -101,3 +101,13 @@ test "to decide wire: a Task's review accepted at the version the member saw" {
   debug_assert(task_accept_path("g 1", "c/2") == "/v1/comma/groups/g%201/conversations/c%2F2/accept", "path: \{task_accept_path("g 1", "c/2")}")
   debug_assert(encode(task_accept_body(1720000000000L)) == "{\"review_version\":1720000000000}", "body")
 }
+
+test "Briefing settings distinguish discovery from an empty result" {
+  for checked in ["null", "\"2026-12-05T01:00:00Z\""] {
+    let wire = "{\"settings\":{\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"UTC\"},\"sourcesCheckedAt\":" + checked + ",\"sources\":[]}}"
+    match decode_briefing_settings(tw_json(wire), "$") {
+      Ok(s) => debug_assert(s.sources_checked == (checked != "null"), "sourcesCheckedAt")
+      Err(e) => panic(e.to_string())
+    }
+  }
+}

@@ -446,6 +446,7 @@ pub struct Shell {
   // Windows' built-in update by "Restart now": the quit entered with the update applied as it ends (`main.pion`), so
   // the station and the Drive node stop before the installer runs; None: the host applies it at once.
   mut on_update_quit : Option[(String) -> Unit]
+  mut draft_app : Option[comma_host::NetApp]
   /// The quit entered (`enter_quitting`): nothing brings the app back, the tray says it is quitting
   mut quitting : Bool
   // An inheriting Windows build's Velopack updater (velopack.pion): its install and feed, or None (Invar's updater, or
@@ -735,11 +736,16 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
   bridge.on_shell(fn(e : comma_app_state::Effect) { sh.effect(e) })
+  // Only this button requests the platform's fixed settings pane.
+  let mic = comma_app::meeting_mic_settings_url(m.platform)
+  if mic != "" {
+    comma_app::meeting_open_mic_settings_port.v = Some(fn() { let _ = hostapi::open_url(mic) })
+  }
   // (links, the menus' items, left-click tray activation, and tray panel blur dismissal)
   ui::on_message(hostapi::system_channel, fn(json : String, _b : Option[Bytes]) {
     // (quitting: nothing the system says brings the app back: a link, the tray, a menu)
@@ -842,6 +848,14 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     if opened != "" {
       window_to_front()
       bridge.act(comma_app_state::AppAction::NoticeOpened(opened))
+    }
+    if sh.draft_app is Some(app) {
+      if app.applying_update() && sh.on_update_quit is None {
+        match updater::parse_update_state(hostapi::update_state()).phase {
+          updater::UpdatePhase::Failed | updater::UpdatePhase::Idle => { let _ = app.set_applying_update(false) }
+          _ => ()
+        }
+      }
     }
     if sh.fetching != "" {
       sh.download_state()
@@ -1624,11 +1638,16 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
         Some(c) => if !self.updates.send(UpdateCmd::VeloHandOver(c)) {
           let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended")))
         }
-        // (the built-in updater: the quit first, as the tray's Quit, then the installer as it ends)
-        None =>
-        match self.on_update_quit {
-          Some(f) => f(v)
-          None => hostapi::update_apply("Comma " + v)
+        // Windows defers installation until quit. Other native updaters
+        // can exit directly after preflight, with no further app callback.
+        None => {
+          if self.draft_app is Some(app) {
+            if !app.set_applying_update(true) { hostapi::log("cache: draft commit failed or timed out before update") }
+          }
+          match self.on_update_quit {
+            Some(f) => f(v)
+            None => hostapi::update_apply("Comma " + v)
+          }
         }
       }
       _ => ()
@@ -1672,6 +1691,10 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     // (the pages' asks of the host: more_host.pion)
     comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(vc)) => self.voice_call.effect(vc)
     comma_app_state::Effect::More(c) => self.more_effect(c)
+    comma_app_state::Effect::OpenMacAppItem(item) =>
+    if comma_bridge::mac_app_item_url(item) is Some(u) {
+      let _ = hostapi::open_url(u)
+    }
     comma_app_state::Effect::MacApps(fx) =>
     match self.mac {
       Some(x) => x.effect(fx)

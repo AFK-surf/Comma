@@ -364,7 +364,7 @@ pub fn menu_row_alpha(disabled~ : Bool, note~ : Bool) -> (Double, Double) {
 /// active row `bg-quaternary` (`bg-menu-hover-error` destroying), its icon `size-xl`, its shortcut at its end
 /// (`menuItemClasses.shortcut`: `shrink-0 text-xs font-regular text-quaternary tabular-nums`), a tick at its end where
 /// chosen; `chevron`: a submenu's `chevron-right-small` at its end instead).
-pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, chevron~ : Bool = false, open~ : () -> Bool = fn() { false }) -> Unit {
+pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, row_height~ : Double = tw(7.0), chevron~ : Bool = false, open~ : () -> Bool = fn() { false }) -> Unit {
   // (lit under the pointer, or focused from the keys: a menu opened by the pointer takes focus on its first row
   // without lighting it, as React Aria's `data-focus-visible` does; a submenu's row stays lit while its submenu is
   // open, so the pointer can go into the submenu, React Aria's `data-open`)
@@ -373,7 +373,7 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
   let _ = r
   .row(view::Live::Is(true))
   .lines_up(view::Live::Is(Some(view::Along::Middle)))
-  .min_height(view::Live::Is(Some(tw(7.0))))
+  .min_height(view::Live::Is(Some(row_height)))
   .gap(view::Live::Is(comma_tokens::space_md))
   .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
   .radius(view::Live::Is(comma_tokens::radius_sm))
@@ -525,7 +525,8 @@ pub fn select_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, 
 // (the rows of a menu in `m` over the framework's headless menu: menuItemClasses gutter `px-sm`, row `rounded-sm px-md
 // py-sm gap-lg font-medium text-sm text-secondary`, active `bg-quaternary`, its icon `size-xl`; a separator `my-xs
 // border-t-0-5 border-primary`; rows with non-empty `children` open a nested submenu beside the row when `layer` is given)
-fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], close : (Bool) -> Unit, first_row : signals::Ref[Option[view::View]], checked_row : signals::Ref[Option[view::View]], radios~ : Bool = false, select_row~ : Option[Double] = None, words? : () -> Double, layer? : Layer, subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
+fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], close : (Bool) -> Unit, first_row : signals::Ref[Option[view::View]], checked_row : signals::Ref[Option[view::View]], radios~ : Bool = false, select_row~ : Option[Double] = None, layer? : Layer, subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
+  let siblings : Array[signals::Signal[Bool]] = []
   let mut section = ""
   for it0 in all {
     let item = it0
@@ -537,10 +538,6 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
       let _ = m.box(fn(hd : view::View) -> Unit {
         let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
         let _ = hd.padding(view::Live::Is((comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_xs)))
-        match words {
-          Some(w) => { let _ = hd.alpha(view::Live::By(w)) }
-          None => ()
-        }
         let _ = hd.box(fn(t : view::View) -> Unit {
           let _ = t.shrink(view::Live::Is(1.0)).words(view::Live::Is(heading), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { colors().text_quaternary }))
         })
@@ -560,12 +557,13 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
         Some(ly) => {
           let sub_open : signals::Signal[Bool] = signals::signal(false)
           subs.push(sub_open)
+          siblings.push(sub_open)
           // (the submenu's panel and its trigger, once made)
           let panel : signals::Ref[Option[view::View]] = signals::ref_new(None)
           let opener : signals::Ref[Option[view::View]] = signals::ref_new(None)
           let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) {
             let was = signals::untracked(fn() { sub_open.get() })
-            cause(fn() { sub_open.set(v) })
+            set_submenu_open(siblings, sub_open, v)
             // (useSubmenuTrigger.ts: Escape closes only the submenu while the keys are in it; opened under the
             // pointer, the keys are on its menu, whose Escape closes the whole menu. The submenu closed with the
             // pointer still on it or its trigger, unpressed, and the keys not in it, was closed by that Escape)
@@ -583,10 +581,6 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
           }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
           let _ = m.box(fn(g : view::View) -> Unit {
             let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
-            match words {
-              Some(w) => { let _ = g.alpha(view::Live::By(w)) }
-              None => ()
-            }
             let trigger = menu.sub_trigger(g, sub, fn() { item.label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
               menu_row_look(r, it, item, chevron=true, open=fn() { sub_open.get() })
             })
@@ -595,7 +589,7 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
               first_row.v = Some(trigger)
             }
             let h = ly.holder(trigger)
-            h.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+            show_submenu(h, siblings, sub_open, fn(p : view::View) -> Unit {
               panel.v = Some(p)
               let e = opening(p, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
               if item.sub_bottom {
@@ -638,10 +632,6 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
     }
     let _ = m.box(fn(g : view::View) -> Unit {
       let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
-      match words {
-        Some(w) => { let _ = g.alpha(view::Live::By(w)) }
-        None => ()
-      }
       let act = fn(row_v : view::View) {
         if item.disabled {
           return
@@ -704,17 +694,12 @@ fn menu_rows_key(rows : Array[MenuRow]) -> String {
   b.to_string()
 }
 
-fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : (Bool) -> Unit, radios~ : Bool = false, select_row~ : Option[Double] = None, first~ : Bool = false, keys_first~ : Bool = false, words? : () -> Double, layer? : Layer, subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
+fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : (Bool) -> Unit, radios~ : Bool = false, select_row~ : Option[Double] = None, first~ : Bool = false, keys_first~ : Bool = false, layer? : Layer, subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
   let first_row : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let checked_row : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=fn() { close(true) }, fn(_n : view::View, menu : headless::Menu) -> Unit {
     let all = signals::untracked(items)
-    match (words, layer) {
-      (Some(w), Some(ly)) => menu_rows_in(m, menu, all, close, first_row, checked_row, radios~, select_row~, words=w, layer=ly, subs~)
-      (Some(w), None) => menu_rows_in(m, menu, all, close, first_row, checked_row, radios~, select_row~, words=w, subs~)
-      (None, Some(ly)) => menu_rows_in(m, menu, all, close, first_row, checked_row, radios~, select_row~, layer=ly, subs~)
-      (None, None) => menu_rows_in(m, menu, all, close, first_row, checked_row, radios~, select_row~, subs~)
-    }
+    menu_rows_in(m, menu, all, close, first_row, checked_row, radios~, select_row~, layer?=layer, subs~)
   })
   if first {
     let _ = m.focus_opens_first(takes=fn(s : view::Said) -> Bool { match s.check { Some(view::Check::On) => true; _ => false } })
@@ -729,6 +714,15 @@ fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close
       None => ()
     }
   }
+}
+
+fn room_beside(anchor : view::View, gap : Double) -> Option[Double] {
+  let wh = ui::window_size_now().1
+  let (_, ay, _, ah) = anchor.laid_window_now()
+  let below = wh - (ay + ah) - gap - comma_tokens::space_lg
+  let above = ay - gap - comma_tokens::space_lg
+  let best = if below > above { below } else { above }
+  if wh > 0.0 { Some(if best > 48.0 { best } else { 48.0 }) } else { None }
 }
 
 // (what scrolls a menu's rows in `m`: as tall as they are, giving way where `m` is held shorter (its `max_height`),
@@ -800,23 +794,18 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
       if rows_most > 0.0 {
         return Some(rows_most + comma_tokens::space_sm * 2.0)
       }
-      let wh = ui::window_size_now().1
-      let (_, ay, _, ah) = anchor.laid_window_now()
-      let below = wh - (ay + ah) - comma_tokens::space_xs - comma_tokens::space_lg
-      let above = ay - comma_tokens::space_xs - comma_tokens::space_lg
-      let best = if below > above { below } else { above }
-      if wh > 0.0 { Some(if best > 48.0 { best } else { 48.0 }) } else { None }
+      room_beside(anchor, comma_tokens::space_xs)
     }))
     if ground_first {
       let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
     }
     let fill = fn(rows : view::View, first : Bool) {
       let keys = first && keyed.v
+      // Fade the rows together so a long menu needs only one reader of the opening animation.
       if ground_first {
-        menu_rows(rows, items, label, close, keys_first=keys, words=fn() { words_share(e.shown(m)) }, layer~, subs~)
-      } else {
-        menu_rows(rows, items, label, close, keys_first=keys, layer~, subs~)
+        let _ = rows.alpha(view::Live::By(fn() { words_share(e.shown(m)) }))
       }
+      menu_rows(rows, items, label, close, keys_first=keys, layer~, subs~)
     }
     menu_scroll(m, fn(rows : view::View) {
       if live {
@@ -961,15 +950,16 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
     let _ = p.width(view::Live::Is(Some(width.px()))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
     panel_look(p, e, comma_tokens::radius_2xl, fn() { colors().bg_popup_primary }, fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }, from=comma_tokens::motion_scale_tooltip_enter)
     let _ = p.says(view::Live::Is(Some(view::said(view::Role::Dialog, label=label))))
+    let _ = p.max_height(view::Live::By(fn() { room_beside(anchor, comma_tokens::space_md) }))
     if ground_first {
       let _ = p.alpha(view::Live::By(fn() { ground_share(e.shown(p)) }))
-      let _ = p.box(fn(inner : view::View) -> Unit {
-        let _ = inner.alpha(view::Live::By(fn() { words_share(e.shown(p)) }))
-        body(inner)
-      })
-    } else {
-      body(p)
     }
+    menu_scroll(p, fn(inner : view::View) -> Unit {
+      if ground_first {
+        let _ = inner.alpha(view::Live::By(fn() { words_share(e.shown(p)) }))
+      }
+      body(inner)
+    })
   })
 }
 
@@ -988,7 +978,8 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
 /// in the dialog (an action in a `show` or `switch_by` of the footer's own counts while it is there, not as it leaves);
 /// `enter_by`: what Enter runs now instead; `escape_by`: what Escape does now instead of closing it (a confirming step's
 /// Cancel, back a step). The actions row wraps where it has not the room.
-pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions~ : (view::View) -> Unit = fn(_v : view::View) { () }, width~ : Double = comma_tokens::dialog_width_default, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit]) -> Unit {
+/// A shared dialog can choose its width for each opening with `width_on_open`.
+pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions~ : (view::View) -> Unit = fn(_v : view::View) { () }, width~ : Double = comma_tokens::dialog_width_default, width_on_open? : () -> Double, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit]) -> Unit {
   let close = fn() { if dismissable && signals::untracked(dismiss_while) { cause(fn() { open.set(false) }) } }
   // (with an owner, in a box of the layer's own that lives with it (not a page's scoped holder: what the dialog opens
   // floats over it in the layer, as it always has); else in the layer itself, as long as the window)
@@ -1061,6 +1052,7 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
         let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
       })
       provide_modal_layer(s, modal_overlay)
+      let width = match width_on_open { Some(read) => signals::untracked(read); None => width }
       let _ = p
       .width(view::Live::Is(Some(width)))
       .max_width(view::Live::Is(Some(width)), within=true)
@@ -1235,4 +1227,34 @@ pub fn dialog_action_node(parent : view::View, label : () -> String, press : () 
   }
   let _ = b.padding(view::Live::Is((tw(3.0), 0.0, tw(3.0), 0.0))).height(view::Live::Is(Some(tw(8.0))))
   b
+}
+
+///|
+/// Menu levels own separate sibling sets so opening a descendant keeps its ancestors open.
+pub fn set_submenu_open(siblings : Array[signals::Signal[Bool]], current : signals::Signal[Bool], open : Bool) -> Unit {
+  cause(fn() {
+    if open && !signals::untracked(fn() { current.get() }) {
+      for other in siblings {
+        if signals::untracked(fn() { other.get() }) { other.set(false) }
+      }
+    }
+    current.set(open)
+  })
+}
+
+///|
+/// The inner panel animates when the pointer leaves the menu. When a sibling
+/// replaces it, unmount the entire branch immediately, including the triggers
+/// that own any deeper floating panels.
+pub fn show_submenu(holder : view::View, siblings : Array[signals::Signal[Bool]], current : signals::Signal[Bool], build : (view::View) -> Unit) -> Unit {
+  let keep = fn() {
+    if current.get() { return true }
+    for other in siblings {
+      if other.get() { return false }
+    }
+    true
+  }
+  holder.show(keep, at_once=true, fn(branch : view::View) -> Unit {
+    branch.show(fn() { current.get() }, leave=comma_tokens::ms_menu_exit, build)
+  })
 }

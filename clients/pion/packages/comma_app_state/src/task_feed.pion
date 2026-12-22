@@ -73,13 +73,14 @@ pub struct TaskFeedData {
   more_loading : Bool
   more_failed : Bool
   last_seen_ms : Int64
+  accept_versions : Array[(String, Int64)]
   accepts : Array[(String, String)]
   replies : Array[(String, String)]
 }
 
 ///|
 /// No feed read yet.
-pub let task_feed_none : TaskFeedData = TaskFeedData::{ entries: [], has_more: false, loaded: false, loading: false, error: "", more_loading: false, more_failed: false, last_seen_ms: 0L, accepts: [], replies: [] }
+pub let task_feed_none : TaskFeedData = TaskFeedData::{ entries: [], has_more: false, loaded: false, loading: false, error: "", more_loading: false, more_failed: false, last_seen_ms: 0L, accept_versions: [], accepts: [], replies: [] }
 
 ///|
 /// How an entry's accept or reply goes now ("" never asked).

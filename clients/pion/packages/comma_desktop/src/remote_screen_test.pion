@@ -40,6 +40,7 @@ fn rs_way() -> RsWay {
 
 fn RsWay::way(self : RsWay) -> ScreenWay {
   ScreenWay::{
+    audio_source: fn(d) { Some(d) },
     open: fn(_device : String, _task : String, _screen : String, ask : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit) {
       self.asks.push(ask)
       self.bytes = bytes
@@ -49,6 +50,7 @@ fn RsWay::way(self : RsWay) -> ScreenWay {
     },
     write: fn(id : Int, b : Bytes) { self.writes.push((id, b)) },
     close: fn(id : Int) { self.closes.push(id) },
+    quality: None, via: fn(_id : Int) { "" },
     screens: fn(_id : Int) { [] },
     shutdown: fn(_id : Int, _instance : String, done : (Bool) -> Unit) { done(false) },
     listed: fn(_id : Int) { self.listed },
@@ -146,13 +148,13 @@ fn rs_num(v : json::Json, k : String) -> Double {
 }
 
 // The screen in a 400 × 300 stage, and under it (y 300..340) another field that takes the keys when pressed.
-fn rs_start(w : RsWay, shown : signals::Signal[Bool], codecs~ : Array[String] = ["h264"], screen~ : String = "display", pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None) -> (comma_app::ScreenPort, ui::Tester) {
+fn rs_start(w : RsWay, shown : signals::Signal[Bool], local~ : Bool = false, quality~ : Option[comma_app::ScreenQuality] = None, codecs~ : Array[String] = ["h264"], screen~ : String = "display", pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None) -> (comma_app::ScreenPort, ui::Tester) {
   comma_app::set_locale(comma_i18n::Locale::En)
   // (a device is listed with its instance, as a station lists one it may be driven as)
   if (screen.starts_with("android:") || screen.starts_with("simulator:")) && w.listed is json::Json::Null {
     w.listed = json::Json::obj([("id", json::Json::Str(screen)), ("instance", json::Json::Str("i-0"))])
   }
-  let port = remote_screen_port(w.way(), codecs=fn() { codecs.copy() }, pick~, files~)
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality, audio_source: fn(d) { if local { None } else { Some(d) } } }, codecs=fn() { codecs.copy() }, pick~, files~)
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.box(fn(stage : view::View) {
       let _ = stage.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
@@ -344,6 +346,10 @@ test "remote screen: the core's way opens the device's display, writes in order,
     hooks.push(f)
     7
   }, stop_frames=fn(_i : Int) { hooks.clear() })
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(comma_core::DevicesCmd::SetLocal("", true))))
+  debug_assert((way.audio_source)("dev_1") is None, "identity pending")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(comma_core::DevicesCmd::SetLocal("here", false))))
+  debug_assert((way.audio_source)("here") is None && (way.audio_source)("dev_1") is Some(_), "local identity resolved")
   let got : Array[Bytes] = []
   let ends : Array[(String, String)] = []
   let ask = comma_mesh::screen_ask(["h264"], false)
@@ -1407,4 +1413,531 @@ test "remote screen: an unmounted look is unavailable and cannot control" {
   debug_assert((look.ratio)() == 0.0 && (look.gone)(), "no picture")
   debug_assert(!(look.control)() && !(look.choose)(true) && !(look.choose)(false), "cannot choose")
   debug_assert((look.refused)() == "" && !(look.can)() && (look.listed)() is None, "no station")
+}
+
+test "screen quality: changing the preference drops both callbacks of the old generation" {
+  let w = rs_way()
+  let q = signals::signal("auto")
+  let quality = comma_app::ScreenQuality::{ read: fn() { q.get() }, choose: fn(x : String) { q.set(x) } }
+  let (p, t) = rs_start(w, signals::signal(true), quality=Some(quality))
+  let _ = rs_live(w, t, p)
+  let bytes = w.bytes
+  let ended = w.ended
+  (quality.choose)("smooth")
+  t.draw()
+  debug_assert(w.closes == [1] && w.asks.length() == 2 && w.asks[1].contains("\"quality\":\"smooth\"") && w.asks[1].contains("\"maxWidth\":1280") && w.asks[1].contains("\"maxHeight\":720"), "reopened with bounds")
+  let _ = rs_live(w, t, p)
+  bytes(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+  ended("invalid", "old")
+  t.draw()
+  debug_assert(!(p.control)("dev_1") && (p.now)("dev_1") == comma_app::ScreenNow::ScreenLive, "still watching the new view")
+  t.dispose()
+}
+
+test "screen device: Duo turns before sweeping the hinge and ignores a duplicate press" {
+  let (w, p, t) = rs_duo()
+  for posture in comma_app_state::duo_postures {
+    let n = w.writes.length()
+    for _i in 0..<2 { (p.press)("dev_1", "simulator:A", posture.1) }
+    let xs = rs_inputs(w.said(n))
+    debug_assert(xs.length() == 2 && rs_str(xs[0], "t") == "orient" && rs_str(xs[0], "screen") == posture.2 && rs_num(xs[0], "degrees") == posture.3.to_double() && rs_num(xs[0], "hinge") == posture.4.to_double(), "turn")
+    debug_assert(rs_str(xs[1], "t") == "hinge" && rs_num(xs[1], "degrees") == posture.4.to_double() && rs_num(xs[1], "ms") == 600.0, "sweep")
+  }
+  t.dispose()
+}
+
+fn rs_duo() -> (RsWay, comma_app::ScreenPort, ui::Tester) {
+  let w = rs_way()
+  w.listed = json::Json::obj([("instance", json::Json::Str("one")), ("capabilities", json::Json::obj([("hinge", json::Json::Bool(true))]))])
+  let (p, t) = rs_start(w, signals::signal(true), screen="simulator:A")
+  let _ = rs_live(w, t, p)
+  (p.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true,\"pose\":\"open\",\"orientation\":90}"))
+  (w, p, t)
+}
+
+test "Duo choice stays selected on the same panel without hinge readings" {
+  let (w, p, t) = rs_duo()
+  (p.press)("dev_1", "simulator:A", "posture_tent")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"closed\",\"orientation\":90}"))
+  debug_assert((p.facts)("dev_1").pose == "tent", "tent without angle")
+  (p.press)("dev_1", "simulator:A", "posture_laptop")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"open\",\"orientation\":0}"))
+  debug_assert((p.facts)("dev_1").pose == "laptop", "laptop without angle")
+  t.dispose()
+}
+
+test "Duo choice reaches a locked portrait panel and lets a physical unfold through" {
+  let (w, p, t) = rs_duo()
+  (p.press)("dev_1", "simulator:A", "posture_cover_landscape")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"closed\",\"orientation\":0,\"hinge\":0}"))
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"open\",\"orientation\":0,\"hinge\":180}"))
+  debug_assert((p.facts)("dev_1").pose == "innerPortrait", "physical unfold after locked turn")
+  t.dispose()
+}
+
+test "screen quality follows changes outside the menu without a duplex update" {
+  let (h, _sigs, _b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_1", "Lin", "standard")])), "workspaces")
+  let hooks : Array[() -> Unit] = []
+  let way = core_screen_way(h.core, fn(c : comma_core::CoreCmd) { h.cmd(c) }, each_frame=fn(f : () -> Unit) { hooks.push(f); 7 }, stop_frames=fn(_i : Int) { hooks.clear() })
+  let q = match way.quality { Some(x) => x; None => abort("quality") }
+  let seen : Array[String] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.reacts(q.read, fn(value : String) { seen.push(value) }, at_start=false)
+  }, w=400.0, h=340.0)
+  let id = (way.open)("dev_1", "", "display", comma_mesh::screen_ask(["h264"], false), fn(_b : Bytes) { () }, fn(_c : String, _w : String) { () })
+  hooks[0]()
+  (q.choose)("hd")
+  t.draw()
+  hooks[0]()
+  h.cmd(comma_core::CoreCmd::ChooseScreenQuality("original"))
+  hooks[0]()
+  t.draw()
+  hooks[0]()
+  t.draw()
+  debug_assert(seen == ["hd", "original"], "one notification for each change")
+  (way.close)(id)
+  t.dispose()
+}
+
+fn rs_quality() -> (signals::Signal[String], comma_app::ScreenQuality) {
+  let q = signals::signal("auto")
+  (q, comma_app::ScreenQuality::{ read: fn() { q.get() }, choose: fn(x : String) { q.set(x) } })
+}
+
+test "screen: device opens once, its first ask already bounded by side" {
+  let w = rs_way()
+  let (_q, quality) = rs_quality()
+  let (_p, t) = rs_start(w, signals::signal(true), quality=Some(quality), screen="simulator:A")
+  t.draw()
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true}"))
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"YXZjYw==\"}"))
+  t.draw()
+  t.draw()
+  debug_assert(w.asks.length() == 1 && w.closes.length() == 0 && w.asks[0].contains("\"maxWidth\":1080") && w.asks[0].contains("\"maxHeight\":1080"), "opens=\{w.asks.length()} closes=\{w.closes.length()} asks=\{w.asks.join(" | ")}")
+  t.dispose()
+}
+
+test "screen: a chosen posture outlives a quality change" {
+  let w = rs_way()
+  w.listed = json::Json::obj([("instance", json::Json::Str("one")), ("capabilities", json::Json::obj([("hinge", json::Json::Bool(true))]))])
+  let (q, quality) = rs_quality()
+  let (p, t) = rs_start(w, signals::signal(true), quality=Some(quality), screen="simulator:A")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true,\"pose\":\"open\",\"orientation\":90}"))
+  (p.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  (p.press)("dev_1", "simulator:A", "posture_tent")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"closed\",\"orientation\":90}"))
+  debug_assert((p.facts)("dev_1").pose == "tent", "before")
+  q.set("hd")
+  t.draw()
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":true,\"switches\":true,\"pose\":\"closed\",\"orientation\":90}"))
+  debug_assert((p.facts)("dev_1").pose == "tent", "after quality change, asks=\{w.asks.length()} pose=\{(p.facts)("dev_1").pose}")
+  t.dispose()
+}
+
+test "screen: locked picture: the station has nothing new to say, then a physical unfold is followed" {
+  let (w, p, t) = rs_duo()
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"closed\",\"orientation\":0,\"hinge\":0}"))
+  (p.press)("dev_1", "simulator:A", "posture_cover_landscape")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"open\",\"orientation\":0,\"hinge\":180}"))
+  debug_assert((p.facts)("dev_1").pose == "innerPortrait", "shown=\{(p.facts)("dev_1").pose}")
+  t.dispose()
+}
+
+test "screen: panel change with a taller picture keeps the choice and the stream" {
+  let w = rs_way()
+  w.listed = json::Json::obj([("instance", json::Json::Str("one")), ("capabilities", json::Json::obj([("hinge", json::Json::Bool(true))]))])
+  let (_q, quality) = rs_quality()
+  let (p, t) = rs_start(w, signals::signal(true), quality=Some(quality), screen="simulator:A")
+  let cfg = fn(a : Int, b : Int) { rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":\{a},\"height\":\{b},\"description\":\"YXZjYw==\"}") }
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true,\"pose\":\"open\",\"orientation\":0}"))
+  (w.bytes)(cfg(1000, 1000))
+  t.draw()
+  t.draw()
+  let n0 = w.asks.length()
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true,\"pose\":\"open\",\"orientation\":0}"))
+  (w.bytes)(cfg(1000, 1000))
+  t.draw()
+  (p.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  (p.press)("dev_1", "simulator:A", "posture_tent")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"closed\",\"orientation\":90}"))
+  (w.bytes)(cfg(1000, 466))
+  t.draw()
+  t.draw()
+  debug_assert(w.asks.length() == n0 && (p.facts)("dev_1").pose == "tent", "opens \{n0}->\{w.asks.length()} pose=\{(p.facts)("dev_1").pose} asks=\{w.asks.join(" | ")}")
+  t.dispose()
+}
+
+test "screen: quality change keeps Control wanted, and an auto refresh of the same value opens nothing" {
+  let w = rs_way()
+  let (q, quality) = rs_quality()
+  let (p, t) = rs_start(w, signals::signal(true), quality=Some(quality))
+  let _ = rs_live(w, t, p)
+  (p.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  q.set("auto")
+  t.draw()
+  debug_assert(w.asks.length() == 1, "same value")
+  q.set("original")
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains("\"control\":true") && w.asks[1].contains("7680") && w.asks[1].contains("4320"), w.asks[1])
+  q.set("smooth")
+  q.set("hd")
+  t.draw()
+  let last = w.asks[w.asks.length() - 1]
+  debug_assert(last.contains("\"quality\":\"hd\"") && last.contains("\"control\":true") && w.closes.length() == w.asks.length() - 1, "opens=\{w.asks.length()} last=\{last}")
+  t.dispose()
+}
+
+test "screen: a larger slot reopens once at the next side, shrinking keeps the stream" {
+  let w = rs_way()
+  let (_q, quality) = rs_quality()
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality: Some(quality) }, codecs=fn() { ["h264"] })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = (port.mount)(root, "dev_1", "", "simulator:A", [])
+  }, w=400.0, h=300.0, h264=true)
+  t.draw()
+  let _ = rs_live(w, t, port)
+  debug_assert(w.asks.length() == 1 && (port.now)("dev_1") == comma_app::ScreenNow::ScreenLive, "one playing view")
+  t.resize(700.0, 400.0)
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.closes == [1] && w.asks[1].contains("\"maxHeight\":1440"), "larger side")
+  t.resize(320.0, 300.0)
+  t.draw()
+  debug_assert(w.asks.length() == 2, "kept")
+  t.dispose()
+}
+
+test "screen: the Duo hinge reaches a posture at ten degrees on either side" {
+  for delta in [-11, -10, 10, 11] {
+    let (w, p, t) = rs_duo()
+    (p.press)("dev_1", "simulator:A", "posture_tent")
+    let angle = 60 + delta
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"closed\",\"orientation\":90,\"hinge\":\{angle}}"))
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"open\",\"orientation\":0,\"hinge\":180}"))
+    let expected = if delta == -10 || delta == 10 { "innerPortrait" } else { "tent" }
+    debug_assert((p.facts)("dev_1").pose == expected, "hinge threshold")
+    t.dispose()
+  }
+}
+
+fn rs_change_after_end(screen : String, waiting : Bool) -> Unit {
+  let w = rs_way()
+  let (q, quality) = rs_quality()
+  q.set("original")
+  let (p, t) = rs_start(w, signals::signal(true), screen~, quality=Some(quality))
+  t.draw()
+  if waiting { let _ = rs_live(w, t, p) }
+  (w.ended)(if waiting { "unreachable" } else { "bad_response" }, "")
+  t.draw()
+  debug_assert(w.asks.length() == 1 && (if waiting { (p.now)("dev_1") == comma_app::ScreenNow::ScreenConnecting } else { (p.now)("dev_1") is comma_app::ScreenNow::ScreenFailed(_) }), "ended")
+  q.set("smooth")
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains("smooth"), "change opens now")
+  t.run_for(1000.0)
+  debug_assert(w.asks.length() == 2, "old wait cancelled")
+  t.dispose()
+}
+
+test "screen L1: device failed, change quality" { rs_change_after_end("simulator:A", false) }
+test "screen L2: desktop failed, change quality" { rs_change_after_end("display", false) }
+test "screen M1: waiting, change quality" { rs_change_after_end("simulator:A", true) }
+
+test "screen audio: mute clears, reconnect stays muted, expired frames are silent" (world : World) {
+  let events : Array[String] = []
+  let fail = signals::ref_new(false)
+  let out = ScreenAudioOut::{
+    open: fn(rate, channels) { events.push("open \{rate}/\{channels}"); if fail.v { -1 } else { 7 } },
+    write: fn(h, pcm, frames) { events.push("write \{h}/\{pcm.length()}/\{frames}") },
+    clear: fn(h) { events.push("clear \{h}") },
+    close: fn(h) { events.push("close \{h}") },
+  }
+  let saving = ScreenSaving::new(audio=out)
+  let files = ScreenFiles::new(ui::Worker::inline(fn(cmd, emit) { screen_file_step(world, saving, cmd, emit) }))
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (p, t) = rs_start(w, shown, files=Some(files))
+  t.draw()
+  let cfg = rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}")
+  let packet = comma_mesh::screen_frame(6, Bytes::new(3848))
+  let old = w.bytes
+  debug_assert(w.asks[0].contains("\"audio\":\"pcm_s16le\"") && !p.has_audio("dev_1"), "asked, not configured")
+  old(packet)
+  old(rs_json(5, "{\"codec\":\"opus\",\"sampleRate\":48000,\"channels\":2}"))
+  old(rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":0,\"channels\":2}"))
+  old(rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":3}"))
+  old(cfg.concat(cfg).concat(packet))
+  debug_assert(p.has_audio("dev_1") && events == ["open 48000/2", "write 7/3840/960"], events.join(","))
+  p.toggle_mute("dev_1")
+  old(packet)
+  debug_assert(p.muted("dev_1") && events.length() == 3 && events[2] == "clear 7" && w.writes[0] == (1, comma_mesh::screen_sound(false)), "cleared")
+  (w.ended)("bad_response", "")
+  old(cfg.concat(packet))
+  debug_assert(!p.has_audio("dev_1") && events[events.length() - 1] == "close 7", "ended")
+  let n = events.length()
+  (p.retry)("dev_1")
+  old(cfg.concat(packet))
+  (w.bytes)(cfg.concat(packet))
+  debug_assert(events.length() == n && w.writes[1] == (2, comma_mesh::screen_sound(false)), "muted on open")
+  p.toggle_mute("dev_1")
+  (w.bytes)(packet)
+  debug_assert(w.writes[2] == (2, comma_mesh::screen_sound(true)) && events.length() == n + 2, "resumed")
+  let late = w.bytes
+  shown.set(false)
+  t.draw()
+  late(cfg.concat(packet))
+  debug_assert(events.length() == n + 4 && events[n + 3] == "close 7", "released")
+  fail.v = true
+  shown.set(true)
+  t.draw()
+  (w.bytes)(cfg.concat(packet).concat(packet))
+  let _ = rs_live(w, t, p)
+  t.dispose()
+  debug_assert(events.length() == n + 5, "open failed once, video still live")
+}
+
+test "screen audio: own computer and device views never request or play sound" {
+  let files = ScreenFiles::new(ui::Worker::inline(fn(_cmd, _emit) { abort("no speaker commands") }))
+  for screen in ["display", "simulator:A"] {
+    let w = rs_way()
+    let (p, t) = rs_start(w, signals::signal(true), screen~, files=Some(files), local=screen == "display")
+    t.draw()
+    (w.bytes)(rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}"))
+    debug_assert(!w.asks[0].contains("audio") && !p.has_audio("dev_1"), "silent")
+    t.dispose()
+  }
+}
+
+test "screen M2: a new quality and larger device slot during backoff share a single open" {
+  let w = rs_way()
+  w.listed = json::Json::obj([("instance", json::Json::Str("one"))])
+  let (q, quality) = rs_quality()
+  q.set("original")
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality: Some(quality) }, codecs=fn() { ["h264"] })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = (port.mount)(root, "dev_1", "", "simulator:A", [])
+  }, w=400.0, h=300.0, h264=true)
+  let _ = rs_live(w, t, port)
+  (w.ended)("unreachable", "")
+  t.draw()
+  q.set("auto")
+  t.resize(1300.0, 300.0)
+  t.draw()
+  t.run_for(3000.0)
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains("2560"), w.asks.join(" | "))
+  t.dispose()
+}
+
+test "screen audio: queued PCM expires at mute and an invalid format closes the output" {
+  let queue : Array[ScreenPlayback] = []
+  let events : Array[String] = []
+  let files = ScreenFiles::new(ui::Worker::inline(fn(cmd, _emit) {
+    match cmd { ScreenFileCmd::Playback(c) => queue.push(c); _ => abort("playback") }
+  }))
+  let saving = ScreenSaving::new(audio=ScreenAudioOut::{
+    open: fn(_, channels) { events.push("open \{channels}"); channels },
+    write: fn(h, _, frames) { events.push("write \{h}/\{frames}") },
+    clear: fn(h) { events.push("clear \{h}") },
+    close: fn(h) { events.push("close \{h}") },
+  })
+  let w = rs_way()
+  let (p, t) = rs_start(w, signals::signal(true), files=Some(files))
+  t.draw()
+  (w.bytes)(rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}"))
+  for _i in 0..<18 { (w.bytes)(comma_mesh::screen_frame(6, Bytes::new(3848))) }
+  debug_assert(queue.length() == 16, "open and at most 15 pending packets")
+  p.toggle_mute("dev_1")
+  p.toggle_mute("dev_1")
+  (w.bytes)(rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":1}"))
+  for cmd in queue { saving.play(cmd) }
+  queue.clear()
+  (w.bytes)(comma_mesh::screen_frame(6, Bytes::new(3848)))
+  (w.bytes)(comma_mesh::screen_frame(6, Bytes::new(1928)))
+  for cmd in queue { saving.play(cmd) }
+  debug_assert(events == ["open 2", "clear 2", "clear 2", "close 2"], events.join(","))
+  t.dispose()
+}
+
+fn rs_probe_files(events : Array[String]) -> ScreenFiles {
+  ScreenFiles::new(ui::Worker::inline(fn(cmd, _emit) {
+    match cmd {
+      ScreenFileCmd::Playback(ScreenPlayback::Start(_, r, c)) => { events.push("start \{r}/\{c}") }
+      ScreenFileCmd::Playback(ScreenPlayback::Packet(_, b, stopped, p)) => { let _ = p.fetch_add(-1); if stopped.load() == 0 { events.push("pcm \{b.length()}") } }
+      ScreenFileCmd::Playback(ScreenPlayback::Flush(_, c)) => events.push("flush \{c}")
+      _ => ()
+    }
+  }))
+}
+
+fn rs_probe_rig(w : RsWay, src : (String) -> Option[String], files : ScreenFiles, quality~ : Option[comma_app::ScreenQuality] = None, screen~ : String = "display") -> (comma_app::ScreenPort, ui::Tester) {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  w.listed = json::Json::obj([("instance", json::Json::Str("i-0"))])
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality, audio_source: src }, codecs=fn() { ["h264"] }, files=Some(files))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = (port.mount)(root, "dev_1", "", screen, [])
+  }, w=400.0, h=300.0, h264=true)
+  t.draw()
+  (port, t)
+}
+
+fn rs_probe_cfg(r : String, c : String) -> Bytes { rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":" + r + ",\"channels\":" + c + "}") }
+
+test "screen probe A wire: the station takes only a codec name" {
+  debug_assert(comma_mesh::screen_ask(["h264"], false, audio=true).contains("\"audio\":\"pcm_s16le\""), comma_mesh::screen_ask(["h264"], false, audio=true))
+}
+
+test "screen probe B resolving at mount: a retry after it resolved asks for sound" {
+  let ok = signals::ref_new(false)
+  let ev : Array[String] = []
+  let w = rs_way()
+  let (p, t) = rs_probe_rig(w, fn(d) { if ok.v { Some(d) } else { None } }, rs_probe_files(ev))
+  debug_assert(!w.asks[0].contains("audio"), "none while resolving")
+  ok.v = true
+  let _ = rs_live(w, t, p)
+  (w.ended)("unreachable", "")
+  t.draw()
+  t.run_for(1000.0)
+  let backoff = w.asks.length() == 2 && w.asks[1].contains("audio")
+  (p.retry)("dev_1")
+  t.draw()
+  let again = w.asks[w.asks.length() - 1].contains("audio")
+  t.dispose()
+  debug_assert(backoff && again, "reconnect asks=\{backoff} retry asks=\{again}: " + w.asks.join(" | "))
+}
+
+test "screen probe C resolving flickers mid-stream: sound comes back" {
+  let ok = signals::ref_new(true)
+  let ev : Array[String] = []
+  let w = rs_way()
+  let (p, t) = rs_probe_rig(w, fn(d) { if ok.v { Some(d) } else { None } }, rs_probe_files(ev))
+  let pk = comma_mesh::screen_frame(6, Bytes::new(3848))
+  (w.bytes)(rs_probe_cfg("48000", "2").concat(pk))
+  ok.v = false
+  (w.bytes)(pk)
+  debug_assert(!p.has_audio("dev_1"), "silent while unknown")
+  ok.v = true
+  for _i in 0..<50 { (w.bytes)(pk) }
+  let back = p.has_audio("dev_1")
+  t.dispose()
+  debug_assert(back && ev.contains("pcm 3840") && ev.length() == 55, "after resolve no sound, no reopen: " + ev.join(",") + " asks=\{w.asks.length()}")
+}
+
+test "screen probe D formats a view never carries offer no switch" {
+  for f in [("48000", "1"), ("96000", "2"), ("1", "1"), ("44100", "2"), ("1000000", "2")] {
+    let ev : Array[String] = []
+    let w = rs_way()
+    let (p, t) = rs_probe_rig(w, fn(d) { Some(d) }, rs_probe_files(ev))
+    (w.bytes)(rs_probe_cfg(f.0, f.1).concat(comma_mesh::screen_frame(6, Bytes::new(3848))))
+    let has = p.has_audio("dev_1")
+    t.dispose()
+    debug_assert(!has && ev.length() == 0, f.0 + "/" + f.1 + " " + ev.join(","))
+  }
+}
+
+test "screen probe E own computer known only after the view opened: never played, not asked again" {
+  let own = signals::ref_new(false)
+  let ev : Array[String] = []
+  let w = rs_way()
+  let (p, t) = rs_probe_rig(w, fn(d) { if own.v { None } else { Some(d) } }, rs_probe_files(ev))
+  let pk = comma_mesh::screen_frame(6, Bytes::new(3848))
+  (w.bytes)(rs_probe_cfg("48000", "2").concat(pk))
+  own.v = true
+  let n = ev.length()
+  (w.bytes)(pk.concat(pk))
+  (p.retry)("dev_1")
+  t.draw()
+  (w.bytes)(rs_probe_cfg("48000", "2").concat(pk))
+  t.dispose()
+  debug_assert(ev.length() == n + 1 && ev[n] == "flush true" && !w.asks[1].contains("audio"), ev.join(",") + w.asks.join("|"))
+}
+
+fn rs_probe_quality(live : Bool, resize : Bool, twice : Bool) -> String {
+  let w = rs_way()
+  let (q, quality) = rs_quality()
+  q.set("original")
+  let ev : Array[String] = []
+  let (p, t) = rs_probe_rig(w, fn(d) { Some(d) }, rs_probe_files(ev), quality=Some(quality), screen="simulator:A")
+  if live { let _ = rs_live(w, t, p) }
+  else { (w.ended)("bad_response", ""); t.draw() }
+  q.set("smooth")
+  if twice { q.set("auto") }
+  if resize { t.resize(1300.0, 300.0) }
+  t.run_for(20.0)
+  let n = w.asks.length()
+  t.run_for(20000.0)
+  let last = w.asks[w.asks.length() - 1]
+  t.dispose()
+  "\{n}/\{w.asks.length()}/" + last
+}
+
+test "screen probe F quality alone, no resize and no explicit draw: exactly one new open" {
+  for live in [true, false] { for twice in [true, false] {
+    let r = rs_probe_quality(live, false, twice)
+    debug_assert(r.starts_with("2/2/"), "live=\{live} twice=\{twice} " + r)
+  } }
+}
+
+test "screen probe G quality and resize together: one open at the new size" {
+  for live in [true, false] {
+    let r = rs_probe_quality(live, true, true)
+    debug_assert(r.starts_with("2/2/") && r.contains("2560"), "live=\{live} " + r)
+  }
+}
+
+test "screen probe H a 200 ms stall then a burst: nothing lost" {
+  let n = signals::ref_new(0)
+  let held : Array[ScreenFileCmd] = []
+  let files = ScreenFiles::new(ui::Worker::inline(fn(cmd, _emit) { held.push(cmd) }))
+  let w = rs_way()
+  let (_p, t) = rs_probe_rig(w, fn(d) { Some(d) }, files)
+  let mut b = rs_probe_cfg("48000", "2")
+  for _i in 0..<10 { b = b.concat(comma_mesh::screen_frame(6, Bytes::new(3848))) }
+  (w.bytes)(b)
+  for c in held { if c is ScreenFileCmd::Playback(ScreenPlayback::Packet(_, _, _, _)) { n.v += 1 } }
+  t.dispose()
+  debug_assert(n.v == 10, "kept \{n.v} of 10")
+}
+
+test "screen audio: resolution enables a silent view once and suspends output even without packets" {
+  let allowed = signals::signal(false)
+  let events : Array[String] = []
+  let w = rs_way()
+  let (p, t) = rs_probe_rig(w, fn(d) { if allowed.get() { Some(d) } else { None } }, rs_probe_files(events))
+  debug_assert(w.asks.length() == 1 && !w.asks[0].contains("audio"), "silent at mount")
+  allowed.set(true)
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains("pcm_s16le"), "one upgrade")
+  (w.bytes)(rs_probe_cfg("48000", "2"))
+  allowed.set(false)
+  t.draw()
+  debug_assert(!p.has_audio("dev_1") && events == ["start 48000/2", "flush true"], "closed immediately")
+  allowed.set(true)
+  t.draw()
+  debug_assert(p.has_audio("dev_1") && w.asks.length() == 2 && events.length() == 3, "resumed without reconnect")
+  t.dispose()
+  debug_assert(events.length() == 4 && events[3] == "flush true", "released on dispose")
+}
+
+test "screen audio: worker shutdown clears and closes the remaining speaker" (w : World) {
+  let events : Array[String] = []
+  let out = ScreenAudioOut::{
+    open: fn(_, _) { 7 },
+    write: fn(_, _, _) { abort("unexpected write") },
+    clear: fn(h) { events.push("clear \{h}") },
+    close: fn(h) { events.push("close \{h}") },
+  }
+  let (worker, ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
+  debug_assert(worker.send(ScreenFileCmd::Playback(ScreenPlayback::Start(1, 48000, 2))), "queued")
+  worker.close()
+  screen_files_run(w, ctx, speaker=Some(out))
+  debug_assert(events == ["clear 7", "close 7"], events.join(","))
 }

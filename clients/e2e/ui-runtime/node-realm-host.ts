@@ -4,10 +4,10 @@
 // commands (../app-shell/support/world.ts).
 
 import { fork, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { build, type AliasOptions } from "vite";
+import { build, type AliasOptions, type InlineConfig } from "vite";
 import type { BrowserCommand } from "vitest/node";
 import { routeWorldServer, worldServerOrigin } from "../../vite/app-shell-origin";
 import type { NodeRealmCall, NodeRealmReply } from "./node-realm";
@@ -24,12 +24,66 @@ type Running = {
 type Uncalled<T> = T extends unknown ? Omit<T, "call"> : never;
 export type NodeRealmRequest = Uncalled<NodeRealmCall>;
 
-export function nodeRealmCommands({
+export const webAppStubEntry = "e2e/app-shell/fixtures/web-app/stub.ts";
+
+export function nodeRealmBuildConfig({
   root,
   alias,
+  entry,
+  outDir,
 }: {
   root: string;
   alias: AliasOptions;
+  entry: string;
+  outDir: string;
+}): InlineConfig {
+  const source = path.resolve(root, entry);
+  if (path.relative(root, source).startsWith(".."))
+    throw new Error(`A realm's entry is a file of the project: ${entry}`);
+  const virtual = "\0comma-node-realm";
+  return {
+    configFile: false,
+    root,
+    logLevel: "error",
+    resolve: { alias },
+    plugins: [
+      {
+        name: "comma-node-realm-entry",
+        resolveId: (id) => (id === "comma-node-realm" ? virtual : undefined),
+        // The realm's runtime first: the entry's modules find the routed
+        // host functions.
+        load: (id) =>
+          id === virtual
+            ? [
+                `import { serveNodeRealm } from ${JSON.stringify(path.resolve(root, "e2e/ui-runtime/node-realm.ts"))};`,
+                `import start from ${JSON.stringify(source)};`,
+                "void serveNodeRealm(start);",
+              ].join("\n")
+            : undefined,
+      },
+    ],
+    ssr: { noExternal: true },
+    build: {
+      ssr: true,
+      outDir,
+      emptyOutDir: true,
+      minify: false,
+      rollupOptions: {
+        input: { realm: "comma-node-realm" },
+        output: { format: "esm", entryFileNames: "[name].mjs" },
+      },
+    },
+  };
+}
+
+export function nodeRealmCommands({
+  root,
+  alias,
+  prebuiltDir,
+}: {
+  root: string;
+  alias: AliasOptions;
+  prebuiltDir?: string | undefined;
 }) {
   const built = new Map<string, Promise<string>>();
   const realms = new Map<number, Running>();
@@ -46,45 +100,19 @@ export function nodeRealmCommands({
   const bundle = (entry: string) => {
     let file = built.get(entry);
     if (!file) {
-      const source = path.resolve(root, entry);
-      if (path.relative(root, source).startsWith(".."))
-        throw new Error(`A realm's entry is a file of the project: ${entry}`);
-      const outDir = mkdtempSync(path.join(tmpdir(), "comma-node-realm-"));
-      outDirs.push(outDir);
-      const virtual = "\0comma-node-realm";
-      file = build({
-        configFile: false,
-        root,
-        logLevel: "error",
-        resolve: { alias },
-        plugins: [
-          {
-            name: "comma-node-realm-entry",
-            resolveId: (id) => (id === "comma-node-realm" ? virtual : undefined),
-            // The realm's runtime first: the entry's modules find the routed
-            // host functions.
-            load: (id) =>
-              id === virtual
-                ? [
-                    `import { serveNodeRealm } from ${JSON.stringify(path.resolve(root, "e2e/ui-runtime/node-realm.ts"))};`,
-                    `import start from ${JSON.stringify(source)};`,
-                    "void serveNodeRealm(start);",
-                  ].join("\n")
-                : undefined,
-          },
-        ],
-        ssr: { noExternal: true },
-        build: {
-          ssr: true,
-          outDir,
-          emptyOutDir: true,
-          minify: false,
-          rollupOptions: {
-            input: { realm: "comma-node-realm" },
-            output: { format: "esm", entryFileNames: "[name].mjs" },
-          },
-        },
-      }).then(() => path.join(outDir, "realm.mjs"));
+      const prebuiltFile =
+        prebuiltDir && entry === webAppStubEntry
+          ? path.join(prebuiltDir, "realm.mjs")
+          : undefined;
+      if (prebuiltFile && existsSync(prebuiltFile)) {
+        file = Promise.resolve(prebuiltFile);
+      } else {
+        const outDir = mkdtempSync(path.join(tmpdir(), "comma-node-realm-"));
+        outDirs.push(outDir);
+        file = build(nodeRealmBuildConfig({ root, alias, entry, outDir })).then(() =>
+          path.join(outDir, "realm.mjs")
+        );
+      }
       built.set(entry, file);
     }
     return file;

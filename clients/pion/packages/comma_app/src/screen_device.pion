@@ -2,6 +2,7 @@
 import "comma_app_state"
 import "comma_tokens"
 import "signals"
+import "ui"
 import "view"
 
 fn screen_choice_for(facts : ScreenFacts, screen : String) -> Option[comma_app_state::ScreenChoice] {
@@ -220,9 +221,10 @@ fn screen_device_buttons(stage : view::View, f : Frame, s : comma_app_state::Scr
   // controls are overlaid in its padding, never over the picture.
   let gap = comma_tokens::space_md
   let group = screen_bar_button + 2.0 * comma_tokens::space_xs
+  let extra = fn() { match keys() { Some(r) if r.poses.length() > 3 => 3.0 * (screen_bar_button + comma_tokens::space_xs); _ => 0.0 } }
   let wide = fn() {
     let (_, h) = stage.laid_size_told().unwrap_or((0.0, 0.0))
-    h < choice_room() + 4.0 * group + 4.0 * (screen_bar_button + comma_tokens::space_xs) + 4.0 * gap ||
+    h < choice_room() + extra() + 4.0 * group + 4.0 * (screen_bar_button + comma_tokens::space_xs) + 4.0 * gap ||
       (match (port.stats)(s.device) { Some(st) => st.width > st.height; None => false })
   }
   let _ = stage.padding(view::Live::By(fn() {
@@ -230,7 +232,7 @@ fn screen_device_buttons(stage : view::View, f : Frame, s : comma_app_state::Scr
     if keys() is None { return (0.0, 0.0, 0.0, bottom) }
     if wide() {
       let (w, _) = stage.laid_size_told().unwrap_or((0.0, 0.0))
-      let full = 4.0 * group + 4.0 * (screen_bar_button + comma_tokens::space_xs) + 3.0 * gap
+      let full = extra() + 4.0 * group + 4.0 * (screen_bar_button + comma_tokens::space_xs) + 3.0 * gap
       let lines = if w >= full { 1.0 } else if w >= full / 2.0 { 2.0 } else { 4.0 }
       (0.0, 0.0, 0.0, bottom + (group + gap) * lines)
     } else {
@@ -243,6 +245,16 @@ fn screen_device_buttons(stage : view::View, f : Frame, s : comma_app_state::Scr
     let actions = row.actions(true, "")
     let poses : Array[(String, String, String, Array[String])] = []
     for pose in row.poses {
+      for p in comma_app_state::duo_postures {
+        if p.0 == pose {
+          let icon = match pose {
+            "tent" => "TentPostureIcon"
+            "laptop" => "MacbookIcon"
+            _ => if p.2 == "cover" { "PhoneDynamicIslandIcon" } else { "TabletIcon" }
+          }
+          poses.push((p.1, icon, pose, []))
+        }
+      }
       for pair in comma_app_state::screen_poses {
         if pair.0 == pose {
           poses.push((pair.1, if pose == "closed" { "PhoneDynamicIslandIcon" } else if pose == "book" { "BookIcon" } else { "TabletIcon" }, pose, []))
@@ -282,7 +294,7 @@ fn screen_device_buttons(stage : view::View, f : Frame, s : comma_app_state::Scr
               let label = fn() { msg("remote_screen_" + action) }
               let b = screen_action(g, f.layer, icon, label, fn() {
                 if control() && !pressed() { (port.press)(s.device, s.screen, action) }
-              }, side=if horizontal { view::Side::Top } else { view::Side::Left }, pressed~, shortcut~, quarter_turn=action == "unfold")
+              }, side=if horizontal { view::Side::Top } else { view::Side::Left }, pressed~, shortcut~, quarter_turn=action == "unfold" || pose == "coverLandscape" || pose == "innerLandscape")
               if pose != "" {
                 let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), pressed=pressed())) }))
               }
@@ -292,4 +304,133 @@ fn screen_device_buttons(stage : view::View, f : Frame, s : comma_app_state::Scr
       })
     })
   })
+}
+
+fn screens_enabled(m : comma_app_state::AppModel) -> Bool {
+  let at = m.settings_feed.get().mesh_at_launch
+  (if at != "" { at } else { m.pref("computerMesh", "on") }) == "on"
+}
+
+// useScreenListing: one request at a time per visible device surface, independent of
+// the number of screens. At most 12 refreshes per minute, none while hidden.
+fn listed_screens(owner : view::View, m : comma_app_state::AppModel, device : String, active : () -> Bool, render : (view::View, comma_app_state::ScreenListing) -> Unit) -> Unit {
+  let asks = match screen_port.v { Some(port) => match port.asks { Some(a) => a; None => return }; None => return }
+  let gen = m.ui.workspace_gen.untracked()
+  owner.show(fn() { gen == m.ui.workspace_gen.get() && screens_enabled(m) && active() }, fn(slot : view::View) {
+    let alive = signals::ref_new(true)
+    let rows : signals::Signal[Option[comma_app_state::ScreenListing]] = signals::signal(None)
+    let read : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let stop : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    read.v = fn() {
+      stop.v = (asks.list)(device, fn(r : Result[comma_app_state::ScreenListing, (String, String)]) {
+        if !alive.v || gen != m.ui.workspace_gen.untracked() { return }
+        // A failed refresh keeps the last listing.
+        match r { Ok(l) => rows.set(Some(l)); Err(_) => () }
+        cancel.v = ui::after(slot, 5000.0, fn() { (read.v)() })
+      })
+    }
+    let _ = slot.owns(fn() {
+      alive.v = false
+      read.v = fn() { () }
+      (cancel.v)()
+      (stop.v)()
+    })
+    (read.v)()
+    slot.switch_by(fn() { rows.get() }, fn(v : view::View, read : Option[comma_app_state::ScreenListing]) -> Unit {
+      match read { Some(l) => render(v, l); None => () }
+    })
+  })
+}
+
+fn task_screen_rows(sec : view::View, f : Frame, id : String, device : String) -> Unit {
+  let m = f.model
+  listed_screens(sec, m, device, fn() { id != "" && m.ui.workspace_id.get() != "" && comma_app_state::sidebar_host(m.route.get()) == id }, fn(v : view::View, l : comma_app_state::ScreenListing) {
+    for row in l.screens {
+      if row.id != "" && row.instance != "" {
+        let name = comma_app_state::screen_title_part(row.title, 0)
+        let pill = panel_pill(v, fn(g : view::View) { pill_glyph(g, "PhoneDynamicIslandIcon") }, fn() { name }, press=fn() {
+          m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(device, row.id)))
+        }, label=name)
+        comma_ui::tooltip_node(f.layer, pill, fn() { row.title + " · " + msg("remote_screen_device_running") })
+      }
+    }
+  })
+}
+
+fn device_screen_action(parent : view::View, m : comma_app_state::AppModel, feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow, local : Bool, cloud : Bool) -> Unit {
+  if !r.connected || r.station_id == "" || feed.workspace == "" || cloud { return }
+  let show = fn(slot : view::View, target : String) {
+    let _ = comma_ui::button_node(slot, fn() { msg(if local { "remote_screen_view_simulators" } else { "remote_screen_view" }) }, fn() {
+      m.act(comma_app_state::AppAction::CloseSettings)
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(r.id, target)))
+    }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+  }
+  if local {
+    listed_screens(parent, m, r.id, fn() { true }, fn(slot : view::View, l : comma_app_state::ScreenListing) {
+      let target = local_screen_target(m, r.id, l)
+      if target != "" { show(slot, target) }
+    })
+  } else if r.screen_view {
+    parent.show(fn() { screens_enabled(m) }, fn(slot : view::View) { show(slot, "display") })
+  }
+}
+
+// A local computer with no running device opens the model chooser, never a
+// stream of this app's own display.
+fn screen_model_choices(p : view::View, f : Frame, s : comma_app_state::ScreenTab) -> Unit {
+  let m = f.model
+  let asks = match screen_port.v { Some(port) => match port.asks { Some(a) => a; None => return }; None => return }
+  let stop : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let gen = m.ui.workspace_gen.untracked()
+  let _ = p.owns(fn() { (stop.v)() })
+  listed_screens(p, m, s.device, fn() { true }, fn(slot : view::View, l : comma_app_state::ScreenListing) {
+    let _ = slot.fill().gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    let open = fn(d : comma_app_state::ListedDevice) {
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(comma_app_state::SideTab::Screen(s).id())))
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(s.device, d.id)))
+    }
+    for of in [comma_app_state::ScreenPlatform::ScreenIos, comma_app_state::ScreenPlatform::ScreenAndroid] {
+      let (shown, more) = comma_app_state::screen_models(l, of, "", m.screen_recent(s.device, of))
+      for group in [shown, more] {
+        for model in group {
+          let _ = comma_ui::button_node(slot, fn() { model.name }, fn() {
+            m.remember_screen_model(s.device, of, model.name)
+            match (model.running, model.start) {
+              (Some(d), _) => open(d)
+              (None, Some(start)) => {
+                (stop.v)()
+                stop.v = screen_start_device(m, p, asks, s.device, start, fn() { screens_enabled(m) && gen == m.ui.workspace_gen.get() }, open)
+              }
+              _ => ()
+            }
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+        }
+      }
+    }
+  })
+}
+
+// latestRunningModel ranks across platforms by each platform's recent choices.
+// Equal ranks keep the station's order. An empty computer offers no action.
+fn local_screen_target(m : comma_app_state::AppModel, device : String, l : comma_app_state::ScreenListing) -> String {
+  let mut best = ""
+  let mut rank = -1
+  for row in l.screens {
+    match comma_app_state::screen_platform_of(row.id, row.phone) {
+      Some(platform) => {
+        let name = if row.model != "" { row.model } else if row.name != "" { row.name } else { comma_app_state::screen_title_part(row.title, 0) }
+        if best == "" { best = row.id }
+        for i, recent in m.screen_recent(device, platform) {
+          if name == recent && (rank < 0 || i < rank) {
+            best = row.id
+            rank = i
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if best != "" { best } else if l.simulators.length() > 0 || l.avds.length() > 0 { "models" } else { "" }
 }

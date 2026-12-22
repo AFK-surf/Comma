@@ -1,0 +1,135 @@
+// The screen IO worker owns every speaker. PulseAudio writes and device opens can block.
+// A mute or close invalidates packets already queued, before the worker flushes the device.
+import "comma_mesh"
+import "signals"
+
+pub struct ScreenAudioOut {
+  open : (Int, Int) -> Int
+  write : (Int, Bytes, Int) -> Unit
+  clear : (Int) -> Unit
+  close : (Int) -> Unit
+}
+
+fn screen_speaker() -> ScreenAudioOut {
+  ScreenAudioOut::{
+    open: fn(rate, channels) { comma_audio_out_open("".as_cstr(), rate, channels) },
+    write: fn(h, pcm, frames) {
+      let raw = pcm.to_string()
+      let _ = comma_audio_out_write(h, raw.as_cstr(), frames)
+      let _ = raw.length()
+    },
+    clear: fn(h) { let _ = comma_audio_out_clear(h) },
+    close: fn(h) { comma_audio_out_close(h) },
+  }
+}
+
+pub enum ScreenPlayback {
+  Start(Int, Int, Int)
+  Packet(Int, ImmBytes, AtomicInt, AtomicInt)
+  Flush(Int, Bool)
+}
+
+fn ScreenSaving::play(self : ScreenSaving, cmd : ScreenPlayback) -> Unit {
+  let out = self.audio
+  match cmd {
+    ScreenPlayback::Start(id, rate, channels) => {
+      let h = (out.open)(rate, channels)
+      if h >= 0 { self.speakers.set(id, (h, channels)) }
+    }
+    ScreenPlayback::Packet(id, b, stopped, pending) => {
+      let _ = pending.fetch_add(-1)
+      match self.speakers.get(id) {
+        Some((h, channels)) if stopped.load() == 0 => (out.write)(h, b.to_bytes(), b.length() / (2 * channels))
+        _ => ()
+      }
+    }
+    ScreenPlayback::Flush(id, close) => match self.speakers.get(id) {
+      Some((h, _)) => {
+        (out.clear)(h)
+        if close {
+          self.speakers.remove(id)
+          (out.close)(h)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+struct ScreenAudio {
+  files : ScreenFiles
+  available : signals::Signal[Bool]
+  muted : signals::Signal[Bool]
+  preferences : Map[String, Bool]
+  mut source : String
+  suffix : String
+  mut configured : Bool
+  mut id : Int
+  mut stopped : AtomicInt
+  pending : AtomicInt
+}
+
+fn ScreenAudio::send(self : ScreenAudio, cmd : ScreenPlayback) -> Bool {
+  self.files.worker.send(ScreenFileCmd::Playback(cmd))
+}
+
+fn ScreenAudio::flush(self : ScreenAudio, close : Bool) -> Unit {
+  let _ = self.stopped.fetch_add(1)
+  self.stopped = AtomicInt::new(0)
+  if self.id >= 0 {
+    let _ = self.send(ScreenPlayback::Flush(self.id, close))
+    if close { self.id = -1 }
+  }
+  if close {
+    self.available.set(false)
+  }
+}
+
+fn ScreenAudio::start(self : ScreenAudio) -> Unit {
+  if self.id >= 0 || !self.available.untracked() || self.muted.untracked() { return }
+  self.files.next += 1
+  let id = self.files.next
+  if self.send(ScreenPlayback::Start(id, 48000, 2)) { self.id = id }
+}
+
+fn ScreenAudio::key(self : ScreenAudio) -> String { self.source + self.suffix }
+
+// A temporary identity lookup silences output without losing the stream's one format declaration.
+fn ScreenAudio::allow(self : ScreenAudio, allowed : Bool) -> Unit {
+  let on = allowed && self.configured
+  if self.available.untracked() == on { return }
+  if !on { self.flush(true); return }
+  self.available.set(true)
+  self.start()
+}
+
+fn ScreenAudio::configure(self : ScreenAudio, payload : Bytes) -> Unit {
+  self.configured = comma_mesh::screen_event(comma_mesh::SCREEN_AUDIO_CONFIG, payload) is Some(comma_mesh::ScreenEvent::ScreenAudioConfig("pcm_s16le", 48000, 2))
+}
+
+fn ScreenAudio::packet(self : ScreenAudio, payload : Bytes) -> Unit {
+  // At most 15 packets (300 ms) waiting behind other screen IO.
+  if self.id < 0 || self.muted.untracked() || self.pending.load() >= 15 { return }
+  let pcm = match comma_mesh::screen_event(comma_mesh::SCREEN_AUDIO, payload) {
+    Some(comma_mesh::ScreenEvent::ScreenAudio(_, data)) => data
+    _ => return
+  }
+  let _ = self.pending.fetch_add(1)
+  if !self.send(ScreenPlayback::Packet(self.id, pcm.to_imm(), self.stopped, self.pending)) {
+    let _ = self.pending.fetch_add(-1)
+  }
+}
+
+fn ScreenView::toggle_mute(self : ScreenView, a : ScreenAudio) -> Unit {
+  if self.closed || self.call < 0 || !a.available.untracked() { return }
+  let muted = !a.muted.untracked()
+  a.preferences.set(a.key(), muted)
+  a.muted.set(muted)
+  if muted { a.flush(false) } else { a.start() }
+  self.write(comma_mesh::screen_sound(!muted))
+}
+
+fn ScreenView::stop_sound(self : ScreenView) -> Unit {
+  self.audio_asked = false
+  match self.audio { Some(a) => { a.configured = false; a.flush(true) }; None => () }
+}

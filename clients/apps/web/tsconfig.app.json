@@ -38,6 +38,7 @@
     "../../packages/app/src/test/productInboxProjectionHarness.ts",
     "../../packages/app/src/test/settingsHarness.tsx",
     "../../packages/app/src/test/labelsCore.tsx",
+    "../../packages/app/src/test/newStationTaskDialogHarness.tsx",
     "../../packages/core/src/hosts/node.ts",
     "../../packages/core/src/testing/**",
     "../../packages/**/*.spec.*"

@@ -6,7 +6,7 @@
 import "comma_core"
 
 fn sample_mesh_req() -> comma_core::MeshAskRequest {
-  comma_core::MeshAskRequest::{
+  comma_core::MeshAskRequest::{ file: None,
     link: "st-1@ws-1",
     station: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     relays: ["https://relay.comma.surf"],
@@ -248,4 +248,11 @@ test "WebMeshState handles MeshCarry, trimmed URL, untrusted rejection, error sc
   debug_assert(has_log(log, "uncarry:33"), "uncarry called on port")
   debug_assert(st.on_message("{\"kind\":\"carried\",\"id\":33,\"ok\":true}", None).is_none(), "post-uncarry carried suppressed")
   debug_assert(st.on_message("{\"kind\":\"carry_ended\",\"id\":33}", None).is_none(), "post-uncarry carry_ended suppressed")
+}
+
+test "web station upload: arbitrary bytes survive the mesh port JSON" {
+  let bytes = Bytes::new(3)
+  bytes[1] = (255).to_byte()
+  let req = comma_core::MeshAskRequest::{ ..sample_mesh_req(), method: "POST", path: "/uploads?name=x", headers: [("content-type", "application/octet-stream")], body: Some(bytes.to_string()) }
+  debug_assert(encode_mesh_ask(7, req, 5000).contains("\"binary\":\"AP8A\""), "binary upload")
 }

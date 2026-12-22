@@ -4,12 +4,12 @@
 // kind, colouring its text or its ground from the document's palette, moving or removing it; `/` in an empty block
 // opens that menu, its blocks also a block equation, a link and today's date (`document_slash_blocks`); Enter in a line
 // of text starts the next block. Pictures dropped on the page or pasted into a block are kept by the host
-// (`set_document_pictures`) and put in as blocks of their own; a picture's side dragged sets its width. A table's cells are fields, its rows and columns
-// inserted, duplicated, cleared, aligned and removed from each one's options. The format bar sets the focused field's
-// selection bold, italic, struck, as code or as a link (its Markdown written around it) and moves a list item in or
-// out. What it holds is written as the document's Markdown (`comma_app_state::document_markdown`), its front matter
-// as it was; it is saved over the file through the host's `DocumentSaver` with the version it was opened at, so an
-// edit of a file changed meanwhile is refused and said, never written over the newer one.
+// (`set_document_pictures`) and put in as blocks of their own; a picture's side dragged sets its width. A table's cells
+// are fields, its rows and columns inserted, duplicated, cleared, aligned and removed from each one's options. What is
+// selected takes its form from the bar over it (document_format.pion). What the page holds is written as the
+// document's Markdown (`comma_app_state::document_markdown`), its front matter as it was; it is saved over the file
+// through the host's `DocumentSaver` with the version it was opened at, so an edit of a file changed meanwhile is
+// refused and said, never written over the newer one.
 //
 // (Invar's field holds plain text with styled spans for its look, not a rich text tree: bold or a link inside a line is
 // edited as its Markdown, drawn in the field as written; TipTap's in-place marks need a rich text field.)
@@ -99,6 +99,14 @@ pub fn document_wash(name : String) -> Int64 {
 
 // --- Editing state -----------------------------------------------------------------------------------------------
 
+// (a field of the page: its block, its cell (-1 none), the field and its node)
+struct DocFocus {
+  at : Int
+  cell : Int
+  field : ui::Field
+  view : view::View
+}
+
 ///|
 /// A document open for editing: its front matter, its blocks (`shape` told on as blocks come, go or change kind;
 /// `changed` on every edit), the Markdown it read as when opened (`baseline`: the file through the editor, so a page
@@ -114,10 +122,15 @@ pub struct DocEditing {
   mut modified : Bool
   mut etag : String
   saving : signals::Signal[Bool]
+  // Disclosure belongs to this view. A jump scrolls only after its field has been laid out.
+  mut reveal : Option[(view::View) -> Unit]
+  mut folded : Map[Int, Bool]
   // (the block whose field takes the caret once the page is made again; -1 none)
   focus_at : signals::Ref[Int]
-  // (the field the format bar acts on: its block, its cell (-1 none) and the field)
-  focused : signals::Ref[Option[(Int, Int, Int, ui::Field)]]
+  // (the field written in last, which the format bar acts on (document_format.pion))
+  focused : signals::Signal[Option[DocFocus]]
+  // (what is to be selected in the field at `focus_at` once the page is made again, till it is)
+  picking : signals::Signal[Option[(Int, Int)]]
   // (told the document after each edit: a chat's document saves the person's edits as they are made)
   edited : (String) -> Unit
   // (the page drawn, while it is: how wide a picture may be)
@@ -146,8 +159,11 @@ pub fn doc_editing_open(id : String, markdown : String, etag : String, edited~ :
     modified: false,
     etag,
     saving: signals::signal(false),
+    reveal: None,
+    folded: Map::new(),
     focus_at: signals::ref_new(-1),
-    focused: signals::ref_new(None),
+    focused: signals::signal_ref(None),
+    picking: signals::signal(None),
     edited,
     page: signals::ref_new(None),
   }
@@ -198,17 +214,71 @@ pub fn DocEditing::dirty(self : DocEditing) -> Bool {
   self.modified
 }
 
+// Exclusive boundary. A heading with no body has no disclosure control.
+fn DocEditing::section_end(self : DocEditing, at : Int) -> Int {
+  let blocks = self.blocks.v
+  if at < 0 || at >= blocks.length() { return at }
+  guard blocks[at].kind is comma_app_state::DocKind::DocHeading(level) else { return at }
+  let mut end = at + 1
+  while end < blocks.length() {
+    match blocks[end].kind {
+      comma_app_state::DocKind::DocHeading(n) if n <= level => break
+      _ => end += 1
+    }
+  }
+  end
+}
+
+// A fold belongs to the editor, never the saved document. Rebuilding unmounts
+// the old fields, so the format bar must drop its reference to the old caret.
+fn DocEditing::show_block(self : DocEditing, focus : Int, reveal? : (view::View) -> Unit) -> Unit {
+  self.reveal = reveal
+  if focus >= 0 {
+    for at in self.folded.keys() {
+      if at < focus && focus < self.section_end(at) {
+        self.folded.remove(at)
+      }
+    }
+  }
+  self.focused.set(None)
+  self.focus_at.v = focus
+  comma_ui::cause(fn() { self.shape.set(signals::untracked(fn() { self.shape.get() }) + 1) })
+}
+
+fn DocEditing::toggle_section(self : DocEditing, at : Int) -> Unit {
+  let end = self.section_end(at)
+  if end <= at + 1 { return }
+  let closed = self.folded.get(at) is Some(_)
+  if closed { self.folded.remove(at) } else { self.folded.set(at, true) }
+  let focus = match signals::untracked(fn() { self.focused.get() }) {
+    Some(p) if p.cell == -1 && (closed || p.at <= at || p.at >= end) => p.at
+    Some(p) if p.at > at && p.at < end => at
+    _ => -1
+  }
+  self.show_block(focus)
+}
+
 // (the blocks after a change of their structure: the page made again)
-fn DocEditing::reshape(self : DocEditing, blocks : Array[comma_app_state::DocBlock], focus~ : Int = -1) -> Unit {
+fn DocEditing::reshape(self : DocEditing, blocks : Array[comma_app_state::DocBlock], focus~ : Int = -1, splice~ : Int = -1) -> Unit {
   // (no change while it is being saved: what is saved is what the page holds)
   if signals::untracked(fn() { self.saving.get() }) {
     return
   }
+  let delta = blocks.length() - self.blocks.v.length()
+  let old = self.blocks.v
   self.blocks.v = blocks
+  let kept : Map[Int, Bool] = Map::new()
+  for i in self.folded.keys() {
+    if delta != 0 && (splice < 0 || (delta < 0 && i >= splice && i < splice - delta)) { continue }
+    let at = if i >= splice { i + delta } else { i }
+    if at >= 0 && at < blocks.length() && self.section_end(at) > at + 1 && blocks[at].kind == old[i].kind {
+      kept.set(at, true)
+    }
+  }
+  self.folded = kept
   self.refresh_markdown()
-  self.focus_at.v = focus
   comma_ui::cause(fn() {
-    self.shape.set(signals::untracked(fn() { self.shape.get() }) + 1)
+    self.show_block(focus)
     self.changed.set(signals::untracked(fn() { self.changed.get() }) + 1)
   })
   (self.edited)(self.markdown())
@@ -415,7 +485,7 @@ fn block_menu_rows(e : DocEditing, at : Int, by_slash~ : Bool = false) -> Array[
       // (an equation, a link or today's date: put in where the block is (DocumentEditor's `/` blocks))
       _ => rows.push(comma_ui::menu_item(name, fn() {
         let (next, focus) = doc_slash_put(signals::untracked(fn() { e.blocks.v }), at, which, msg("file_preview_document_block_link"), doc_today(ui::wall_ms()))
-        e.reshape(next, focus~)
+        e.reshape(next, focus~, splice=at + 1)
       }, icon=ic(icon)))
     }
   }
@@ -444,9 +514,9 @@ fn block_menu_rows(e : DocEditing, at : Int, by_slash~ : Bool = false) -> Array[
     rows.push(comma_ui::menu_item(msg("file_preview_document_color_ground"), fn() { () }, icon=ic("ColorRollIcon"), children=colours(true)))
   }
   if b.kind == comma_app_state::DocKind::DocTable {
-    rows.push(comma_ui::menu_item(msg("file_preview_document_table_delete_table"), fn() { e.reshape(comma_app_state::doc_remove(signals::untracked(fn() { e.blocks.v }), at)) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
+    rows.push(comma_ui::menu_item(msg("file_preview_document_table_delete_table"), fn() { e.reshape(comma_app_state::doc_remove(signals::untracked(fn() { e.blocks.v }), at), splice=at) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
   } else {
-    rows.push(comma_ui::menu_item(msg("common_remove"), fn() { e.reshape(comma_app_state::doc_remove(signals::untracked(fn() { e.blocks.v }), at), focus=if at > 0 { at - 1 } else { 0 }) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
+    rows.push(comma_ui::menu_item(msg("common_remove"), fn() { e.reshape(comma_app_state::doc_remove(signals::untracked(fn() { e.blocks.v }), at), splice=at, focus=if at > 0 { at - 1 } else { 0 }) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
   }
   rows
 }
@@ -461,8 +531,8 @@ fn color_swatch(v : view::View, ink : String, wash : String) -> Unit {
 }
 
 ///|
-/// The document `e` as its editor in `parent` (DocumentEditor), over `layer` for its menus: the format bar, then its
-/// blocks in the page's rhythm.
+/// The document `e` as its editor in `parent` (DocumentEditor), over `layer` for its menus and the format bar
+/// over what is selected: its blocks in the page's rhythm.
 pub fn document_editor_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing) -> Unit {
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.gap(view::Live::Is(comma_tokens::space_lg)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_editor")))))
@@ -483,77 +553,27 @@ pub fn document_editor_node(parent : view::View, layer : comma_ui::Layer, e : Do
           Some(got) => {
             taken.v = true
             let (files, _too_large) = dropped_files(got)
-            let at = match e.focused.v { Some((a, _, _, _)) => a; None => e.blocks.v.length() - 1 }
+            let at = match signals::untracked(fn() { e.focused.get() }) { Some(p) => p.at; None => e.blocks.v.length() - 1 }
             take_pictures(e, at, files)
           }
           None => ()
         }
       })
     }, takes=fn() { document_pictures.v is Some(_) })
-    format_bar(page, e)
+    format_bar(page, layer, e)
     page.switch_by(fn() { e.shape.get() }, fn(col : view::View, _s : Int) -> Unit {
       let blocks = signals::untracked(fn() { e.blocks.v })
       let mut prev : Option[comma_app_state::DocKind] = None
       // (each numbered item's number as its save and its copy count them: a parent's 3 goes on to 4 over its children's)
       let numbers = comma_app_state::doc_list_numbers(blocks)
+      let mut hidden_until = 0
       for i, b in blocks {
+        if i < hidden_until { continue }
+        if e.folded.get(i) is Some(_) { hidden_until = e.section_end(i) }
         block_node(col, layer, e, i, b, block_gap(prev, b.kind), numbers[i])
         prev = Some(b.kind)
       }
     })
-  })
-}
-
-// (the format bar (FormatToolbar's actions, here over the page): Bold, Italic, Strikethrough, Code, Link on the focused
-// field's selection (its Markdown written around it), then Decrease and Increase indent for a list item)
-fn format_bar(parent : view::View, e : DocEditing) -> Unit {
-  let _ = parent.box(fn(bar : view::View) -> Unit {
-    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_lg)).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Toolbar, label=msg("file_preview_document_format")))))
-    comma_ui::face(bar, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
-    let wrap = fn(open : String, close : String) {
-      match e.focused.v {
-        Some((at, cell, _gen, f)) => {
-          let (a, z) = f.selection()
-          let t = f.text()
-          let from = if a < z { a } else { z }
-          let to = if a < z { z } else { a }
-          let next = t.slice(0, from) + open + t.slice(from, to) + close + t.slice(to, t.length())
-          f.set(next, caret=to + open.length() + close.length())
-          field_typed(e, at, cell, next)
-        }
-        None => ()
-      }
-    }
-    let _ = comma_ui::shell_icon_button_node(bar, ic("BoldIcon"), fn() { msg("file_preview_document_format_bold") }, fn() { wrap("**", "**") })
-    let _ = comma_ui::shell_icon_button_node(bar, ic("ItalicIcon"), fn() { msg("file_preview_document_format_italic") }, fn() { wrap("*", "*") })
-    let _ = comma_ui::shell_icon_button_node(bar, ic("StrikeThroughIcon"), fn() { msg("file_preview_document_format_strike") }, fn() { wrap("~~", "~~") })
-    let _ = comma_ui::shell_icon_button_node(bar, ic("CodeIcon"), fn() { msg("file_preview_document_format_code") }, fn() { wrap("`", "`") })
-    let _ = comma_ui::shell_icon_button_node(bar, ic("ChainLinkIcon"), fn() { msg("file_preview_document_format_link") }, fn() { wrap("[", "](https://)") })
-    let indent = fn(by : Int) {
-      match e.focused.v {
-        Some((at, -1, _, _)) => {
-          let blocks = e.blocks.v
-          if at < blocks.length() {
-            let b = blocks[at]
-            match b.kind {
-              comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => {
-                let d = b.depth + by
-                if d >= 0 && d <= 6 {
-                  e.reshape(comma_app_state::doc_put(blocks, at, comma_app_state::DocBlock::{ ..b, depth: d }), focus=at)
-                }
-              }
-              _ => ()
-            }
-          }
-        }
-        _ => ()
-      }
-    }
-    let _ = bar.box(fn(sep : view::View) -> Unit {
-      let _ = sep.width(view::Live::Is(Some(comma_tokens::border_width_0_5))).height(view::Live::Is(Some(comma_tokens::space_xl))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
-    })
-    let _ = comma_ui::shell_icon_button_node(bar, ic("TextOutdentIcon"), fn() { msg("file_preview_document_format_outdent") }, fn() { indent(-1) })
-    let _ = comma_ui::shell_icon_button_node(bar, ic("TextIndentIcon"), fn() { msg("file_preview_document_format_indent") }, fn() { indent(1) })
   })
 }
 
@@ -590,7 +610,6 @@ fn field_typed(e : DocEditing, at : Int, cell : Int, now : String) -> Unit {
 // (a field in the page's type for a block: its words in the block's ink, on its wash where it has one)
 fn page_field(parent : view::View, e : DocEditing, at : Int, cell : Int, words : String, role : comma_tokens::TypeRole, weight : Int, ink : () -> Int64, label : String, multiline~ : Bool = false, mono~ : Bool = false, placeholder~ : String = "", submit? : (String) -> Unit, slash? : () -> Unit) -> view::View {
   let f = ui::Field::new(text=words)
-  let gen = at * 100000 + cell + 1
   let field = ui::field(
     parent,
     f,
@@ -607,7 +626,6 @@ fn page_field(parent : view::View, e : DocEditing, at : Int, cell : Int, words :
       (ink(), c.text_placeholder, c.fg_brand_primary)
     },
     edited=fn(now : String) {
-      e.focused.v = Some((at, cell, gen, f))
       // (while the document is being saved its words are its own: what is typed is taken back, nothing lost after)
       if signals::untracked(fn() { e.saving.get() }) {
         f.set(field_words(e, at, cell))
@@ -640,12 +658,35 @@ fn page_field(parent : view::View, e : DocEditing, at : Int, cell : Int, words :
   let _ = field.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
   field.reacts(fn() { field.focus_within() }, fn(on : Bool) -> Unit {
     if on {
-      e.focused.v = Some((at, cell, gen, f))
+      e.focused.set(Some(DocFocus::{ at, cell, field: f, view: field }))
     }
   })
-  if e.focus_at.v == at && cell < 0 {
+  if cell < 0 && e.folded.get(at) is Some(_) {
+    let _ = field.on_focused_key_first(fn(k : view::Key) -> Bool {
+      let (a, z) = f.selection()
+      if k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_right) && a == z && z == f.text().length() {
+        e.show_block(at + 1)
+        return true
+      }
+      false
+    })
+  }
+  if e.focus_at.v == at && cell <= 0 {
     e.focus_at.v = -1
-    let _ = ui::after(field, 1.0, fn() { f.focus() })
+    let reveal = e.reveal
+    e.reveal = None
+    let _ = ui::after(field, 1.0, fn() {
+      f.focus()
+      match signals::untracked(fn() { e.picking.get() }) {
+        Some((a, z)) => {
+          e.focused.set(Some(DocFocus::{ at, cell, field: f, view: field }))
+          f.pick(a, z)
+          e.picking.set(None)
+        }
+        None => ()
+      }
+      match reveal { Some(go) => go(field); None => () }
+    })
   }
   field
 }
@@ -802,18 +843,39 @@ fn block_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at :
     // (whether the menu was opened by `/`, not by the handle)
     let by_slash = signals::ref_new(false)
     let (role, weight) = block_type(b.kind)
+    let foldable = e.section_end(at) > at + 1
     let _ = row.box(fn(g : view::View) -> Unit {
       let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl + comma_tokens::space_xs))).height(view::Live::Is(Some(role.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       // (seen with the pointer over its block or while its menu is open, pressable always, as `opacity-0` is)
       let seen = fn() { hov() || open.get() || ui::pointing() != ui::Pointing::Mouse }
       let handle = headless::button(g, fn() { msg("file_preview_document_blocks") }, fn(_v : view::View) { by_slash.v = false; comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(h : view::View, _b : headless::Button) -> Unit {
         let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).cursor(view::Live::Is(Some(view::Cursor::Grab)))
+        // The disclosure takes the original gutter. Keep the heading aligned
+        // with body text and put its block handle immediately to the left.
+        if foldable {
+          let _ = h.over(view::Live::Is(true), edges=(Some(-comma_tokens::space_xl + comma_tokens::space_xxs), Some((role.line - comma_tokens::space_xl) / 2.0), None, None))
+        }
         let hh = row_hovered(h)
         let _ = h.ground(view::Live::By(fn() { if hh() || open.get() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
-        let _ = comma_ui::icon_node(h, ic("DragHandleIcon"), comma_tokens::space_lg, fn() { comma_ui::alpha(comma_ui::colors().fg_quaternary, if seen() { 1.0 } else { 0.0 }) })
+        let _ = comma_ui::icon_node(h, ic("DragHandleIcon"), comma_tokens::space_lg, fn() { comma_ui::alpha(comma_ui::colors().fg_quaternary, if seen() || hh() || h.focus_within() { 1.0 } else { 0.0 }) })
         comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
       })
       comma_ui::menu_node(layer, handle, open, fn() { block_menu_rows(e, at, by_slash=by_slash.v) }, label=msg("file_preview_document_blocks"), width=comma_ui::tw(56.0))
+      if foldable {
+        let folded = e.folded.get(at) is Some(_)
+        let label = fn() { if folded { msg("file_preview_document_section_expand") } else { msg("file_preview_document_section_collapse") } }
+        let button = headless::button(g, label, fn(_v : view::View) { e.toggle_section(at) }, fn(h : view::View, _b : headless::Button) -> Unit {
+          let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(role.line))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xs)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let over = row_hovered(h)
+          let arrow = comma_ui::icon_node(h, ic("ChevronDownSmallIcon"), comma_tokens::space_xl, fn() {
+            let c = comma_ui::colors()
+            if over() { c.fg_secondary } else if folded { c.fg_tertiary } else { c.fg_quaternary }
+          })
+          if folded { let _ = arrow.turn(view::Live::Is(-1.5707963267948966)) }
+          comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
+        })
+        comma_ui::tooltip_node(layer, button, label)
+      }
     })
     let slash = fn() { by_slash.v = true; comma_ui::cause(fn() { open.set(true) }) }
     let ink = fn() { if b.color != "" { document_ink(b.color) } else { comma_ui::colors().markdown_text_primary } }
@@ -825,7 +887,7 @@ fn block_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at :
         _ => comma_app_state::DocKind::DocParagraph
       }
       let blocks = signals::untracked(fn() { e.blocks.v })
-      e.reshape(comma_app_state::doc_insert_after(blocks, at, comma_app_state::DocBlock::{ ..comma_app_state::doc_block(kind, ""), depth: b.depth }), focus=at + 1)
+      e.reshape(comma_app_state::doc_insert_after(blocks, at, comma_app_state::DocBlock::{ ..comma_app_state::doc_block(kind, ""), depth: b.depth }), focus=at + 1, splice=at + 1)
     }
     let _ = row.box(fn(content : view::View) -> Unit {
       let _ = content.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md))
@@ -902,7 +964,7 @@ fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at
     let blocks = signals::untracked(fn() { e.blocks.v })
     match comma_app_state::doc_table_act(blocks[at], a) {
       Some(t) => e.reshape(comma_app_state::doc_put(blocks, at, t))
-      None => e.reshape(comma_app_state::doc_remove(blocks, at))
+      None => e.reshape(comma_app_state::doc_remove(blocks, at), splice=at)
     }
   }
   let cols = if b.cells.length() > 0 { b.cells[0].length() } else { 0 }
@@ -912,6 +974,9 @@ fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at
       let _ = grid_row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
       let _ = grid_row.box(fn(grid : view::View) -> Unit {
         let _ = grid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let columns : Array[view::View] = []
+        let lines : Array[view::View] = []
+        let drop : signals::Signal[Option[(Bool, Double)]] = signals::signal(None)
         // (each column's options over it)
         let _ = grid.box(fn(heads : view::View) -> Unit {
           let _ = heads.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_xs, 0.0, 0.0, 0.0)))
@@ -919,6 +984,7 @@ fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at
             let col = c
             let _ = heads.box(fn(h : view::View) -> Unit {
               let _ = h.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              columns.push(h)
               table_options(h, layer, msg("file_preview_document_table_column"), fn() {
                 let a = if col < b.aligns.length() { b.aligns[col] } else { "" }
                 [
@@ -931,7 +997,7 @@ fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at
                   comma_ui::menu_item(msg("file_preview_document_table_clear"), fn() { act(comma_app_state::TableAct::ColumnClear(col)) }),
                   comma_ui::menu_item(msg("file_preview_document_table_delete_column"), fn() { act(comma_app_state::TableAct::ColumnDelete(col)) }, icon=ic("TrashCanIcon"), danger=true, divided=true),
                 ]
-              }, key="col-\{col}")
+              }, grid, columns, drop, false, col, act)
             })
           }
         })
@@ -939,18 +1005,19 @@ fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at
           let rw = r
           let _ = grid.box(fn(line : view::View) -> Unit {
             let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            lines.push(line)
             // (each row's options beside it)
             let _ = line.box(fn(o : view::View) -> Unit {
               let _ = o.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0))
               table_options(o, layer, msg("file_preview_document_table_row"), fn() {
                 [
-                  comma_ui::menu_item(msg("file_preview_document_table_insert_above"), fn() { act(comma_app_state::TableAct::RowAbove(rw)) }),
+                  comma_ui::menu_item(msg("file_preview_document_table_insert_above"), fn() { act(comma_app_state::TableAct::RowAbove(rw)) }, disabled=rw == 0),
                   comma_ui::menu_item(msg("file_preview_document_table_insert_below"), fn() { act(comma_app_state::TableAct::RowBelow(rw)) }),
                   comma_ui::menu_item(msg("file_preview_document_table_duplicate"), fn() { act(comma_app_state::TableAct::RowDuplicate(rw)) }, divided=true),
                   comma_ui::menu_item(msg("file_preview_document_table_clear"), fn() { act(comma_app_state::TableAct::RowClear(rw)) }),
-                  comma_ui::menu_item(msg("file_preview_document_table_delete_row"), fn() { act(comma_app_state::TableAct::RowDelete(rw)) }, icon=ic("TrashCanIcon"), danger=true, divided=true),
+                  comma_ui::menu_item(msg("file_preview_document_table_delete_row"), fn() { act(comma_app_state::TableAct::RowDelete(rw)) }, disabled=rw == 0, icon=ic("TrashCanIcon"), danger=true, divided=true),
                 ]
-              }, key="row-\{rw}")
+              }, grid, lines, drop, true, rw, act)
             })
             let _ = line.box(fn(cells : view::View) -> Unit {
               let _ = cells.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
@@ -971,6 +1038,28 @@ fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at
             })
           })
         }
+        for row in [true, false] {
+          let _ = grid.box(fn(rule : view::View) -> Unit {
+            let gutter = comma_tokens::space_xl + comma_tokens::space_xs
+            let _ = rule.points(view::Live::Is(false))
+            if row {
+              let _ = rule.over(view::Live::Is(true), edges=(Some(gutter), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::space_xxs)))
+            } else {
+              let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_lg), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::space_xxs)))
+            }
+            let _ = rule.offset(view::Live::By(fn() {
+              match drop.get() {
+                Some((_, pos)) => if row { (0.0, pos) } else { (pos, 0.0) }
+                None => (0.0, 0.0)
+              }
+            })).ground(view::Live::By(fn() {
+              match drop.get() {
+                Some((axis, _)) if axis == row => comma_ui::colors().fg_brand_primary
+                _ => 0L
+              }
+            }))
+          })
+        }
       })
       let _ = comma_ui::shell_icon_button_node(grid_row, ic("PlusSmallIcon"), fn() { msg("file_preview_document_table_add_column") }, fn() { act(comma_app_state::TableAct::AddColumn) })
     })
@@ -981,18 +1070,81 @@ fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at
   })
 }
 
-// (a row's or a column's options: a small handle that opens its menu)
-fn table_options(parent : view::View, layer : comma_ui::Layer, label : String, rows : () -> Array[comma_ui::MenuRow], key~ : String) -> Unit {
-  let _ = key
+// The header has a menu but cannot be dragged. Measure laid-out lines so a
+// wrapped cell counts at its actual height.
+fn table_options(parent : view::View, layer : comma_ui::Layer, label : String, rows : () -> Array[comma_ui::MenuRow], grid : view::View, spans : Array[view::View], drop : signals::Signal[Option[(Bool, Double)]], row : Bool, from : Int, act : (comma_app_state::TableAct) -> Unit) -> Unit {
+  let first = if row { 1 } else { 0 }
+  let movable = from >= first
   let open = signals::signal(false)
-  let b = headless::button(parent, fn() { label }, fn(_v : view::View) { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(h : view::View, _b : headless::Button) -> Unit {
+  let toggle = fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }
+  let move_to = fn(to : Int) {
+    if to != from && to >= first && to < spans.length() {
+      act(if row { comma_app_state::TableAct::MoveRow(from, to) } else { comma_app_state::TableAct::MoveColumn(from, to) })
+    }
+  }
+  let b = headless::button(parent, fn() { label }, fn(_v : view::View) { toggle() }, fn(h : view::View, _b : headless::Button) -> Unit {
     let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     let hh = row_hovered(h)
     let _ = h.ground(view::Live::By(fn() { if hh() || open.get() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
     let _ = comma_ui::icon_node(h, ic("MoreHorizontalIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_quaternary })
     comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
   })
-  comma_ui::menu_node(layer, b, open, rows, label~, width=comma_ui::tw(52.0))
+  if movable {
+    let start = signals::ref_new((0.0, 0.0))
+    let _ = b.cursor(view::Live::Is(Some(view::Cursor::Grab))).on_drag(fn(d : view::Drag) {
+      match d.kind {
+        view::DragIs::Down => start.v = (d.wx, d.wy)
+        view::DragIs::Off => drop.set(None)
+        view::DragIs::Moved | view::DragIs::Up => {
+          let dx = d.wx - start.v.0
+          let dy = d.wy - start.v.1
+          // DocumentTableControls.dragStart = 4. Once crossed, stay a drag.
+          if drop.get() is None && dx * dx + dy * dy < 16.0 {
+            if d.kind == view::DragIs::Up { toggle() }
+            return
+          }
+          let pointer = if row { d.wy } else { d.wx }
+          let mut edge = first
+          let mut pos = 0.0
+          for i in first..<spans.length() {
+            let (x, y, w, h) = spans[i].rect()
+            let lo = if row { y } else { x }
+            let size = if row { h } else { w }
+            if pointer < lo + size / 2.0 {
+              pos = lo
+              break
+            }
+            edge = i + 1
+            pos = lo + size
+          }
+          if d.kind == view::DragIs::Up {
+            drop.set(None)
+            move_to(if edge > from { edge - 1 } else { edge })
+          } else {
+            let origin = grid.rect()
+            drop.set(Some((row, pos - (if row { origin.1 } else { origin.0 }))))
+          }
+        }
+      }
+    }, captures=true)
+  }
+  comma_ui::tooltip_node(layer, b, fn() { label }, side=if row { view::Side::Left } else { view::Side::Top },
+    supporting=fn() { if movable { msg("file_preview_document_table_drag") } else { "" } },
+    disabled=fn() { open.get() || drop.get() is Some(_) })
+  comma_ui::menu_node(layer, b, open, fn() {
+    let items : Array[comma_ui::MenuRow] = []
+    if movable {
+      for by in [-1, 1] {
+        let to = from + by
+        if to >= first && to < spans.length() {
+          let arrow = if row { if by < 0 { "↑" } else { "↓" } } else { if by < 0 { "←" } else { "→" } }
+          items.push(comma_ui::menu_item(msg("drive_move") + " " + arrow + " \{to + 1}", fn() { move_to(to) }))
+        }
+      }
+    }
+    for item in rows() { items.push(item) }
+    items
+  }, label~, width=comma_ui::tw(52.0))
 }
 
 // --- The `/` menu's blocks ---------------------------------------------------------------------------------------
@@ -1334,6 +1486,7 @@ pub fn take_pictures(e : DocEditing, at : Int, files : Array[(String, Bytes)]) -
   }
   let mut blocks = signals::untracked(fn() { e.blocks.v })
   let mut after = if at < 0 || at >= blocks.length() { blocks.length() - 1 } else { at }
+  let splice = after + 1
   for n in names {
     // (a name the host keeps it by that is no picture's of the document's: not put in)
     if !document_image_name(n) {
@@ -1344,11 +1497,11 @@ pub fn take_pictures(e : DocEditing, at : Int, files : Array[(String, Bytes)]) -
     blocks = comma_app_state::doc_insert_after(blocks, after, comma_app_state::doc_block(comma_app_state::DocKind::DocRaw, doc_picture_markdown(DocPicture::{ src: n, alt, align: "", width: 0 })))
     after += 1
   }
-  e.reshape(blocks)
+  e.reshape(blocks, splice~)
 }
 
 // (a picture of the document drawn as wide as it was set (the page's width at most) or as the page, at its own
-// ratio, set to its side; its end side's grip dragged sizes it, written back as it is let go)
+// ratio, set to its side; either grip dragged sizes it, written back as it is let go)
 fn picture_block(parent : view::View, e : DocEditing, at : Int, p : DocPicture) -> Unit {
   let host = document_pictures.v
   let read = fn() { match host { Some(h) => (h.read)(e.file, p.src); None => None } }
@@ -1371,6 +1524,8 @@ fn picture_frame(parent : view::View, e : DocEditing, at : Int, p : DocPicture, 
     Some(b) => match picture_sides(b) { Some((w, h)) if w > 0 && h > 0 => w.to_double() / h.to_double(); _ => 4.0 / 3.0 }
     None => 4.0 / 3.0
   }
+  // The written width survives release. Only the live preview keeps the grips visible.
+  let saved_width = signals::ref_new(p.width)
   let dragged : signals::Signal[Option[Double]] = signals::signal(None)
   let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
   let _ = parent.box(fn(lane : view::View) -> Unit {
@@ -1388,9 +1543,9 @@ fn picture_frame(parent : view::View, e : DocEditing, at : Int, p : DocPicture, 
     }
     let _ = lane.box(fn(frame : view::View) -> Unit {
       let _ = frame.width(view::Live::By(fn() {
-        let w = match dragged.get() { Some(d) => d; None => if p.width > 0 { p.width.to_double() } else { 0.0 } }
+        let w = match dragged.get() { Some(d) => d; None => saved_width.v.to_double() }
         if w > 0.0 { Some(w) } else { None }
-      })).grow(view::Live::By(fn() { if dragged.get() is None && p.width <= 0 { 1.0 } else { 0.0 } })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(doc_picture_min_width.to_double())))
+      })).grow(view::Live::By(fn() { if dragged.get() is None && saved_width.v <= 0 { 1.0 } else { 0.0 } })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(doc_picture_min_width.to_double())))
       .aspect(view::Live::Is(ratio)).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
       .says(view::Live::Is(Some(view::said(view::Role::Image, label=if p.alt != "" { p.alt } else { p.src }))))
       match bytes {
@@ -1409,37 +1564,55 @@ fn picture_frame(parent : view::View, e : DocEditing, at : Int, p : DocPicture, 
           })
         }
       }
-      // (its end side's grip: dragged, the picture's width; let go, written)
-      let _ = frame.box(fn(grip : view::View) -> Unit {
-        let _ = grip.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::space_md))).cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
-        .says(view::Live::Is(Some(view::said(view::Role::Separator, label="picture-width:" + p.src))))
-        .on_drag(fn(d : view::Drag) {
-          match d.kind {
-            view::DragIs::Down => {
-              let (w, _) = frame.laid_size()
-              from.v = (d.wx, w)
-              dragged.set(Some(w))
-            }
-            view::DragIs::Moved => {
-              let (x0, w0) = from.v
-              dragged.set(Some(doc_picture_dragged(w0, d.wx - x0, most(), p.align).to_double()))
-            }
-            _ => {
-              match dragged.get() {
-                Some(w) => {
-                  let width = w.round().to_int()
-                  let (_, w0) = from.v
-                  if width != w0.round().to_int() {
-                    let blocks = signals::untracked(fn() { e.blocks.v })
-                    e.retext(at, comma_app_state::DocBlock::{ ..blocks[at], text: doc_picture_markdown(DocPicture::{ ..p, width }) })
+      let _ = frame.points(view::Live::Is(true))
+      let frame_hover = row_hovered(frame)
+      let grip_at = fn(end_side : Bool) {
+        let _ = frame.box(fn(grip : view::View) -> Unit {
+          let side = if end_side { (None, Some(0.0), Some(0.0), Some(0.0)) } else { (Some(0.0), Some(0.0), None, Some(0.0)) }
+          let name = if end_side { "picture-width:" } else { "picture-width-start:" }
+          let _ = grip.over(view::Live::Is(true), edges=side).width(view::Live::Is(Some(comma_tokens::space_md)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          .cursor(view::Live::Is(Some(view::Cursor::ResizeX))).says(view::Live::Is(Some(view::said(view::Role::Separator, label=name + p.src))))
+          .on_drag(fn(d : view::Drag) {
+            match d.kind {
+              view::DragIs::Down => {
+                let (w, _) = frame.laid_size()
+                from.v = (d.wx, w)
+                dragged.set(Some(w))
+              }
+              view::DragIs::Moved => {
+                let (x0, w0) = from.v
+                dragged.set(Some(doc_picture_dragged(w0, d.wx - x0, most(), p.align, end_side~).to_double()))
+              }
+              _ => {
+                match dragged.get() {
+                  Some(w) => {
+                    let width = w.round().to_int()
+                    let (_, w0) = from.v
+                    if width != w0.round().to_int() && !e.saving.get() {
+                      saved_width.v = width
+                      let blocks = signals::untracked(fn() { e.blocks.v })
+                      e.retext(at, comma_app_state::DocBlock::{ ..blocks[at], text: doc_picture_markdown(DocPicture::{ ..p, width }) })
+                    }
                   }
+                  None => ()
                 }
-                None => ()
+                dragged.set(None)
               }
             }
-          }
+          }, captures=true)
+          let hover = row_hovered(grip)
+          let _ = grip.box(fn(mark : view::View) -> Unit {
+            let _ = mark.points(view::Live::Is(false)).width(view::Live::Is(Some(comma_tokens::space_sm))).height_share(view::Live::Is(0.5)).max_height(view::Live::Is(Some(comma_tokens::space_6xl)))
+            let _ = mark.alpha(view::Live::By(fn() { if frame_hover() || hover() || dragged.get() is Some(_) { 1.0 } else { 0.0 } }))
+            comma_ui::face(mark, fn() { comma_tokens::radius_full }, fn() {
+              if hover() { comma_ui::colors().fg_primary } else { comma_ui::colors().fg_tertiary }
+            }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().bg_primary) })
+          })
         })
-      })
+      }
+      grip_at(false)
+      grip_at(true)
     })
   })
 }

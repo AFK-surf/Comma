@@ -545,6 +545,7 @@ fn Bridge::rt_pane_of(self : Bridge, root : String) -> comma_app_state::ThreadPa
   let root_msg = match v.root {
     Some(r) => {
       let made = preview_thread_of([r])
+      self.record_task_refs(l.group, [comma_core::ChatRow::Message(r)], made)
       if made.length() > 0 { Some(made[0]) } else { None }
     }
     None => None
@@ -556,6 +557,7 @@ fn Bridge::rt_pane_of(self : Bridge, root : String) -> comma_app_state::ThreadPa
     }
   }
   let replies = thread_rows_of(rows, conv_id=l.conv, group_id=l.group)
+  self.record_task_refs(l.group, rows, replies)
   let sending : Array[String] = []
   for p in v.pending {
     sending.push(p.client_request_id)
@@ -563,9 +565,18 @@ fn Bridge::rt_pane_of(self : Bridge, root : String) -> comma_app_state::ThreadPa
   }
   // (its cards: a question in the message holding it, a request in the reply that raised it or after the replies)
   let all : Array[comma_app_state::Message] = []
-  match root_msg {
-    Some(r) => all.push(r)
-    None => ()
+  match (root_msg, v.root) {
+    (Some(r), Some(raw)) => {
+      // (a reply's code replaces the root's)
+      let root_row = [r]
+      let whole : Array[comma_core::ChatRow] = [comma_core::ChatRow::Message(raw)]
+      for x in rows {
+        whole.push(x)
+      }
+      mark_superseded_codes(whole, root_row)
+      all.push(root_row[0])
+    }
+    _ => ()
   }
   for x in replies {
     all.push(x)

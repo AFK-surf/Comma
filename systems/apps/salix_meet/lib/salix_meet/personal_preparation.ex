@@ -48,7 +48,8 @@ defmodule SalixMeet.PersonalPreparation do
              "Use only read_shared_source public originals. Submit preparation through publish_personal_report " <>
              "with this fixed connect_id, user_id and the tool call ids of the original results in sources. Never copy personal content " <>
              "into the shared report or Task checkpoints. Submit an empty draft with the read originals " <>
-             "when no personal action is supported; the basic meeting reminder still goes out. " <>
+             "when no personal action is supported; that person then gets a basic meeting reminder " <>
+             "only if the meeting has no team channel notice. " <>
              "Do not invent deadlines or new work in ten minutes. If next_cursor is non-null, call " <>
              "personal_context with that cursor, even after an empty recipient page. Drain all pages."
        }}

@@ -2075,6 +2075,7 @@ fn duv_render_typed(
         let _ = bar.row(view::Live::Is(true))
         // (its labels in the state as it is: the control is made again when one of them changes)
         bar.switch_by(fn() { duv_labels(labels, state.get()) }, fn(slot : view::View, shown : Array[String]) -> Unit {
+          let _ = slot.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           let _ = comma_ui::segmented_button_group_node(slot, shown, chosen, label=node.get_str("id").unwrap_or("tabs"))
         })
       })
@@ -2367,7 +2368,7 @@ fn duv_render_typed(
     }
     let chosen = signals::signal(index_of(signals::untracked(fn() { state.get() })).unwrap_or(0))
     parent.box(fn(r : view::View) -> Unit {
-      let _ = r.row(view::Live::Is(true)).lies_along(view::Live::Is(if label is Some(_) { view::Lies::Between } else { view::Lies::Start })).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+      let _ = r.row(view::Live::Is(true)).lies_along(view::Live::Is(if label is Some(_) { view::Lies::Between } else { view::Lies::Start })).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md))).min_width(view::Live::Is(Some(0.0)))
       if duv_valid_state_key(bind) {
         duv_two_way(r, chosen, fn() { index_of(state.get()) }, fn(i : Int) {
           if i >= 0 && i < values.length() {
@@ -2381,6 +2382,7 @@ fn duv_render_typed(
       }
       // (its labels in the state as it is: the control is made again when one of them changes)
       r.switch_by(fn() { duv_labels(templates, state.get()) }, fn(slot : view::View, labels : Array[String]) -> Unit {
+        let _ = slot.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = comma_ui::segmented_button_group_node(slot, labels, chosen, label=label.unwrap_or(bind), pill=true)
       })
     })

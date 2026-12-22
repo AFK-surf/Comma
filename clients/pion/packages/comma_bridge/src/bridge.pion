@@ -85,6 +85,7 @@ pub struct Bridge {
   mut captcha : String
   mut tasks_seen : Array[comma_protocol::TaskConversation]
   mut tasks_moved : Bool
+  mut ahead_seen : (Int, String, String)
   mut tasks_ver : Int
   // The core's `version_tasks` and, for the Inbox, `(version_inbox, version_tasks, version_session)` last read: the
   // Tasks and the Inbox are read again only when one moved (-1: read them again).
@@ -147,6 +148,7 @@ pub struct Bridge {
   // stood when last told and how many times the core said it knew none such: (key, state, unknown).
   mut direct_told : Array[(String, Int, Int)]
   mut home_unread_seen : Int64
+  mut home_latest_seen : String
   mut home_read_for : String
   mut home_read_focus_req : Int
   mut home_shown_seen : Bool
@@ -170,6 +172,8 @@ pub struct Bridge {
   // Home's Router chat's cards: what each answers to, the marks last given, its requests followed while Home shows it
   // (group, conversation).
   home_refs : Map[String, CardRef]
+  mut summary_version : Int
+  task_ref_groups : Map[String,String]
   task_ref_snapshots : Map[String, comma_app_state::TaskItem]
   mut home_marks_seen : Array[comma_app_state::CardMark]
   mut home_watching : (String, String)
@@ -178,9 +182,11 @@ pub struct Bridge {
   mut drive_ver : Int
   mut agent_browser_ver : Int
   mut agent_browser_watch : (String, String, String)
+  mut home_browser_participant : (String, String, String)
   drive_text : Map[String, String]
   mut preview_seen : Option[String]
   // Plugins: opened this session, the listing last given, the sign-in page last opened.
+  mut asc_seen : (String, String, String)
   mut plugins_opened : Bool
   mut plugins_ver : Int
   mut auth_page_seen : String
@@ -242,7 +248,10 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
   )
   let b = Bridge::{
     model: m,
-    ports,
+    // Every effect, including SurfaceFx::OpenUrl, goes through this port.
+    ports: BridgePorts::{ ..ports, open_url: fn(u : String) {
+      if external_url_ok(u) { (ports.open_url)(u) }
+    } },
     signed_in: false,
     auth_error: None,
     auth_error_rev: 0,
@@ -266,6 +275,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     captcha: "",
     tasks_seen: [],
     tasks_moved: false,
+    ahead_seen: (-1, "", ""),
     tasks_ver: 0,
     tasks_core_ver: -1,
     inbox_core_key: (-1, -1, -1),
@@ -307,6 +317,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     sends_given: 0,
     direct_told: [],
     home_unread_seen: 0L,
+    home_latest_seen: "",
     home_read_for: "",
     home_read_focus_req: 0,
     home_shown_seen: false,
@@ -320,6 +331,8 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     more_seen: 0,
     card_refs: Map::new(),
     home_refs: Map::new(),
+    summary_version: -1,
+    task_ref_groups: Map::new(),
     task_ref_snapshots: Map::new(),
     home_marks_seen: [],
     home_watching: ("", ""),
@@ -330,8 +343,10 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     drive_ver: -1,
     agent_browser_ver: -1,
     agent_browser_watch: ("", "", ""),
+    home_browser_participant: ("", "", ""),
     drive_text: Map::new(),
     preview_seen: None,
+    asc_seen: ("", "", ""),
     plugins_opened: false,
     plugins_ver: -1,
     auth_page_seen: "",
@@ -391,6 +406,9 @@ pub fn Bridge::act(self : Bridge, a : comma_app_state::AppAction) -> Unit {
 pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
   let send = self.ports.dispatch
   match e {
+    comma_app_state::Effect::Asc(ws, op, arg) => if self.ports.core.asc_installed(ws) {
+      send(comma_core::CoreCmd::Asc(ws, suggestions_locale(), op, arg))
+    }
     // (asked on the code step, another code for its address (Resend); on the address step, a code, or back to the one
     // under way for it)
     comma_app_state::Effect::RequestCode(addr) => {
@@ -496,7 +514,15 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::StartTogether(key, ws, people, emails, words) => send(comma_core::CoreCmd::StartTogether(key, ws, people.to_imm(), emails.to_imm(), words))
     comma_app_state::Effect::StartCloudTask(key, words, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::CloudModelPlace(model, effort)))
     comma_app_state::Effect::StartWorkDeviceTask(key, words, device, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::WorkDevicePlace(model, effort, device)))
-    comma_app_state::Effect::StartComputerTask(key, words, station, runtime, profile, model) => send(comma_core::CoreCmd::StartStationTask(key, "", words, station, runtime, profile, model, "", ""))
+    comma_app_state::Effect::StartComputerTask(key, words, station, runtime, profile, model) => {
+      let keys : Array[String] = []
+      for a in signals::untracked(fn() { self.model.pasted_for(comma_app_state::new_task_thread) }).items { keys.push(a.key) }
+      if keys.length() == 0 {
+        send(comma_core::CoreCmd::StartStationTask(key, "", words, station, runtime, profile, model, "", ""))
+      } else {
+        send(comma_core::CoreCmd::StartStationWithFiles(key, words, station, runtime, profile, model, keys.to_imm()))
+      }
+    }
     comma_app_state::Effect::SendSwarm(key, org, swarm, words) => send(comma_core::CoreCmd::SendSwarm(key, org, swarm, words))
     comma_app_state::Effect::SendTaskRequest(key, grant, words) => send(comma_core::CoreCmd::SendTaskRequest(key, grant, words))
     comma_app_state::Effect::KeepNewTaskChoice(place, model) => send(comma_core::CoreCmd::KeepNewTaskChoice("", place, model))
@@ -552,10 +578,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       self.mini_publish_version(app_id, group_id, conv_id, review_ver, version, visibility)
     comma_app_state::Effect::OpenMacAppItem(item) =>
       if self.ports.platform == comma_app_state::Platform::MacOS {
-        match mac_app_item_url(item) {
-          Some(url) => (self.ports.open_url)(url)
-          None => ()
-        }
+        (self.shell)(e)
       }
     comma_app_state::Effect::DismissCreditWarning => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::DismissCreditWarning))
     comma_app_state::Effect::WatchCreditWarning(active) => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::WatchCreditWarning(active)))
@@ -749,6 +772,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.home_opened = false
   self.home_seen = []
   self.home_unread_seen = 0L
+  self.home_latest_seen = ""
   self.home_read_for = ""
   self.home_read_focus_req = 0
   self.home_shown_seen = false
@@ -765,14 +789,18 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.watching = ("", "")
   self.home_refs.clear()
   self.task_ref_snapshots.clear()
+  self.task_ref_groups.clear()
+  self.summary_version = -1
   self.home_marks_seen = []
   self.home_watching = ("", "")
   self.drive_opened = false
   self.drive_ver = -1
   self.agent_browser_ver = -1
   self.agent_browser_watch = ("", "", "")
+  self.home_browser_participant = ("", "", "")
   self.drive_text.clear()
   self.preview_seen = None
+  self.asc_seen = ("", "", "")
   self.plugins_opened = false
   self.plugins_ver = -1
   self.auth_page_seen = ""
@@ -1057,11 +1085,14 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       // (Home's chat in the workspace before: its requests no longer followed, its cards forgotten)
       self.unwatch_home()
       self.home_refs.clear()
-  self.task_ref_snapshots.clear()
+      self.task_ref_snapshots.clear()
+      self.task_ref_groups.clear()
+      self.summary_version = -1
       self.home_marks_seen = []
       self.home_opened = false
       self.home_seen = []
       self.home_unread_seen = 0L
+      self.home_latest_seen = ""
       self.home_read_for = ""
       self.home_read_focus_req = 0
       self.home_shown_seen = false
@@ -1069,10 +1100,17 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.home_waiting.clear()
       self.drive_opened = false
       self.drive_ver = -1
-  self.agent_browser_ver = -1
-  self.agent_browser_watch = ("", "", "")
+      // Workspace changes can leave Core's discovery alive. Stop it before forgetting
+      // the target, or an empty next target skips unwatch and reprojects the old binding.
+      if self.agent_browser_watch.0 != "" {
+        (self.ports.dispatch)(comma_core::CoreCmd::UnwatchSessionBrowser)
+      }
+      self.agent_browser_ver = -1
+      self.agent_browser_watch = ("", "", "")
+      self.home_browser_participant = ("", "", "")
       self.drive_text.clear()
       self.preview_seen = None
+      self.asc_seen = ("", "", "")
       self.plugins_opened = false
       self.plugins_ver = -1
       // (the sign-in waited on goes on in its own workspace: its page, opened, is not opened again)
@@ -1175,6 +1213,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.tasks_ver = self.tasks_ver + 1
     }
   }
+  self.summary_updates()
   self.analytics_prefs_from_core()
   self.analytics_follow()
   if on {
@@ -1190,6 +1229,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.watch_agent_browser()
     self.agent_browser_from_core()
     self.plugins_from_core()
+    self.sync_asc()
     self.mini_from_core()
     self.new_task_from_core()
     self.people_together_from_core()
@@ -1485,6 +1525,63 @@ pub fn mac_app_item_url(item : comma_app_state::MacAppItemCard) -> Option[String
   }
 }
 
+// (the codes in an agent's words and whether its use has a receipt; None where it has neither)
+fn proactive_mark_of(msg : comma_protocol::SalixMessage) -> Option[comma_app_state::ProactiveMark] {
+  let codes : Array[comma_app_state::MessageCode] = []
+  for c in msg.verification_codes() {
+    codes.push(comma_app_state::MessageCode::{ code: c.code, written: c.written, superseded: false })
+  }
+  let receipt = msg.proactive_receipt()
+  if receipt || codes.length() > 0 { Some(comma_app_state::ProactiveMark::{ codes, receipt }) } else { None }
+}
+
+// Marks in `out` each code that a later message's code of the same service replaced (verificationCodes.ts
+// `createSupersededCodes`). `rows` and `out` are in the conversation's order.
+fn mark_superseded_codes(rows : Array[comma_core::ChatRow], out : Array[comma_app_state::Message]) -> Unit {
+  // (message id -> which of its codes a later one replaced)
+  let old : Map[String, Array[Bool]] = Map::new()
+  let later : Map[String, Bool] = Map::new()
+  let mut i = rows.length() - 1
+  while i >= 0 {
+    match rows[i] {
+      comma_core::ChatRow::Message(msg) => {
+        let codes = msg.verification_codes()
+        let marks : Array[Bool] = []
+        for c in codes {
+          marks.push(later.contains(c.service))
+        }
+        for c in codes {
+          if c.service != "" {
+            later.set(c.service, true)
+          }
+        }
+        if marks.contains(true) {
+          old.set(msg.message_id, marks)
+        }
+      }
+      _ => ()
+    }
+    i = i - 1
+  }
+  if old.length() == 0 {
+    return
+  }
+  for at, m in out {
+    match (m.proactive(), old.get(m.id)) {
+      (Some(mark), Some(marks)) => {
+        let parts = m.parts.copy()
+        let codes : Array[comma_app_state::MessageCode] = []
+        for k, c in mark.codes {
+          codes.push(comma_app_state::MessageCode::{ ..c, superseded: marks[k] })
+        }
+        parts[0] = comma_app_state::Part::Proactive(comma_app_state::ProactiveMark::{ ..mark, codes })
+        out[at] = comma_app_state::Message::{ ..m, parts }
+      }
+      _ => ()
+    }
+  }
+}
+
 fn assistant_parts_of(
   msg : comma_protocol::SalixMessage,
   conv_id~ : String = "",
@@ -1498,6 +1595,10 @@ fn assistant_parts_of(
     None => ()
   }
   let parts : Array[comma_app_state::Part] = []
+  match proactive_mark_of(msg) {
+    Some(mark) => parts.push(comma_app_state::Part::Proactive(mark))
+    None => ()
+  }
   let has_platform = match msg.raw.get("platform_message") {
     Some(json::Json::Null) | None => false
     Some(_) => true
@@ -1678,7 +1779,8 @@ fn thread_rows_of(
           }
         } else {
           let parts = assistant_parts_of(msg, conv_id~, group_id~, review_version~, collab_group~, collab_task~)
-          if parts.length() > 0 || has_attachment_block(msg) {
+          let shows = parts.length() > 1 || (parts.length() == 1 && !(parts[0] is comma_app_state::Part::Proactive(_)))
+          if shows || has_attachment_block(msg) {
             // (the Router is never "delegator" to the reader (AssistantResponseRow `actorSourceLabel`): its name, Comma's)
             let from = match msg.role_label {
               Some("delegator") | None => comma_app_state::ASSISTANT_BRAND_NAME
@@ -1703,6 +1805,7 @@ fn thread_rows_of(
       }
     }
   }
+  mark_superseded_codes(rows, out)
   // (a row with no moment of its own (an undated send, the reply streaming, a message without `created_at`) takes
   // its neighbour's, so the stamp over the thread never reads the epoch)
   let mut known = 0L
@@ -1912,7 +2015,7 @@ fn Bridge::from_model(self : Bridge) -> Unit {
       send(comma_core::CoreCmd::CloseChat(self.open_conv))
     }
     self.open_conv = want
-    self.chat_seen = []
+    self.chat_seen = if want == "" { [] } else { m.thread_messages(want) }
     self.title_seen = ("", "")
     send(comma_core::CoreCmd::WatchActiveTaskWorker(if comma_protocol::is_station_hosted_task_id(want) { "" } else { want }))
     if want != "" {
@@ -1927,6 +2030,35 @@ fn Bridge::from_model(self : Bridge) -> Unit {
       }
     }
     self.thread_switched(want)
+    self.again = true
+  }
+  let surface = match route {
+    comma_app_state::Route::InboxOpen(_) | comma_app_state::Route::Place(comma_app_state::Nav::Inbox) => "inbox"
+    comma_app_state::Route::Tasks(_, _, _) => "tasks"
+    _ => ""
+  }
+  let hint = (self.tasks_ver, surface, want)
+  if self.signed_in && self.ahead_seen != hint {
+    let was = self.ahead_seen.1
+    self.ahead_seen = hint
+    if surface != "" || was != "" {
+      let ids : Array[String] = []
+      if surface != "" {
+        let rows = if surface == "inbox" { m.inbox_sequence(Some(want)) } else { m.tasks.get() }
+        for i, row in rows {
+          if row.id == want {
+            if i + 1 < rows.length() { ids.push(rows[i + 1].id) }
+            if i > 0 { ids.push(rows[i - 1].id) }
+            break
+          }
+        }
+        for row in rows {
+          if ids.length() == 4 { break }
+          if row.id != want && !ids.contains(row.id) { ids.push(row.id) }
+        }
+      }
+      send(comma_core::CoreCmd::AheadTasks(ids.to_imm()))
+    }
   }
   self.watch_requests()
   self.watch_agent_browser()

@@ -458,12 +458,13 @@ test "New task: the panel opened in the window, Create makes the Task once on th
   t.dispose()
 }
 
-test "People Task together: submits POST /collaborations with the selected colleague and workspace" {
+test "People Task together: submits POST /collaborations with the selected colleagues and workspace" {
   let r = signed_in()
   let m = r.b.model
   let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   t.frame()
   m.act(comma_app_state::AppAction::OpenCollaborationTask("ws_demo", "u_maya", "Maya"))
+  m.act(comma_app_state::AppAction::NewTaskPerson("u_lin", "Lin"))
   t.frame()
   m.act(comma_app_state::AppAction::NewTaskType("Draft the Q4 rollout"))
   m.act(comma_app_state::AppAction::NewTaskSubmit)
@@ -476,7 +477,7 @@ test "People Task together: submits POST /collaborations with the selected colle
       body = s.req.body.unwrap_or("")
     }
   }
-  debug_assert(body.contains("\"people\":[\"u_maya\"]") && body.contains("\"content\":\"Draft the Q4 rollout\"") && body.contains("\"client_request_id\":\"collab_"), body)
+  debug_assert(body.contains("\"people\":[\"u_maya\",\"u_lin\"]") && body.contains("\"content\":\"Draft the Q4 rollout\"") && body.contains("\"client_request_id\":\"collab_"), body)
   debug_assert(m.new_task.get() == None, "collab panel closed after start")
   t.dispose()
 }
@@ -602,7 +603,7 @@ test "thread_of omits internal Thinking/ToolUse blocks like React and skips Tool
     seq: Some(2L),
     raw: json::Json::Null,
   }
-  let chat = comma_core::ChatView::{
+  let chat = comma_core::ChatView::{ hosted: false,
     conversation_id: "c-1",
     group_id: "g-1",
     title: "Config check",
@@ -871,7 +872,7 @@ test "auditR2Ack same latest is retried after offline ACK and renewed Router foc
         attempts.v = attempts.v + 1
         app.host.cmd(c)
         let status = if attempts.v == 1 { 503 } else { 200 }
-        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":\"m-test\",\"latest_seq\":1}" }
+        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}" }
         debug_assert(app.host.respond("POST", path + "/read", status, body), "Router ACK dispatched to expected group")
         app.settle()
       }
@@ -900,7 +901,9 @@ test "auditR2Identity unresolved workspace cannot retain a ready Router target f
   let before = h.core.home_chat()
   debug_assert(before.status == "ready" && before.workspace_id == h.core.current_workspace(), "fixture begins with a known matching target")
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.act(comma_app_state::AppAction::RouterUnread(4L))
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws-fixture-pending")))
+  debug_assert(r.b.model.router_unread.get() == 0L, "the previous workspace's unread count is cleared before opening")
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
   let after = h.core.home_chat()
   debug_assert(r.b.model.router_open() && h.core.current_workspace() == Some("ws-fixture-pending"), "pending workspace selected")
@@ -918,7 +921,7 @@ test "auditR3Delta newly arrived reminder remains unread without further interac
         attempts.v = attempts.v + 1
         app.host.cmd(c)
         let status = if attempts.v == 1 { 503 } else { 200 }
-        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":\"m-test\",\"latest_seq\":1}" }
+        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}" }
         debug_assert(app.host.respond("POST", path + "/read", status, body), "Router ACK dispatched to expected group")
         app.settle()
       }
@@ -948,7 +951,9 @@ test "auditR3Delta prior Router is no longer an open chat after switching" {
   debug_assert(before.status == "ready" && before.workspace_id == h.core.current_workspace(), "fixture begins with a known matching target")
   let old = before.conversation_id.unwrap_or("")
   debug_assert(old != "" && h.core.open_chats().contains(old), "prior Router is open")
+  r.b.act(comma_app_state::AppAction::RouterUnread(4L))
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws-fixture-pending")))
+  debug_assert(r.b.model.router_unread.get() == 0L, "the previous workspace's unread count is cleared before opening")
   debug_assert(!h.core.open_chats().contains(old), "PREVIOUS_ROUTER_STILL_OPEN")
 }
 
@@ -963,7 +968,7 @@ test "actualR4 interaction in open Router acknowledges one reminder" {
         attempts.v = attempts.v + 1
         app.host.cmd(c)
         let status = 200
-        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":\"m-test\",\"latest_seq\":1}" }
+        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}" }
         debug_assert(app.host.respond("POST", path + "/read", status, body), "Router ACK dispatched to expected group")
         app.settle()
       }
@@ -1245,4 +1250,117 @@ test "Swarm recipients, reports and the next cursor reach Settings from the curr
   }
   let f = settings_feed_of({ ..r.app.host.core.extra(), workspace: "ws_demo", requests_pages: [("", page)] })
   debug_assert(f.swarm_targets[0].swarms == [("a", "Design")] && f.swarm_cursor == "next" && f.swarm_sent[0].report == "Ready", "feed")
+}
+
+test "external links: surface and page opener share the compose and web allowlist" {
+  let r = signed_in()
+  let pages : Array[String] = []
+  r.b.on_open_page(fn(url) { pages.push(url); true })
+  let long = StringBuilder::new()
+  for _ in 0..<8193 { long.write_string("x") }
+  let limit = "https://a/" + long.to_string().slice(0, 8182).to_string()
+  debug_assert(external_url_ok(limit) && !external_url_ok(limit + "x"), "8192 bytes inclusive")
+  for url in [
+    "file:///System/Applications/Calendar.app", "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture", "https://a　b", "https://a\rb", "mailto:a@b?bcc=c",
+    "file:///tmp/x", "javascript:alert(1)", "smb://server", "ms-msdt:x",
+    "mailto:a@b.com,c@d.com", "mailto:a@b.com?cc=evil@x.com", "mailto:a@b.com?subject=x&attach=y",
+    "sms:1,2&body=x", "sms:1&body=%2", "https://", "http:///x", "https://a b", "https://a\nb", "https://a\tb", "https://a/" + long.to_string(),
+  ] {
+    r.b.surface_effect(comma_app_state::SurfaceFx::OpenUrl(url))
+    debug_assert(r.opened.length() == 0 && !r.b.open_page(url) && pages.length() == 0, "unsafe link dispatched")
+  }
+  let good = ["http://example.com", "HTTPS://example.com/a", "mailto:a+b@example.com?subject=Hello&body=hi%20there", "sms:%2B123&body=hi%20there"]
+  for url in good {
+    r.b.surface_effect(comma_app_state::SurfaceFx::OpenUrl(url))
+    debug_assert(r.b.open_page(url), url)
+  }
+  debug_assert(r.opened == good && pages == good, "each safe URL opened once per port")
+}
+
+test "Inbox read ahead: the first laid frame and restored pane belong to the selected task" {
+  for height in [900.0, 1800.0] {
+    let r = signed_in()
+    let m = r.b.model
+    r.b.act(.Navigate(.Place(.Inbox)))
+    let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=height, theme=comma_ui::ui_theme, platform=0)
+    t.frame()
+    r.app.host.advance(120L)
+    r.app.settle()
+    let smoke = "帮我把冒烟任务的结果整理成一份简报。"
+    let reply = "我找了几家酒店："
+    let trip = "帮我订下周上海出差的酒店。"
+    debug_assert(asked_detail(r, "g_demo", "t-smoke") == 1 && sent(r, "OpenInboxItem") == 0, "read before selection")
+    r.b.act(.Navigate(.InboxOpen("t-smoke")))
+    t.frame()
+    debug_assert(t.rect_of(smoke).is_some() && t.rect_of(trip).is_none() && t.rect_of(reply).is_none(), "only smoke")
+    r.b.act(.More(.Do(.SetDraft("t-smoke", "keep here"))))
+    r.b.act(.ReplaceRoute(.InboxOpen("t-trip")))
+    t.frame()
+    debug_assert(t.rect_of(smoke).is_none(), "old pane")
+    // At 900 the first question scrolls above the viewport. Both sizes show the answer and its card.
+    debug_assert(t.rect_of(reply).is_some() && t.rect_of("上海出差 · 酒店").is_some(), "trip reply and card")
+    if height == 1800.0 { debug_assert(t.rect_of(trip).is_some(), "trip question") }
+    debug_assert(m.draft_for("t-trip") == "", "draft crossed")
+    r.b.act(.ReplaceRoute(.InboxOpen("t-smoke")))
+    t.frame()
+    debug_assert(t.rect_of(smoke).is_some() && t.rect_of(trip).is_none() && t.rect_of(reply).is_none() && m.draft_for("t-smoke") == "keep here", "the original pane returns")
+    t.dispose()
+  }
+}
+
+test "Inbox idle: a running Task is not read in full at every list event" {
+  let r = signed_in()
+  r.b.act(.Navigate(.Place(.Inbox)))
+  r.app.host.advance(200L)
+  r.app.settle()
+  let before = asked_detail(r, "g_demo", "t-smoke")
+  for i in 0..<30 {
+    // (as a list event does, core/data.pion `tasks_changed`: the list read again)
+    r.app.host.cmd(.RefreshTasks)
+    debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Smoke\",\"updated_at\":" + (1720000001 + i).to_string() + "}]}"), "list read")
+    r.app.settle()
+    r.app.host.advance(2000L)
+    r.app.settle()
+  }
+  let n = asked_detail(r, "g_demo", "t-smoke") - before
+  debug_assert(before == 1 && n == 3, "full reads of an unopened Task in 60 s: " + n.to_string())
+}
+
+test "Router in the background window leaves replies unread until the window regains focus" {
+  let (host, b, settle) = probe_unread_on_tasks()
+  let path = "/v1/comma/groups/g_p/router-notifications/read"
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=1280.0, h=800.0, theme=comma_ui::ui_theme)
+  t.set_window_state(0, true, false)
+  t.frame()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  let pending = !host.has_request("POST", path) && b.model.router_unread.get() == 1L
+  t.set_window_state(0, true, true)
+  t.frame()
+  settle()
+  debug_assert(pending && host.has_request("POST", path), "only a focused Home reads the reply")
+  t.dispose()
+}
+
+test "A floating Router only acknowledges the displayed reply while its window has focus" {
+  for focused in [false, true] {
+    let (host, b, settle) = probe_unread_on_tasks()
+    let path = "/v1/comma/groups/g_p/router-notifications"
+    let t = ui::Tester::tree(fn(_root : view::View) { () }, w=1280.0, h=800.0, theme=comma_ui::ui_theme)
+    b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+    settle()
+    debug_assert(host.respond("POST", path + "/read", 200, probe_read_answer), "opened")
+    settle()
+    t.set_window_state(0, true, focused)
+    t.frame()
+    probe_reply(host)
+    debug_assert(host.respond("GET", path, 200, "{\"conversation_id\":\"r_home\",\"unread_count\":1,\"latest_message_id\":\"m2\",\"latest_seq\":2}"), "reply")
+    settle()
+    b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+    settle()
+    let read = host.has_request("POST", path + "/read")
+    t.set_window_state(0, true, true)
+    t.dispose()
+    debug_assert(read == focused && b.model.router_unread.get() == (if focused { 0L } else { 1L }), "only focused replies are seen")
+  }
 }

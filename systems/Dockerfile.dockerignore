@@ -13,6 +13,7 @@ systems/.elixir_ls/
 systems/cover/
 systems/doc/
 systems/tmp/
+systems/apps/*/test/
 erl_crash.dump
 *.ez
 # The runtime bundle's station build installs pnpm dependencies in the checkout;

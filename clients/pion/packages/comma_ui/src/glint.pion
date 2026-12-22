@@ -1,62 +1,263 @@
-// The composer's acceptance wave (chat/suggestions/suggestionAcceptanceMotion.ts `animateSuggestionAcceptance`), played
-// once as words arrive in a composer (New app's request): a luminous brand-blue highlight crossing the words from the
-// start to the end, over one glyph's spring and colour envelope and the stagger of the words' travel. It ends on the
-// first key (the field's words change), as the React wave does, and is never played where motion is reduced.
-
+// Composer.tsx and suggestionAcceptanceMotion.ts. The editable field owns
+// shaping, wrapping and focus. Only a short single line gets a decorative copy.
+import "color"
 import "comma_tokens"
 import "signals"
+import "text"
 import "ui"
+import "utf16"
 import "view"
 
-// (suggestionAcceptanceMotion.ts `GLYPH_DURATION`: one glyph's spring and colour envelope, ms)
-let glint_glyph_ms : Double = 540.0
+pub struct DraftGlint {
+  words : signals::Signal[String]
+  pub copying : signals::Signal[Bool]
+  pub ink : signals::Signal[Array[(Int, Int, Int64)]]
+}
 
-// (suggestionAcceptanceMotion.ts `STAGGER_PER_EM`: the wave's travel from left to right, ms an em; a character taken
-// as half an em, at most 60 of them)
-let glint_stagger_per_em : Double = 42.0
+pub fn DraftGlint::new() -> DraftGlint {
+  DraftGlint::{ words: signals::signal(""), copying: signals::signal(false), ink: signals::signal([]) }
+}
 
-///|
-/// The acceptance wave over `parent` (the composer's row holding `field`), once: shown while it crosses the words
-/// (said `composer-glint`), gone as it ends or as the field's words change; nothing where motion is reduced or the
-/// field is empty.
-pub fn draft_glint_node(parent : view::View, field : ui::Field) -> Unit {
-  let words = signals::untracked(fn() { field.text() })
-  if words == "" || signals::untracked(ui::reduced_motion) {
-    return
+pub fn DraftGlint::start(self : DraftGlint, field : ui::Field) -> Unit {
+  if !ui::reduced_motion() { self.words.set(field.text()) }
+}
+
+pub fn DraftGlint::stop(self : DraftGlint) -> Unit {
+  if self.words.untracked() == "" { return }
+  self.copying.set(false)
+  self.ink.set([])
+  self.words.set("")
+}
+
+// Never split a joining script into separately shaped runs.
+fn shimmer_only(s : String, bounds : Array[Int]) -> Bool {
+  if bounds.length() > 65 || s.contains("\n") { return true }
+  for i in 0..<utf16::len(s) {
+    let u = utf16::code_unit_at(s, i)
+    if (u >= 0x600 && u <= 0x8ff) || (u >= 0xc80 && u <= 0xcff) ||
+       (u >= 0xd80 && u <= 0xdff) || (u >= 0xf00 && u <= 0x109f) ||
+       (u >= 0x1780 && u <= 0x18af) || (u >= 0xa840 && u <= 0xa87f) ||
+       (u >= 0xa9e0 && u <= 0xa9ff) || (u >= 0xaa60 && u <= 0xaa7f) ||
+       (u >= 0xfb50 && u <= 0xfdff) || (u >= 0xfe70 && u <= 0xfeff) ||
+       u == 0xd803 || u == 0xd83a || u == 0xd83b { return true }
   }
-  let chars = if words.length() > 60 { 60 } else { words.length() }
-  let ms = glint_glyph_ms + glint_stagger_per_em * chars.to_double() / 2.0
-  let on = signals::signal(true)
-  parent.show(fn() { on.get() }, fn(g : view::View) -> Unit {
-    let sweep = Eased::new(0.0)
-    let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label="composer-glint"))))
-    let _ = g.box(fn(band : view::View) -> Unit {
-      // (a band two fifths of the row wide, from just before the words' start to just past their end; brightest
-      // in the middle of its way, as the glyphs crest)
-      let _ = band.over_at(view::Live::By(fn() {
-        let (_, _, w, _) = g.rect()
-        let bw = w * 0.4
-        let x = (w + bw) * sweep.shown(g) - bw
-        (Some(x), Some(0.0), Some(w - x - bw), Some(0.0))
-      }))
-      .points(view::Live::Is(false))
-      .radius(view::Live::Is(comma_tokens::radius_full))
-      .ground(view::Live::By(fn() {
-        let s = sweep.shown(g)
-        let crest = 1.0 - (2.0 * s - 1.0).abs()
-        alpha(colors().fg_brand_primary, 0.24 * crest)
-      }))
+  false
+}
+
+fn raw_spring(u : Double) -> Double {
+  (2.5 * 3.141592653589793 * u).sin() * (-2.3 * u).exp() * (1.0 - u)
+}
+
+fn glint_beta(x : Double) -> Double {
+  x.pow(1.55) * (1.0 - x).pow(2.95)
+}
+
+fn glint_profile() -> Array[(Double, Int64)] {
+  let c = colors()
+  let ink = c.ai_input_panel_text_primary
+  let mut peak = 0.0
+  for i in 1..<400 {
+    let y = raw_spring(i.to_double() / 400.0)
+    if y > peak { peak = y }
+  }
+  let norm = glint_beta(1.55 / 4.5)
+  let samples : Array[(Double, Int64)] = []
+  for i in 0..<36 {
+    let u = i.to_double() / 35.0
+    let blue = if u <= 0.04 || u >= 0.92 { 0.0 } else { glint_beta((u - 0.04) / 0.88) / norm }
+    let p = if blue > 0.45 { (blue - 0.45) / 0.55 } else { 0.0 }
+    let crest = if p * p * 0.45 > 0.005 {
+      color::mix_rgba_oklab(comma_tokens::palette_brand_200, p * p * 0.45, c.bg_brand_solid)
+    } else { c.bg_brand_solid }
+    let tint = if blue <= 0.002 { ink } else { color::mix_rgba_oklab(crest, blue * 1.15, ink) }
+    samples.push((1.0 + 0.22 * raw_spring(u) / peak, tint))
+  }
+  samples
+}
+
+fn wave_sample(profile : Array[(Double, Int64)], ms : Double) -> (Double, Int64) {
+  if ms <= 0.0 || ms >= 540.0 { return profile[0] }
+  let pos = ms * 35.0 / 540.0
+  let i = pos.to_int()
+  let f = pos - i.to_double()
+  let (a, ca) = profile[i]
+  let (b, cb) = profile[i + 1]
+  (a + (b - a) * f, color::mix_rgba_oklab(cb, f, ca))
+}
+
+// suggestionAcceptance.css: one band across the field's actual lines,
+// changing ink only. Keep grapheme clusters intact, including joined script.
+fn shimmer_ink(lines : ui::FieldLines, bounds : Array[Int], em : Double, t : Double) -> Array[(Int, Int, Int64)] {
+  let c = colors()
+  let start = lines.place(0).0
+  let mut end = start
+  for off in bounds {
+    let x = lines.place(off).0
+    if x > end { end = x }
+  }
+  let center = start - 4.0 * em + (end - start + 8.0 * em) * t
+  let ink : Array[(Int, Int, Int64)] = []
+  for i in 1..<bounds.length() {
+    let (x, y) = lines.place(bounds[i - 1])
+    let (x1, y1) = lines.place(bounds[i])
+    let mid = if y == y1 { (x + x1) * 0.5 } else { x }
+    let d = (mid - center).abs() / em
+    if d < 4.0 {
+      let tint = if d < 1.4 {
+        color::mix_rgba_oklab(comma_tokens::palette_brand_200, 0.4 * (1.0 - d / 1.4), c.bg_brand_solid)
+      } else {
+        color::mix_rgba_oklab(c.bg_brand_solid, (4.0 - d) / 2.6, c.ai_input_panel_text_primary)
+      }
+      ink.push((bounds[i - 1], bounds[i], tint))
+    }
+  }
+  ink
+}
+
+pub fn draft_glint_node(parent : view::View, field : ui::Field, wave : DraftGlint, role : comma_tokens::TypeRole) -> Unit {
+  parent.show(fn() { wave.words.get() != "" }, fn(g : view::View) {
+    let words = wave.words.untracked()
+    let bounds = text::graphemes(words)
+    let shimmer = shimmer_only(words, bounds)
+    let profile = glint_profile()
+    let elapsed = Eased::new(0.0)
+    let linear = comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }
+    let _ = g.over(true).points(false).says(Some(view::said(view::Role::Group, label="composer-glint")))
+    let widths : Array[Double] = []
+    let delays : Array[Double] = []
+    let positions : Array[Double] = []
+    let frames : Array[signals::Signal[(Double, Double, Int64)]] = []
+    let top = signals::ref_new(0.0)
+    let height = signals::ref_new(0.0)
+    let duration = signals::ref_new(800.0)
+    let room = signals::ref_new(0.0)
+    g.show(fn() { wave.copying.get() }, fn(layer : view::View) {
+      let _ = layer.over(true).points(false)
+      for i in 0..<widths.length() {
+        let frame = frames[i]
+        let piece = utf16::slice(words, bounds[i], bounds[i + 1])
+        let _ = layer.box(fn(v : view::View) {
+          let _ = v.over(true, edges=(Some(positions[i]), Some(top.v), None, None))
+          .height(height.v).points(false).words(piece, look=words_in(role))
+          .ink(fn() { frame.get().2 })
+          .offset(fn() { (frame.get().1, 0.0) })
+          .scale(fn() { frame.get().0 }, about=view::Pivot::At(0.5, 0.8))
+        })
+      }
     })
-    sweep.go(g, 1.0, ms, comma_tokens::ease_smooth_out)
-    // (the first key ends it)
-    g.reacts(fn() { field.text() }, fn(t : String) -> Unit { if t != words { on.set(false) } }, at_start=false)
-    let _ = g.when_active(fn() {
-      let hook = ui::on_before_frame(fn() {
-        if sweep.shown(g) >= 1.0 {
-          on.set(false)
+    // Read the displayed geometry on animation frames, after the start delay.
+    // Shimmer follows the live field and needs no separate measurement.
+    let settled = signals::ref_new(shimmer)
+    let origin = signals::ref_new(0.0)
+    let previous = signals::ref_new(parent.rect())
+    let tries = signals::ref_new(0)
+    elapsed.go(g, 800.0, 800.0, linear, delay=25.0)
+    g.reacts(fn() { g.window_downs() }, fn(_n : Int) { wave.stop() }, at_start=false)
+    g.reacts(fn() { field.text() != words || !field.focused() || ui::reduced_motion() }, fn(cancel : Bool) {
+      if cancel { wave.stop() }
+    }, at_start=false)
+    g.reacts(fn() { elapsed.shown(g) }, fn(time : Double) {
+      let (gx, gy, width, _) = g.rect()
+      if !settled.v {
+        if tries.v > 0 && time - origin.v < 12.0 && time < 800.0 { return }
+        let box = parent.rect()
+        tries.v += 1
+        let moved = previous.v.0 != box.0 || previous.v.1 != box.1 || previous.v.2 != box.2
+        if tries.v < 30 && time < 800.0 && (box.2 <= 0.0 || moved) {
+          previous.v = box
+          origin.v = time
+          return
         }
-      })
-      fn() { ui::remove_before_frame(hook) }
-    })
+        settled.v = true
+        // Sliding into place must not consume the wave's playback time.
+        if tries.v > 1 {
+          origin.v = time
+          elapsed.go(g, time + 800.0, 800.0, linear)
+        }
+      }
+      let ms = time - origin.v
+      if ms >= duration.v { wave.stop(); return }
+      guard field.lines() is Some(lines) else { return }
+      let (x, y) = lines.place(0)
+      let (end, bottom) = lines.place(bounds[bounds.length() - 1])
+      if room.v != 0.0 && (width != room.v || (y - gy - top.v).abs() > 0.5) {
+        wave.stop()
+        return
+      }
+      let em = role.size * g.words_scale()
+      if shimmer || bottom != y || end <= x {
+        wave.ink.set(shimmer_ink(lines, bounds, em, ms / 800.0))
+        return
+      }
+      if widths.length() == 0 {
+        room.v = width
+        top.v = y - gy
+        height.v = lines.line_h()
+        for i in 1..<bounds.length() {
+          let left = lines.place(bounds[i - 1]).0
+          let right = lines.place(bounds[i]).0
+          widths.push(right - left)
+          frames.push(signals::signal((1.0, 0.0, profile[0].1)))
+          positions.push(left - gx)
+        }
+        let first = widths[0] * 0.5
+        let spread = (end - x - first - widths[widths.length() - 1] * 0.5) / em
+        let stagger = if spread * 42.0 > 260.0 { 260.0 } else { spread * 42.0 }
+        duration.v = 540.0 + stagger
+        for i, w in widths {
+          let distance = (positions[i] - positions[0] + w * 0.5 - first) / em
+          delays.push(if spread > 0.0 { distance * stagger / spread } else { 0.0 })
+        }
+      }
+      // Evaluate the prefix exactly each frame. No keyframe simplification
+      // or accumulated position error (Electron allows 0.05 px).
+      let mut push = 0.0
+      for i, width in widths {
+        let (scale, tint) = wave_sample(profile, ms - delays[i])
+        let gain = width * (scale - 1.0)
+        frames[i].set((scale, push + gain * 0.5, tint))
+        push += gain
+      }
+      wave.copying.set(true)
+    }, at_start=false)
   })
+}
+
+test "acceptance uses graphemes, keeps joining words together and delays the blue peak" {
+  let family = "👩‍👩‍👧‍👧"
+  debug_assert(text::graphemes(family).length() == 2, "one cluster")
+  for s in ["سلام", "first\nsecond", "12345678901234567890123456789012345678901234567890123456789012345"] {
+    debug_assert(shimmer_only(s, text::graphemes(s)), "one shaped surface")
+  }
+  let s = "1234567890123456789012345678901234567890123456789012345678901234"
+  debug_assert(!shimmer_only(s, text::graphemes(s)), "64 clusters")
+  let profile = glint_profile()
+  let crest = wave_sample(profile, 80.0)
+  let land = wave_sample(profile, 185.0)
+  debug_assert(crest.0 > 1.21 && crest.0 <= 1.22 && land.0 < 1.1, "spring peak")
+  debug_assert(land.1 != crest.1 && land.1 != profile[0].1, "highlight trails spring")
+  debug_assert(wave_sample(profile, 540.0) == profile[0], "settled")
+}
+
+test "shimmer keeps the field shaped and clears its ink with the draft" {
+  ui::set_reduced_motion(Some(false))
+  for words in ["أهلا وسهلا", "first line\nnext line", "A long line that wraps in a narrow composer"] {
+    let wave = DraftGlint::new()
+    let field = ui::Field::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = ui::field(root, field, label="Draft", max_lines=4, look=fn(s : String) { (s, wave.ink.get()) })
+      draft_glint_node(root, field, wave, comma_tokens::type_small)
+    }, w=180.0, h=120.0, theme=ui_theme)
+    t.run_for(50.0)
+    t.click(view::Role::TextField, label="Draft")
+    field.set(words)
+    wave.start(field)
+    t.run_for(410.0)
+    debug_assert(!wave.copying.get() && wave.ink.get().length() > 0, "tint the live field")
+    field.set("")
+    t.run_for(32.0)
+    debug_assert(wave.words.get() == "" && wave.ink.get().length() == 0, "clear cancels")
+    t.dispose()
+  }
+  ui::set_reduced_motion(None)
 }

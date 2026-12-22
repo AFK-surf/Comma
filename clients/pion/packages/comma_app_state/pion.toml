@@ -6,6 +6,7 @@ version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
+comma_protocol = { workspace = true }
 signals = { workspace = true }
 comma_tokens = { workspace = true }
 # (a workspace's kind and grants: the one place its string is read)
@@ -14,3 +15,4 @@ dmath = { workspace = true }
 json = { workspace = true }
 url = { workspace = true }
 utf16 = { workspace = true }
+ecma_string = { workspace = true }

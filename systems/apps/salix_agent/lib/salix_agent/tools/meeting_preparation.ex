@@ -57,7 +57,7 @@ defmodule SalixAgent.Tools.MeetingPreparation do
 
   Advice is private to the fixed recipient. A friendly opening and usually 1-3 supported items help them choose what to share.
   A greeting and summary link alone are insufficient preparation. No supported advice calls for an empty draft with original sources for review.
-  Eligible attendees still receive a basic reminder when research fails or review records no advice.
+  When research fails or review records no advice, eligible attendees receive a basic reminder only if the meeting has no team channel notice.
   Typical length is 300-500 Chinese characters or 160-260 English words excluding links. The body must stay below 4000 UTF-8 bytes.
 
   Before the first save, the server reviews the draft with this Worker's configured model and the original tool results named in sources.
@@ -89,7 +89,7 @@ defmodule SalixAgent.Tools.MeetingPreparation do
        "Save the shared meeting-preparation report and attempt enabled calendar writeback. All attendees and Calendar can see this body. Public sources only; no personal research or provider mention tags. The plan fixes account, event, and destination. Saving is not delivery. Help defines the evidence and report contract.",
        &__MODULE__.publish_report/2, @auto_wait_seconds, @research_roles},
       {"meeting.preparation.personal_context",
-       "Read the private navigation index of fixed attendees who have not opted out.\n\nCall read_recipient for each person before writing their report. Follow next_cursor, including after an empty page, until it is null. Reuse public originals from read_shared_source; do not read personal or workspace memory. Prefer original messages over summary ownership. Do not copy private context into the public report or internal checkpoints. Without supported follow-ups or relevant progress, submit an empty draft with original sources for review; the basic reminder still goes out.",
+       "Read the private navigation index of fixed attendees who have not opted out.\n\nCall read_recipient for each person before writing their report. Follow next_cursor, including after an empty page, until it is null. Reuse public originals from read_shared_source; do not read personal or workspace memory. Prefer original messages over summary ownership. Do not copy private context into the public report or internal checkpoints. Without supported follow-ups or relevant progress, submit an empty draft with original sources for review; a basic reminder goes out only if the meeting has no team channel notice.",
        &__MODULE__.personal_context/2, @auto_wait_seconds, @research_roles},
       {"meeting.preparation.read_recipient",
        "Read one fixed recipient's identity before writing their personal preparation.\n\nUse user_id from the private personal_context index. This result contains only that person's identity and can be cited in their report. It does not change research-source audiences. Read, prepare and save one person at a time. When the result includes tool_call_id, pass that tool_call_id in publish_personal_report sources.",

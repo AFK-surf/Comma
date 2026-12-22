@@ -58,6 +58,8 @@ fn encode_mesh_ask(id : Int, req : comma_core::MeshAskRequest, timeout_ms : Int)
     ("timeout_ms", json::Json::Int(timeout_ms.to_int64())),
   ]
   match req.body {
+    Some(b) if req.headers.contains(("content-type", "application/octet-stream")) =>
+      pairs.push(("binary", json::Json::Str(comma_protocol::base64_encode(b.to_bytes()))))
     Some(b) => pairs.push(("body", json::Json::Str(b)))
     None => ()
   }

@@ -87,6 +87,7 @@ fn Core::read_leave(self : Core, c : ChatState) -> Unit {
       // (fenced first: frames of it still buffered are an old incarnation's)
       c.incarnation = c.incarnation + 1
       self.emit(Effect::CloseStream(id))
+      self.work.member_routes.remove(id)
       self.chat_streams.remove(id)
       c.stream_id = None
     }
@@ -120,6 +121,7 @@ fn Core::read_poll(self : Core, c : ChatState) -> Unit {
 }
 
 fn Core::read_detail(self : Core, c : ChatState) -> Unit {
+  if self.promote_ahead(c) { return }
   let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_detail_path(c.group_id, c.conversation_id, cov_tail_end(c.coverage)))
   let headers = if c.etag != "" && self.read_mode(c) == "task" { [("if-none-match", c.etag)] } else { [] }
   match self.api_request("GET", path, None, Pending::Detail(self.lease_gen(), c.conversation_id, c.detail_round), headers~) {
@@ -155,6 +157,7 @@ fn Core::read_follow(self : Core, c : ChatState) -> Unit {
       c.stream_id = Some(id)
       c.stream_reader = comma_protocol::SseReader::new()
       c.stream_status = 0
+      self.remember_member_route(id, path)
       self.chat_streams.set(id, c.conversation_id)
       c.phase = ReadPhase::Following
     }
@@ -330,6 +333,27 @@ fn Core::on_detail(self : Core, gen : Int, conv : String, round : Int, req : Int
     _ => self.on_product(gen, r, timed_out, fn(_v : json::Json) { () }, fn(e : comma_protocol::ApiError) { self.read_failed(c, e) })
   }
   self.ver_chats = self.ver_chats + 1
+  if self.ahead.timer < 0 { self.pump_ahead() }
+}
+
+// Only copy data here. Opening streams and applying sends belong to a foreground read.
+fn record_detail(c : ChatState, conversation : comma_protocol::Conversation, v : json::Json, etag : String) -> Unit {
+  c.title = conversation.title
+  c.kind = conversation.kind
+  c.conv_status = conversation.status
+  let loop_ended = match v.get("loop") {
+    None | Some(json::Json::Null) => true
+    Some(l) => l.get_str("state") == Some("ended")
+  }
+  c.review_version = if conversation.kind == "agent_task" && conversation.status == "ready_for_review" && conversation.archived_at is None && loop_ended {
+    conversation.review_version.unwrap_or(0L)
+  } else { 0L }
+  c.activity_status = conversation.activity_status.unwrap_or("")
+  c.conv_updated = conversation.updated_at.unwrap_or(c.conv_updated)
+  if conversation.kind == "agent_task" {
+    if comma_protocol::conversation_run(v).is_some() { c.saved_run = v.get("run") }
+    c.etag = etag
+  }
 }
 
 fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) -> Unit {
@@ -340,18 +364,19 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
     Err(e) => self.read_failed(c, comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: None })
     Ok(conversation) => {
       // (what it says first, then its messages, then its etag)
-      c.title = conversation.title
-      c.kind = conversation.kind
-      c.conv_status = conversation.status
-      c.activity_status = conversation.activity_status.unwrap_or("")
-      c.conv_updated = conversation.updated_at.unwrap_or(c.conv_updated)
+      record_detail(c, conversation, v, etag)
       // (a coding Task's detail carries its run: shown with the transcript, before the stream's first frame)
       self.took_shown_run(c, comma_protocol::conversation_run(v))
       match conversation.messages {
         Some(ms) => {
           self.merge_canonical(c, ms, resumed=conversation.after_seq.is_some(), question_answers=conversation.question_answers)
           self.note_awaiting(c)
-          self.keep_chat(c)
+          if c.sync_warning == "suspect-empty" { c.etag = "" }
+          if conversation.archived_at.is_some() {
+            self.save_snapshot(self.task_key(c.group_id, c.conversation_id), None)
+          } else {
+            self.keep_chat(c)
+          }
           self.keep_sends(c)
           self.release_held()
           self.advance_restored_sends(c)
@@ -362,9 +387,6 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
       c.error = None
       self.read_live(c)
       if conversation.kind == "agent_task" {
-        if etag != "" {
-          c.etag = etag
-        }
         c.refresh_needed = false
       }
       self.read_follow(c)
@@ -379,7 +401,23 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
 // (401, a 409 saying the lease moved on) are the session's: the loop stops; anything else, another 409 too, is the network: again after a wait that doubles from 1 s to 15 s,
 // what is held kept, said out of date from 8 s.
 fn Core::read_failed(self : Core, c : ChatState, e : comma_protocol::ApiError) -> Unit {
+  self.stop_ahead()
+  self.ahead.until_ms = self.now + 15000L
   self.read_leave(c)
+  if (e.status == Some(403) || e.status == Some(404) || e.status == Some(401)) && self.read_mode(c) == "task" {
+    self.save_snapshot(self.task_key(c.group_id, c.conversation_id), None)
+    c.etag = ""
+    c.saved_run = None
+    // A joined conversation retains its already shown transcript beside the error
+    // until its membership ends. Its durable copy is invalidated on the first refusal.
+    if e.status == Some(401) || (!self.joined_task(c.group_id, c.conversation_id) && (c.refused_once || !c.history_known)) {
+      c.messages = []
+      c.coverage = []
+      c.title = ""
+      c.review_version = 0L
+      c.activity_data_rev = c.activity_data_rev + 1
+    }
+  }
   match e.status {
     Some(403) | Some(404) =>
       if c.history_known && !c.refused_once {
@@ -445,6 +483,7 @@ fn Core::read_stream_opened(self : Core, c : ChatState, id : Int, status : Int, 
   if c.phase != ReadPhase::Following || c.stream_id != Some(id) {
     return
   }
+  self.member_route_done(id, status == 404)
   c.stream_status = status
   if status >= 200 && status < 300 {
     return
@@ -493,6 +532,7 @@ fn Core::read_stream_ended(self : Core, c : ChatState, id : Int, reason : Option
   if c.phase != ReadPhase::Following || c.stream_id != Some(id) {
     return
   }
+  self.work.member_routes.remove(id)
   self.chat_streams.remove(id)
   c.stream_id = None
   c.stream_reader.finish()
@@ -566,7 +606,16 @@ fn chat_held(c : ChatState) -> Bool {
 }
 
 ///|
-/// The held conversation of Task `conv`, if one is: what the Task shows is its `shown`, its read under way or not.
+/// The live conversation and version the host can accept, independent of the feed page.
+pub fn Core::task_review(self : Core, conv : String) -> Option[(String, String, Int64)] {
+  if conv == "" || comma_protocol::is_station_hosted_task_id(conv) || self.membership_of(conv) is Some(_) { return None }
+  match self.shown_task(conv) {
+    Some(c) if c.review_version > 0L && c.group_id != "" && c.conv_status == "ready_for_review" => Some((conv, c.group_id, c.review_version))
+    _ => None
+  }
+}
+
+// The held conversation of Task `conv`, whether or not its read has completed.
 fn Core::shown_task(self : Core, conv : String) -> Option[ChatState] {
   match self.chats.get(conv) {
     Some(c) if chat_held(c) && self.read_mode(c) == "task" => Some(c)

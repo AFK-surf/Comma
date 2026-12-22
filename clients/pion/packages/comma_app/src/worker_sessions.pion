@@ -1,0 +1,217 @@
+// The Worker sessions of a Task several sessions work on, in its details (WorkerSessionsRoster.tsx; chat-messages.css
+// `.comma-worker-session-*`): one line each, its model maker's mark carrying a dot of its state, what names it and its
+// @handle. Its whole model and what it is doing show in its tooltip; while this device shows session histories a row
+// opens its own in the Chat Sidebar.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn session_trim(s : String) -> String {
+  s.trim(" \t\r\n").to_string()
+}
+
+///|
+/// Whether a name needs its @handle beside it: not where the name already is the handle ("Lead @lead")
+/// (WorkerSessionsRoster.tsx `showsWorkerSessionSlot`).
+pub fn shows_worker_session_slot(name : String, slot : String) -> Bool {
+  let n = comma_app_state::ascii_lower(session_trim(name))
+  let handle = comma_app_state::ascii_lower(session_trim(slot))
+  handle != "" && n != handle && n != "@" + handle
+}
+
+///|
+/// A model's compact name beside its maker's mark (`workerSessionModelName`): without its provider ("anthropic/"…) nor a
+/// leading "claude-", a family known capitalized ("claude-sonnet-4-6" is Sonnet-4-6, "gpt-5.3-codex" GPT-5.3-codex);
+/// any other as it is ("kimi-k2").
+pub fn worker_session_model_name(model : String) -> String {
+  let mut bare = session_trim(model)
+  for i in 0..<bare.length() {
+    let at = bare.length() - 1 - i
+    if bare.code_unit_at(at) == 0x2F {
+      bare = bare.slice(at + 1, bare.length())
+      break
+    }
+  }
+  if comma_app_state::ascii_lower(bare).starts_with("claude-") {
+    bare = bare.slice(7, bare.length())
+  }
+  let dash = bare.index_of("-")
+  if dash <= 0 || dash + 1 >= bare.length() {
+    return bare
+  }
+  let family = match comma_app_state::ascii_lower(bare.slice(0, dash)) {
+    "sonnet" => "Sonnet"
+    "opus" => "Opus"
+    "haiku" => "Haiku"
+    "gpt" => "GPT"
+    "gemini" => "Gemini"
+    _ => return bare
+  }
+  family + bare.slice(dash, bare.length())
+}
+
+// (the bracket at byte `i` of `s`, `(`, `)` or either full width, U+FF08 and U+FF09: whether it opens, and its bytes)
+fn note_bracket(s : String, i : Int) -> Option[(Bool, Int)] {
+  let at = fn(k : Int) -> Int { if k < s.length() { s.code_unit_at(k) } else { 0 } }
+  match at(i) {
+    0x28 => Some((true, 1))
+    0x29 => Some((false, 1))
+    0xEF if at(i + 1) == 0xBC && (at(i + 2) == 0x88 || at(i + 2) == 0x89) => Some((at(i + 2) == 0x88, 3))
+    _ => None
+  }
+}
+
+///|
+/// A session's own name without the note at its end of what it runs on, where its mark and model say so already
+/// (`workerSessionDisplayLabel`): "Lead (Claude)" beside Anthropic's mark is Lead.
+pub fn worker_session_display_label(label : String, runtime : String, model : String) -> String {
+  let s = session_trim(label)
+  let n = s.length()
+  let end = if s.ends_with(")") { n - 1 } else if s.ends_with("）") { n - 3 } else { return label }
+  // (the nearest bracket before it: the note's own, which opens it)
+  let mut open = end - 1
+  while open > 0 && note_bracket(s, open) is None {
+    open -= 1
+  }
+  let from = match note_bracket(s, open) {
+    Some((true, bytes)) if open > 0 => open + bytes
+    _ => return label
+  }
+  let note = comma_app_state::ascii_lower(session_trim(s.slice(from, end)))
+  if note == "" {
+    return label
+  }
+  let run = comma_app_state::ascii_lower(session_trim(runtime))
+  let whole = comma_app_state::ascii_lower(session_trim(model))
+  // (one of the model's own words)
+  let word = fn() -> Bool {
+    let mut from = 0
+    for i in 0..<(whole.length() + 1) {
+      let c = if i < whole.length() { whole.code_unit_at(i) } else { 0 }
+      if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x7A)) {
+        if whole.slice(from, i) == note {
+          return true
+        }
+        from = i + 1
+      }
+    }
+    false
+  }
+  let said = note == run || note == comma_icons::worker_vendor(runtime, model) || note == whole || (note.length() >= 3 && word())
+  if said { session_trim(s.slice(0, open)) } else { label }
+}
+
+fn session_state_words(state : String) -> String {
+  msg(match state { "active" => "task_worker_session_state_active"; "waiting" => "task_worker_session_state_waiting"; "error" => "task_worker_session_state_error"; _ => "task_worker_session_state_idle" })
+}
+
+// (`.comma-worker-session-mark`: the 16px mark, and once the session has been live, `.comma-worker-session-dot` on its
+// rim at the lower right (`right: 0; bottom: 0`): `size-sm`, half a `xxs` of ring outside it in what the row stands on
+// (`ring`) round its state's colour: fg-quaternary, active fg-success-primary, waiting warning-500, error fg-error-primary)
+fn session_mark(row : view::View, vendor : String, live : Bool, state : String, ring : () -> Int64) -> Unit {
+  let side = comma_tokens::space_xl
+  let _ = row.box(fn(mark : view::View) -> Unit {
+    let _ = mark.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0))
+    model_mark(mark, vendor, side~)
+    if !live {
+      return
+    }
+    let edge = comma_tokens::space_xxs / 2.0
+    let across = comma_tokens::space_sm + 2.0 * edge
+    let _ = mark.box(fn(dot : view::View) -> Unit {
+      let _ = dot.over(view::Live::Is(true), edges=(None, None, Some(-edge), Some(-edge))).width(view::Live::Is(Some(across))).height(view::Live::Is(Some(across))).radius(view::Live::Is(comma_tokens::radius_full)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(ring))
+      let _ = dot.box(fn(core : view::View) -> Unit {
+        let inner = comma_tokens::space_sm
+        let _ = core.width(view::Live::Is(Some(inner))).height(view::Live::Is(Some(inner))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          match state { "active" => c.fg_success_primary; "waiting" => comma_tokens::palette_warning_500; "error" => c.fg_error_primary; _ => c.fg_quaternary }
+        }))
+      })
+    })
+  })
+}
+
+// (one session: `.comma-worker-session-item`, `flex min-h-3xl items-center gap-xs text-sm`, its name `font-medium
+// text-primary` cut to one line and its handle `text-quaternary`; pressed, a button hung `xs` outside the column,
+// `rounded-full pl-xs pr-md`, `bg-quaternary-hover` under the pointer, its dot's ring with it. `ground`: what the
+// details stand on)
+fn session_row(sec : view::View, f : Frame, id : String, w : comma_app_state::TaskWorkerRow, run_model : String, opens : Bool, ground : () -> Int64) -> Unit {
+  let model = if w.model != "" { w.model } else if w.primary { run_model } else { "" }
+  let label = worker_session_display_label(w.label, w.runtime, model)
+  let name = if model != "" { worker_session_model_name(model) } else { label }
+  let handle = if shows_worker_session_slot(name, w.slot) { "@" + w.slot } else if session_trim(w.slot) == "" && label != name { label } else { "" }
+  let state = session_state_words(w.state)
+  let doing = if !w.live { "" } else if (w.state == "active" || w.state == "waiting") && w.status != "" { w.status } else { state }
+  // (what a reader hears: the name and handle drawn, then what is not: its own name, its whole model, its state)
+  let heard = [name + (if handle != "" { " " + handle } else { "" })]
+  if label != name && label != handle {
+    heard.push(label)
+  }
+  if model != "" && model != name {
+    heard.push(model)
+  }
+  if doing != "" {
+    heard.push(if doing == state { state } else { state + ": " + doing })
+  }
+  let look = fn(b : view::View, ring : () -> Int64) {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    session_mark(b, comma_icons::worker_vendor(w.runtime, model), w.live, w.state, ring)
+    let _ = b.box(fn(n : view::View) -> Unit {
+      let _ = n.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(n, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+    if handle != "" {
+      let _ = b.box(fn(h : view::View) -> Unit {
+        let _ = h.shrink(view::Live::Is(0.0))
+        let _ = words_node(h, fn() { handle }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
+      })
+    }
+  }
+  let _ = sec.box(fn(line : view::View) -> Unit {
+    let _ = line.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let item = if opens {
+      heard.push(msg("session_history_open", args=[("name", w.label)]))
+      plain_button(line, fn() { heard.join(", ") }, fn() {
+        open_history(f.model, comma_app_state::HistoryTab::{ conversation: id, participant: w.participant, name: w.label })
+      }, fn(b : view::View) {
+        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = b.margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_md, 0.0))).radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
+        comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+        look(b, fn() { comma_ui::mix(comma_ui::colors().bg_quaternary_hover, hand.shown(b), ground()) })
+      }, hover_ground=false)
+    } else {
+      line.box(fn(b : view::View) -> Unit {
+        let _ = b.says(view::Live::Is(Some(view::said(view::Role::Group, label=heard.join(", ")))))
+        look(b, ground)
+      })
+    }
+    comma_ui::tooltip_node(f.layer, item, fn() { if model != "" { model } else { label } }, side=view::Side::Bottom, supporting=fn() { doing })
+  })
+}
+
+// (the section: none for a Task one session works on. A primary session with no model of its own runs the Task's)
+fn workers_section(p : view::View, f : Frame, id : String, ground : () -> Int64) -> Unit {
+  let m = f.model
+  p.switch_by(fn() {
+    let (workers, run) = match detail_of(m, id) { Some(d) => (d.workers, d.run); None => ([], None) }
+    (workers, run, m.session_history_enabled(), locale())
+  }, fn(v : view::View, k : (Array[comma_app_state::TaskWorkerRow], Option[comma_app_state::TaskRunView], Bool, comma_i18n::Locale)) -> Unit {
+    let (workers, run, histories, _) = k
+    if workers.length() <= 1 {
+      return
+    }
+    let run_model = match run { Some(r) => run_model_words(r); None => "" }
+    panel_section(v, fn() { msg("task_panel_sessions") }, fn(sec : view::View) {
+      for w in workers {
+        session_row(sec, f, id, w, run_model, histories && w.participant != "", ground)
+      }
+    })
+  })
+}

@@ -157,6 +157,7 @@ pub enum AnalyticsTurn {
 /// all in this run, and whether it reports now.
 pub struct AnalyticsGate {
   mut generation : Int
+  mut declined : Bool
   mut reported_in_process : Bool
   mut reporting : Bool
 }
@@ -164,13 +165,20 @@ pub struct AnalyticsGate {
 ///|
 /// A gate that has not reported.
 pub fn AnalyticsGate::new() -> AnalyticsGate {
-  AnalyticsGate::{ generation: 0, reported_in_process: false, reporting: false }
+  AnalyticsGate::{ generation: 0, declined: false, reported_in_process: false, reporting: false }
 }
 
 ///|
 /// The consent generation now: an event made under another is not sent.
 pub fn AnalyticsGate::generation(self : AnalyticsGate) -> Int {
   self.generation
+}
+
+///|
+/// A settled refusal in this run rules out replay even if consent changes
+/// again before the next frame. Waiting for preferences is not a refusal.
+pub fn AnalyticsGate::declined_in_run(self : AnalyticsGate) -> Bool {
+  self.declined
 }
 
 ///|
@@ -183,6 +191,9 @@ pub fn AnalyticsGate::reporting(self : AnalyticsGate) -> Bool {
 /// Follows the consent `c`: starts reporting when it turns on, stops when it turns anything else from on. Reporting
 /// counts as done in this run from its start, whether or not any event left (client.ts sets `reported` as it starts).
 pub fn AnalyticsGate::follow(self : AnalyticsGate, c : AnalyticsConsent) -> AnalyticsTurn {
+  if c == AnalyticsConsent::ConsentOff || c == AnalyticsConsent::ConsentSilent {
+    self.declined = true
+  }
   let on = c == AnalyticsConsent::ConsentOn
   if on && !self.reporting {
     let resumed = self.reported_in_process

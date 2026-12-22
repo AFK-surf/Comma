@@ -20,10 +20,10 @@ test "Home's rails fold exactly at 681 and 997, both ways, with no hysteresis" {
   debug_assert(physical_equal(resolve_rail_folds(one, 900.0), one), "previous kept when nothing changes")
 }
 
-test "three-column Home keeps both rails at 1440, folds deck at 1024, and folds both below 681" {
+test "Home without threads keeps Greeting at 1440 and 1024, and folds both below 681" {
   let wide = AppModel::new(w=1440.0, h=900.0)
   debug_assert(wide.route_width() == 1440.0 - left_rail_width - 4.0, "route width \{wide.route_width()} (4px window gutter)")
-  debug_assert(wide.folds.get() == rail_folds_open, "1440: nothing folded")
+  debug_assert(!wide.folds.get().greet && wide.folds.get().tasks, "1440: Decision Deck is a popup")
   let narrow = AppModel::new(w=1024.0, h=700.0)
   debug_assert(narrow.route_width() < home_tasks_fold_width, "1024: \{narrow.route_width()}")
   debug_assert(!narrow.folds.get().greet && narrow.folds.get().tasks, "1024: right deck folds first while left greeting stays")
@@ -578,7 +578,7 @@ test "new task: ⌘N opens the panel, Create asks once under its key, a refusal 
   let _ = m.dispatch(AppAction::OpenCollaborationTask("ws_team", "u_maya", "Maya"))
   let ckey = match m.new_task.get() {
     Some(d) => {
-      debug_assert(d.collaborator_workspace == "ws_team" && d.collaborator_id == "u_maya" && d.collaborator_name == "Maya", "collab draft keeps person and workspace")
+      debug_assert(d.collaborator_workspace == "ws_team" && d.collaborators == [("u_maya", "Maya")], "collab draft keeps person and workspace")
       d.key
     }
     None => {
@@ -679,4 +679,35 @@ test "settings platform & canonical IDs: Permissions shown on macOS and Web only
   debug_assert(mt.thread_title("t-unpaged-2") == "Before Sign Out", "thread title stored again")
   let _ = mt.dispatch(AppAction::SignedOut)
   debug_assert(mt.thread_title("t-unpaged-2") == "", "thread title cleared on sign out")
+}
+
+test "Home with the sidebar open at 1440 keeps Greeting when threads are off" {
+  let m = AppModel::new(w=1440.0, h=900.0)
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(!m.rt_enabled() && m.right_sidebar_open.get(), "threads off, sidebar open")
+  debug_assert(!m.folds.get().greet && m.folds.get().tasks, "only Greeting occupies a rail")
+}
+
+test "Group keeps the last person and submits the remaining selection in order" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, None))
+  let _ = m.dispatch(AppAction::OpenCollaborationTask("ws_team", "a", "Ada"))
+  let _ = m.dispatch(AppAction::NewTaskPerson("a", "Ada"))
+  let _ = m.dispatch(AppAction::NewTaskPerson("b", "Bo"))
+  let _ = m.dispatch(AppAction::NewTaskPerson("c", "Cam"))
+  let _ = m.dispatch(AppAction::NewTaskPerson("b", "Bo"))
+  let _ = m.dispatch(AppAction::NewTaskType("Review"))
+  let k = match m.new_task.get() { Some(d) => d.key; None => "" }
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartCollaboration(k, "ws_team", ["a", "c"], "Review")], "submit both")
+}
+
+test "Group restores a legacy slash choice and remembers every selected person" {
+  let m = AppModel::new(route=Route::Home)
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("slashNewTaskChoice", "together\n\n\na\nAda"))))
+  let _ = m.dispatch(AppAction::NewTaskChoices(true))
+  debug_assert(match m.new_task.get() { Some(d) => d.collaborators == [("a", "Ada")]; None => false }, "legacy selection")
+  let _ = m.dispatch(AppAction::NewTaskPerson("b", "Bo"))
+  let _ = m.dispatch(AppAction::NewTaskChoices(false))
+  let _ = m.dispatch(AppAction::NewTaskChoices(true))
+  debug_assert(match m.new_task.get() { Some(d) => d.collaborators == [("a", "Ada"), ("b", "Bo")]; None => false }, "both restored")
 }

@@ -56,6 +56,9 @@ function nodes(page: Page, reply: string) {
     "composer.send": content.getByRole("button", { name: "Send", exact: true }),
     "chat.draft": content.getByTestId("chat-assistant-draft"),
     "chat.reply": content.getByText(reply, { exact: true }),
+    "chat.replyBubble": content.locator(".markdown-stream-bubble").filter({
+      has: content.getByText(reply, { exact: true }),
+    }),
     "task.chip": page.getByTestId("task-card-together"),
     "hover.card": page.locator('[data-slot="hover-card"]:has(ul)'),
     "task.row": page.getByText(task.title, { exact: true }),
@@ -78,6 +81,32 @@ async function rect(node: Nodes[string]) {
     el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
   );
   return { x, y, w, h, visible: visible && w > 0 && h > 0 };
+}
+
+// Keep the action and L0 locators intact. Compare the same painted bubble in
+// both phases, and the editable content box that Invar exposes as TextField.
+async function measuredRect(ui: Nodes, name: string) {
+  const node = ui[name]!;
+  if (name === "chat.draft") return rect(node.locator(".markdown-stream-bubble"));
+  if (name === "chat.reply") return rect(ui["chat.replyBubble"]!);
+  const box = await rect(node);
+  if (name !== "composer.input" || !box.visible) return box;
+  const { left, top, right, bottom } = await node.evaluate((el) => {
+    const css = getComputedStyle(el);
+    return {
+      left: parseFloat(css.paddingLeft),
+      top: parseFloat(css.paddingTop),
+      right: parseFloat(css.paddingRight),
+      bottom: parseFloat(css.paddingBottom),
+    };
+  });
+  return {
+    ...box,
+    x: box.x + left,
+    y: box.y + top,
+    w: box.w - left - right,
+    h: box.h - top - bottom,
+  };
 }
 
 const alpha = (color: string) =>
@@ -213,7 +242,8 @@ for (const { id, env, fixture, steps, reducedMotionCheck } of specs) {
           const route = surfaces[hash] ?? hash;
           const l1: Record<string, unknown> = {};
           for (const name of step.nodes)
-            l1[name] = name === "focused.active" ? focusRing() : await rect(ui[name]!);
+            l1[name] =
+              name === "focused.active" ? focusRing() : await measuredRect(ui, name);
           const toggle = ui["shell.sidebar_toggle"]!;
           const expanded = await toggle.getAttribute("aria-expanded");
           type BrowserState = { inputs: { type: string }[] };

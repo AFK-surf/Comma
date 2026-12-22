@@ -40,7 +40,7 @@ test "agent settings: a client patch strict, the person's own keys refused, appe
     debug_assert(client_settings_patch_ok(asp(ok)), "taken: " + ok)
   }
   for bad in [
-    "{}", "{\"onboardingCompletedUserIds\":[]}", "{\"routerProfileNoticeSeen\":true}", "{\"usageAnalyticsEnabled\":true}", "{\"sideChatAppearance\":\"auto\"}",
+    "{}", "{\"onboardingCompletedUserIds\":[]}", "{\"routerProfileNoticeSeen\":true}", "{\"usageAnalyticsEnabled\":true}", "{\"quickControlComputerUnrestricted\":true}", "{\"quickControlComputerUnrestricted\":false}", "{\"sideChatAppearance\":\"auto\"}",
     "{\"appearance\":{\"theme\":\"neon\"}}", "{\"appearance\":{\"customHue\":360.5}}", "{\"appearance\":{\"customLightness\":0.2}}", "{\"appearance\":{\"fontFamily\":\"\"}}", "{\"appearance\":{\"windowTransparency\":50.5}}", "{\"appearance\":{\"x\":1}}", "{\"appearance\":null}",
     "{\"localePreference\":\"fr\"}", "{\"defaultHomeView\":\"stations\"}", "{\"computerMesh\":true}",
     "{\"openCommaShortcut\":{\"key\":\"a\",\"modifiers\":{\"alt\":false,\"control\":false,\"meta\":false,\"shift\":false}}}", "{\"openCommaShortcut\":{\"key\":\"f1\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":false,\"shift\":false}}}",

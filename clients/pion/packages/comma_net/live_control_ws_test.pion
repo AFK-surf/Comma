@@ -94,10 +94,10 @@ test "live_control socket close does not stop voice audio and rejects binary fra
   let intr = comma_tls::Interrupt::new()
   let out_q = VoiceOutboundQueue::new(intr)
   let events : Channel[NetEvent] = Channel::new(4)
-  let res = dispatch_ws_step(WsParseStep::Frame(WsFrame::Binary(Bytes::new(4))), 11, lc_slot, out_q, events)
+  let res = dispatch_ws_step(VoicePcmStream::new(), WsParseStep::Frame(WsFrame::Binary(Bytes::new(4))), 11, lc_slot, out_q, events)
   debug_assert(res == Some((Some(1003), "binary_frame")), "comma.cua.v1 rejects binary frames with 1003")
 
-  let _ = dispatch_ws_step(WsParseStep::Frame(WsFrame::Text("{\"type\":\"pong\"}")), 11, lc_slot, out_q, events)
+  let _ = dispatch_ws_step(VoicePcmStream::new(), WsParseStep::Frame(WsFrame::Text("{\"type\":\"pong\"}")), 11, lc_slot, out_q, events)
   match events.try_recv() {
     Ok(Some(NetEvent::LiveControlFrame(11, t))) => debug_assert(t.contains("pong"), "typed LiveControlFrame emitted")
     _ => panic("expected LiveControlFrame")

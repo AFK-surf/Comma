@@ -60,6 +60,8 @@ pub enum TaskWorkCmd {
   StoreFile(String, String, String, Int)
   // A link's preview (its address, the source it comes from, read again though kept).
   ReadLink(String, String, Bool)
+  // A proactive message the person used (the message, `copied` or `link_opened`: verification_codes.pion).
+  ProactiveUsed(String, String)
 }
 
 enum WorkReq {
@@ -238,6 +240,7 @@ struct TaskWorkState {
   mut joined : Option[Array[comma_protocol::Membership]]
   mut joined_reading : Bool
   mut joined_gen : Int
+  member_routes : Map[Int, String]
   // The Tasks joined that changed while they were read.
   changed : Map[String, Bool]
   // The conversations opened before the memberships were known: (group, conversation).
@@ -270,6 +273,7 @@ fn new_task_work() -> TaskWorkState {
     joined: None,
     joined_reading: false,
     joined_gen: 0,
+    member_routes: Map::new(),
     changed: Map::new(),
     held: [],
     links: Map::new(),
@@ -756,6 +760,26 @@ fn Core::folder_ask(self : Core, op : String, task : String, key : String, metho
   }
 }
 
+// chat/http.ts memberGone: only a 404 on an actual member route for a still-joined
+// Task can invalidate memberships. Work owns the pending paths across a single workspace.
+fn Core::remember_member_route(self : Core, id : Int, path : String) -> Unit {
+  if path.starts_with("/v1/comma/collaborations/") { self.work.member_routes.set(id, path) }
+}
+
+fn Core::member_route_done(self : Core, id : Int, missing : Bool) -> Unit {
+  let path = match self.work.member_routes.get(id) { Some(p) => p; None => return }
+  self.work.member_routes.remove(id)
+  if !missing { return }
+  for m in self.memberships().unwrap_or([]) {
+    if m.status != "active" { continue }
+    let base = comma_protocol::collaboration_task_path(m.group, m.task)
+    if path == base || path.starts_with(base + "/") || path.starts_with(base + "?") {
+      self.read_memberships(force=true)
+      return
+    }
+  }
+}
+
 fn Core::read_memberships(self : Core, force~ : Bool = false) -> Unit {
   if (!force && self.work.joined_reading) || self.work.workspace == "" {
     return
@@ -831,6 +855,10 @@ fn Core::read_task(self : Core, task : String) -> Unit {
   }
   // (a Task of the account's own list: a member reads only the conversation)
   let group = match self.listed_task(task) { Some(t) => t.group_id; None => "" }
+  if group != "" && !self.task_edits.by.contains(task) && self.snapshot(self.task_key(group, task)) is Some(v) &&
+    comma_protocol::conversation_run(v) is Some(run) {
+    self.edit_task(task, fn(e) { TaskEdit::{ ..e, run: Some(run) } })
+  }
   if group != "" && self.work_request("GET", comma_protocol::task_read_path(group, task), None, WorkReq::Task(task)) {
     self.work.tasks_reading.set(task, true)
   }
@@ -954,6 +982,7 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
         self.work_done("store_file", task, key, false, code="signed_out")
       }
     }
+    TaskWorkCmd::ProactiveUsed(message, action) => self.record_proactive(message, action)
     TaskWorkCmd::ReadLink(href, source, again) => {
       let key = link_key(href, source)
       if self.work.links_reading.contains(key) || (!again && (match self.work.links.get(key) { Some(LinkTabState::LinkReady(_)) => true; _ => false })) {

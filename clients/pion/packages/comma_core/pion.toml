@@ -9,3 +9,4 @@ comma_workspace = { workspace = true }
 json = { workspace = true }
 utf16 = { workspace = true }
 signals = { workspace = true }
+ecma_string = { workspace = true }

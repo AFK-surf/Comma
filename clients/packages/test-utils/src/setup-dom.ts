@@ -144,6 +144,11 @@ ensureStorage(globalThis, "sessionStorage");
 if (typeof window !== "undefined") {
   ensureStorage(window, "localStorage");
   ensureStorage(window, "sessionStorage");
+  // jsdom defines window.scrollTo as notImplementedMethodWrapper("scrollTo"),
+  // which writes to stderr on every call; assign directly because ??= would
+  // keep that wrapper. Element.prototype.scrollTo stays untouched for tests
+  // that spy on or stub it individually.
+  window.scrollTo = () => {};
 }
 
 // jsdom dispatches pointer events but does not implement pointer capture;

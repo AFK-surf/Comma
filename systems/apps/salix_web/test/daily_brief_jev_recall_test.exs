@@ -112,6 +112,10 @@ defmodule Salix.Bindings.DailyBriefJevRecallTest do
 
   test "batches 10 messages into 8 + 2 Decide HTTP calls and returns {channel_id, ts} => prob_bp",
        ctx do
+    alias SalixAgent.DecideFixture
+    DecideFixture.put_env(:llm_metering_mod, DecideFixture.Meter)
+    DecideFixture.put_env(:decide_test_pid, SystemsRuntime.Proc.self())
+
     start_decide_server!(
       {:scores,
        %{
@@ -148,6 +152,14 @@ defmodule Salix.Bindings.DailyBriefJevRecallTest do
              DailyBriefJevRecall.score(%{group_id: ctx.group_id, messages: messages})
 
     assert_received {:brief_decide_request, raw1, body1}
+
+    assert_received {:decision_meter_after,
+                     %{
+                       entrypoint: "bft_daily_brief_jev_recall",
+                       settlement: "record",
+                       actor_type: "system"
+                     }}
+
     assert_received {:brief_decide_request, raw2, body2}
     refute_received {:brief_decide_request, _, _}
 

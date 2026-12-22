@@ -1,0 +1,22 @@
+test "ASC tabs replace a blank page and coexist with a loaded browser" {
+  let m = AppModel::new()
+  side_page(m, "https://example.org")
+  side_page(m, "")
+  for view in ["testflight","aso","app-info","iap","app-clips","sales-reports","app-review","xcode-cloud"] {
+    let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenAsc("w", view)))
+    debug_assert(m.sidebar_view().active() == "asc:w:" + view, "view selected")
+  }
+  debug_assert(m.sidebar_items().length() == 9, "eight and browser")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::SelectTab("asc:w:aso")))
+  debug_assert(m.sidebar_view().active() == "asc:w:aso", "switch")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("asc:w:aso")))
+  debug_assert(m.sidebar_items().length() == 8, "closed one")
+}
+
+test "ASC handoff keeps the existing draft, never sends" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft("home", "before"))))
+  let fx = m.dispatch(AppAction::Sidebar(SidebarAct::AscDraft("issue")))
+  debug_assert(m.draft_for("home") == "before\n\nissue" && fx.length() == 1 && fx[0] == Effect::More(MoreCmd::SetDraft("home", "before\n\nissue")), "only draft")
+}

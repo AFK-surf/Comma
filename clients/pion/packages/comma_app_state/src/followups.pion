@@ -15,6 +15,8 @@
 // - the OAuth resume handle (oauth-resume.ts) and the links a channel's, billing's or an authorization's flow returns
 //   by (`<scheme>://<channel>/return`, `<scheme>://billing/return?status=`, `<scheme>://authorization/return`).
 
+import "ecma_string"
+
 ///|
 /// One direct calendar meeting from `GET /v1/comma/groups/:group_id/upcoming-meetings` (#6856 / #6908).
 #derive(Eq)
@@ -616,10 +618,9 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       // (Tab or Right-Arrow in the thread's empty composer: the suggestion's words, "" the first's, put there)
       match self.suggestion(thread, id) {
         Some(s) => {
-          self.composer_fill.set((self.next_fill(), thread, s.prompt))
-          if thread == "home" {
-            self.ui.draft.set((self.ui.next(), s.prompt))
-          }
+          self.fill_composer(thread, s.prompt)
+          self.ui.glint_thread.set(thread)
+          self.ui.glint.set(self.ui.next())
           self.clear_suggestions(thread)
         }
         None => ()
@@ -792,7 +793,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::NewTaskSetTarget(t) =>
       match signals::untracked(fn() { self.new_task.get() }) {
         Some(d) =>
-          if d.stage != NewTaskStage::NewTaskStarting && d.collaborator_id == "" {
+          if d.stage != NewTaskStage::NewTaskStarting && d.collaborators.length() == 0 {
             // (the person's choice: no list read after moves it)
             self.new_task_kept.set(None)
             self.new_task_auto_computer = ""
@@ -1028,7 +1029,7 @@ fn AppModel::maybe_fallback_auto_computer(self : AppModel) -> Unit {
     return
   }
   match signals::untracked(fn() { self.new_task.get() }) {
-    Some(d) if d.stage != NewTaskStage::NewTaskStarting && d.collaborator_id == "" && !d.asking && d.target == NewTaskTarget::TargetComputer(r.station) => {
+    Some(d) if d.stage != NewTaskStage::NewTaskStarting && d.collaborators.length() == 0 && !d.asking && d.target == NewTaskTarget::TargetComputer(r.station) => {
       if !self.new_task_exhausted_auto.contains(r.station) {
         self.new_task_exhausted_auto.push(r.station)
       }
@@ -1147,12 +1148,6 @@ fn ulen(s : String) -> Int {
   n
 }
 
-// (JavaScript's `\s`)
-fn js_space(cp : Int) -> Bool {
-  cp == 0x20 || (cp >= 0x09 && cp <= 0x0D) || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 ||
-  cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF
-}
-
 // (`\p{Script=Han}`)
 fn han(cp : Int) -> Bool {
   (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x20000 && cp <= 0x323AF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
@@ -1164,48 +1159,9 @@ fn letter_or_number(cp : Int) -> Bool {
   if cp < 0x80 {
     return (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
   }
-  !(js_space(cp) || (cp >= 0x80 && cp <= 0xBF) || cp == 0xD7 || cp == 0xF7 || (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x3004) ||
+  !(ecma_string::is_white_space(cp) || (cp >= 0x80 && cp <= 0xBF) || cp == 0xD7 || cp == 0xF7 || (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x3004) ||
     (cp >= 0x3008 && cp <= 0x3020) || cp == 0x3030 || cp == 0x303D || (cp >= 0xFE10 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF0F) ||
     (cp >= 0xFF1A && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65) || cp >= 0x1F000)
-}
-
-///|
-/// `s` as JavaScript's `String.prototype.trim` gives it: its white space at either end gone (ECMAScript's WhiteSpace and
-/// LineTerminator: U+0009-000D, U+0020, U+00A0, U+1680, U+2000-200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF;
-/// not U+0085).
-pub fn js_trim(s : String) -> String {
-  let n = s.length()
-  let mut a = 0
-  while a < n {
-    let (cp, w) = scalar_at(s, a)
-    if !js_space(cp) {
-      break
-    }
-    a += w
-  }
-  let mut b = n
-  while b > a {
-    let j = scalar_before(s, b)
-    let (cp, _) = scalar_at(s, j)
-    if !js_space(cp) {
-      break
-    }
-    b = j
-  }
-  s.slice(a, b)
-}
-
-fn js_trim_start(s : String) -> String {
-  let n = s.length()
-  let mut a = 0
-  while a < n {
-    let (cp, w) = scalar_at(s, a)
-    if !js_space(cp) {
-      break
-    }
-    a += w
-  }
-  s.slice(a, n)
 }
 
 fn split_on_newlines(s : String) -> Array[String] {
@@ -1239,7 +1195,7 @@ fn normalize_comparable(t : String) -> String {
   let mut i = 0
   while i < t.length() {
     let (cp, w) = scalar_at(t, i)
-    if js_space(cp) {
+    if ecma_string::is_white_space(cp) {
       space = true
     } else {
       if space {
@@ -1250,7 +1206,7 @@ fn normalize_comparable(t : String) -> String {
     }
     i += w
   }
-  ascii_lower(js_trim(sb.to_string()))
+  ascii_lower(ecma_string::trim(sb.to_string()))
 }
 
 fn starts_with_ci(s : String, at : Int, word : String) -> Bool {
@@ -1331,7 +1287,7 @@ fn angle_domain_end(s : String, i : Int) -> Int {
     let mut k = j + 1
     while k < n {
       let (cp, w) = scalar_at(s, k)
-      if cp == 0x3E || js_space(cp) {
+      if cp == 0x3E || ecma_string::is_white_space(cp) {
         break
       }
       k += w
@@ -1363,7 +1319,7 @@ fn bracket_run_end(s : String, i : Int) -> Int {
     k += 1
     while k < n {
       let (cp, w) = scalar_at(s, k)
-      if !js_space(cp) {
+      if !ecma_string::is_white_space(cp) {
         break
       }
       k += w
@@ -1413,7 +1369,7 @@ fn cut_truncated_tail(s : String) -> String {
     let mut only_space = true
     while k < n {
       let (cp, w) = scalar_at(s, k)
-      if !js_space(cp) {
+      if !ecma_string::is_white_space(cp) {
         only_space = false
         break
       }
@@ -1425,7 +1381,7 @@ fn cut_truncated_tail(s : String) -> String {
       while r > 0 {
         let j = scalar_before(s, r)
         let (cp, _) = scalar_at(s, j)
-        if js_space(cp) || cp == 0x3C {
+        if ecma_string::is_white_space(cp) || cp == 0x3C {
           break
         }
         r = j
@@ -1434,7 +1390,7 @@ fn cut_truncated_tail(s : String) -> String {
       while w0 > 0 {
         let j = scalar_before(s, w0)
         let (cp, _) = scalar_at(s, j)
-        if !js_space(cp) {
+        if !ecma_string::is_white_space(cp) {
           break
         }
         w0 = j
@@ -1500,7 +1456,7 @@ fn lone_url_line(line : String) -> Bool {
   let mut i = at
   while i < line.length() {
     let (cp, w) = scalar_at(line, i)
-    if js_space(cp) {
+    if ecma_string::is_white_space(cp) {
       return false
     }
     i += w
@@ -1529,7 +1485,7 @@ fn tidy_breaks(t : String) -> String {
       let mut k = i + 1
       while k < n {
         let (cp, w) = scalar_at(t, k)
-        if !js_space(cp) {
+        if !ecma_string::is_white_space(cp) {
           break
         }
         k += w
@@ -1538,11 +1494,11 @@ fn tidy_breaks(t : String) -> String {
       continue
     }
     let (cp, w) = scalar_at(t, i)
-    if js_space(cp) {
+    if ecma_string::is_white_space(cp) {
       let mut k = i
       while k < n {
         let (cq, wq) = scalar_at(t, k)
-        if !js_space(cq) {
+        if !ecma_string::is_white_space(cq) {
           break
         }
         k += wq
@@ -1576,7 +1532,7 @@ pub fn clean_recommendation_text(raw : String, title : String) -> String {
   t = replace_bracket_runs(t)
   let lines : Array[String] = []
   for line in split_on_newlines(t) {
-    let l = js_trim(squeeze_blanks(line))
+    let l = ecma_string::trim(squeeze_blanks(line))
     if l != "" && lone_url_line(l) {
       continue
     }
@@ -1591,7 +1547,7 @@ pub fn clean_recommendation_text(raw : String, title : String) -> String {
   for i in first..<lines.length() {
     kept.push(lines[i])
   }
-  let cleaned = js_trim(tidy_breaks(join_lines(kept, "\n")))
+  let cleaned = ecma_string::trim(tidy_breaks(join_lines(kept, "\n")))
   if want != "" && normalize_comparable(cleaned) == want {
     return ""
   }
@@ -1679,25 +1635,25 @@ pub fn parse_field_diff_lines(text : String) -> Array[FieldDiff] {
     // (`^[-•*]\s*` off, then trimmed)
     let mut line = raw
     if line.starts_with("-") || line.starts_with("*") {
-      line = js_trim_start(line.slice(1, line.length()))
+      line = ecma_string::trim_start(line.slice(1, line.length()))
     } else if line.starts_with("•") {
-      line = js_trim_start(line.slice("•".length(), line.length()))
+      line = ecma_string::trim_start(line.slice("•".length(), line.length()))
     }
-    line = js_trim(line)
+    line = ecma_string::trim(line)
     let (c, cw) = first_colon(line)
     if c < 1 || ulen(line.slice(0, c)) > 28 {
       continue
     }
-    let field = js_trim(line.slice(0, c))
-    let rest = js_trim_start(line.slice(c + cw, line.length()))
+    let field = ecma_string::trim(line.slice(0, c))
+    let rest = ecma_string::trim_start(line.slice(c + cw, line.length()))
     // (the first arrow after at least one character with words after it)
     let mut i = 1
     let mut found : Option[FieldDiff] = None
     while i < rest.length() && found.is_none() {
       let arrow = if rest.slice(i, rest.length()).starts_with("->") { 2 } else if rest.slice(i, rest.length()).starts_with("→") { "→".length() } else { 0 }
       if arrow > 0 {
-        let from = js_trim(rest.slice(0, i))
-        let to = js_trim(rest.slice(i + arrow, rest.length()))
+        let from = ecma_string::trim(rest.slice(0, i))
+        let to = ecma_string::trim(rest.slice(i + arrow, rest.length()))
         if from != "" && to != "" && field != "" {
           found = Some(FieldDiff::{ field, from, to })
         }
@@ -1715,7 +1671,7 @@ pub fn parse_field_diff_lines(text : String) -> Array[FieldDiff] {
 ///|
 /// `text` without a leading `author:` (or `author：`) the card's origin already names (`stripDuplicateAuthorPrefix`).
 pub fn strip_duplicate_author_prefix(text : String, author : String) -> String {
-  let a = js_trim(author)
+  let a = ecma_string::trim(author)
   if text == "" || a == "" {
     return text
   }
@@ -1725,17 +1681,17 @@ pub fn strip_duplicate_author_prefix(text : String, author : String) -> String {
   let mut k = a.length()
   while k < text.length() {
     let (cp, w) = scalar_at(text, k)
-    if !js_space(cp) {
+    if !ecma_string::is_white_space(cp) {
       break
     }
     k += w
   }
   let rest = text.slice(k, text.length())
   if rest.starts_with(":") {
-    return js_trim_start(rest.slice(1, rest.length()))
+    return ecma_string::trim_start(rest.slice(1, rest.length()))
   }
   if rest.starts_with("：") {
-    return js_trim_start(rest.slice("：".length(), rest.length()))
+    return ecma_string::trim_start(rest.slice("：".length(), rest.length()))
   }
   text
 }
@@ -1978,8 +1934,8 @@ pub fn brief_primary_label(brief : RoutineBrief, origin : RoutineOrigin, source_
   if option.effect == "task" {
     return ("home_review_brief_ask_comma", "", "")
   }
-  let channel = js_trim(origin.channel)
-  let short = js_trim(short_source_name(source_label))
+  let channel = ecma_string::trim(origin.channel)
+  let short = ecma_string::trim(short_source_name(source_label))
   match brief.delivery_mode {
     "send_as_bot" => if channel != "" { ("home_review_brief_reply_as_bot_channel", "channel", channel) } else { ("home_review_brief_reply_as_bot", "", "") }
     "send" => if channel != "" { ("home_review_brief_reply_in_channel", "channel", channel) } else { ("home_review_brief_send_reply", "", "") }
@@ -1994,7 +1950,7 @@ pub fn short_source_name(name : String) -> String {
   if name.starts_with("Microsoft ") && name.length() > "Microsoft ".length() {
     let rest = name.slice("Microsoft ".length(), name.length())
     let (cp, _) = scalar_at(rest, 0)
-    if !js_space(cp) {
+    if !ecma_string::is_white_space(cp) {
       return rest
     }
   }
@@ -2043,7 +1999,7 @@ fn en_lead_verb(t : String) -> Bool {
 /// its source's address once, and the words as edited (`edited`, "" none) or the chosen option's (`option`, an index of
 /// its brief's options) draft; `zh` the app's language.
 pub fn review_execute_prompt(r : RoutineReview, edited : String, option : Int, zh : Bool) -> String {
-  let trimmed = js_trim(edited)
+  let trimmed = ecma_string::trim(edited)
   let where_ = origin_where(r)
   let mut u = r.source_url
   if u == "" {
@@ -2056,8 +2012,8 @@ pub fn review_execute_prompt(r : RoutineReview, edited : String, option : Int, z
     Some(b) =>
     if b.options.length() > 0 {
       let opt = if option >= 0 && option < b.options.length() { b.options[option] } else { b.options[0] }
-      let draft = if trimmed != "" { trimmed } else { js_trim(opt.draft) }
-      let short = js_trim(short_source_name(r.source_label))
+      let draft = if trimmed != "" { trimmed } else { ecma_string::trim(opt.draft) }
+      let short = ecma_string::trim(short_source_name(r.source_label))
       let target = if where_ != "" { where_ } else { r.title }
       let sections : Array[String] = []
       if opt.effect == "reply" {
@@ -2097,7 +2053,7 @@ pub fn review_execute_prompt(r : RoutineReview, edited : String, option : Int, z
         trimmed
       } else {
         match r.body {
-          ReviewBody::BodyDraftReply(d) => js_trim(d.body)
+          ReviewBody::BodyDraftReply(d) => ecma_string::trim(d.body)
           _ => ""
         }
       }
@@ -2122,7 +2078,7 @@ pub fn review_execute_prompt(r : RoutineReview, edited : String, option : Int, z
         _ => append_url_once(if trimmed != "" { trimmed } else { r.discuss_prompt }, u)
       }
     ReviewPrimary::PrimaryStartTask(prompt) => {
-      let base = if trimmed != "" { trimmed } else if js_trim(prompt) != "" { js_trim(prompt) } else { r.title }
+      let base = if trimmed != "" { trimmed } else if ecma_string::trim(prompt) != "" { ecma_string::trim(prompt) } else { r.title }
       let c0 = clean_recommendation_text(base, "")
       let cleaned = if c0 != "" { c0 } else { r.title }
       let target = if where_ != "" { if zh { "（来源：" + where_ + "）" } else { " (" + where_ + ")" } } else { "" }
@@ -2163,7 +2119,7 @@ pub struct Prose {
 
 // (`^\s*([-*_—])(?:\s*\1){2,}\s*$`)
 fn divider_line(line : String) -> Bool {
-  let t = js_trim(line)
+  let t = ecma_string::trim(line)
   if t == "" {
     return false
   }
@@ -2177,7 +2133,7 @@ fn divider_line(line : String) -> Bool {
     let (cp, cw) = scalar_at(t, i)
     if cp == mark {
       count += 1
-    } else if !js_space(cp) {
+    } else if !ecma_string::is_white_space(cp) {
       return false
     }
     i += cw
@@ -2188,7 +2144,7 @@ fn divider_line(line : String) -> Bool {
 
 // (`^\s*[-*•·]\s+(.+)$`: the item's words, or None)
 fn bullet_item(line : String) -> Option[String] {
-  let t = js_trim_start(line)
+  let t = ecma_string::trim_start(line)
   if t == "" {
     return None
   }
@@ -2201,16 +2157,16 @@ fn bullet_item(line : String) -> Option[String] {
     return None
   }
   let (sp, _) = scalar_at(rest, 0)
-  if !js_space(sp) {
+  if !ecma_string::is_white_space(sp) {
     return None
   }
-  let words = js_trim(rest)
+  let words = ecma_string::trim(rest)
   if words == "" { None } else { Some(words) }
 }
 
 // (`^\s*\d{1,2}[.)、]\s+(.+)$`)
 fn numbered_item(line : String) -> Option[String] {
-  let t = js_trim_start(line)
+  let t = ecma_string::trim_start(line)
   let mut i = 0
   while i < t.length() && i < 3 && t.code_unit_at(i) >= 0x30 && t.code_unit_at(i) <= 0x39 {
     i += 1
@@ -2227,10 +2183,10 @@ fn numbered_item(line : String) -> Option[String] {
     return None
   }
   let (sp, _) = scalar_at(rest, 0)
-  if !js_space(sp) {
+  if !ecma_string::is_white_space(sp) {
     return None
   }
-  let words = js_trim(rest)
+  let words = ecma_string::trim(rest)
   if words == "" { None } else { Some(words) }
 }
 
@@ -2257,7 +2213,7 @@ fn label_of(line : String) -> Option[(String, String)] {
   while key_end > 0 {
     let j = scalar_before(before, key_end)
     let (cp, _) = scalar_at(before, j)
-    if !js_space(cp) {
+    if !ecma_string::is_white_space(cp) {
       break
     }
     key_end = j
@@ -2274,11 +2230,11 @@ fn label_of(line : String) -> Option[(String, String)] {
   if ulen(key) > 31 {
     return None
   }
-  let value = js_trim(line.slice(c + cw, line.length()))
+  let value = ecma_string::trim(line.slice(c + cw, line.length()))
   if value == "" {
     return None
   }
-  let k = js_trim(key)
+  let k = ecma_string::trim(key)
   // (a URL's scheme or a clock time is no label; nor is a reply's or a forward's prefix)
   if value.starts_with("//") {
     return None
@@ -2309,7 +2265,7 @@ fn word_count(t : String) -> Int {
   let mut i = 0
   while i < t.length() {
     let (cp, w) = scalar_at(t, i)
-    if js_space(cp) {
+    if ecma_string::is_white_space(cp) {
       inside = false
     } else if !inside {
       inside = true
@@ -2336,7 +2292,7 @@ fn meta_value(v : String) -> Bool {
         return false
       }
       let (nx, _) = scalar_at(v, i + 1)
-      if js_space(nx) {
+      if ecma_string::is_white_space(nx) {
         return false
       }
     }
@@ -2499,7 +2455,7 @@ fn unwrap_block(b : ProseBlock) -> ProseBlock {
 pub fn read_home_prose(raw : String) -> Prose {
   let lines : Array[String] = []
   for l in split_on_newlines(no_returns(raw)) {
-    lines.push(js_trim(l))
+    lines.push(ecma_string::trim(l))
   }
   let mut divider = -1
   for i, l in lines {

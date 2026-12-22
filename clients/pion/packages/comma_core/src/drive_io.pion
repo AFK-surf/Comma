@@ -768,6 +768,7 @@ fn Core::cancel_group_upload(self : Core, key : String) -> Unit {
   if self.held_uses_upload(key) {
     return
   }
+  self.cancel_station_upload(key)
   let d = self.live.drive
   let next_q : Array[String] = []
   for k in d.upload_queue {

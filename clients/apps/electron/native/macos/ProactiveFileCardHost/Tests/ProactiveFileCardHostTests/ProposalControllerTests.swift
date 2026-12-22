@@ -1306,14 +1306,14 @@ private func openPreview(_ rows: Rows, window: Int = 0) {
     // (light, dark) per `tokens_made.pion`.
     let pairs: [(Color, UInt32, Color, UInt32, String)] = [
         (l.plate, 0xFDFDFD, d.plate, 0x18191B, "main_panel_bg"),
-        (l.border, 0xDFE0E2, d.border, 0x333538, "border_primary"),
+        (l.border, 0xDFE0E2, d.border, 0x393B3F, "border_primary"),
         (l.hairline, 0xF1F1F2, d.hairline, 0x26282B, "border_secondary"),
         (l.ink, 0x1A1B1D, d.ink, 0xF6F6F7, "text_primary"),
         (l.faint, 0x5B5E62, d.faint, 0xA3A5A9, "text_tertiary"),
         (l.hover, 0xF5F5F6, d.hover, 0x26282B, "bg_secondary_hover"),
         (l.iconHover, 0xDFE0E2, d.iconHover, 0x212326, "sidebar_bg_item"),
-        (l.menuPlate, 0xFFFFFF, d.menuPlate, 0x26282B, "bg_popup_secondary"),
-        (l.menuHover, 0xF1F1F2, d.menuHover, 0x333538, "bg_quaternary"),
+        (l.menuPlate, 0xFFFFFF, d.menuPlate, 0x2C2E31, "bg_popup_secondary"),
+        (l.menuHover, 0xF1F1F2, d.menuHover, 0x393B3F, "bg_quaternary"),
         (l.success, 0x079455, d.success, 0x17B26A, "fg_success_primary"),
         (l.mdMessage, 0xF1F1F2, d.mdMessage, 0x333538, "markdown_bg_message"),
         (l.mdTable, 0xF5F5F6, d.mdTable, 0x333538, "markdown_bg_table"),

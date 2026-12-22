@@ -1763,24 +1763,27 @@ defmodule CommaWeb.ProactiveCheckTest do
       assert vetoed["reason"] =~ "does not address this member"
     end
 
-    # Claiming `link: "named"` on an unaddressed group message is always vetoed,
+    # Claiming `link: "named"` or `link: "assigned"` on an unaddressed group message is still vetoed,
     # even when `reversible: false` and `due` is populated.
-    named_claim = %{
-      "id" => "i-open-group",
-      "decision" => "interrupt",
-      "role" => "act",
-      "link" => "named",
-      "reversible" => false,
-      "due" => "2026-09-12T13:00:00Z",
-      "cost" => "Directly asked you",
-      "message" => "Someone asked you directly."
-    }
+    for false_link <- ~w(named assigned) do
+      named_claim = %{
+        "id" => "i-open-group",
+        "decision" => "interrupt",
+        "role" => "act",
+        "link" => false_link,
+        "reversible" => false,
+        "due" => "2026-09-12T13:00:00Z",
+        "cost" => "Directly asked you",
+        "message" => "Someone asked you directly."
+      }
 
-    assert {:ok, {:settle, "briefing", vetoed_named}} =
-             ProactiveCheck.decide(named_claim, matter, @now, [], member_identity: identity)
+      assert {:ok, {:settle, "briefing", vetoed_named}} =
+               ProactiveCheck.decide(named_claim, matter, @now, [], member_identity: identity)
 
-    assert vetoed_named["role"] == "reference"
-    assert vetoed_named["link"] == "subscribed"
+      assert vetoed_named["role"] == "reference"
+      assert vetoed_named["link"] == "subscribed"
+      assert vetoed_named["veto"] == "unaddressed_group"
+    end
 
     # Irreversible live failure (e.g. outage) with portrait link still routes.
     outage_answer = %{
@@ -2610,22 +2613,33 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert {:error, :invalid_attention_decision} = ProactiveCheck.decide(too_long, matter, @now)
   end
 
-  test "unaddressed_group allows grounded matchedPortraitTerms duty while vetoing link=named and ungrounded chatter" do
+  test "unaddressed_group allows grounded 14th work term matchedPortraitTerms duty while vetoing link=named and ungrounded chatter" do
     identity = %{
       "name" => "Alex Chen",
       "email" => "alex@example.com",
       "accounts" => [%{"toolkit" => "slack", "userId" => "UOWNER", "name" => "alex"}]
     }
 
-    grounded_matter = %{
-      "id" => "i-grounded-group",
-      "toolkit" => "slack",
-      "relationship" => "posted_where_your_work_is",
-      "recipient" => "UOWNER",
-      "title" => "Anyone seeing PinShot export crash on Windows?",
-      "excerpt" => "Anyone seeing PinShot export crash on Windows?",
-      "matchedPortraitTerms" => ["PinShot"]
-    }
+    work_watch = Enum.map_join(1..14, ", ", &"term:WorkTerm#{&1}")
+
+    targets =
+      CommaWeb.MemberPortrait.targets([
+        %{"text" => "About you · duty: owns services · 2026-12-01 · watch: #{work_watch}"},
+        %{"text" => "About you · interest: keyboards · 2026-12-01 · watch: term:Keycaps"}
+      ])
+
+    grounded_matter =
+      %{
+        "id" => "i-grounded-group",
+        "toolkit" => "slack",
+        "relationship" => "posted_where_your_work_is",
+        "recipient" => "UOWNER",
+        "title" => "Anyone seeing WorkTerm14 export crash on Windows?",
+        "excerpt" => "Anyone seeing WorkTerm14 export crash on Windows?"
+      }
+      |> ProactiveCheck.attach_portrait_terms(targets["terms"])
+
+    assert grounded_matter["matchedPortraitTerms"] == ["WorkTerm14"]
 
     grounded_answer = %{
       "id" => "i-grounded-group",
@@ -2634,14 +2648,40 @@ defmodule CommaWeb.ProactiveCheckTest do
       "link" => "portrait",
       "reversible" => true,
       "due" => nil,
-      "cost" => "Teammate blocked on PinShot bug",
-      "message" => "Someone reported a PinShot export crash in the channel."
+      "cost" => "Teammate blocked on WorkTerm14 bug",
+      "message" => "Someone reported a WorkTerm14 export crash in the channel."
     }
 
     assert {:ok, {:handoff, _item, _msg}} =
              ProactiveCheck.decide(grounded_answer, grounded_matter, @now, [],
                member_identity: identity
              )
+
+    # Ungrounded chatter (no matched portrait terms, reversible, no due) is still vetoed.
+    ungrounded_matter =
+      %{
+        "id" => "i-ungrounded-group",
+        "toolkit" => "slack",
+        "relationship" => "posted_where_your_work_is",
+        "recipient" => "UOWNER",
+        "title" => "Anyone want coffee after lunch?",
+        "excerpt" => "Anyone want coffee after lunch?"
+      }
+      |> ProactiveCheck.attach_portrait_terms(targets["terms"])
+
+    refute Map.has_key?(ungrounded_matter, "matchedPortraitTerms")
+
+    assert {:ok, {:settle, "briefing", ungrounded_vetoed}} =
+             ProactiveCheck.decide(
+               Map.put(grounded_answer, "id", "i-ungrounded-group"),
+               ungrounded_matter,
+               @now,
+               [],
+               member_identity: identity
+             )
+
+    assert ungrounded_vetoed["veto"] == "unaddressed_group"
+    assert ungrounded_vetoed["model_decision"] == "interrupt"
 
     # Claiming link="named" is still vetoed even when matchedPortraitTerms is populated.
     assert {:ok, {:settle, "briefing", vetoed}} =
@@ -2791,6 +2831,56 @@ defmodule CommaWeb.ProactiveCheckTest do
              )
   end
 
+  test "a deferral that wakes before its due time is a recheck, and a due wakeup once that time comes" do
+    held_until = DateTime.to_unix(~U[2026-12-22 09:00:00Z], :millisecond)
+    due_at = DateTime.to_unix(~U[2026-12-22 14:00:00Z], :millisecond)
+
+    record = %MemberSourceItem{
+      id: "held-overnight",
+      facts: %{},
+      provider_ids: %{},
+      attention: %{"outcome" => "deferred", "next_at" => held_until, "due_at" => due_at}
+    }
+
+    wake_reason = &ProactiveCheck.view(record, &1)["priorAttention"]["wakeReason"]
+
+    assert wake_reason.(held_until) == "budget_recheck"
+    assert wake_reason.(due_at - 1) == "budget_recheck"
+    assert wake_reason.(due_at) == "due_wakeup"
+  end
+
+  test "a quiet-hours hold that ends early for a near deadline is a due wakeup, a plain morning end is not" do
+    ms = &DateTime.to_unix(&1, :millisecond)
+
+    wake_reason = fn due, next_at, due_at ->
+      record = %MemberSourceItem{
+        id: "held-overnight",
+        facts: %{},
+        provider_ids: %{},
+        attention: %{
+          "outcome" => "deferred",
+          "reason" => "quiet_hours",
+          "next_at" => ms.(next_at),
+          "due_at" => ms.(due_at),
+          "assessment" => %{"role" => "act", "due" => DateTime.to_iso8601(due)}
+        }
+      }
+
+      ProactiveCheck.view(record, ms.(next_at))["priorAttention"]["wakeReason"]
+    end
+
+    # Arrived at 02:00, due at 07:00: woken at 05:00, two hours ahead.
+    due = ~U[2026-12-22 07:00:00Z]
+    assert wake_reason.(due, ~U[2026-12-22 05:00:00Z], due) == "due_wakeup"
+
+    # Arrived at 23:00, due at 16:00: 09:00 only ends the hold, the reminder is at 10:00.
+    assert wake_reason.(
+             ~U[2026-12-22 16:00:00Z],
+             ~U[2026-12-22 09:00:00Z],
+             ~U[2026-12-22 10:00:00Z]
+           ) == "budget_recheck"
+  end
+
   test "retry and failure attention transitions preserve failure backoff and isolation" do
     after_defer = %{"outcome" => "deferred", "rechecks" => 4, "next_at" => 10_000, "at" => 1_000}
 
@@ -2922,7 +3012,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert get_in(code_item, ["assessment", "due"]) == "2026-12-05T06:54:44Z"
   end
 
-  test "attention_input strips open_threads for meeting_prep, filters stale Home history with minutesAgo, and blocks Comma self-echoes" do
+  test "attention_input preserves open_threads for meeting_prep, filters stale Home history with minutesAgo, and blocks Comma self-echoes" do
     now = ~U[2026-12-07 02:38:00Z]
     now_ms = DateTime.to_unix(now, :millisecond)
 
@@ -2968,14 +3058,14 @@ defmodule CommaWeb.ProactiveCheckTest do
     }
 
     prep_input = ProactiveCheck.attention_input([meeting], home_messages, [], now, [], notebook)
-    refute prep_input["notebook"] =~ "把 Chromium base 传 R2"
+    assert prep_input["notebook"] =~ "把 Chromium base 传 R2"
     assert prep_input["notebook"] =~ "负责浏览器底层"
 
     assert prep_input["conversation"] == [
              %{"from" => "member", "text" => "15 min ago member note", "minutesAgo" => 15}
            ]
 
-    # Stripped open-thread URLs cannot pass link verification on meeting_prep either.
+    # Preserved open-thread URLs remain verified on meeting_prep as well.
     sanitized =
       ProactiveCheck.sanitize_message_links(
         "你还欠 [R2 上传](https://team.slack.com/archives/C0BEVT4QPC7/p1796548000000000)",
@@ -2984,7 +3074,7 @@ defmodule CommaWeb.ProactiveCheckTest do
         notebook: notebook
       )
 
-    refute sanitized =~ "https://team.slack.com/archives/C0BEVT4QPC7/p1796548000000000"
+    assert sanitized =~ "https://team.slack.com/archives/C0BEVT4QPC7/p1796548000000000"
     assert sanitized =~ "R2 上传"
 
     # Regular items keep fresh open_threads and both member + comma messages within 6h.
@@ -3051,7 +3141,7 @@ defmodule CommaWeb.ProactiveCheckTest do
       }
     }
 
-    view = ProactiveCheck.view(woken_record)
+    view = ProactiveCheck.view(woken_record, day11_ms)
     assert view["priorAttention"]["wakeReason"] == "due_wakeup"
     assert view["priorAttention"]["due"] == due_iso
     assert ProactiveCheck.bypass_jev_pregate?(view)
@@ -3133,7 +3223,7 @@ defmodule CommaWeb.ProactiveCheckTest do
              midnight_sgt_ms
            ) == nil
 
-    # Strict night pierce rules: ONLY fresh non-junk OTP codes, non-junk/non-signal due <= 2h,
+    # Urgent exceptions to both windows: fresh non-junk OTP codes, non-junk/non-signal due <= 2h,
     # and non-junk irreversible reserve emergencies pierce quiet hours.
     fresh_code = %{
       "arrivedAt" => DateTime.from_unix!(midnight_sgt_ms - 120_000, :millisecond),
@@ -3161,14 +3251,6 @@ defmodule CommaWeb.ProactiveCheckTest do
              "Asia/Singapore",
              junk_fresh_code,
              "code",
-             midnight_sgt_ms
-           ) == morning_sgt_ms
-
-    # Meeting prep defers overnight under strict night quiet hours.
-    assert ProactiveCheck.quiet_hours_until_ms(
-             "Asia/Singapore",
-             next_day_due_item,
-             "prep",
              midnight_sgt_ms
            ) == morning_sgt_ms
 
@@ -3214,6 +3296,171 @@ defmodule CommaWeb.ProactiveCheckTest do
 
     assert ProactiveCheck.due_wake_for(matter, assessment, check_at_ms, "Asia/Singapore") ==
              DateTime.to_unix(~U[2026-12-13 01:00:00Z], :millisecond)
+  end
+
+  test "matched_prior_advice lazily resolves priorAdvice only for exact object-matched notify matters" do
+    alias CommaWeb.ProactiveCheck.Screening
+
+    test_pid = self()
+    target_url = "https://github.com/acme/console/pull/707"
+
+    unrelated =
+      for i <- 1..20 do
+        %{
+          "id" => "m#{i}",
+          "key" => "src_gh:unrelated:#{i}",
+          "subject" => "Unrelated PR #{i}",
+          "state" => "active",
+          "decision" => "notify",
+          "sourceUrl" => "https://github.com/acme/console/pull/#{i}",
+          "changedAt" => "2026-12-21T08:00:00Z",
+          "_entry" => %{"home_message_id" => "msg_#{i}", "decision" => %{"decision" => "notify"}}
+        }
+      end
+
+    matched = %{
+      "id" => "m21",
+      "key" => "src_gh:target:707",
+      "subject" => "PR #707 queue merge status",
+      "state" => "handled",
+      "decision" => "notify",
+      "sourceUrl" => target_url,
+      "changedAt" => "2026-12-21T10:00:00Z",
+      "_entry" => %{"home_message_id" => "msg_707", "decision" => %{"decision" => "notify"}}
+    }
+
+    prep_item = %{
+      "id" => "prep-1",
+      "meeting_prep" => true,
+      "title" => "Daily Standup",
+      "excerpt" => "Agenda includes #{target_url}"
+    }
+
+    lookup_fn = fn entry ->
+      send(test_pid, {:prior_advice_lookup, entry["key"]})
+      {:ok, "PR #707 was already merged in the internal queue; GitHub CLOSED is expected."}
+    end
+
+    matched_advice =
+      Screening.matched_prior_advice([matched | unrelated], [prep_item], lookup_fn: lookup_fn)
+
+    assert_received {:prior_advice_lookup, "src_gh:target:707"}
+    refute_received {:prior_advice_lookup, _}
+
+    assert [
+             %{
+               "matterId" => "m21",
+               "changedAt" => "2026-12-21T10:00:00Z",
+               "priorAdvice" =>
+                 "PR #707 was already merged in the internal queue; GitHub CLOSED is expected."
+             }
+           ] = matched_advice
+
+    input = ProactiveCheck.attention_input([prep_item], [], [], @now, [matched | unrelated])
+    [projected_matched | _] = input["matters"]
+
+    refute Map.has_key?(projected_matched, "priorAdvice")
+    refute Map.has_key?(projected_matched, "_entry")
+    refute Map.has_key?(projected_matched, "key")
+  end
+
+  test "07:30 and 22:30 meeting prep skips night quiet but respects even a shorter owner window" do
+    for now <- [~U[2026-12-20 23:00:00Z], ~U[2026-12-21 14:00:00Z]] do
+      ms = DateTime.to_unix(now, :millisecond)
+
+      event = %{
+        "id" => "sync",
+        "status" => "confirmed",
+        "responseStatus" => "accepted",
+        "attendeeCount" => 2,
+        "summary" => "Sync",
+        "start" => %{"dateTime" => DateTime.to_iso8601(DateTime.add(now, 1800))},
+        "end" => %{"dateTime" => DateTime.to_iso8601(DateTime.add(now, 3600))}
+      }
+
+      [prep] = CommaWeb.ProactiveMeetingPrep.from_events([event], ms)
+
+      imminent =
+        Map.put(prep, "assessment", %{"role" => "act", "due" => event["start"]["dateTime"]})
+
+      window = %{"from_ms" => ms, "until_ms" => ms + 600_000}
+
+      for {item, pool} <- [{%{}, "prep"}, {imminent, "ordinary"}] do
+        refute ProactiveCheck.quiet_hours_until_ms("Asia/Singapore", item, pool, ms)
+
+        assert ProactiveCheck.quiet_hours_until_ms("Asia/Singapore", item, pool, ms,
+                 quiet_window: window
+               ) == window["until_ms"]
+      end
+
+      assert ProactiveCheck.quiet_hours_until_ms("Asia/Singapore", %{}, "ordinary", ms) > ms
+    end
+  end
+
+  test "QuietHours.waiting_next_at schedules bounded 24h -> 48h -> nil wakeups aligned out of quiet hours and returns nil whenever an independent due_at exists" do
+    alias CommaWeb.ProactiveCheck.QuietHours
+
+    # 2026-12-20 15:00 UTC == 23:00 Asia/Shanghai (inside 22:00-09:00 quiet hours)
+    night_utc = ~U[2026-12-20 15:00:00Z]
+    night_ms = DateTime.to_unix(night_utc, :millisecond)
+
+    # 1st check (waiting_checks: 0): +24h lands at 23:00 local -> aligned to 09:00 next morning (01:00 UTC on Dec 22)
+    first_wake = QuietHours.waiting_next_at(0, nil, night_ms, "Asia/Shanghai")
+    assert first_wake == DateTime.to_unix(~U[2026-12-22 01:00:00Z], :millisecond)
+
+    # 2nd check (waiting_checks: 1): +48h lands at 23:00 local -> aligned to 09:00 next morning (01:00 UTC on Dec 23)
+    second_wake = QuietHours.waiting_next_at(1, nil, night_ms, "Asia/Shanghai")
+    assert second_wake == DateTime.to_unix(~U[2026-12-23 01:00:00Z], :millisecond)
+
+    # 3rd check (waiting_checks: 2): bounded cap reached -> nil
+    assert QuietHours.waiting_next_at(2, nil, night_ms, "Asia/Shanghai") == nil
+
+    # Any independent due_at (earlier, equal, or later such as T+72h) suppresses silence next_at
+    assert QuietHours.waiting_next_at(0, first_wake, night_ms, "Asia/Shanghai") == nil
+    assert QuietHours.waiting_next_at(0, first_wake - 60_000, night_ms, "Asia/Shanghai") == nil
+
+    assert QuietHours.waiting_next_at(0, night_ms + 72 * 3_600_000, night_ms, "Asia/Shanghai") ==
+             nil
+  end
+
+  test "prior_attention_view distinguishes waiting_recheck from budget_recheck" do
+    ms = &DateTime.to_unix(&1, :millisecond)
+    t0 = ~U[2026-12-20 02:00:00Z]
+    t_wake = ~U[2026-12-21 02:00:00Z]
+
+    waiting_record = %MemberSourceItem{
+      id: "wait-1",
+      facts: %{},
+      provider_ids: %{},
+      attention: %{
+        "outcome" => "waiting",
+        "at" => ms.(t0),
+        "next_at" => ms.(t_wake),
+        "waiting_checks" => 0,
+        "assessment" => %{"role" => "act"}
+      }
+    }
+
+    waiting_prior = ProactiveCheck.view(waiting_record, ms.(t_wake))["priorAttention"]
+    assert waiting_prior["wakeReason"] == "waiting_recheck"
+    assert waiting_prior["waitingChecks"] == 0
+    assert waiting_prior["silentHours"] == 24
+
+    deferred_record = %MemberSourceItem{
+      id: "def-1",
+      facts: %{},
+      provider_ids: %{},
+      attention: %{
+        "outcome" => "deferred",
+        "at" => ms.(t0),
+        "next_at" => ms.(t_wake),
+        "reason" => "quiet_hours",
+        "assessment" => %{"role" => "act"}
+      }
+    }
+
+    deferred_prior = ProactiveCheck.view(deferred_record, ms.(t_wake))["priorAttention"]
+    assert deferred_prior["wakeReason"] == "budget_recheck"
   end
 
   defp candidate(toolkit, facts) do

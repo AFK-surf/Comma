@@ -607,6 +607,159 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     end
   end
 
+  test "a due follow_up is postponed with only supersedes_entry_id and next_check_at, and keeps its evidence",
+       %{ctx: ctx} do
+    :ok = SystemsClock.manual(epoch: ~U[2026-12-20 12:00:00.500Z])
+    on_exit(&SystemsClock.reset/0)
+
+    for {tag, extra} <- [{"plain", %{}}, {"kind", %{"kind" => "follow_up"}}] do
+      due = %{
+        "kind" => "follow_up",
+        "subject" => "Upstream PR #{tag}",
+        "value" => "Check whether the PR merged",
+        "next_check_at" => "2026-12-20T11:59:00Z",
+        "follow_up_basis" => "reminder_confirmed"
+      }
+
+      # The second, older source reinforces the entry, so its refs are not in sorted order.
+      created = record!(Map.put(due, "sources", [source("z_#{tag}", 60_000)]), ctx)
+      reinforced = record!(Map.put(due, "sources", [source("a_#{tag}", 90_000)]), ctx)
+      assert reinforced["disposition"] == "reinforced"
+      old_id = created["entry_id"]
+      before = payload(old_id)
+
+      request =
+        Map.merge(extra, %{
+          "supersedes_entry_id" => old_id,
+          "next_check_at" => "2026-12-20T14:00:00.900Z"
+        })
+
+      moved = record!(request, ctx)
+      new_id = moved["entry_id"]
+      assert new_id != old_id
+
+      assert moved == %{
+               "disposition" => "superseded",
+               "state" => "active",
+               "entry_id" => new_id,
+               "subject" => "Upstream PR #{tag}",
+               "next_check_at" => "2026-12-20T14:00:00Z",
+               "superseded_entry_id" => old_id,
+               "superseded_entry_ids" => [old_id]
+             }
+
+      own_ids = ~w(entry_id obligation_id last_obligation_id)
+      assert Map.drop(payload(new_id), own_ids) == Map.drop(before, own_ids)
+
+      assert %{"entries" => []} =
+               WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+
+      assert record!(request, ctx) == %{
+               "disposition" => "duplicate",
+               "state" => "active",
+               "entry_id" => new_id,
+               "subject" => "Upstream PR #{tag}",
+               "next_check_at" => "2026-12-20T14:00:00Z"
+             }
+
+      # A different time on the retired target, or the new entry before it is due, changes nothing.
+      for target <- [old_id, new_id] do
+        assert_postpone_ignored(target, ctx)
+      end
+
+      # The kept watermark still rejects a content change without newer evidence.
+      assert %{"disposition" => "stale_ignored"} =
+               due
+               |> Map.merge(%{"value" => "Changed", "sources" => [source("s_#{tag}", 60_000)]})
+               |> record!(ctx)
+    end
+  end
+
+  test "postponing ignores targets that are not due active follow_ups and rejects mixed or past requests",
+       %{ctx: ctx} do
+    :ok = SystemsClock.manual(epoch: ~U[2026-12-20 12:00:00.500Z])
+    on_exit(&SystemsClock.reset/0)
+
+    base = %{"value" => "v", "sources" => [source("base", 60_000)]}
+    follow_up = Map.merge(base, %{"kind" => "follow_up", "subject" => "Due"})
+    due = record!(Map.put(follow_up, "next_check_at", "2026-12-20T11:59:00Z"), ctx)
+
+    closed =
+      follow_up
+      |> Map.merge(%{"subject" => "Closed", "next_check_at" => "2026-12-20T11:59:00Z"})
+      |> record!(ctx)
+
+    WorkspaceKnowledge.resolve(%{"entry_id" => closed["entry_id"]}, ctx)
+
+    not_due =
+      follow_up
+      |> Map.merge(%{"subject" => "Later", "next_check_at" => "2026-12-20T13:00:00Z"})
+      |> record!(ctx)
+
+    others =
+      for kind <- ~w(project_fact decision),
+          do: record!(Map.merge(base, %{"kind" => kind, "subject" => "S"}), ctx)["entry_id"]
+
+    for id <- [closed["entry_id"], not_due["entry_id"], "does-not-exist" | others] do
+      assert_postpone_ignored(id, ctx)
+    end
+
+    postpone = %{
+      "supersedes_entry_id" => due["entry_id"],
+      "next_check_at" => "2026-12-20T14:00:00Z"
+    }
+
+    for bad <- [
+          %{"next_check_at" => "2026-12-20T11:59:59Z"},
+          # Later than now, but not after truncation to whole seconds.
+          %{"next_check_at" => "2026-12-20T12:00:00.900Z"},
+          %{"next_check_at" => "2027-03-20T12:00:01Z"},
+          %{"next_check_at" => nil},
+          %{"supersedes_entry_id" => nil},
+          %{"kind" => "project_fact"},
+          %{"subject" => "Due"},
+          %{"value" => "v"},
+          %{"follow_up_basis" => "agent_owned"},
+          %{"sources" => [source("mixed", 1_000)]},
+          %{"sources" => []},
+          %{"sources" => nil},
+          %{"subject" => nil},
+          %{"value" => nil},
+          %{"follow_up_basis" => nil},
+          %{"kind" => nil},
+          %{"extra" => 1}
+        ] do
+      assert_raise RuntimeError, fn ->
+        WorkspaceKnowledge.record(Map.merge(postpone, bad), ctx)
+      end
+    end
+
+    outsider = %{ctx | agent_id: Ids.new_agent_id(ctx.group_id)}
+    assert_raise RuntimeError, fn -> WorkspaceKnowledge.record(postpone, outsider) end
+
+    assert %{"entries" => [%{"entry_id" => id}]} =
+             WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+
+    assert id == due["entry_id"]
+  end
+
+  test "a Slack permalink supplies its own milliseconds and rejects a whole-second timestamp",
+       %{ctx: ctx} do
+    ms = div(SystemsClock.system_time(:millisecond), 1_000) * 1_000 - 60_000 + 123
+    ref = "https://acme.slack.com/archives/C01ABC234/p#{ms * 1_000 + 456}"
+    whole_second = ms |> DateTime.from_unix!(:millisecond) |> DateTime.truncate(:second)
+    entry = %{"kind" => "decision", "subject" => "Cadence", "value" => "Weekly"}
+
+    assert_raise RuntimeError, ~r/conflicts/, fn ->
+      source = %{"ref" => ref, "timestamp" => DateTime.to_iso8601(whole_second)}
+      WorkspaceKnowledge.record(Map.put(entry, "sources", [source]), ctx)
+    end
+
+    created = record!(Map.put(entry, "sources", [%{"ref" => ref}]), ctx)
+    assert created["disposition"] == "created"
+    assert payload(created["entry_id"])["evidence_at_ms"] == ms
+  end
+
   test "follow_up record, window bounds, reschedule, due_only search, and follow_up_expired resolve",
        %{ctx: ctx, project_id: project_id, bft_agent_uuid: bft_agent_uuid} do
     :ok = SystemsClock.manual(epoch: ~U[2026-12-20 12:00:00.500Z])
@@ -930,5 +1083,34 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
 
     assert [%{"entry_id" => "bad-basis-row"} = bogus_entry] = bogus_res["entries"]
     refute Map.has_key?(bogus_entry, "follow_up_basis")
+  end
+
+  defp record!(args, ctx), do: args |> WorkspaceKnowledge.record(ctx) |> Jason.decode!()
+
+  defp source(tag, age_ms) do
+    %{
+      "ref" => "feishu://imc1/oc_1/om_#{tag}",
+      "timestamp" => SystemsClock.system_time(:millisecond) - age_ms
+    }
+  end
+
+  defp payload(entry_id) do
+    %{rows: [[payload]]} =
+      Repo.query!("SELECT payload FROM triage_context_entries WHERE entry_id = $1", [entry_id])
+
+    payload
+  end
+
+  defp assert_postpone_ignored(entry_id, ctx) do
+    ignored =
+      record!(
+        %{"supersedes_entry_id" => entry_id, "next_check_at" => "2026-12-20T15:00:00Z"},
+        ctx
+      )
+
+    assert %{"disposition" => "stale_ignored", "state" => "ignored"} = ignored
+    assert ignored["entry_id"] == entry_id
+    refute Map.has_key?(ignored, "next_check_at")
+    refute Map.has_key?(ignored, "subject")
   end
 end

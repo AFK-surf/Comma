@@ -1,5 +1,7 @@
 // Wave E-19C Inbox helpers: collaboration invitation row ids and display helpers (people/Invitations.tsx).
 
+import "ecma_string"
+
 ///|
 /// The Inbox row id of a collaboration invitation (`collaboration:<id>`, TaskRequestInbox.tsx:743): what
 /// `Route::InboxOpen` holds while an invitation is open in the detail pane.
@@ -107,7 +109,7 @@ pub fn request_arrivals(seen : Option[(String, Array[String])], ws : String, now
 ///|
 /// A request that arrived as its notification says it (`formatTaskRequestNotice`).
 pub fn request_arrival_of(r : IncomingRequestRow) -> RequestArrival {
-  let words = js_trim(r.content)
+  let words = ecma_string::trim(r.content)
   RequestArrival::{ id: r.id, name: if r.sender != "" { r.sender } else { r.email }, body: truncate_arrival_preview(if words != "" { words } else { r.title }, 160) }
 }
 
@@ -185,7 +187,7 @@ pub fn AppModel::inbox_badge_count(self : AppModel) -> Int {
 /// ellipsis (TaskRequestInbox.tsx:480, 396; message-notifications.ts `formatTaskRequestNotice`), never inside a
 /// character.
 pub fn truncate_arrival_preview(text : String, max_len : Int) -> String {
-  let t = js_trim(text)
+  let t = ecma_string::trim(text)
   if utf16_len(t) <= max_len {
     t
   } else {

@@ -7,6 +7,30 @@ import { stubProperty } from "@comma/test-utils/stub-property";
 type LoopNode = { label: string; self?: LoopNode };
 const ShowLoop = ({ node }: { node: LoopNode }) => <p>{node.label}</p>;
 
+const titleStateSections = (loading: boolean) => [
+  {
+    id: "account",
+    title: "",
+    items: [
+      {
+        id: "account.chatgpt",
+        title: "Account",
+        status: { label: "Connected", color: "success" as const, loading },
+        statusPlacement: "title" as const,
+        control: { type: "button" as const, label: "Disconnect", onPress: vi.fn() },
+      },
+      {
+        id: "account.idle",
+        title: "Idle account",
+        status: { label: "Off", color: "gray" as const },
+        statusPlacement: "title" as const,
+      },
+    ],
+  },
+];
+const slot = (text: string, name: string) =>
+  screen.getByText(text).closest(`[data-slot="${name}"]`);
+
 describe("SettingsPanel", () => {
   afterEach(() => {
     document.documentElement.removeAttribute("data-comma-reduced-motion");
@@ -106,9 +130,10 @@ describe("SettingsPanel", () => {
     expect(screen.getByRole("region", { name: "Telegram" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Telegram" })).not.toBeInTheDocument();
     expect(screen.getByText("@ada")).toBeInTheDocument();
-    // A live state reads in its dot's colour.
+    // A live state renders as the shared status pill badge with a checkmark icon.
     const connected = screen.getByText("Connected");
-    expect(connected.querySelector(".bg-utility-success-700")).not.toBeNull();
+    expect(connected).toHaveAttribute("data-slot", "settings-status");
+    expect(connected.querySelector("svg")).not.toBeNull();
     expect(screen.getByText("Telegram account").tagName).toBe("DT");
     expect(screen.getByText("Private chats only.")).toBeInTheDocument();
     expect(screen.getByTestId("provider-logo").parentElement).toHaveAttribute(
@@ -254,6 +279,22 @@ describe("SettingsPanel", () => {
     await userEvent.click(trigger);
     await userEvent.click(screen.getByRole("menuitem", { name: "Rename device" }));
     expect(rename).toHaveBeenCalledOnce();
+  });
+
+  it("reports a state beside the title and leaves the trailing edge to the buttons", () => {
+    const { rerender } = render(<SettingsPanel sections={titleStateSections(false)} />);
+    expect(slot("Connected", "settings-copy")).toContainElement(
+      screen.getByText("Account")
+    );
+    expect(slot("Connected", "settings-control")).toBeNull();
+    expect(slot("Disconnect", "settings-control")).not.toBeNull();
+    // A row with that state alone has no trailing column.
+    expect(
+      slot("Off", "settings-row")?.querySelector('[data-slot="settings-control"]')
+    ).toBeNull();
+    // The state keeps its words while it runs.
+    rerender(<SettingsPanel sections={titleStateSections(true)} />);
+    expect(slot("Connected", "settings-copy")).not.toBeNull();
   });
 
   it("renders a row again when its content takes an object that refers to itself", () => {

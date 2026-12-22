@@ -2,10 +2,10 @@
 // gzip's header, the archive's tree and the folders it opens closed; a CSV's decoding, delimiter, quoted fields, cut
 // and number columns; a JSON tree's rows for the branches open and its cap; JSON Lines as a table or records.
 
-import "ooxml_zip"
+import "zip"
 
 fn fpd_zip(parts : Array[(String, String)]) -> Bytes {
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   for p in parts {
     match z.add_file_stored(p.0, p.1.to_bytes()) {
       Ok(_) => ()
@@ -317,7 +317,7 @@ test "CH2 gzip empty member" {
   }
 }
 
-test "Deflate: overlapping copies and stored data cross the growing buffer and stop at the prefix limit" {
+test "gzip: overlapping copies and stored data taken out whole, a damaged member unread" {
   // Raw Deflate for 4096 repetitions of "abcd".
   let compressed = fpd_bytes([237, 195, 49, 13, 0, 0, 8, 3, 48, 173, 131, 249, 215, 128, 12, 158, 54, 105, 102, 27, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 245, 245, 1])
   let stored = Bytes::new(16389)
@@ -328,16 +328,25 @@ test "Deflate: overlapping copies and stored data cross the growing buffer and s
     stored[i + 5] = (97 + i % 4).to_byte()
   }
   for src in [compressed, stored] {
-    for limit in [0, 4096, 4097, 16384, 65536] {
-      match inflate_start(src, 0, src.length(), limit) {
-        Some(out) => {
-          debug_assert(out.length() == (if limit < 16384 { limit } else { 16384 }), "exact prefix")
-          for i in 0..<out.length() {
-            debug_assert(out[i].to_int() == 97 + i % 4, "preserve bytes across growth")
-          }
-        }
-        None => debug_assert(false, "valid Deflate")
-      }
+    let member = Bytes::new(10 + src.length() + 8)
+    for i, x in [31, 139, 8] {
+      member[i] = x.to_byte()
     }
+    for i in 0..<src.length() {
+      member[10 + i] = src[i]
+    }
+    match gunzip(member) {
+      Ok(out) => {
+        debug_assert(out.length() == 16384, "all of it")
+        for i in 0..<out.length() {
+          debug_assert(out[i].to_int() == 97 + i % 4, "its own bytes")
+        }
+      }
+      Err(_) => debug_assert(false, "valid Deflate")
+    }
+    // (cut in its middle; its first block of a kind there is none of)
+    debug_assert(gunzip(member.slice(0, 10 + src.length() / 2)) is Err(ArchiveError::ArchiveUnread), "cut")
+    member[10] = 7.to_byte()
+    debug_assert(gunzip(member) is Err(ArchiveError::ArchiveUnread), "damaged")
   }
 }

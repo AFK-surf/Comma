@@ -3,7 +3,7 @@
 
 import "comma_i18n"
 import "comma_ui"
-import "ooxml_zip"
+import "zip"
 import "signals"
 import "ui"
 import "view"
@@ -11,7 +11,7 @@ import "xml"
 
 // (an OOXML package, its parts stored: a test's large parts packed at once)
 fn op_package(parts : Array[(String, String)]) -> Bytes {
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   for p in parts {
     match z.add_file_stored(p.0, p.1.to_bytes()) {
       Ok(_) => ()
@@ -186,35 +186,37 @@ test "Office: a short Word document is one page of all its blocks" {
   debug_assert(t.query(view::Role::ScrollArea, label="office-preview-pages") is None, "no list of its own")
 }
 
-test "Office: the start of a deflated part is the part's own, however much of it is made" {
+test "Office: a long part is read from its start on, more each time, and not at all where it is damaged" {
   // (words that compress well, then ones that do not, so the blocks are of every kind)
   let sb = StringBuilder()
   let mut seed = 11
-  for i in 0..<9000 {
+  for i in 0..<220000 {
     seed = (seed * 1103515 + 12345) & 0x3FFFFFFF
     sb.write_string(if i % 3 == 0 { "<row r=\"\{i}\">" } else { "\{seed} " })
   }
   let words = sb.to_string()
+  debug_assert(words.length() > part_step, "past the first step")
   for level in [0, 1, 6, 9] {
-    let z = ooxml_zip::ZipWriter::new()
-    debug_assert(z.add_file_with_options("a", words.to_bytes(), ooxml_zip::WriteOptions::deflated(level)) is Ok(_), "packed at \{level}")
-    let data = z.finish().unwrap_or(Bytes::new(0))
-    let e = match ooxml_zip::ZipReader::open(data) {
-      Ok(r) => r.entries()[0]
-      Err(_) => {
-        debug_assert(false, "opened")
-        return
+    let w = zip::ZipWriter::new()
+    debug_assert(w.add_file_with_options("a", words.to_bytes(), zip::WriteOptions::deflated(level)) is Ok(_), "packed at \{level}")
+    let data = w.finish().unwrap_or(Bytes::new(0))
+    let handed = fn(b : Bytes, enough : Int) -> Array[(Int, Bool)] {
+      let out : Array[(Int, Bool)] = []
+      match zip::ZipReader::open(b) {
+        Ok(z) => part_start(z, "a", fn(src : String, whole : Bool) -> Bool {
+          debug_assert(words.starts_with(src), "level \{level}: the part's own first \{src.length()} bytes")
+          out.push((src.length(), whole))
+          out.length() >= enough
+        }, never)
+        Err(_) => debug_assert(false, "opened")
       }
+      out
     }
-    for most in [1, 2, 300, 33000, words.length() - 1, words.length(), words.length() + 5] {
-      let want = words.slice(0, if most < words.length() { most } else { words.length() })
-      match entry_start(data, e, most) {
-        Some(b) => debug_assert(b.to_string() == want, "level \{level}: the first \{most} bytes")
-        None => debug_assert(false, "level \{level}: \{most} bytes made")
-      }
-    }
-    // (cut off midway: damaged, unless enough came before)
-    debug_assert(inflate_start(data, 31, 40, 100000) is None, "level \{level}: cut off")
+    debug_assert(handed(data, 1) == [(part_step, false)], "level \{level}: no more than the first step where it is enough")
+    debug_assert(handed(data, 9) == [(part_step, false), (words.length(), true)], "level \{level}: then all of it")
+    // (its first block of a kind there is none of: its data after the 30-byte header and the name)
+    data[31] = 7.to_byte()
+    debug_assert(handed(data, 9).is_empty(), "level \{level}: damaged")
   }
 }
 
@@ -231,7 +233,7 @@ test "Office: a sheet far past what is inflated whole shows its first rows, the 
   }
   let junk = more.to_string()
   sheet.write_string(junk)
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   for p in [
     ("xl/workbook.xml", ct_head + "<workbook " + op_ns + "><sheets><sheet name=\"Big\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
     ("xl/_rels/workbook.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"w\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),

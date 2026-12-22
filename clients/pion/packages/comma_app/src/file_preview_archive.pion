@@ -6,6 +6,7 @@
 // its time its newest file's, siblings in Intl.Collator's numeric order.
 
 import "comma_app_state"
+import "flate"
 
 ///|
 /// The largest archive read whole (a TAR, a gzip) and the largest ZIP central directory (archive.ts
@@ -163,19 +164,6 @@ fn last_slash(s : String, before : Int) -> Int {
   -1
 }
 
-// --- CRC-32 (the Unicode path's check) --------------------------------------------------------------------------
-
-fn crc32(b : Bytes, start : Int, end : Int) -> Int64 {
-  let mut crc = 0xFFFFFFFFL
-  for i in start..<end {
-    crc = crc ^ b[i].to_int().to_int64()
-    for _k in 0..<8 {
-      crc = if (crc & 1L) != 0L { 0xEDB88320L ^ (crc >> 1) } else { crc >> 1 }
-    }
-  }
-  crc ^ 0xFFFFFFFFL
-}
-
 // --- ZIP --------------------------------------------------------------------------------------------------------
 
 // (where the End of Central Directory record is in `b`: the one whose comment runs to the end, else the last seen;
@@ -265,7 +253,7 @@ fn zip_directory(cd : Bytes, entries : Int64, most : Int) -> ParsedArchive {
             comp = le64(cd, pos)
           }
         } else if id == 0x7075 && n > 5 && cd[ex + 4].to_int() == 1 {
-          if le32(cd, ex + 5) == crc32(cd, name_start, name_end) {
+          if le32(cd, ex + 5) == flate::crc32_update_slice(0U, cd, name_start, name_end).to_int64() {
             unicode = Some(bytes_text(cd, ex + 9, ex + 4 + n))
           }
         }
@@ -541,9 +529,9 @@ fn gunzip(b : Bytes) -> Result[Bytes, ArchiveError] {
   match gzip_header(b) {
     None => Err(ArchiveError::ArchiveUnread)
     Some((_, _, _, start)) =>
-      match inflate_start(b, start, b.length() - 8, archive_max_unpacked + 1) {
-        Some(out) => if out.length() > archive_max_unpacked { Err(ArchiveError::ArchiveTooLarge) } else { Ok(out) }
-        None => Err(ArchiveError::ArchiveUnread)
+      match flate::deflate_decompress_prefix_slice(b, start, b.length() - 8, archive_max_unpacked) {
+        Ok((out, more)) => if more { Err(ArchiveError::ArchiveTooLarge) } else { Ok(out) }
+        Err(_) => Err(ArchiveError::ArchiveUnread)
       }
   }
 }

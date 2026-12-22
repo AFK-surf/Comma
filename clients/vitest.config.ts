@@ -1,6 +1,5 @@
 import { globSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { availableParallelism, totalmem } from "node:os";
 import { basename, resolve } from "node:path";
 import type { Plugin, UserConfig } from "vite";
 import tailwindcss from "@tailwindcss/vite";
@@ -18,9 +17,14 @@ import {
 } from "./vite/parse-failure-watch";
 import localGroupSelectors from "./vite/comma-tailwind";
 import { nativeCapabilityArtifacts } from "./vite/native-capability-artifacts";
+import { resolveSharedDomPoolOptions } from "./vite/shared-dom-pool";
 import { browserCommands } from "./packages/test-utils/src/browser-commands";
 import { browserTestFiles } from "./e2e/app-shell/browser-files.mjs";
-import { nodeRealmCommands } from "./e2e/ui-runtime/node-realm-host";
+import {
+  nodeRealmBuildConfig,
+  nodeRealmCommands,
+  webAppStubEntry,
+} from "./e2e/ui-runtime/node-realm-host";
 import { workerPreludeParameter } from "./e2e/ui-runtime/realm-names";
 
 declare module "vitest/browser" {
@@ -335,6 +339,18 @@ export const appShellPagesDir = process.env.COMMA_APP_SHELL_PAGES_DIR
       "node_modules/.cache",
       `app-shell-pages${process.env.COMMA_VITEST_CACHE_DIR ? `-${basename(process.env.COMMA_VITEST_CACHE_DIR)}` : ""}`
     );
+
+/** Sibling directory for the prebuilt web-app stub Node realm so its build never races appShellPagesDir. */
+const webAppStubDir = `${appShellPagesDir}-web-app-stub`;
+
+export function webAppStubBuild() {
+  return nodeRealmBuildConfig({
+    root: import.meta.dirname,
+    alias: testTransform.resolve.alias,
+    entry: webAppStubEntry,
+    outDir: webAppStubDir,
+  });
+}
 
 /**
  * The page each browser component test opens loads from one build of its
@@ -780,6 +796,11 @@ function browserProject(name: string, include: string[]) {
           ...nodeRealmCommands({
             root: import.meta.dirname,
             alias: testTransform.resolve.alias,
+            prebuiltDir:
+              process.env.COMMA_APP_SHELL_PAGES === "prebuilt" &&
+              process.env.COMMA_APP_SHELL_PAGES_DIR
+                ? webAppStubDir
+                : undefined,
           }),
         },
       },
@@ -787,20 +808,7 @@ function browserProject(name: string, include: string[]) {
   };
 }
 
-/**
- * A process that runs many jsdom files keeps the modules of all of them:
- * about 350 MB stay alive between files, and V8 collects the rest only as
- * the heap nears its limit. Memory, not CPU, bounds how many run at once. On
- * the 4.8 GB hosts that run Unit Test, four of them (at any heap limit) left
- * the system compressing memory and took longer than a process per file; two
- * with this limit ran the same files in under half that time. So one
- * runs per 2 GB of memory, and no more than the machine has CPUs.
- */
-const sharedDomHeapMb = 768;
-const sharedDomWorkers = Math.max(
-  1,
-  Math.min(availableParallelism(), Math.floor(totalmem() / 2 ** 31))
-);
+const sharedDomPoolOptions = resolveSharedDomPoolOptions();
 
 /** A unit project of jsdom test files (vitest.config.ts `sharedDomFiles`). */
 function domProject(
@@ -834,15 +842,9 @@ function domProject(
       include: files.include,
       exclude: files.exclude ?? [],
       isolate: files.isolate ?? true,
-      // A worker count of its own needs a group of its own, which runs after
-      // the other projects.
-      ...(files.isolate === false
-        ? {
-            execArgv: [`--max-old-space-size=${sharedDomHeapMb}`],
-            maxWorkers: sharedDomWorkers,
-            sequence: { groupOrder: 1 },
-          }
-        : {}),
+      // When memory bounds `jsdom-shared` tighter than the root worker cap,
+      // Vitest requires a separate `sequence.groupOrder` for its `maxWorkers`.
+      ...(files.isolate === false ? sharedDomPoolOptions : {}),
       setupFiles: [
         "./packages/test-utils/src/setup-network.ts",
         "./packages/test-utils/src/setup-clock.ts",

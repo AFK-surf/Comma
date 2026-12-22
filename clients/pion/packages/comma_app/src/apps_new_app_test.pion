@@ -40,7 +40,11 @@ test "apps P2-397: New app goes Home focused at the request's end, its wave once
 test "apps P2-397: the wave ends by itself, and with motion reduced it never plays" {
   ui::set_reduced_motion(Some(false))
   let (_, t) = new_app_from_apps()
-  t.run_shown(2000.0)
+  for tick in 1..<59 {
+    t.run_for(16.0)
+    debug_assert(t.query(view::Role::Group, label="composer-glint").is_some(), "Router lost the wave at \{32 + tick * 16} ms")
+  }
+  t.run_for(800.0)
   debug_assert(t.query(view::Role::Group, label="composer-glint") is None, "over by itself")
   t.dispose()
   ui::set_reduced_motion(Some(true))

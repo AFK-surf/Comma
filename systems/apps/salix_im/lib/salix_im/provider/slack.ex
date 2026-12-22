@@ -1176,15 +1176,28 @@ defmodule SalixIM.Provider.Slack do
          {:ok, %{"role" => "router"} = router} <-
            ProviderConnects.resolve_im_connect_inbound_agent(connect),
          true <- str(router["agent_id"]) == agent_id do
+      # A reply this Router posted after a person addressed another app shows
+      # the thread is still its own: the pending handoff ends.
+      reply_ts_us =
+        case SalixIM.SlackMessageMirror.Row.slack_ts_micros(str(result["ts"])) do
+          {:ok, ts_us} -> ts_us
+          :error -> nil
+        end
+
       case SlackRouterThreadParticipations.mark_participating(
              connect["group_id"],
              connect["connect_id"],
              connect["workspace_id"],
              connect["bot_user_id"],
              channel_id,
-             thread_ts
+             thread_ts,
+             reply_ts_us
            ) do
         :ok ->
+          :ok
+
+        # A send in a yielded thread is allowed and renews nothing.
+        {:error, :thread_yielded} ->
           :ok
 
         {:error, reason} ->

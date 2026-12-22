@@ -1,0 +1,21 @@
+import "comma_app_state"
+import "comma_core"
+
+test "document share: publish the inspected attachment even with a later file of the same name" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (_, _, b) = ntd_rig(sent)
+  let first = comma_app_state::ChatFile::{ message: "m1", index: 0, kind: "file", name: "plan.md", mime: "text/markdown", size: 40L, local: false, path: "", hosted: false }
+  b.wire.files = [first, comma_app_state::ChatFile::{ ..first, message: "m2", index: 1 }]
+  b.more_effect(comma_app_state::MoreCmd::PublishDocument("t", "plan.md", "m1", 0))
+  let mut seen = false
+  for c in sent {
+    match c {
+      comma_core::CoreCmd::Team(comma_core::TeamCmd::PublishDocumentShare(_, task, file, message, index)) => {
+        debug_assert((task, file, message, index) == ("t", "plan.md", "m1", 0), "published \{message} at \{index}")
+        seen = true
+      }
+      _ => ()
+    }
+  }
+  debug_assert(seen, "publish reached the core")
+}

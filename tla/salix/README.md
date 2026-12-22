@@ -191,6 +191,22 @@ installation fencing, ambient owner pins, command authority, and source-message
 deduplication stay in their existing seams. Signed-callback regression tests
 cover admission and cross-channel isolation.
 
+A person's message that addresses only one other Slack user records a pending
+handoff on the participation row. That user's app confirms it with its next
+post that does not mention this app, and the row becomes `yielded`. Unmentioned
+replies then leave the recipient lane and group triage until a later human
+mention. The yield takes priority over the legacy owner's continuation. Slack
+message times strictly order the pending address, the Router's replies, the
+yield, and the restoring mention, so a late or repeated callback cannot undo a
+newer transition. A leave ends a pending handoff and keeps the newest Slack
+time stored before it (the goodbye reply, for one). It sets no time of its own,
+so a leave with no timed message before it has no such bound. When the
+participation row cannot be read, a Router callback returns an error and Slack
+retries it, and the best-effort group triage observation stores nothing.
+The handoff changes callback admission only. It adds no owner, fence, or
+accepted-work transition, so the retained models do not change. Store and
+signed-callback regression tests cover it.
+
 Runaway retirement uses the fenced Session commit and transcript ACK. It
 abandons the current activation's reply obligations as failed. It does not
 acknowledge queued deliveries, grant provider-send authority, or claim that

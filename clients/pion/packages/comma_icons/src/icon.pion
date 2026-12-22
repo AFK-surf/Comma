@@ -119,3 +119,6 @@ pub fn worker_vendor(runtime : String, model : String) -> String {
     ""
   }
 }
+
+// ScreenDeviceFrame's custom TentPostureIcon, on Central's 24-unit frame.
+pub let tent_posture : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M5.5 17.5L12 5.5L18.5 17.5M3 20.5H21\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }

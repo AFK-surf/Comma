@@ -20,6 +20,26 @@ defmodule SalixIM.PhotonIMessage do
 
   @base_url "https://api.photon.codes"
   @max_image_bytes 20 * 1024 * 1024
+  @max_model_image_source_bytes 10 * 1024 * 1024
+  @model_image_timeout_ms 8_000
+  # Static image formats accepted by `SalixMedia.ImageInput` and all LLM providers
+  # after conversion. GIF is excluded from group auto-attach because animated GIFs
+  # are rejected by providers and common as group stickers.
+  @model_image_mimes MapSet.new(
+                       ~w(image/png image/jpeg image/webp image/heic image/heif image/bmp image/x-ms-bmp image/tiff image/avif)
+                     )
+  @model_image_extensions %{
+    ".png" => "image/png",
+    ".jpg" => "image/jpeg",
+    ".jpeg" => "image/jpeg",
+    ".webp" => "image/webp",
+    ".heic" => "image/heic",
+    ".heif" => "image/heif",
+    ".bmp" => "image/bmp",
+    ".tif" => "image/tiff",
+    ".tiff" => "image/tiff",
+    ".avif" => "image/avif"
+  }
   # Photon documents a 100 MiB default limit per uploaded file (Advanced
   # iMessage attachments). The v2 OpenAPI names only 413 PAYLOAD_TOO_LARGE.
   # The same cap bounds an inbound download.
@@ -534,10 +554,37 @@ defmodule SalixIM.PhotonIMessage do
     do: {String.replace(text, <<0>>, ""), [], []}
 
   # iMessage reports a voice memo as an `audio/*` attachment. The v2 schema
-  # also reserves a `voice` content type with the same attachment ID.
+  # also reserves `voice` and `sticker` content types with the same attachment ID.
   def parse_content(%{"type" => type, "attachmentId" => id})
-      when type in ["attachment", "voice"] and is_binary(id) and id != "",
+      when type in ["attachment", "voice", "sticker"] and is_binary(id) and id != "",
       do: {nil, [%{"attachment_id" => id}], []}
+
+  def parse_content(%{"type" => "app"} = content) do
+    layout = if is_map(content["layout"]), do: content["layout"], else: %{}
+
+    text_parts =
+      [
+        layout["title"],
+        layout["subtitle"],
+        layout["imageTitle"],
+        layout["imageSubtitle"],
+        content["fallbackText"],
+        content["url"]
+      ]
+      |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+      |> Enum.map(&(&1 |> String.replace(<<0>>, "") |> String.trim()))
+      |> Enum.uniq()
+
+    text = if text_parts == [], do: nil, else: Enum.join(text_parts, " — ")
+
+    attachments =
+      case layout["imageAttachmentId"] do
+        id when is_binary(id) and id != "" -> [%{"attachment_id" => id}]
+        _ -> []
+      end
+
+    {text, attachments, []}
+  end
 
   def parse_content(%{"type" => "group", "parts" => parts}) when is_list(parts) do
     parsed = Enum.map(parts, &parse_content/1)
@@ -843,6 +890,147 @@ defmodule SalixIM.PhotonIMessage do
   def download_attachment(_agent_id, _attachment_id, _max_bytes),
     do: {:error, :imessage_image_unavailable}
 
+  @doc """
+  Streams an attachment directly into memory up to `max_bytes` without writing
+  to blob storage. Intended for stateless, short-lived inspection such as group
+  reply image previews.
+  """
+  def download_attachment_bytes(
+        attachment_id,
+        max_bytes \\ @max_model_image_source_bytes,
+        opts \\ []
+      )
+
+  def download_attachment_bytes(attachment_id, max_bytes, opts)
+      when is_binary(attachment_id) and attachment_id != "" and is_integer(max_bytes) and
+             max_bytes > 0 do
+    timeout_ms = Keyword.get(opts, :timeout_ms, @model_image_timeout_ms)
+
+    with :ok <- require_configured() do
+      response =
+        Req.get(url("/attachments/#{URI.encode_www_form(attachment_id)}/content"),
+          headers: headers(),
+          retry: false,
+          redirect: false,
+          decode_body: false,
+          receive_timeout: SystemsClock.timeout(timeout_ms),
+          plug: req_options()[:plug],
+          into: fn {:data, chunk}, {req, resp} ->
+            size = (resp.private[:photon_bytes] || 0) + byte_size(chunk)
+
+            cond do
+              resp.status != 200 ->
+                {:halt, {req, Req.Response.put_private(resp, :photon_error, true)}}
+
+              size > max_bytes ->
+                {:halt,
+                 {req,
+                  Req.Response.put_private(resp, :photon_error, {:size_limit, size, max_bytes})}}
+
+              true ->
+                chunks = [chunk | resp.private[:photon_chunks] || []]
+
+                resp =
+                  resp
+                  |> Req.Response.put_private(:photon_bytes, size)
+                  |> Req.Response.put_private(:photon_chunks, chunks)
+
+                {:cont, {req, resp}}
+            end
+          end
+        )
+
+      case response do
+        {:ok, %{status: 200, private: private}} when not is_map_key(private, :photon_error) ->
+          bytes =
+            private |> Map.get(:photon_chunks, []) |> Enum.reverse() |> IO.iodata_to_binary()
+
+          {:ok, bytes}
+
+        {:ok, %{private: %{photon_error: {:size_limit, _, _} = limit}}} ->
+          {:error, limit}
+
+        _ ->
+          {:error, :imessage_image_unavailable}
+      end
+    end
+  end
+
+  def download_attachment_bytes(_attachment_id, _max_bytes, _opts),
+    do: {:error, :imessage_image_unavailable}
+
+  @doc """
+  Fetches a static image attachment from Photon and prepares a bounded preview
+  (converting HEIC/HEIF/BMP/TIFF/AVIF and scaling large images via
+  `SalixMedia.ImageInput`) suitable for inline multimodal LLM input.
+  """
+  def fetch_image_for_model(attachment_id, opts \\ [])
+
+  def fetch_image_for_model(attachment_id, opts)
+      when is_binary(attachment_id) and attachment_id != "" do
+    get_fun = Keyword.get(opts, :get_attachment, &get_attachment/1)
+    download_fun = Keyword.get(opts, :download_bytes, &download_attachment_bytes/3)
+    prepare_fun = Keyword.get(opts, :prepare_image, &SalixMedia.ImageInput.prepare/2)
+    max_source_bytes = Keyword.get(opts, :max_source_bytes, @max_model_image_source_bytes)
+
+    with {:ok, meta} <- get_fun.(attachment_id),
+         :ok <- check_model_image_size(meta["size"], max_source_bytes),
+         {:ok, mime} <- model_image_mime(meta["content_type"], meta["name"]),
+         {:ok, bytes} <- download_fun.(attachment_id, max_source_bytes, opts),
+         {:ok, preview, preview_mime} <- prepare_fun.(bytes, mime) do
+      {:ok,
+       %{
+         attachment_id: attachment_id,
+         mime: preview_mime,
+         data: preview,
+         name: meta["name"]
+       }}
+    end
+  end
+
+  def fetch_image_for_model(_attachment_id, _opts), do: {:error, :imessage_image_unavailable}
+
+  defp check_model_image_size(size, max_bytes) when is_integer(size) and size > max_bytes,
+    do: {:error, :oversized}
+
+  defp check_model_image_size(_size, _max_bytes), do: :ok
+
+  defp model_image_mime(content_type, name) do
+    normalized = normalize_image_mime(content_type)
+
+    cond do
+      is_binary(normalized) and MapSet.member?(@model_image_mimes, normalized) ->
+        {:ok, normalized}
+
+      normalized in [nil, "", "application/octet-stream"] ->
+        extension_image_mime(name)
+
+      true ->
+        {:error, :unsupported_format}
+    end
+  end
+
+  defp normalize_image_mime(value) when is_binary(value) do
+    case value |> String.split(";", parts: 2) |> hd() |> String.trim() |> String.downcase() do
+      "image/jpg" -> "image/jpeg"
+      "" -> nil
+      other -> other
+    end
+  end
+
+  defp normalize_image_mime(_value), do: nil
+
+  defp extension_image_mime(name) when is_binary(name) do
+    ext = name |> String.trim() |> Path.extname() |> String.downcase()
+
+    case Map.fetch(@model_image_extensions, ext) do
+      {:ok, mime} -> {:ok, mime}
+      :error -> {:error, :unsupported_format}
+    end
+  end
+
+  defp extension_image_mime(_name), do: {:error, :unsupported_format}
+
   # ---- send ----
 
   @doc """
@@ -1029,13 +1217,19 @@ defmodule SalixIM.PhotonIMessage do
   def get_message(_message_id), do: {:error, {:photon, 404, %{"code" => "MESSAGE_NOT_FOUND"}}}
 
   @doc """
-  Starts (`true`) or stops (`false`) the line's typing indicator in a Space.
+  Starts (`true`) or stops (`false`) the line's typing indicator in a Space
+  via `POST /messages` with `content.type == "typing"`.
   Photon answers 202 and does not refresh it: the caller repeats `true`.
   The request waits at most 2 seconds, because typing is presentation only.
   """
   def set_typing(sender_id, space_id, typing?) when is_boolean(typing?) do
-    case request(:post, "/spaces/#{URI.encode_www_form(space_id)}/typing",
-           json: %{"senderId" => sender_id, "typing" => typing?},
+    case request(:post, "/messages",
+           json: %{
+             "senderId" => sender_id,
+             "spaceId" => space_id,
+             "content" => %{"type" => "typing", "active" => typing?}
+           },
+           timeout_ms: 2_000,
            receive_timeout: SystemsClock.timeout(2_000),
            connect_options: [timeout: 2_000]
          ) do
@@ -1177,35 +1371,43 @@ defmodule SalixIM.PhotonIMessage do
     deadline = SystemsClock.monotonic_time(:millisecond) + @send_budget_ms
     result = post_message(body, key, deadline, 1)
 
-    # This observed v2 refusal is narrower than SPACE_NOT_SENDABLE alone.
-    # It proves that the first send was rejected. Never downgrade an ambiguous send.
+    # These observed v2 refusals prove that the reply send was rejected before
+    # dispatch. Never downgrade an ambiguous send.
     case result do
       {:error,
        {:photon, 409,
         %{"code" => "SPACE_NOT_SENDABLE", "detail" => "Replies are not supported for this Space"} =
             problem}}
       when is_binary(parent_id) ->
-        case content["type"] do
-          type when type in ["text", "attachment"] ->
-            fallback_key =
-              if is_binary(explicit_key) and explicit_key != "",
-                do: binary_part(explicit_key, 0, min(byte_size(explicit_key), 58)) <> "-plain",
-                else: nil
+        reply_fallback_or_reject(sender_id, space_id, content, explicit_key, since, problem)
 
-            with {:ok, message} <-
-                   send_content(sender_id, space_id, content, nil, fallback_key, since) do
-              {:ok, Map.put(message, "reply_fallback", "ordinary_message")}
-            end
-
-          "reaction" ->
-            reaction_unsupported(problem)
-        end
+      {:error, {:photon, 422, %{"code" => "MESSAGE_TYPE_UNSUPPORTED"} = problem}}
+      when is_binary(parent_id) ->
+        reply_fallback_or_reject(sender_id, space_id, content, explicit_key, since, problem)
 
       {:error, {:photon, 422, %{"code" => "UNSUPPORTED_CONTENT"} = problem}} ->
         if content["type"] == "reaction", do: reaction_unsupported(problem), else: sent(result)
 
       _ ->
         result |> sent() |> offer_resend(content, key, since, parent_id)
+    end
+  end
+
+  defp reply_fallback_or_reject(sender_id, space_id, content, explicit_key, since, problem) do
+    case content["type"] do
+      type when type in ["text", "attachment"] ->
+        fallback_key =
+          if is_binary(explicit_key) and explicit_key != "",
+            do: binary_part(explicit_key, 0, min(byte_size(explicit_key), 58)) <> "-plain",
+            else: nil
+
+        with {:ok, message} <-
+               send_content(sender_id, space_id, content, nil, fallback_key, since) do
+          {:ok, Map.put(message, "reply_fallback", "ordinary_message")}
+        end
+
+      "reaction" ->
+        reaction_unsupported(problem)
     end
   end
 

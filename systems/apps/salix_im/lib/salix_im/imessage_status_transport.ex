@@ -1,7 +1,8 @@
 defmodule SalixIM.IMessageStatusTransport do
   @moduledoc """
   Native iMessage typing indicator for a Comma-managed Photon private chat,
-  through `POST /spaces/{spaceId}/typing` (`SalixIM.PhotonIMessage.set_typing/3`).
+  through `POST /messages` with `content.type == "typing"`
+  (`SalixIM.PhotonIMessage.set_typing/3`).
   It is presentation only, not an agent tool or message egress.
 
   The managed connect is the authority: the target must be its bound Space,
@@ -16,7 +17,7 @@ defmodule SalixIM.IMessageStatusTransport do
     connect["provider"] == "imessage" and connect["runtime_mode"] == "photon" and
       connect["status"] == "connected" and is_nil(connect["deleted_at"]) and
       is_nil(connect["disabled_at"]) and IMessage.current_transport?(connect) and
-      target["chat_type"] == "private" and target["message_transport"] != "sms" and
+      target["chat_type"] == "private" and imessage_transport?(target["message_transport"]) and
       nonblank?(connect["bot_user_id"]) and nonblank?(target["chat_id"]) and
       target["chat_id"] == connect["managed_chat_id"]
   end
@@ -49,6 +50,16 @@ defmodule SalixIM.IMessageStatusTransport do
   end
 
   defp nonblank?(value), do: is_binary(value) and value != ""
+
+  defp imessage_transport?(transport) when is_binary(transport) do
+    case transport |> String.trim() |> String.downcase() do
+      "" -> true
+      "imessage" -> true
+      _other -> false
+    end
+  end
+
+  defp imessage_transport?(_transport), do: true
 
   defp observe(result, started) do
     outcome =

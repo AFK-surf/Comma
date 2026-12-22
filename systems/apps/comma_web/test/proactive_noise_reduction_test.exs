@@ -3,6 +3,7 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.CommaWeb", "Elixir.Comma"]
 
   import Comma.WorkspaceTestSupport
+  import Ecto.Query, only: [from: 2]
 
   alias Comma.{
     Accounts,
@@ -801,6 +802,7 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
              "automatic" => true,
              "account_id" => "src-gmail",
              "state" => "active",
+             "home_message_id" => "msg-alert-#{i}",
              "subject" => "#{alert_title} ##{i}",
              "source_url" => "https://mail.google.com/mail/u/0/#inbox/alert#{i}",
              "decision" => %{"decision" => "notify", "decided_at" => old_ms + i * 1_000},
@@ -1101,6 +1103,135 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
       assert Repo.get!(MemberSourceItem, rec_later_1.id).attention["outcome"] == "routed"
       assert_direct_home_signal_persisted!(group_id, home, rec_later_1)
     end
+  end
+
+  test "the log says why each matter was disposed of, without the matter's text" do
+    {:ok, owner} =
+      Accounts.create_user(%{
+        "email" => "dispose-log-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_ready_workspace!(owner, %{"name" => "Dispose Log Test"})
+    {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+    profile = profile |> Ecto.Changeset.change(timezone: "Asia/Singapore") |> Repo.update!()
+    {:ok, workspace, ctx, home} = HomeMail.context(owner, %{}, workspace["default_group_id"])
+    day = advance_to_local_time!("Asia/Singapore", 14, 0)
+
+    Repo.insert!(%MemberSourceState{
+      profile_id: profile.id,
+      source_id: "src-slack",
+      toolkit: "slack",
+      app: "Slack",
+      current_keys: ~w(unlinked named unclear failing late night),
+      attempted_at: day,
+      collected_at: day,
+      baseline_at: day
+    })
+
+    log = fn screened, at, opts ->
+      {:ok, conv} = Conversations.get_group_conversation_record(ctx.group_id, home)
+      {:ok, _history, tail} = ProactiveDirectHome.snapshot_history(ctx.group_id, home)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        Delivery.route_screened(
+          workspace,
+          ctx,
+          home,
+          profile,
+          conv,
+          screened,
+          DateTime.to_unix(at, :millisecond),
+          3,
+          [snapshot_tail_seq: tail] ++ opts
+        )
+      end)
+      |> String.split("\n")
+      |> Enum.filter(&(&1 =~ ~r/disposed|settled_invalid/))
+      |> Enum.join("\n")
+    end
+
+    unlinked = insert_pool_item!(profile.id, "unlinked", "Private title", day)
+    named = insert_pool_item!(profile.id, "named", "Private title", day)
+
+    unclear =
+      profile.id
+      |> insert_pool_item!("unclear", "Private title", day)
+      |> Ecto.Changeset.change(
+        attention: %{"outcome" => "retry", "attempts" => 2, "failures" => 1}
+      )
+      |> Repo.update!()
+
+    day_log =
+      log.(
+        [
+          signal_handoff(unlinked, "none", "Private message", day),
+          signal_handoff(named, "named", "Private message", day),
+          {Delivery.view(unclear), {:ok, :unclear}}
+        ],
+        day,
+        []
+      )
+
+    assert day_log =~ "outcome=:quiet reason=not_routable"
+    assert day_log =~ "outcome=:routed reason=routed"
+    assert day_log =~ "attempts=3 failures=1 reason=unclear"
+    refute day_log =~ "Private"
+
+    # Another consumer resolved the matter meanwhile: the late retry settles nothing.
+    Repo.update_all(from(i in MemberSourceItem, where: i.id == ^unclear.id),
+      set: [attention: %{"outcome" => "resolved"}]
+    )
+
+    assert log.([{Delivery.view(unclear), {:ok, :unclear}}], day, []) == ""
+
+    # The job's time ends before the handoff starts, or once it holds the item's row.
+    late = insert_pool_item!(profile.id, "late", "Private title", day)
+    test_pid = self()
+
+    for {left_ms, locked_ms} <- [{0, 0}, {12_000, 8_000}] do
+      handler = {__MODULE__, :late, left_ms}
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:comma, :repo, :query],
+          fn _event, _measurements, %{query: query}, _config ->
+            if self() == test_pid and query =~ "FOR SHARE" do
+              :telemetry.detach(handler)
+              SystemsClock.advance(locked_ms)
+            end
+          end,
+          nil
+        )
+
+      late_log =
+        log.([signal_handoff(late, "named", "Private message", day)], day,
+          job_deadline_ms: SystemsClock.monotonic_time(:millisecond) + left_ms
+        )
+
+      :telemetry.detach(handler)
+      assert late_log =~ "outcome=:deferred reason=out_of_time"
+      assert length(String.split(late_log, "proactive_check disposed")) == 2
+      refute late_log =~ "Private"
+      assert is_nil(Repo.get!(MemberSourceItem, late.id).attention)
+    end
+
+    # A failed Home call returns an error that names the matter it was given.
+    failing = insert_pool_item!(profile.id, "failing", "Private title", day)
+    {matter, {:ok, {:handoff, item, message}}} = signal_handoff(failing, "named", "Private", day)
+    item = Map.put(item, "reason", {"Private secret payload"})
+    failed_log = log.([{matter, {:ok, {:handoff, item, message}}}], day, [])
+
+    assert failed_log =~ "outcome=:error reason=route_failed"
+    assert length(String.split(failed_log, "proactive_check disposed")) == 2
+    refute failed_log =~ "Private"
+
+    night = advance_to_local_time!("Asia/Singapore", 23, 30)
+    held = insert_pool_item!(profile.id, "night", "Private title", night)
+    night_log = log.([signal_handoff(held, "named", "Private message", night)], night, [])
+
+    assert night_log =~ "outcome=:deferred reason=quiet_hours"
+    refute night_log =~ "Private"
   end
 
   defp assert_direct_home_signal_persisted!(group_id, home, rec) do

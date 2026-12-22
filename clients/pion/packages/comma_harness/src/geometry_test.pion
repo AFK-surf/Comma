@@ -1,0 +1,17 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "sidebarConversationOpen follows a task panel, not an empty sidebar" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_for(500.0)
+  debug_assert(m.right_sidebar_open.get() && !sidebar_conversation_open(t), "a new tab has no conversation")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-q4")))
+  t.run_for(500.0)
+  debug_assert(m.right_sidebar_open.get() && sidebar_conversation_open(t), "the mounted task is a conversation")
+  t.dispose()
+}

@@ -29,6 +29,10 @@ vi.mock("electron-log/main", () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+const types = (written: Record<string, unknown>[]) => written.map((f) => f.type);
+const allowed = (written: Record<string, unknown>[]) =>
+  written.filter((f) => f.type === "set_allow_sensitive").map((f) => f.allow);
+
 function makeFakeChild() {
   const written: Record<string, unknown>[] = [];
   const stdoutListeners: Array<(chunk: Buffer | string) => void> = [];
@@ -236,7 +240,8 @@ describe("SkydiveHost", () => {
     const pending = await host.login();
     expect(pending.status).toBe("pending");
     expect(fake.written[0]?.type).toBe("configure");
-    expect(fake.written[1]?.type).toBe("auth_login");
+    expect(fake.written[1]).toEqual({ type: "set_allow_sensitive", allow: false });
+    expect(fake.written[2]?.type).toBe("auth_login");
     host.control("pause", "");
     expect(fake.written.at(-1)).toEqual({ type: "pause" });
 
@@ -789,7 +794,10 @@ describe("SkydiveClient and QuickCuaRouter", () => {
     gate.resolve();
     expect(await start).toBe(false);
     expect((await auth).status).toBe("signed_out");
-    expect(fake.written.map((frame) => frame.type)).toEqual(["configure"]);
+    expect(fake.written.map((frame) => frame.type)).toEqual([
+      "configure",
+      "set_allow_sensitive",
+    ]);
     host.close();
   });
 
@@ -803,6 +811,7 @@ describe("SkydiveClient and QuickCuaRouter", () => {
     await start;
     expect(fake.written.map((frame) => frame.type)).toEqual([
       "configure",
+      "set_allow_sensitive",
       "auth_set",
       "start",
     ]);
@@ -1048,6 +1057,31 @@ describe("SkydiveClient and QuickCuaRouter", () => {
       host.close();
     }
   );
+
+  it("tells every helper, before it starts, whether forbidden targets are allowed", async () => {
+    const { client, host, first, second } = listeningClient();
+    client.listen(1);
+    await settle();
+    expect(types(first.written).indexOf("set_allow_sensitive")).toBeLessThan(
+      types(first.written).indexOf("start")
+    );
+    expect(allowed(first.written)).toEqual([false]);
+    host.setAllowSensitive(true);
+    host.setAllowSensitive(true);
+    expect(allowed(first.written)).toEqual([false, true]);
+    await client.stop();
+    first.emitExit();
+    client.listen(2);
+    await settle();
+    expect(allowed(second.written)).toEqual([true]);
+    expect(types(second.written).indexOf("set_allow_sensitive")).toBeLessThan(
+      types(second.written).indexOf("start")
+    );
+    host.setAllowSensitive(false);
+    expect(allowed(second.written)).toEqual([true, false]);
+    client.shutDown();
+    host.close();
+  });
 
   it("accepts the first snapshot from a restarted helper after stop", async () => {
     const { client, host, commands, first, second } = listeningClient();

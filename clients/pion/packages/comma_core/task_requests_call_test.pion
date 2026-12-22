@@ -200,3 +200,21 @@ test "requests call: a change asked with no session fails at once, as `change` d
   h.cmd(CoreCmd::Extra(ExtraCmd::SetOwnAuto(true)))
   debug_assert(h.core.extra().request_failed("own") == Some("offline") && lv_count(h, "PATCH", "/v1/comma/workspaces/ws_1/task-request-own") == 0, "failed, nothing sent")
 }
+
+test "request acceptance keeps station refusal details" {
+  for reason in ["device_offline", "station_outdated", "task_running", "sandbox_not_running", "cloud_vm_not_running", "other"] {
+    let h = tq_call_host()
+    tq_accept(h)
+    debug_assert(h.respond("POST", TQ_ACCEPT, 422, "{\"error\":\"task_run_refused\",\"reason\":\"" + reason + "\",\"message\":\"try later\"}"), "refused")
+    debug_assert(h.core.extra().request_failed("task_request:r1") == Some("task_run_refused:" + reason + ":try later"), "keeps the reason " + reason)
+  }
+}
+
+test "request acceptance sends the Connector id and runtime model to Salix" {
+  let h = tq_call_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::AcceptTaskRequestOn("r1", comma_protocol::AcceptPlace::PlaceStation("dev-2", "codex", "gpt-a", "high"))))
+  match h.find("POST", TQ_ACCEPT) {
+    Some(r) => debug_assert(r.req.body == Some("{\"to\":\"task\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev-2\"},\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"gpt-a\",\"reasoning_effort\":\"high\"}}"), r.req.body.unwrap_or(""))
+    None => debug_assert(false, "accept sent")
+  }
+}

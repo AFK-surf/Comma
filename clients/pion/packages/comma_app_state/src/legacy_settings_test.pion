@@ -46,7 +46,13 @@ fn ls_json_text(v : json::Json) -> String {
 }
 
 test "legacy settings: each file gives what the old app read from it, nothing from one it read as defaults alone" {
-  for r in ls_rows() {
+  let rows = ls_rows()
+  for fixture in rows {
+    // Preserve the Electron oracle above. A future top-level key now leaves
+    // the same preferences as the otherwise identical "every key changed" file.
+    let r = if fixture.name == "an unknown key" {
+      LsRow::{ ..rows[2], name: fixture.name, text: fixture.text }
+    } else { fixture }
     let got = legacy_settings(r.text)
     debug_assert(got.valid == r.valid, r.name + ": valid")
     for want in r.prefs {
@@ -65,7 +71,14 @@ test "legacy settings: each file gives what the old app read from it, nothing fr
       }
       debug_assert(found, r.name + ": " + want.0 + " taken")
     }
-    debug_assert(got.prefs.length() == r.prefs.length(), r.name + ": only those keys, got \{got.prefs.length()}")
+    let client = r.valid && r.name != "no client settings (shell only)"
+    if client {
+      let value = if r.name == "every key changed" || r.name == "an unknown key" { "true" } else { "false" }
+      for k in ["voiceLabsEnabled", "routerProfileNoticeSeen"] {
+        debug_assert(ls_pref_of(got, k) == Some(value), r.name + ": " + k)
+      }
+    }
+    debug_assert(got.prefs.length() == r.prefs.length() + (if client { 2 } else { 0 }), r.name + ": only those keys, got \{got.prefs.length()}")
     debug_assert(got.desk.length() == r.desk.length(), r.name + ": desktop keys")
     for want in r.desk {
       let mut found = false
@@ -88,7 +101,7 @@ test "legacy settings: an app shortcut of three keys is taken whole, the rest to
   debug_assert(!got.skipped.contains("appShortcutOverrides.go-drive"), "the three-key sequence taken")
   // (was: `computerMesh` and `sidebarNavOrder` named as left too; now this app keeps both (`computerMesh` as said,
   // `railOrder`), as the settings-import review asked: only what this app has no place for is named)
-  for k in ["voiceLabsEnabled", "routerProfileNoticeSeen", "proactivity", "notchSideWidth"] {
+  for k in ["proactivity", "notchSideWidth"] {
     debug_assert(got.skipped.contains(k), k + ": nothing here holds it")
   }
   debug_assert(!got.skipped.contains("computerMesh") && !got.skipped.contains("sidebarNavOrder"), "both kept, not left")
@@ -171,4 +184,26 @@ test "legacy settings: Quick Chat's chord that carries tap too taken as a chord;
     v
   }
   debug_assert(chord.valid && got(chord) == "Ctrl+J" && got(tap) == "tap:meta", "chord: " + got(chord) + ", tap: " + got(tap))
+}
+
+test "legacy settings: future fields do not discard privacy or router choices" {
+  let src = ls_client(2, "\"usageAnalyticsEnabled\": true", "\"usageAnalyticsEnabled\": false, \"routerThreadsEnabled\": true, \"showThreadRepliesInMain\": true, \"quickControlComputerEngine\": \"skydive\", \"futureFeature2027\": {\"enabled\": true}")
+  let got = legacy_settings(src)
+  debug_assert(got.valid && legacy_usage_analytics(got) == Some(false), "opt-out retained")
+  debug_assert(ls_pref_of(got, router_threads_pref) == Some("true") && ls_pref_of(got, thread_replies_in_main_pref) == Some("true") && ls_pref_of(got, "quickControlComputerEngine") == Some("skydive"), "known settings retained")
+  debug_assert(!legacy_settings(src.replace("\"routerThreadsEnabled\": true", "\"routerThreadsEnabled\": 1")).valid, "known switch is strict")
+}
+
+test "new nested Electron settings preserve known values and ignore future shortcuts" {
+  let base = ls_rows()[2].text
+  for field in ["appearance", "proactivity", "appShortcutOverrides"] {
+    let key = "\"" + field + "\": {"
+    let src = base.replace(key, key + "\"futureFeature2027\":{\"enabled\":true},")
+    let got = legacy_settings(src)
+    debug_assert(src != base && got.valid && legacy_usage_analytics(got) == Some(false), field + " preserves opt-out")
+    debug_assert(got.prefs == legacy_settings(base).prefs, "only known settings imported")
+  }
+  for bad in [base.replace("\"customChroma\": 0.1", "\"customChroma\": false"), base.replace("\"sensorEnabled\": true", "\"sensorEnabled\": 1"), base.replace("\"new-task\": null", "\"new-task\": 123")] {
+    debug_assert(bad != base && !legacy_settings(bad).valid, "known nested settings remain strict")
+  }
 }

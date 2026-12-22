@@ -284,7 +284,9 @@ function WorkspaceAgentModelsSection({ model }: { model: WorkspaceAgentModelsMod
                     agent.model_display_name || agent.model,
                     agent.source === "platform_default"
                       ? messages.admin_platform_default()
-                      : null,
+                      : agent.source === "org_policy"
+                        ? messages.admin_org_policy_model()
+                        : null,
                     agent.provider,
                     agent.agent_id,
                   ]

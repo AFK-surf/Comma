@@ -13,6 +13,7 @@ http1 = { workspace = true }
 base64 = { workspace = true }
 crypto = { workspace = true }
 netaddr = { workspace = true }
+websocket = { workspace = true }
 comma_tls = { workspace = true }
 comma_mesh = { workspace = true }
 

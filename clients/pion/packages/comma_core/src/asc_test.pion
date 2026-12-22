@@ -1,0 +1,170 @@
+import "comma_protocol"
+
+let asc_base : String = "/v1/comma/workspaces/w/plugins/app-store-connect/"
+let asc_ok : String = "{\"plugin_enabled\":true,\"connected\":true,\"needs_reauthorization\":false,\"has_vendor_number\":false,\"default_app_id\":\"a\",\"default_app_name\":null,\"default_bundle_id\":null,\"apps\":[{\"id\":\"a\",\"name\":\"A\",\"bundle_id\":\"org.example.a\"},{\"id\":\"b\",\"name\":\"B\",\"bundle_id\":\"org.example.b\"}]}"
+let asc_lines : String = "{\"app_id\":\"a\",\"cached\":false,\"items\":[{\"view\":\"aso\",\"text\":\"2\",\"tone\":\"attention\"}]}"
+
+fn asc_host() -> FakeHost {
+  let h = pr_host()
+  h.core.current_workspace = Some("w")
+  h.cmd(CoreCmd::Asc("w", "en", "show", ""))
+  h
+}
+
+fn asc_pending_id(h : FakeHost, suffix : String) -> Int {
+  for r in h.waiting() {
+    if r.req.path == asc_base + suffix { return r.id }
+  }
+  panic("expected request " + suffix)
+}
+
+test "ASC coalesces reads, retains lines on failure and hides them on revocation" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", ""))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(!h.respond("GET", asc_base + "status", 200, asc_ok), "single flight")
+  let path = asc_base + "summary?app_id=a&locale=en"
+  debug_assert(h.respond("GET", path, 200, asc_lines), "summary")
+  for _ in 0..<2 { h.cmd(CoreCmd::Asc("w", "en", "refresh", "")) }
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "reload")
+  debug_assert(h.respond("GET", path + "&refresh=1", 502, "{}"), "skip cache")
+  debug_assert(h.core.asc().stale && h.core.asc().summary.is_some(), "kept")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", ""))
+  debug_assert(h.respond("GET", asc_base + "status", 409, "{\"error\":\"reauthorization_required\"}"), "expected pending request")
+  debug_assert(h.core.asc().status is None && h.core.asc().summary is None && h.core.asc().problem == Some(comma_protocol::AscProblem::Reauthorize), "revoked")
+}
+
+test "ASC old summary cannot follow an app change, workspace change or logout" {
+  let h = asc_host()
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "expected pending request")
+  let old_summary = asc_pending_id(h, "summary?app_id=a&locale=en")
+  h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
+  debug_assert(h.respond("POST", asc_base + "default-app", 200, "{}"), "changed")
+  h.answer_id(old_summary, 200, [], asc_lines.to_bytes())
+  debug_assert(h.core.asc().summary is None, "old app discarded")
+  let old_status = asc_pending_id(h, "status")
+  h.cmd(CoreCmd::SelectWorkspace("other"))
+  h.answer_id(old_status, 200, [], asc_ok.to_bytes())
+  debug_assert(h.core.asc().workspace != "w", "different workspace")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.asc().status is None, "signed out")
+}
+
+test "ASC connect opens only the returned group conversation and coalesces clicks" {
+  let h = asc_host()
+  debug_assert(h.respond("GET", asc_base + "status", 403, "{\"error\":\"not_connected\"}"), "expected pending request")
+  for _ in 0..<2 { h.cmd(CoreCmd::Asc("w", "en", "connect", "")) }
+  debug_assert(h.respond("POST", asc_base + "connect", 200, "{\"status\":\"task_started\",\"group_id\":\"g\",\"conversation_id\":\"c\"}"), "connection")
+  debug_assert(h.core.asc().task == Some(("g","c")), "target")
+  debug_assert(!h.respond("POST", asc_base + "connect", 200, "{}"), "one request")
+}
+
+test "ASC a tab selected during a default app write reads the new app, not the old summary" {
+  let h = asc_host()
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "expected pending request")
+  let old_summary = asc_pending_id(h, "summary?app_id=a&locale=en")
+  h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-review"))
+  debug_assert(h.respond("POST", asc_base + "default-app", 200, "{}"), "expected pending request")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok.replace("\"default_app_id\":\"a\"", "\"default_app_id\":\"b\"")), "expected pending request")
+  h.answer_id(old_summary, 200, [], asc_lines.to_bytes())
+  let path = asc_base + "app-review?app_id=b&platform=IOS"
+  debug_assert(h.respond("GET", path, 200, "{}"), "new view reads b")
+  debug_assert(h.core.asc().read_at.is_some() && h.core.asc().summary is None, "no stale lines")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "app-review"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok.replace("\"default_app_id\":\"a\"", "\"default_app_id\":\"b\"")), "expected pending request")
+  debug_assert(h.respond("GET", path, 502, "{}"), "expected pending request")
+  debug_assert(h.core.asc().stale && h.core.asc().read_at.is_some(), "failed update keeps header")
+}
+
+test "ASC a changed locale and sign-out each invalidate old reads" {
+  let h = asc_host()
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "expected pending request")
+  let old_summary = asc_pending_id(h, "summary?app_id=a&locale=en")
+  h.cmd(CoreCmd::Asc("w", "zh-CN", "show", ""))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "expected pending request")
+  h.answer_id(old_summary, 200, [], asc_lines.to_bytes())
+  debug_assert(h.core.asc().summary is None, "old language")
+  debug_assert(h.respond("GET", asc_base + "summary?app_id=a&locale=zh-CN", 200, asc_lines), "new language")
+  h.cmd(CoreCmd::Asc("w", "zh-CN", "refresh", ""))
+  let old_status = asc_pending_id(h, "status")
+  h.cmd(CoreCmd::SignOut)
+  h.answer_id(old_status, 200, [], asc_ok.to_bytes())
+  debug_assert(h.core.asc().workspace == "" && h.core.asc().summary is None, "cleared")
+}
+
+test "ASC 404 disabled, 403 not connected and a connection without a task" {
+  let h = asc_host()
+  debug_assert(h.respond("GET", asc_base + "status", 404, "{\"code\":\"plugin_disabled\"}"), "expected pending request")
+  debug_assert(h.core.asc().problem == Some(comma_protocol::AscProblem::Disabled), "disabled")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", ""))
+  debug_assert(h.respond("GET", asc_base + "status", 403, "{\"error\":\"not_connected\"}"), "expected pending request")
+  debug_assert(h.core.asc().problem == Some(comma_protocol::AscProblem::NotConnected), "sign in")
+  h.cmd(CoreCmd::Asc("w", "en", "connect", ""))
+  debug_assert(h.respond("POST", asc_base + "connect", 200, "{\"status\":\"connected\"}"), "expected pending request")
+  debug_assert(h.core.asc().task is None && h.respond("GET", asc_base + "status", 200, asc_ok), "reload only")
+  debug_assert(h.has_request("GET", asc_base + "summary?app_id=a&locale=en&refresh=1"), "forced")
+}
+
+test "ASC a manual refresh overtakes a cached read without accumulating pending summaries" {
+  let h = asc_host()
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "expected pending request")
+  let path = asc_base + "summary?app_id=a&locale=en"
+  let old = asc_pending_id(h, "summary?app_id=a&locale=en")
+  for _ in 0..<3 { h.cmd(CoreCmd::Asc("w", "en", "refresh", "")) }
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "refresh reads status once")
+  let mut count = 0
+  for r in h.waiting() { if r.req.path.starts_with(path) { count += 1 } }
+  debug_assert(count == 1, "only fresh request remains")
+  h.answer_id(old, 200, [], asc_lines.to_bytes())
+  debug_assert(h.core.asc().summary is None, "cancelled request cannot publish")
+  debug_assert(h.respond("GET", path + "&refresh=1", 200, asc_lines), "forced request")
+}
+
+test "ASC connect and app selection carry only the requested field" {
+  let h = asc_host()
+  debug_assert(h.respond("GET", asc_base + "status", 403, "{\"code\":\"not_connected\"}"), "expected pending request")
+  h.cmd(CoreCmd::Asc("w", "zh-CN", "connect", ""))
+  let mut sent = 0
+  for r in h.waiting() {
+    if r.req.path == asc_base + "connect" && r.req.body == Some("{\"locale\":\"zh-CN\"}") { sent += 1 }
+  }
+  debug_assert(h.respond("POST", asc_base + "connect", 200, "{\"status\":\"connected\"}"), "expected pending request")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "expected pending request")
+  for _ in 0..<2 { h.cmd(CoreCmd::Asc("w", "zh-CN", "default-app", "b")) }
+  for r in h.waiting() {
+    if r.req.path == asc_base + "default-app" && r.req.body == Some("{\"app_id\":\"b\"}") { sent += 1 }
+  }
+  debug_assert(sent == 2, "one connect and one default-app")
+}
+
+test "ASC refused app switch resumes the first view or summary read and keeps the error" {
+  for name in ["aso", ""] {
+    let h = asc_host()
+    h.cmd(CoreCmd::Asc("w", "en", "show", name))
+    debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+    let path = asc_base + (if name == "" { "summary" } else { name }) + "?app_id=a"
+    debug_assert(h.has_request("GET", path), "first read")
+    h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
+    debug_assert(h.respond("POST", asc_base + "default-app", 500, "{}"), "refusal")
+    debug_assert(h.core.asc().reading && h.core.asc().failed_action == "default-app", "resume with error")
+    debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "resume status")
+    debug_assert(h.respond("GET", path, 200, if name == "" { asc_lines } else { "{}" }), "retry the original app")
+    let v = h.core.asc()
+    debug_assert(!v.reading && v.failed_action == "default-app" && v.problem is None, "read finished with notice")
+    debug_assert(if name == "" { v.summary.is_some() } else { v.read_at.is_some() }, "loaded")
+  }
+}
+
+test "ASC a changed default drops the cached summary and rejects the old app even on the new request" {
+  let h = asc_host()
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "summary?app_id=a", 200, asc_lines), "summary A")
+  debug_assert(h.core.asc().summary.is_some(), "cached")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", ""))
+  let changed = asc_ok.replace("\"default_app_id\":\"a\"", "\"default_app_id\":\"b\"")
+  debug_assert(h.respond("GET", asc_base + "status", 200, changed), "another client selected B")
+  debug_assert(h.core.asc().summary is None, "discard cached A")
+  debug_assert(h.respond("GET", asc_base + "summary?app_id=b", 200, asc_lines), "server returned A for B")
+  debug_assert(h.core.asc().summary is None && h.core.asc().problem == Some(comma_protocol::AscProblem::LoadFailed), "reject mismatched response")
+}

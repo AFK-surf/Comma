@@ -1245,7 +1245,8 @@ defmodule Salix.Telemetry do
   @decide_entrypoints ~w(decide task_model_selection miniskill condensed_workspace
     collaboration_wake_gate slack_triage_gate group_triage_gate proactive_file mini_app_ai_decide
     portrait_feedback_gate proactive_otp_fastpass proactive_pregate proactive_tr_pregate
-    proactive_tr_evaluate proactive_routine_recall bft_daily_brief_jev_recall voice_profile other)
+    proactive_tr_evaluate proactive_routine_recall bft_daily_brief_jev_recall
+    home_mail_followup_recheck voice_profile other)
   @decide_failure_reasons ~w(billing_unavailable invalid_request input_too_large not_configured
     context_unavailable rate_limited unavailable timeout provider_error invalid_response
     result_too_large yielded budget_exhausted other)

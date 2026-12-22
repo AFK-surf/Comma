@@ -508,6 +508,10 @@ pub fn QuickCuaHost::dismiss_active(self : QuickCuaHost) -> Unit {
   }
 }
 
+fn quick_cua_unrestricted(m : comma_app_state::AppModel) -> Bool {
+  signals::untracked(fn() { m.pref_on(comma_app_state::quick_cua_unrestricted_pref, false) })
+}
+
 pub fn QuickCuaHost::summon(self : QuickCuaHost) -> Bool {
   if self.use_skydive() {
     match self.skydive {
@@ -525,6 +529,7 @@ pub fn QuickCuaHost::summon(self : QuickCuaHost) -> Bool {
           return false
         }
         sh.set_reasoning(signals::untracked(fn() { m.quick_cua_reasoning() }))
+        sh.set_allow_sensitive(quick_cua_unrestricted(m))
         sh.start(dry_run)
         return true
       }
@@ -562,6 +567,7 @@ pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
     Some(sh) => {
       sh.set_reasoning(signals::untracked(fn() { m.quick_cua_reasoning() }))
       sh.set_dry_run(dry_run)
+      sh.set_allow_sensitive(quick_cua_unrestricted(m))
       sh.drain()
     }
     None => ()

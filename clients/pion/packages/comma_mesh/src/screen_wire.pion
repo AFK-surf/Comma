@@ -7,8 +7,8 @@
 // video frame is a key frame), `video` (2: 1 byte flags, bit 0 a key frame, 8 bytes timestamp in µs big-endian, then
 // the access unit in AVCC) and `state` (3, JSON). What it writes: `input` (16, one event's JSON), `ack` (17, the
 // timestamp of the last frame shown: the station paces the next by these), `keyframe` (18, empty: the decoder lost
-// its state) and `control` (19, JSON {control}: Watch or Control on the open view). The other kinds (clipboard,
-// sound) are read past.
+// its state) and `control` (19, JSON {control}: Watch or Control on the open view). Sound is PCM16 after audioConfig,
+// switched on the open stream by sound (23).
 
 import "json"
 
@@ -16,6 +16,9 @@ pub let SCREEN_HEADER : String = "x-comma-screen"
 pub let SCREEN_CONFIG : Int = 1
 pub let SCREEN_VIDEO : Int = 2
 pub let SCREEN_STATE : Int = 3
+pub let SCREEN_AUDIO_CONFIG : Int = 5
+pub let SCREEN_AUDIO : Int = 6
+pub let SCREEN_SOUND : Int = 23
 pub let SCREEN_INPUT : Int = 16
 pub let SCREEN_ACK : Int = 17
 pub let SCREEN_KEYFRAME : Int = 18
@@ -89,12 +92,19 @@ pub fn screen_input(event : json::Json) -> Bytes {
 /// rather have first, whether it drives from its start, the device's instance it showed before ("" none yet: the
 /// core asks for the one its station lists), and the apps an `app` view shows (none: the frontmost; the station takes
 /// at most 8).
-pub fn screen_ask(codecs : Array[String], control : Bool, instance~ : String = "", apps~ : Array[String] = []) -> String {
+pub fn screen_ask(codecs : Array[String], control : Bool, instance~ : String = "", apps~ : Array[String] = [], quality~ : String = "auto", side~ : Int = 0, audio~ : Bool = false) -> String {
   let cs : Array[json::Json] = []
   for c in codecs {
     cs.push(json::Json::Str(c))
   }
   let fields = [("codecs", json::Json::Array(cs)), ("control", json::Json::Bool(control))]
+  if audio { fields.push(("audio", json::Json::Str("pcm_s16le"))) }
+  let (w, h) = screen_quality_bounds(quality, side)
+  if w > 0 {
+    fields.push(("maxWidth", json::Json::Int(w.to_int64())))
+    fields.push(("maxHeight", json::Json::Int(h.to_int64())))
+  }
+  if ["smooth", "hd", "original"].contains(quality) { fields.push(("quality", json::Json::Str(quality))) }
   if instance != "" {
     fields.push(("instance", json::Json::Str(instance)))
   }
@@ -214,6 +224,8 @@ pub struct ScreenState {
   pub ended_code : String
   // Whether an agent's lease on the device lasts (None: not said).
   pub pose : String
+  pub orientation : Option[Int]
+  pub hinge : Option[Int]
   pub agent : Option[Bool]
 }
 
@@ -225,6 +237,14 @@ pub enum ScreenEvent {
   // a key frame, its timestamp (µs), its access unit
   Video(Bool, Int64, Bytes)
   State(ScreenState)
+  ScreenAudioConfig(String, Int, Int)
+  ScreenAudio(Int64, Bytes)
+}
+
+pub fn screen_sound(on : Bool) -> Bytes {
+  let b = Bytes::new(1)
+  b[0] = (if on { 1 } else { 0 }).to_byte()
+  screen_frame(SCREEN_SOUND, b)
 }
 
 fn s_str(v : json::Json, key : String) -> String {
@@ -268,6 +288,15 @@ fn s_cursor(v : json::Json) -> Option[(Double, Double, String)] {
 ///|
 /// The frame of `kind` read, None for a kind this client lets be or one that is not what its kind says.
 pub fn screen_event(kind : Int, payload : Bytes) -> Option[ScreenEvent] {
+  if kind == SCREEN_AUDIO {
+    // One 20 ms PCM packet at 48 kHz stereo after the timestamp.
+    if payload.length() != 8 + 3840 { return None }
+    return Some(ScreenEvent::ScreenAudio(read_u64_be(payload, 0), payload.slice(8, payload.length())))
+  }
+  if kind == SCREEN_AUDIO_CONFIG {
+    let v = match json::parse_bytes(payload) { Ok(j) => j; _ => return None }
+    return Some(ScreenEvent::ScreenAudioConfig(s_str(v, "codec"), s_int(v, "sampleRate").unwrap_or(0), s_int(v, "channels").unwrap_or(0)))
+  }
   if kind == SCREEN_VIDEO {
     if payload.length() < 9 {
       return None
@@ -290,7 +319,7 @@ pub fn screen_event(kind : Int, payload : Bytes) -> Option[ScreenEvent] {
       refused: s_str(v, "refused"),
       ended: s_str(v, "ended"),
       ended_code: s_str(v, "endedCode"),
-      pose: s_str(v, "pose"),
+      pose: s_str(v, "pose"), orientation: s_int(v, "orientation"), hinge: s_int(v, "hinge"),
       agent: s_bool(v, "agent"),
     }))
   }
@@ -298,4 +327,14 @@ pub fn screen_event(kind : Int, payload : Bytes) -> Option[ScreenEvent] {
     (Some(json::Json::Str(codec)), Some(w), Some(h), Some(json::Json::Str(d))) => Some(ScreenEvent::Config(ScreenConfig::{ codec, width: w, height: h, description: d }))
     _ => None
   }
+}
+
+// screenQuality.ts: zero means omit both dimensions.
+pub fn screen_quality_bounds(quality : String, side : Int) -> (Int, Int) {
+  if quality == "original" { return (7680, 4320) }
+  if quality != "smooth" && quality != "hd" { return (side, side) }
+  let (w, h) = if quality == "smooth" { (1280, 720) } else { (1920, 1080) }
+  if side <= 0 { return (w, h) }
+  let n = if side < w { side } else { w }
+  (n, n)
 }

@@ -12,6 +12,12 @@ defmodule CommaWeb.HomeMail do
       now_ms = SystemsClock.system_time(:millisecond)
       scope_rules = MailInteraction.active_scope_rules(conversation, user["id"])
 
+      profile =
+        case Comma.Recommendations.get_runtime_profile(workspace["id"], user["id"]) do
+          {:ok, profile} -> profile
+          _ -> nil
+        end
+
       quiet_window =
         MailInteraction.upcoming_or_active_quiet_window(conversation, user["id"], now_ms)
 
@@ -19,10 +25,13 @@ defmodule CommaWeb.HomeMail do
        %{
          "home_conversation_id" => home,
          "automatic_enabled" => MailInteraction.enabled?(conversation, user["id"]),
-         "stillfail_notification_level" =>
-           MailInteraction.stillfail_notification_level(conversation, user["id"]),
          "monitors" => Enum.map(monitors, &monitor/1),
          "sources" => entries,
+         "proactive_health" =>
+           if(profile,
+             do: CommaWeb.ProactiveCheck.Cooldowns.proactive_health(workspace, profile.id),
+             else: %{"status" => "ok"}
+           ),
          # Whether the owner used the desktop App in the last three minutes.
          "app_active" => Comma.Accounts.present?(user["id"]),
          # Where a notify also reaches the owner while the App is not in use.
@@ -34,9 +43,17 @@ defmodule CommaWeb.HomeMail do
          if map_size(scope_rules) > 0, do: Map.put(map, "scope_rules", scope_rules), else: map
        end)
        |> then(fn map ->
-         if is_map(quiet_window), do: Map.put(map, "quiet_window", quiet_window), else: map
+         if is_map(quiet_window),
+           do:
+             Map.merge(map, %{
+               "quiet_window" => quiet_window,
+               "quiet_windows" => MailInteraction.quiet_windows(conversation, user["id"], now_ms)
+             }),
+           else: map
        end)
-       |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"]))}
+       |> Map.merge(
+         CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"], profile: profile)
+       )}
     end
   end
 
@@ -649,20 +666,56 @@ defmodule CommaWeb.HomeMail do
 
     # Creation owns the durable receipt. A response lost after creation must
     # recover that Task before comparing any newly fetched mail content.
-    case ConversationServer.lookup_task_create_request(group, request) do
-      {:ok, %{"conversation_id" => id}} ->
+    case idempotent_create_task(group, request, fn ->
+           # Choose the Task agent only for a new Task: a recovered one keeps its own.
+           with {:ok, worker} <- CommaWeb.AgentManagement.workspace_task_agent(workspace),
+                do:
+                  SalixCluster.TaskSchedules.create_task_conversation(
+                    group,
+                    router,
+                    worker,
+                    attrs
+                  )
+         end) do
+      {:ok, {:recovered, id}} ->
         Conversations.get_group_conversation(group, id)
 
-      # Choose the Task agent only for a new Task: a recovered one keeps its own.
-      {:ok, %{"disposition" => "not_created"}} ->
-        with {:ok, worker} <- CommaWeb.AgentManagement.workspace_task_agent(workspace),
-             do: SalixCluster.TaskSchedules.create_task_conversation(group, router, worker, attrs)
+      {:create, result} ->
+        result
 
-      {:ok, %{"disposition" => "reserved_task_unavailable"}} ->
+      {:error, :reserved_task_unavailable} ->
         {:error, :draft_task_unavailable}
 
-      error ->
+      {:error, {:lookup, error}} ->
         error
+    end
+  end
+
+  @doc """
+  Idempotently recovers or creates a Task conversation by `request_id`.
+
+  Calls `lookup` (`&ConversationServer.lookup_task_create_request/2` by default):
+    * `{:ok, %{"conversation_id" => task_id}}` -> `{:ok, {:recovered, task_id}}`
+    * `{:ok, %{"disposition" => "not_created"}}` -> `{:create, create_fn.()}`
+    * `{:ok, %{"disposition" => "reserved_task_unavailable"}}` -> `{:error, :reserved_task_unavailable}`
+    * any other result -> `{:error, {:lookup, other}}`
+  """
+  def idempotent_create_task(group, request_id, create_fn, opts \\ [])
+      when is_binary(group) and is_binary(request_id) and is_function(create_fn, 0) do
+    lookup_fn = Keyword.get(opts, :lookup, &ConversationServer.lookup_task_create_request/2)
+
+    case lookup_fn.(group, request_id) do
+      {:ok, %{"conversation_id" => task_id}} when is_binary(task_id) and task_id != "" ->
+        {:ok, {:recovered, task_id}}
+
+      {:ok, %{"disposition" => "not_created"}} ->
+        {:create, create_fn.()}
+
+      {:ok, %{"disposition" => "reserved_task_unavailable"}} ->
+        {:error, :reserved_task_unavailable}
+
+      other ->
+        {:error, {:lookup, other}}
     end
   end
 
@@ -903,7 +956,7 @@ defmodule CommaWeb.HomeMail do
       "request_id" => "quiet:" <> opts[:schedule_id],
       "due_schedule_id" => opts[:schedule_id],
       "run_at" => quiet_until_ms,
-      "reason" => "quiet_hours"
+      "snooze_cause" => "quiet_hours"
     }
 
     case ConversationServer.mail_interaction(
@@ -949,7 +1002,7 @@ defmodule CommaWeb.HomeMail do
         "generation" => snoozed_entry["generation"],
         "request_id" => "qw-resched:hm:" <> schedule_id,
         "run_at" => latest_run_at,
-        "reason" => "quiet_hours"
+        "snooze_cause" => "quiet_hours"
       }
 
       case ConversationServer.mail_interaction(
@@ -1216,7 +1269,10 @@ defmodule CommaWeb.HomeMail do
         "home" => decision_history(history),
         "scheduled_for" => opts[:scheduled_for],
         "request" =>
-          bounded_text(value["followup_reason"] || "User requested a reminder at this time.", 500)
+          bounded_text(
+            MailInteraction.followup_reason(value) || "User requested a reminder at this time.",
+            500
+          )
       },
       "questions" => %{
         "attention" => %{
@@ -1232,11 +1288,16 @@ defmodule CommaWeb.HomeMail do
       }
     }
 
-    response = SalixAgent.Decide.call(args, ctx) |> Jason.decode!()
+    case SalixAgent.Decide.system_call(args, ctx,
+           entrypoint: "home_mail_followup_recheck",
+           settlement: "record"
+         ) do
+      {:ok, %{"answers" => %{"attention" => %{"choice" => choice}}}}
+      when choice in ~w(notify resolved) ->
+        {:ok, choice}
 
-    case get_in(response, ["answers", "attention", "choice"]) do
-      choice when choice in ~w(notify resolved) -> {:ok, choice}
-      _ -> {:error, :mail_decision_unavailable}
+      _ ->
+        {:error, :mail_decision_unavailable}
     end
   rescue
     _ -> {:error, :mail_decision_unavailable}

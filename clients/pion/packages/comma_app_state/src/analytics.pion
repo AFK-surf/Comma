@@ -266,6 +266,9 @@ fn an_in(v : Option[json::Json], allowed : Array[String]) -> Bool {
 /// else only the listed properties, each value one its rule allows. (`$exception`'s stack is never made here: the
 /// desktop app reports no script errors; its list is not a listed property and is left out.)
 pub fn analytics_sanitize(e : AnalyticsEvent) -> Option[AnalyticsEvent] {
+  if analytics_is_summary(e.name) {
+    return sanitize_summary(e)
+  }
   if !analytics_event_names.contains(e.name) {
     return None
   }
@@ -433,4 +436,10 @@ fn an_text(v : json::Json) -> String {
 /// The launch record saved after a launch (`{"appVersion": …}`).
 pub fn analytics_launch_record(app_version : String) -> String {
   "{\"appVersion\":" + an_text(json::Json::Str(app_version)) + "}"
+}
+
+///|
+/// Events with a separate, restricted property schema and no person profile.
+pub fn analytics_is_summary(name : String) -> Bool {
+  name == "comma_crash_summary" || name == "comma_frame_summary"
 }

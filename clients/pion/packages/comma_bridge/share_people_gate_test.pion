@@ -129,3 +129,14 @@ test "bridge people: a signed-in account never sees the fixture's people; a fail
   let ps = comma_app::people_of(m)
   debug_assert(ps.length() == 1 && ps[0].id == "u_ray" && signals::untracked(fn() { m.settings_feed.get().people_failed }) == "", "the account's own people: \{ps.length()}")
 }
+
+test "document share: the link keeps the attachment identity from the server" {
+  let r = signed_in()
+  let path = "/v1/comma/groups/g_demo/conversations/t-q4/document-share?file_name=plan.md"
+  more(r, comma_app_state::MoreCmd::ReadShare("t-q4", "plan.md"))
+  let json = "{\"url\":\"https://share.example.com/d/demo\",\"file_name\":\"plan.md\",\"message_id\":\"m2\",\"index\":1,\"created_at\":1719900000,\"shared_at\":1719900000}"
+  debug_assert(r.app.host.respond("GET", path, 200, json), "request by file name")
+  r.app.settle()
+  let link = signals::untracked(fn() { r.b.model.share_of("t-q4", file="plan.md") })
+  debug_assert(link is Some(row) && row.state == comma_app_state::LinkState::LinkDocument("https://share.example.com/d/demo", "m2", 1), "message and index reach the dialog")
+}

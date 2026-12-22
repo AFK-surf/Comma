@@ -128,8 +128,10 @@ fn main() -> Int {
   failed += quick_cua_shots(dir, wanted)
   failed += wave_c_shots(dir, wanted)
   failed += reply_thread_shots(dir, wanted)
+  failed += verification_code_shots(dir, wanted)
   failed += router_threads_shots(dir, wanted)
   failed += inbox_threads_shots(dir, wanted)
+  failed += tds_shots(dir, wanted)
   failed += component_state_matrix_shots(dir, wanted)
   let pages = shot_pages()
   // (two pictures on one page number would render as one another: refused before any is drawn)
@@ -192,7 +194,7 @@ fn main() -> Int {
       }
       let work_script = match name {
         "32-task-together-members" => "tap " + comma_app::msg("people_members") + "\nwait 600"
-        "32-task-file-menu" => "move 1700 308\nwait 300\ntap " + comma_app::msg("task_panel_file_menu", args=[("name", "launch-plan.md")]) + "\nwait 600"
+        "32-task-file-menu" => "move 1700 272\nwait 300\ntap " + comma_app::msg("task_panel_file_menu", args=[("name", "launch-plan.md")]) + "\nwait 600"
         "34-e19c-windowbar-hover" => "move 1384 22\nwait 300"
         "34-e19c-recent-menu" => "tap " + comma_app::msg("nav_recent_tasks") + "\nwait 600"
         "36-primitives-tooltip" => "move 1410 22\nwait 500"
@@ -213,9 +215,13 @@ fn main() -> Int {
       let sidebar_script = if name == "09-chat-sidebar-new-tab" { "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nwait 800" } else if name == "09-chat-sidebar-new-tab-hover" { "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nwait 800\nmove 1061 63\nwait 600" } else { "" }
       // (the corner's screenshot, 59 × 128 at 445, 576: pressed at its middle)
       let p33b = "wait 400\ntap " + comma_app::msg("remote_screen_debug_screenshot") + "\nmove 40 300\nwait 900"
-      let script = if which == 10141 || which == 10142 {
+      let script = if which == 10369 {
+        "wait 600\ntap " + comma_app::msg("station_task_machine") + "\nwait 600"
+      } else if which == 10371 {
+        "wait 600\ntap Ada +2\nwait 600"
+      } else if which == 10141 || which == 10142 {
         "wait 400\ntap " + comma_app::msg("remote_screen_devices") + "\nwait 600" + (if which == 10142 { "\ntap " + comma_app::msg("remote_screen_shut_down_device", args=[("device", "iPhone 17")]) + "\nwait 700" } else { "" })
-      } else if name == "99-p75-computer-use-card-hover" { "move 1260 160\nwait 600" } else if name == "99-p33b-screen-shot-thumb" { p33b } else if name == "99-p33b-screen-frame-mark" { p33b + "\ntapxy 474 640\nwait 400\ndrag 150 200 360 330 300\nwait 400\ntype Why is Bluetooth off?\nwait 600" } else if name == "99-p33-screen-android-control" { "wait 400\ntap " + comma_app::msg("remote_screen_stats") + "\nwait 1400" } else if wave45b_script(name) != "" { wave45b_script(name) } else if name == "95-wave45a-json-source" { "tap " + comma_app::msg("file_preview_view_source") + "\nwait 600" } else if name == "95-wave45a-document-table-menu" { "tap " + comma_app::msg("file_preview_document_table_column") + "\nwait 600" } else if name == "94-wave44b-meeting-cloud-bot-2" { "wheel 700\nwait 600" } else if name == "94-wave44b-debug-computer-mesh" { "wheel 2000\nwait 600" } else if name == "90-wave42-claude-updating" { "tap " + comma_app::msg("task_turn_failed_update_claude") + "\nwait 300" } else if name == "90-wave42-dock-popover" { "wait 300\ntap " + comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "7")]) + "\nwait 600" } else if name == "90-wave42-home-collab-hover" { "move 240 524\nwait 600" } else if name == "47-home-calendar-menu" { "tap " + comma_app::msg("home_daily_meetings_connect") + "\nwait 600" } else if sidebar_script != "" { sidebar_script } else if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if name == "30-chat-core-home-image-copy" { "move 803 365\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "14-account-menu-switch" { "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "24-plugins-mcp-add-empty" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600" } else if name.starts_with("98-p36-") { p36_script(name) } else if name == "98-p35b-new-task-choices" { "wheel 1900\nwait 600" } else if name == "93-modal-fix-profile-remove" { "wheel 2000\nwait 600\ntap " + comma_app::msg("settings_providers_remove") + "\nwait 600" } else if name == "93-modal-fix-connect-anthropic" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700\ntap Anthropic\nwait 700" } else if name == "93-wave44a-models-page-2" { "wheel 700\nwait 600" } else if name == "93-wave44a-models-pick" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700" } else if name == "93-wave44a-models-custom-endpoint" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 600\ntap " + comma_app::msg("settings_providers_custom") + "\nwait 500\ntap " + comma_app::msg("settings_providers_base_url") + "\npaste https://llm.example.com/v1\nwait 400" } else if name == "93-wave44a-models-profile-choose" { "tap " + comma_app::msg("settings_providers_models_choose") + "\nwait 600" } else if name == "92-wave43a-proactivity-settings-2" { "wheel 520\nwait 600" } else if name == "92-wave43a-proactivity-settings-3" { "wheel 1040\nwait 600" } else if name == "92-wave43a-proactivity-settings-4" { "wheel 1560\nwait 600" } else if name == "92-wave43a-proactivity-settings-5" { "wheel 2080\nwait 600" } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" { "wheel 900\nwait 600" } else if name == "39-settings-device-sandbox" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600" } else if name == "39-settings-device-sandbox-disconnect" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_ui_disconnect") + "\nwait 700" } else if name == "39-settings-device-sandbox-uninstall" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_sandbox_settings_title") + "\nwait 700\ntap " + comma_app::msg("compute_sandbox_uninstall_action") + "\nwait 700" } else if name.starts_with("39-settings-device-sandbox-recovery") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_recovery_title") + "\nwait 700" } else if name.starts_with("39-settings-workload-") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Release build box")]) + "\nwait 700" + (if name.ends_with("delete") { "\ntap " + comma_app::msg("compute_delete_shell") + "\nwait 700" } else { "" }) } else if name.starts_with("39-settings-device-add-linux") { "tap " + comma_app::msg("settings_devices_more_options") + "\nwait 700" } else if name == "39-settings-device-connection" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Build server")]) + "\nwait 600\ntap " + comma_app::msg("settings_devices_details") + "\nwait 600" } else if name == "39-settings-device-detail" || name == "99-p213-device-local-cli" || name.starts_with("61-local-hold-device-") || name == "61-local-hold-zh-device-needs-help" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" + (if name == "99-p213-device-local-cli" { "\nwheel 420\nwait 400" } else { "" }) } else if name == "99-p211-voice-presets-menu" { "tap " + comma_app::msg("settings_voice_voice") + ": " + comma_app::msg("settings_voice_voice_default") + "\nwait 600" } else { "" }
+      } else if name == "99-p75-computer-use-card-hover" { "move 1260 160\nwait 600" } else if name == "99-p33b-screen-shot-thumb" { p33b } else if name == "99-p33b-screen-frame-mark" { p33b + "\ntapxy 474 640\nwait 400\ndrag 150 200 360 330 300\nwait 400\ntype Why is Bluetooth off?\nwait 600" } else if name == "99-p33-screen-android-control" { "wait 400\ntap " + comma_app::msg("remote_screen_stats") + "\nwait 1400" } else if wave45b_script(name) != "" { wave45b_script(name) } else if name == "95-wave45a-json-source" { "tap " + comma_app::msg("file_preview_view_source") + "\nwait 600" } else if name == "95-wave45a-document-table-menu" { "tap " + comma_app::msg("file_preview_document_table_column") + "\nwait 600" } else if name == "95-wave45a-document-format" { "drag 1164 198 113 0 300\nwait 600" } else if name == "94-wave44b-meeting-cloud-bot-2" { "wheel 700\nwait 600" } else if name == "94-wave44b-debug-computer-mesh" { "wheel 2000\nwait 600" } else if name == "90-wave42-claude-updating" { "tap " + comma_app::msg("task_turn_failed_update_claude") + "\nwait 300" } else if name == "90-wave42-dock-popover" { "wait 300\ntap " + comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "7")]) + "\nwait 600" } else if name == "90-wave42-home-collab-hover" { "move 240 524\nwait 600" } else if name == "47-home-calendar-menu" { "tap " + comma_app::msg("home_daily_meetings_connect") + "\nwait 600" } else if sidebar_script != "" { sidebar_script } else if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if name == "30-chat-core-home-image-copy" { "move 803 365\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "14-account-menu-switch" { "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "24-plugins-mcp-add-empty" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600" } else if name.starts_with("98-p36-") { p36_script(name) } else if name == "98-p35b-new-task-choices" { "wheel 1900\nwait 600" } else if name == "93-modal-fix-profile-remove" { "wheel 2000\nwait 600\ntap " + comma_app::msg("settings_providers_remove") + "\nwait 600" } else if name == "93-modal-fix-connect-anthropic" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700\ntap Anthropic\nwait 700" } else if name == "93-wave44a-models-page-2" { "wheel 700\nwait 600" } else if name == "93-wave44a-models-pick" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700" } else if name == "93-wave44a-models-custom-endpoint" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 600\ntap " + comma_app::msg("settings_providers_custom") + "\nwait 500\ntap " + comma_app::msg("settings_providers_base_url") + "\npaste https://llm.example.com/v1\nwait 400" } else if name == "93-wave44a-models-profile-choose" { "tap " + comma_app::msg("settings_providers_models_choose") + "\nwait 600" } else if name == "92-wave43a-proactivity-settings-2" { "wheel 520\nwait 600" } else if name == "92-wave43a-proactivity-settings-3" { "wheel 1040\nwait 600" } else if name == "92-wave43a-proactivity-settings-4" { "wheel 1560\nwait 600" } else if name == "92-wave43a-proactivity-settings-5" { "wheel 2080\nwait 600" } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" { "wheel 900\nwait 600" } else if name == "39-settings-device-sandbox" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600" } else if name == "39-settings-device-sandbox-disconnect" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_ui_disconnect") + "\nwait 700" } else if name == "39-settings-device-sandbox-uninstall" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_sandbox_settings_title") + "\nwait 700\ntap " + comma_app::msg("compute_sandbox_uninstall_action") + "\nwait 700" } else if name.starts_with("39-settings-device-sandbox-recovery") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_recovery_title") + "\nwait 700" } else if name.starts_with("39-settings-workload-") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Release build box")]) + "\nwait 700" + (if name.ends_with("delete") { "\ntap " + comma_app::msg("compute_delete_shell") + "\nwait 700" } else { "" }) } else if name.starts_with("39-settings-device-add-linux") { "tap " + comma_app::msg("settings_devices_more_options") + "\nwait 700" } else if name == "39-settings-device-connection" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Build server")]) + "\nwait 600\ntap " + comma_app::msg("settings_devices_details") + "\nwait 600" } else if name == "39-settings-device-detail" || name == "99-p213-device-local-cli" || name.starts_with("61-local-hold-device-") || name == "61-local-hold-zh-device-needs-help" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" + (if name == "99-p213-device-local-cli" { "\nwheel 420\nwait 400" } else { "" }) } else if name == "99-p211-voice-presets-menu" { "tap " + comma_app::msg("settings_voice_voice") + ": " + comma_app::msg("settings_voice_voice_default") + "\nwait 600" } else { "" }
       // (the onboarding's light dims in over onboarding-dim and its intro parts settle after 880+700 ms: taken once settled)
       // (51-drive-node-*: the Comma mark's hold, its zoom done, `sharedCycle`)
       let at = if which >= 330 && which <= 337 { 2600.0 } else if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 201 { 0.0 } else if which == 143 || (which >= 180 && which <= 184) || (which >= 195 && which <= 200) { comma_tokens::ms_onboarding_dim + 2000.0 } else { 1500.0 }
@@ -402,7 +408,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   }
   let route = match which {
     0 => comma_app_state::Route::Login
-    3 | 38 | 157 | 187 | 304 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
+    3 | 38 | 157 | 187 | 304 | 10368 | 10369 | 10370 | 10371 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
     174 | 185 | 186 | 9958 => comma_app_state::Route::Place(comma_app_state::Nav::Plugins)
     60 | 63 => comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)
     61 | 62 | 120 | 121 | 122 | 123 | 124 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))
@@ -414,7 +420,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     21 | 22 | 37 | 45 | 46 | 47 | 48 | 49 | 85 | 86 => comma_app_state::Route::Place(comma_app_state::Nav::Plugins)
     23 | 24 | 5960 => comma_app_state::Route::Place(comma_app_state::Nav::Apps)
     25 | 80 | 81 | 82 | 83 | 84 | 236 | 237 => comma_app_state::Route::Place(comma_app_state::Nav::People)
-    14 | 15 | 16 | 35 | 72 | 972 | 171 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
+    14 | 16 | 35 | 72 | 972 | 171 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
     _ => comma_app_state::Route::Home
   }
   let chat = match which {
@@ -469,7 +475,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   }
   // (the cards' pictures: the smoke task's conversation is the one with the agent's cards)
   let threads = match which {
-    14 | 15 | 16 => [("t-smoke", comma_app_state::fixture_card_chat())]
+    14 | 16 => [("t-smoke", comma_app_state::fixture_card_chat())]
     35 => [
       (
         "t-smoke",
@@ -778,18 +784,12 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       let file = comma_app_state::TaskFileHit::{ task: "t-q4", task_title: "整理 Q4 季度报告", message: "m1", index: 0, name: "q4-brief.xlsx", image: false, mime: "", size: 2048L, created_ms: comma_app_state::fixture_now_ms }
       let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "brief", status: "ready", hits: [hit], files: [file] })))))
     }
-    14 => { let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Context)) }
-    15 => {
-      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
-      let _ = m.dispatch(comma_app_state::AppAction::ResizeSidebar(360.0))
-    }
     16 => {
       let _ = m.dispatch(comma_app_state::AppAction::CardPick("q-ship", "staged"))
       let _ = m.dispatch(comma_app_state::AppAction::CardSubmit(comma_app_state::sample_question))
       let _ = m.dispatch(comma_app_state::AppAction::CardType("r-linear", "key", "lin_api_x"))
       let _ = m.dispatch(comma_app_state::AppAction::CardSubmit(comma_app_state::sample_request))
       let _ = m.dispatch(comma_app_state::AppAction::CardPick("o-trip", "h2"))
-      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
     }
     17 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-brief"))) }
     18 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-greet"))) }
@@ -862,6 +862,26 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(a[0].id, comma_app_state::AttachStage::Attached("/uploads/x-launch-checklist.pdf"))))
     }
     33 | 34 => { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", if which == 33 { "large" } else { "small" })))) }
+    10368 => { let _ = m.dispatch(comma_app_state::AppAction::RouterUnread(12L)) }
+    10369 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
+      let stations : Array[(String, String)] = []
+      for i in 10..<40 { stations.push(("st-\{i}", "Studio \{i}")) }
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskDevicesLoaded([
+        comma_app_state::NewTaskDevice::{ id: "lab", name: "Lab", own_station: "st-10", stations, task_models: [] },
+      ]))
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskPlacesKnown(Some([]), true))
+    }
+    10370 | 10371 => {
+      let people : Array[comma_app_state::PersonRow] = []
+      for name in ["Ada", "Bo", "Cam", "Devon", "Ellis"] {
+        people.push(comma_app_state::PersonRow::{ id: name, name, email: name + "@example.com", sends: None, receives: "", blocked: false, avatar: "" })
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true, people: Some(people) })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenCollaborationTask("ws_a", "Ada", "Ada"))
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskPerson("Bo", "Bo"))
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskPerson("Cam", "Cam"))
+    }
     // (the New task window as it opens: the Workspace's default model named with its vendor's mark)
     240 => {
       let _ = m.dispatch(comma_app_state::AppAction::NewTaskModelsLoaded([
@@ -900,9 +920,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         comma_app_state::ReplyLink::{ message: "m-a2", reply_to: "m-q1", thread_root: "m-q1" },
       ]))))
       let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/summary.md", comma_app_state::MediaState::MediaHere("# Release 0.1.106 Summary\n\n- Selectable chat text & native cursors\n- Workspace attachment downloads & preview\n- Reply connector lines & preview pills\n- Full-color plugin brand artwork\n".to_bytes(), "text/markdown")))))
-      let _ = m.dispatch(comma_app_state::AppAction::ToggleRightSidebar)
-      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
-      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("file:/uploads/summary.md")))
+      comma_app::preview_in_sidebar(m, "file:/uploads/summary.md")
     }
     37 => {
       let monoid = comma_app_state::Plugin::{
@@ -2783,6 +2801,7 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("95-wave45a-json-source", 1440.0, 900.0, 952),
     ("95-wave45a-document-editor", 1440.0, 900.0, 953),
     ("95-wave45a-document-table-menu", 1440.0, 900.0, 953),
+    ("95-wave45a-document-format", 1440.0, 900.0, 953),
     ("95-wave45a-keep-offline", 1440.0, 900.0, 954),
     ("95-wave45a-upload-retry-expired", 1440.0, 900.0, 955),
     ("94-wave44b-meeting-cloud-bot", 1440.0, 900.0, 940),
@@ -2824,6 +2843,10 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("02-home-1440x900", 1440.0, 900.0, 1),
     ("02-home-1024x700", 1024.0, 700.0, 1),
     ("03-chat-1440x900", 1440.0, 900.0, 2),
+    ("99-p368-unread", 1280.0, 800.0, 10368),
+    ("99-p369-machines", 1280.0, 600.0, 10369),
+    ("99-p370-group", 1280.0, 800.0, 10370),
+    ("99-p370-picker", 1280.0, 800.0, 10371),
     ("04-tasks-list", 1440.0, 900.0, 3),
     ("04-tasks-detail", 1440.0, 900.0, 4),
     ("05-inbox", 1440.0, 900.0, 10),
@@ -2835,8 +2858,7 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("08-palette", 1440.0, 900.0, 12),
     ("08-palette-typed", 1440.0, 900.0, 13),
     ("08-palette-found", 1440.0, 900.0, 40),
-    ("09-chat-sidebar-cards", 1440.0, 900.0, 14),
-    ("09-chat-sidebar-workers", 1440.0, 900.0, 15),
+    ("09-chat-cards", 1440.0, 900.0, 14),
     ("09-chat-cards-answered", 1440.0, 900.0, 16),
     ("10-drive-markdown", 1440.0, 900.0, 17),
     ("10-drive-code", 1440.0, 900.0, 18),
@@ -3423,7 +3445,7 @@ fn shot_pages_fault(pages : Array[(String, Double, Double, Int)]) -> String {
     (930, ["93-wave44a-models-page", "93-wave44a-models-page-2"]),
     (940, ["94-wave44b-meeting-cloud-bot", "94-wave44b-meeting-cloud-bot-2"]),
     (952, ["95-wave45a-json-tree", "95-wave45a-json-source"]),
-    (953, ["95-wave45a-document-editor", "95-wave45a-document-table-menu"]),
+    (953, ["95-wave45a-document-editor", "95-wave45a-document-table-menu", "95-wave45a-document-format"]),
   ]
   let seen_names : Array[String] = []
   let seen : Array[(Int, String)] = []
@@ -4727,7 +4749,7 @@ fn p75_computer_use_shot_page(root : view::View, w : Double, h : Double) -> Unit
   }
   comma_app::app_root(root, m)
   // (its Worker working and its history read once the page is up: the route's own follow lets go of what was before)
-  m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t-smoke", participant_id: "p_kai", state: "active", issue: "", trigger: "", source: "", profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
+  m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t-smoke", participant_id: "p_kai", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
   let call = comma_app_state::SessionHistoryRichRecord::{
     id: "call_1:call", kind: "assistant", event_kind: "model", summary: "", summary_code: "", input_text: "", input_source: None, timestamp_ms: 1720000000000L, lane: "", duration_ms: 0L, live: false, execution: None,
     tool_calls: [comma_app_state::SessionHistoryToolCall::{ id: "call_1", name: "env.computer_use", summary: "", operation: "", dest_id: "", dest_name: "", action: "" }],

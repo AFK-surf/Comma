@@ -513,25 +513,27 @@ function Profile({
       scrollbarVisibility="scroll"
     >
       <div
-        className="flex flex-col items-center gap-lg text-center"
+        className="flex flex-col items-center gap-xl text-center"
         data-testid="people-detail"
       >
-        <UserAvatar
-          {...(avatar ? { avatarUrl: avatar } : {})}
-          displayName={name}
-          email={person.email ?? ""}
-          size="2xl"
-        />
-        <div className="flex flex-col gap-xxs">
-          <h2 className="m-0 text-lg font-medium text-primary">{name}</h2>
-          <span className="text-sm text-tertiary">
-            {person.email && person.email !== name ? person.email : null}
-          </span>
-          {person.blocked ? (
-            <span className="text-sm text-tertiary" data-testid="people-blocked">
-              {m.people_blocked_note({ name })}
-            </span>
-          ) : null}
+        <div className="flex flex-col items-center gap-lg">
+          <UserAvatar
+            {...(avatar ? { avatarUrl: avatar } : {})}
+            displayName={name}
+            email={person.email ?? ""}
+            size="2xl"
+          />
+          <div className="flex flex-col gap-xxs">
+            <h2 className="m-0 text-lg font-medium text-primary">{name}</h2>
+            {person.email && person.email !== name ? (
+              <span className="text-sm text-tertiary">{person.email}</span>
+            ) : null}
+            {person.blocked ? (
+              <span className="text-sm text-tertiary" data-testid="people-blocked">
+                {m.people_blocked_note({ name })}
+              </span>
+            ) : null}
+          </div>
         </div>
         {/* Two ways to work with them, alike to look at; what each means shows on hover. */}
         <div className="flex items-center gap-sm">

@@ -36,6 +36,7 @@
     "../../packages/app/src/test/productInboxProjectionHarness.ts",
     "../../packages/app/src/test/settingsHarness.tsx",
     "../../packages/app/src/test/labelsCore.tsx",
+    "../../packages/app/src/test/newStationTaskDialogHarness.tsx",
     "../../packages/**/*.spec.*"
   ],
   "references": [

@@ -522,6 +522,103 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
     assert rescued["memberRelation"] == "mentions_your_work"
   end
 
+  test "Gmail promotions rescue includes >5 work terms and interest terms within encoded query budget" do
+    now = SystemsClock.utc_now()
+    at = DateTime.to_unix(now, :millisecond) - 60_000
+    test_pid = self()
+
+    work_terms = for i <- 1..14, do: "WorkTerm#{i}"
+    interest_terms = ["InterestAlpha", "InterestBeta"]
+
+    targets = %{
+      "work_terms" => work_terms,
+      "interest_terms" => interest_terms,
+      "terms" => work_terms ++ interest_terms
+    }
+
+    sixth_mail =
+      mail(
+        "sixth_work",
+        at,
+        ~w(INBOX CATEGORY_PROMOTIONS),
+        "WorkTerm6 release digest is out."
+      )
+
+    interest_mail =
+      mail(
+        "interest_hit",
+        at,
+        ~w(INBOX CATEGORY_PROMOTIONS),
+        "InterestAlpha new kit announcement."
+      )
+
+    routes = [
+      {@gmail <> "/profile", {:ok, %{"emailAddress" => "member@example.com"}}},
+      {@gmail <> "/threads",
+       fn query ->
+         cond do
+           query["q"] =~ "category:promotions" and not (query["q"] =~ "-category:promotions") ->
+             send(test_pid, {:promo_query, query["q"], query["maxResults"]})
+             {:ok, %{"threads" => [%{"id" => "sixth_work"}, %{"id" => "interest_hit"}]}}
+
+           true ->
+             {:ok, %{"threads" => []}}
+         end
+       end},
+      {@gmail <> "/threads/sixth_work", thread("sixth_work", [sixth_mail])},
+      {@gmail <> "/threads/interest_hit", thread("interest_hit", [interest_mail])}
+    ]
+
+    assert {:ok, %{"messages" => rescued}, _} =
+             Source.read("gmail", request(routes), now, targets: targets)
+
+    assert_received {:promo_query, promo_q, "5"}
+    assert promo_q =~ ~s("WorkTerm6")
+    assert promo_q =~ ~s("WorkTerm14")
+    assert promo_q =~ ~s("InterestAlpha")
+    assert promo_q =~ ~s("InterestBeta")
+    assert byte_size(URI.encode_www_form(promo_q)) <= 900
+
+    ids = Enum.map(rescued, & &1["messageId"])
+    assert "sixth_work" in ids
+    assert "interest_hit" in ids
+  end
+
+  test "Gmail promotions rescue enforces 900-byte encoded query budget on multi-byte terms while preserving both work and interest terms" do
+    now = SystemsClock.utc_now()
+    test_pid = self()
+
+    work_terms = for i <- 1..20, do: "清结算核心网关服务模块项目#{i}"
+    interest_terms = for i <- 1..5, do: "定制机械键盘键帽套件#{i}"
+
+    targets = %{
+      "work_terms" => work_terms,
+      "interest_terms" => interest_terms,
+      "terms" => work_terms ++ interest_terms
+    }
+
+    routes = [
+      {@gmail <> "/profile", {:ok, %{"emailAddress" => "member@example.com"}}},
+      {@gmail <> "/threads",
+       fn query ->
+         if query["q"] =~ "category:promotions" and not (query["q"] =~ "-category:promotions") do
+           send(test_pid, {:promo_multibyte_query, query["q"]})
+         end
+
+         {:ok, %{"threads" => []}}
+       end}
+    ]
+
+    assert {:ok, %{"messages" => []}, _} =
+             Source.read("gmail", request(routes), now, targets: targets)
+
+    assert_received {:promo_multibyte_query, promo_q}
+    assert byte_size(URI.encode_www_form(promo_q)) <= 900
+    assert promo_q =~ ~s("清结算核心网关服务模块项目1")
+    assert promo_q =~ ~s("定制机械键盘键帽套件1")
+    refute promo_q =~ ~s("清结算核心网关服务模块项目20")
+  end
+
   test "Calendar keeps the coming week's self attendance and excludes declined, cancelled, and unrelated events" do
     event = %{
       "id" => "e1",

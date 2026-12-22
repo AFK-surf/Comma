@@ -3,10 +3,10 @@
 // bars that open the view's figures (ScreenStatsPanel.tsx, `screenStreamStats.ts`), read each second while they are
 // open. A copy made on the screen while it is driven, put on this device's clipboard by the host, is said
 // (`remote_screen_copied`).
-//
-// Deviations: the figures leave out the route (the host says none).
+
 
 import "comma_app_state"
+import "comma_icons"
 import "comma_i18n"
 import "comma_tokens"
 import "pixels"
@@ -22,6 +22,7 @@ import "view"
 /// where it is not had.
 #derive(Eq)
 pub struct ScreenStats {
+  pub via : String
   pub codec : String
   pub width : Int
   pub height : Int
@@ -38,7 +39,7 @@ pub struct ScreenStats {
 ///|
 /// Nothing had yet.
 pub fn screen_stats_none() -> ScreenStats {
-  ScreenStats::{ codec: "", width: 0, height: 0, frames: 0, bytes: 0L, rtt: None, loss: None, latency: None, capture: "", hardware: None, rate: None }
+  ScreenStats::{ via: "", codec: "", width: 0, height: 0, frames: 0, bytes: 0L, rtt: None, loss: None, latency: None, capture: "", hardware: None, rate: None }
 }
 
 ///|
@@ -150,7 +151,10 @@ pub fn screen_stat_rows(s : ScreenStats) -> Array[Array[(String, String, Int)]] 
     None => ()
   }
   let out : Array[Array[(String, String, Int)]] = []
-  for g in [link, picture] {
+  let path : Array[(String, String, Int)] = []
+  let via = screen_via(s.via)
+  if via != "" { path.push((msg("remote_screen_stat_path"), via, 0)) }
+  for g in [link, path, picture] {
     if g.length() > 0 {
       out.push(g)
     }
@@ -233,7 +237,7 @@ fn screen_action(parent : view::View, layer : comma_ui::Layer, icon : String, la
     let hand = comma_ui::eased_by(b, fn() { pressed() || comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.width(view::Live::Is(Some(screen_bar_button))).height(view::Live::Is(Some(screen_bar_button))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
-    let face = comma_ui::icon_node(b, ic(icon), comma_ui::tw(3.5), fn() {
+    let face = comma_ui::icon_node(b, if icon == "TentPostureIcon" { comma_icons::tent_posture } else { ic(icon) }, comma_ui::tw(3.5), fn() {
       let c = comma_ui::colors()
       if disabled() {
         c.fg_disabled
@@ -258,6 +262,7 @@ pub fn screen_tools(h : view::View, f : Frame, s : comma_app_state::ScreenTab, p
     if s.task == "" && !windowed { screen_picker(g, f, s, port) }
     let _ = screen_action(g, f.layer, "SquareCursorIcon", fn() { msg("remote_screen_ask_comma") }, fn() { screen_ask_comma(f.model, (port.picture)(s.device), held) }, disabled=fn() { !live() }, pressed=fn() { held.get() is Some(_) })
     let open = signals::signal(false)
+    match screen_quality.v { Some(q) => screen_quality_menu(g, f.layer, q); None => () }
     let stats = fn() { (port.stats)(s.device) }
     let bars = screen_action(g, f.layer, "SignalBarsIcon", fn() { msg("remote_screen_stats") }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, disabled=fn() { stats() is None }, pressed=fn() { open.get() }, ink=fn() {
       match stats() {
@@ -268,6 +273,14 @@ pub fn screen_tools(h : view::View, f : Frame, s : comma_app_state::ScreenTab, p
     // (no figures while nothing shows: closed, and read no more)
     g.reacts(fn() { stats() is None }, fn(none : Bool) { if none && open.untracked() { open.set(false) } }, at_start=false)
     screen_stats_panel(f.layer, bars, open, stats)
+    g.show(fn() { port.has_audio(s.device) }, fn(a : view::View) {
+      a.switch_by(fn() { port.muted(s.device) }, fn(b : view::View, muted : Bool) {
+        let label = fn() { if muted { msg("remote_screen_unmute") } else { msg("remote_screen_mute") } }
+        let button = screen_action(b, f.layer, if muted { "VolumeOffIcon" } else { "VolumeUpIcon" }, label,
+          fn() { port.toggle_mute(s.device) }, pressed=fn() { muted })
+        let _ = button.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), pressed=muted)) }))
+      })
+    })
     match out {
       Some((icon, label, press)) => { let _ = screen_action(g, f.layer, icon, label, press) }
       None => ()
@@ -343,4 +356,77 @@ fn screen_stats_panel(layer : comma_ui::Layer, anchor : view::View, open : signa
 /// host's `set_screen_view`: for pictures of it outside the sidebar (comma_ui_shots).
 pub fn screen_panel_node(p : view::View, f : Frame, s : comma_app_state::ScreenTab) -> Unit {
   side_screen_place(p, f, s)
+}
+
+fn screen_via(via : String) -> String {
+  match via {
+    "direct" => msg("remote_screen_via_direct")
+    "relay" => msg("remote_screen_via_relay")
+    "salix" => msg("remote_screen_via_salix")
+    _ => ""
+  }
+}
+
+// One preference shared by all of this host's views, including detached windows.
+pub struct ScreenQuality {
+  pub read : () -> String
+  pub choose : (String) -> Unit
+}
+
+let screen_quality : signals::Ref[Option[ScreenQuality]] = signals::ref_new(None)
+
+fn screen_quality_menu(g : view::View, layer : comma_ui::Layer, q : ScreenQuality) -> Unit {
+  let open = signals::signal(false)
+  let name = fn() { msg("remote_screen_quality_" + (q.read)()) }
+  let button = comma_ui::button_node(g, name, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, trailing=ic("ChevronDownSmallIcon"))
+  let label = fn() { msg("remote_screen_quality") + ": " + name() }
+  let _ = button.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label())) }))
+  comma_ui::tooltip_node(layer, button, label)
+  comma_ui::menu_node(layer, button, open, fn() {
+    let rows : Array[comma_ui::MenuRow] = []
+    for key in ["auto", "smooth", "hd", "original"] {
+      rows.push(comma_ui::menu_item(msg("remote_screen_quality_" + key), fn() {
+        if key != (q.read)() { (q.choose)(key) }
+      }, checked=key == (q.read)(), note=msg("remote_screen_quality_hint_" + key), key~))
+    }
+    rows
+  }, label=msg("remote_screen_quality"), live=true, along=view::Along::End)
+}
+
+// Optional, scoped to the mounted slot. Ports without a speaker need no dummy callbacks.
+pub struct ScreenSound {
+  pub available : signals::Signal[Bool]
+  pub muted : signals::Signal[Bool]
+  pub toggle : () -> Unit
+}
+
+let screen_sounds : Map[String, ((String) -> ScreenNow, ScreenSound)] = Map::new()
+
+pub fn bind_screen_sound(slot : view::View, device : String, now : (String) -> ScreenNow, sound : ScreenSound) -> Unit {
+  screen_sounds.set(device, (now, sound))
+  let _ = slot.owns(fn() {
+    match screen_sounds.get(device) {
+      Some((_, current)) if physical_equal(current, sound) => screen_sounds.remove(device)
+      _ => ()
+    }
+  })
+}
+
+fn ScreenPort::sound(self : ScreenPort, device : String) -> Option[ScreenSound] {
+  match screen_sounds.get(device) {
+    Some((now, sound)) if physical_equal(now, self.now) => Some(sound)
+    _ => None
+  }
+}
+
+pub fn ScreenPort::has_audio(self : ScreenPort, device : String) -> Bool {
+  match self.sound(device) { Some(s) => s.available.get(); None => false }
+}
+
+pub fn ScreenPort::muted(self : ScreenPort, device : String) -> Bool {
+  match self.sound(device) { Some(s) => s.muted.get(); None => false }
+}
+
+pub fn ScreenPort::toggle_mute(self : ScreenPort, device : String) -> Unit {
+  match self.sound(device) { Some(s) if s.available.untracked() => (s.toggle)(); _ => () }
 }

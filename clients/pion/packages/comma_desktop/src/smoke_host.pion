@@ -464,41 +464,38 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
         for i in 0..<sealed.length() { wrapped[5 + i] = sealed[i] }
         let _ = fs_write(w, edge_dir + "/Local State", "{\"os_crypt\":{\"encrypted_key\":\"" + base64::encode(wrapped) + "\"},\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Edge\"}}}}")
         let db_path = edge_net + "/Cookies"
-        let h_wal = comma_browser_sqlite_open_live_wal(db_path.as_cstr(), 24)
-        let _ = db_path.length()
-        if ptr_is_null(h_wal) {
-          failures.push("browser_import smoke: open live WAL DB failed")
-        } else {
-          let ct = encrypt_chromium_gcm_cookie("win-dpapi-wal-secret", master, nonce, "edge.example.com", 24, prefix="v10")
-          let ct_buf = ptr_alloc(ct.length().to_int64())
-          for i in 0..<ct.length() { ptr_write_u8(ct_buf, i.to_int64(), ct[i].to_int()) }
-          let ins_rc = comma_browser_sqlite_insert_live_cookie(
-            h_wal, "edge.example.com".as_cstr(), "".as_cstr(), "sid".as_cstr(), "".as_cstr(),
-            ct_buf, ct.length().to_int64(), "/".as_cstr(), exp_us, acc_us, 1L, 1L, 1L, 1L, 2L,
-          )
-          ptr_free(ct_buf)
-          let win_env = BrowserImportEnv::{
-            os: DesktopOs::Windows,
-            data_root: bi_root,
-            temp_dir: bi_iso,
-            now_ms: fn() { smoke_now_ms },
-            read_keychain: fn(_s, _a) { KeychainRead::KeyMissing },
-            read_linux_secret: fn(_a) { KeychainRead::KeyMissing },
-            dpapi_unprotect: native_dpapi_unprotect,
-            read_app_icon: fn(_b) { Bytes::new(0) },
-            max_rows_per_profile: default_max_rows_per_profile,
-            max_total_cookies: default_max_total_cookies,
-            max_tracked_sites: default_max_tracked_sites,
-          }
-          // Snapshot & decrypt while live uncheckpointed WAL handle is still OPEN!
-          let prep = prepare_browser_cookie_import(win_env, [comma_app::BrowserImportProfileRef::{ source: "edge", profile_directory: "Default" }])
-          comma_browser_sqlite_close_live_wal(h_wal)
-          let iso_clean = comma_browser_rmdir(bi_iso.as_cstr()) == 0
-          let _ = bi_iso.length()
-          if ins_rc == 0 && prep.status == "imported" && prep.cookies.length() == 1 && prep.cookies[0].cookie.value == "win-dpapi-wal-secret" && prep.cookies[0].cookie.same_site == "strict" && iso_clean {
-            mark("browser_import_windows_dpapi_gcm_live_wal")
-          } else {
-            failures.push("browser_import Windows DPAPI+WAL smoke failed: status=" + prep.status + " count=" + prep.cookies.length().to_string() + " clean=" + iso_clean.to_string())
+        match browser_sqlite_open_live_wal(w, db_path, 24) {
+          None => failures.push("browser_import smoke: open live WAL DB failed")
+          Some(h_wal) => {
+            let ct = encrypt_chromium_gcm_cookie("win-dpapi-wal-secret", master, nonce, "edge.example.com", 24, prefix="v10")
+            let ins_ok = browser_sqlite_insert_live_cookie(
+              h_wal, "edge.example.com", "", "sid", "",
+              ct, "/", exp_us, acc_us, 1L, 1L, 1L, 1L, 2L,
+            )
+            let win_env = BrowserImportEnv::{
+              world: w,
+              os: DesktopOs::Windows,
+              data_root: bi_root,
+              temp_dir: bi_iso,
+              now_ms: fn() { smoke_now_ms },
+              read_keychain: fn(_s, _a) { KeychainRead::KeyMissing },
+              read_linux_secret: fn(_a) { KeychainRead::KeyMissing },
+              dpapi_unprotect: native_dpapi_unprotect,
+              read_app_icon: fn(_b) { Bytes::new(0) },
+              max_rows_per_profile: default_max_rows_per_profile,
+              max_total_cookies: default_max_total_cookies,
+              max_tracked_sites: default_max_tracked_sites,
+            }
+            // Snapshot & decrypt while live uncheckpointed WAL handle is still OPEN!
+            let prep = prepare_browser_cookie_import(win_env, [comma_app::BrowserImportProfileRef::{ source: "edge", profile_directory: "Default" }])
+            browser_sqlite_close_live_wal(h_wal)
+            let iso_clean = comma_browser_rmdir(bi_iso.as_cstr()) == 0
+            let _ = bi_iso.length()
+            if ins_ok && prep.status == "imported" && prep.cookies.length() == 1 && prep.cookies[0].cookie.value == "win-dpapi-wal-secret" && prep.cookies[0].cookie.same_site == "strict" && iso_clean {
+              mark("browser_import_windows_dpapi_gcm_live_wal")
+            } else {
+              failures.push("browser_import Windows DPAPI+WAL smoke failed: status=" + prep.status + " count=" + prep.cookies.length().to_string() + " clean=" + iso_clean.to_string())
+            }
           }
         }
       }
@@ -509,44 +506,41 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
     let _ = fs_mkdir_p(w, prof_dir)
     let _ = fs_write(w, chrome_dir + "/Local State", "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Person 1\"}}}}")
     let db_path = prof_dir + "/Cookies"
-    let h_wal = comma_browser_sqlite_open_live_wal(db_path.as_cstr(), 24)
-    let _ = db_path.length()
-    if ptr_is_null(h_wal) {
-      failures.push("browser_import smoke: open live WAL DB failed")
-    } else {
-      let iters = if desktop_os() == DesktopOs::MacOS { 1003 } else { 1 }
-      let pw = if desktop_os() == DesktopOs::MacOS { "smoke-mac-key" } else { "peanuts" }
-      let key = chromium_cookie_key(pw, iterations=iters)
-      let ct = encrypt_chromium_cbc_cookie("posix-live-wal-secret", key, "wal.example.com", 24, prefix="v10")
-      let ct_buf = ptr_alloc(ct.length().to_int64())
-      for i in 0..<ct.length() { ptr_write_u8(ct_buf, i.to_int64(), ct[i].to_int()) }
-      let ins_rc = comma_browser_sqlite_insert_live_cookie(
-        h_wal, "wal.example.com".as_cstr(), "".as_cstr(), "sid".as_cstr(), "".as_cstr(),
-        ct_buf, ct.length().to_int64(), "/".as_cstr(), exp_us, acc_us, 1L, 1L, 1L, 1L, 1L,
-      )
-      ptr_free(ct_buf)
-      let posix_env = BrowserImportEnv::{
-        os: desktop_os(),
-        data_root: bi_root,
-        temp_dir: bi_iso,
-        now_ms: fn() { smoke_now_ms },
-        read_keychain: fn(_s, _a) { KeychainRead::KeyFound("smoke-mac-key") },
-        read_linux_secret: fn(_a) { KeychainRead::KeyMissing },
-        dpapi_unprotect: fn(_b) { None },
-        read_app_icon: fn(_b) { Bytes::new(0) },
-        max_rows_per_profile: default_max_rows_per_profile,
-        max_total_cookies: default_max_total_cookies,
-        max_tracked_sites: default_max_tracked_sites,
-      }
-      // Snapshot & decrypt while live uncheckpointed WAL handle is still OPEN!
-      let prep = prepare_browser_cookie_import(posix_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }])
-      comma_browser_sqlite_close_live_wal(h_wal)
-      let iso_clean = comma_browser_rmdir(bi_iso.as_cstr()) == 0
-      let _ = bi_iso.length()
-      if ins_rc == 0 && prep.status == "imported" && prep.cookies.length() == 1 && prep.cookies[0].cookie.value == "posix-live-wal-secret" && iso_clean {
-        mark("browser_import_posix_live_wal")
-      } else {
-        failures.push("browser_import POSIX WAL smoke failed: status=" + prep.status + " count=" + prep.cookies.length().to_string() + " clean=" + iso_clean.to_string())
+    match browser_sqlite_open_live_wal(w, db_path, 24) {
+      None => failures.push("browser_import smoke: open live WAL DB failed")
+      Some(h_wal) => {
+        let iters = if desktop_os() == DesktopOs::MacOS { 1003 } else { 1 }
+        let pw = if desktop_os() == DesktopOs::MacOS { "smoke-mac-key" } else { "peanuts" }
+        let key = chromium_cookie_key(pw, iterations=iters)
+        let ct = encrypt_chromium_cbc_cookie("posix-live-wal-secret", key, "wal.example.com", 24, prefix="v10")
+        let ins_ok = browser_sqlite_insert_live_cookie(
+          h_wal, "wal.example.com", "", "sid", "",
+          ct, "/", exp_us, acc_us, 1L, 1L, 1L, 1L, 1L,
+        )
+        let posix_env = BrowserImportEnv::{
+          world: w,
+          os: desktop_os(),
+          data_root: bi_root,
+          temp_dir: bi_iso,
+          now_ms: fn() { smoke_now_ms },
+          read_keychain: fn(_s, _a) { KeychainRead::KeyFound("smoke-mac-key") },
+          read_linux_secret: fn(_a) { KeychainRead::KeyMissing },
+          dpapi_unprotect: fn(_b) { None },
+          read_app_icon: fn(_b) { Bytes::new(0) },
+          max_rows_per_profile: default_max_rows_per_profile,
+          max_total_cookies: default_max_total_cookies,
+          max_tracked_sites: default_max_tracked_sites,
+        }
+        // Snapshot & decrypt while live uncheckpointed WAL handle is still OPEN!
+        let prep = prepare_browser_cookie_import(posix_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }])
+        browser_sqlite_close_live_wal(h_wal)
+        let iso_clean = comma_browser_rmdir(bi_iso.as_cstr()) == 0
+        let _ = bi_iso.length()
+        if ins_ok && prep.status == "imported" && prep.cookies.length() == 1 && prep.cookies[0].cookie.value == "posix-live-wal-secret" && iso_clean {
+          mark("browser_import_posix_live_wal")
+        } else {
+          failures.push("browser_import POSIX WAL smoke failed: status=" + prep.status + " count=" + prep.cookies.length().to_string() + " clean=" + iso_clean.to_string())
+        }
       }
     }
   }

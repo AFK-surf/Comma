@@ -1,0 +1,591 @@
+// The toolbar over a selection in a document's page (DocumentEditor.tsx `FormatToolbar`, documentPreview.css
+// `.comma-document-format`): nothing stands over the page until words are selected; once the pointer that selects them
+// is let go (at once from the keyboard) it floats over them from where they start, under them where the window's top
+// leaves no room, kept in the window and gone with them. Bold, italic, struck, code and a link (its address written in
+// the toolbar's own field), then a list item out and in. A form is on where all that is selected has it, and pressed
+// again it is taken off; the words stay selected, as the React editor keeps them.
+//
+// (The page's fields hold Markdown as written, not marks (document_editor.pion's head): a form is put on and taken off
+// as its marks round the words. `doc_mark_toggled` and `doc_link_put` are that, by themselves.)
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "utf16"
+import "view"
+
+// --- Marks round the words selected ------------------------------------------------------------------------------
+
+///|
+/// A form the toolbar sets, as inline Markdown.
+#derive(Eq)
+pub enum DocMark {
+  MarkBold
+  MarkItalic
+  MarkStrike
+  MarkCode
+}
+
+fn mark_signs(m : DocMark) -> String {
+  match m {
+    DocMark::MarkBold => "**"
+    DocMark::MarkItalic => "*"
+    DocMark::MarkStrike => "~~"
+    DocMark::MarkCode => "`"
+  }
+}
+
+// (the stretches of `line` in form `m`, each without its own signs, as `doc_inline_sets` reads them)
+fn mark_runs(line : String, m : DocMark) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  for s in doc_inline_sets(line, 0L) {
+    let on = match m {
+      DocMark::MarkBold => s.weight != 0
+      DocMark::MarkItalic => (s.style & hostapi::style_italic) != 0
+      DocMark::MarkStrike => s.strike
+      DocMark::MarkCode => (s.style & hostapi::style_mono) != 0
+    }
+    if !on {
+      continue
+    }
+    let n = out.length()
+    if n > 0 && out[n - 1].1 == s.from {
+      out[n - 1] = (out[n - 1].0, s.to)
+    } else {
+      out.push((s.from, s.to))
+    }
+  }
+  out
+}
+
+fn unit_blank(s : String, i : Int) -> Bool {
+  let c = utf16::code_unit_at(s, i).to_int()
+  c == 0x20 || c == 0x09 || c == 0x0D
+}
+
+// (`a`..`z` of `line` without the blanks at its ends: a mark's sign stands against its words)
+fn unblanked(line : String, a : Int, z : Int) -> (Int, Int) {
+  let mut lo = a
+  let mut hi = z
+  while lo < hi && unit_blank(line, lo) { lo += 1 }
+  while hi > lo && unit_blank(line, hi - 1) { hi -= 1 }
+  (lo, hi)
+}
+
+// (each line of `words` with the part of it in `a`..`z`, blanks at its ends left out: where the line starts, the line,
+// and the part; a line with none of it an empty part)
+fn picked_lines(words : String, a : Int, z : Int) -> Array[(String, Int, Int)] {
+  let out : Array[(String, Int, Int)] = []
+  let mut at = 0
+  for line in words.split("\n") {
+    let n = utf16::len(line)
+    let lo = if a > at { a - at } else { 0 }
+    let hi = if z < at + n { z - at } else { n }
+    if lo < hi {
+      let (l, h) = unblanked(line, lo, hi)
+      out.push((line, l, h))
+    } else {
+      out.push((line, 0, 0))
+    }
+    at += n + 1
+  }
+  out
+}
+
+// (the stretch in form `m` that holds `a`..`z` of `line`, its signs counted as in it)
+fn mark_run_over(line : String, a : Int, z : Int, m : DocMark) -> Option[(Int, Int)] {
+  let w = utf16::len(mark_signs(m))
+  for r in mark_runs(line, m) {
+    if r.0 - w <= a && z <= r.1 + w {
+      return Some(r)
+    }
+  }
+  None
+}
+
+///|
+/// Whether all the words of `a`..`z` in `words` (UTF-16) have form `m`.
+pub fn doc_mark_on(words : String, a : Int, z : Int, m : DocMark) -> Bool {
+  let mut any = false
+  for p in picked_lines(words, a, z) {
+    let (line, lo, hi) = p
+    if lo < hi {
+      if mark_run_over(line, lo, hi, m) is None {
+        return false
+      }
+      any = true
+    }
+  }
+  any
+}
+
+// (`line`'s `a`..`z` out of the form that stretch `r` has: what is left of it on either side keeps it, but where other
+// marks are in the stretch, which would be cut: there it is taken off whole)
+fn mark_line_off(line : String, a : Int, z : Int, r : (Int, Int), m : DocMark) -> (String, Int, Int) {
+  let sign = mark_signs(m)
+  let w = utf16::len(sign)
+  let (from, to) = r
+  let mut lo = if a < from { from } else if a > to { to } else { a }
+  let mut hi = if z > to { to } else if z < from { from } else { z }
+  if lo >= hi {
+    lo = from
+    hi = to
+  }
+  let inner = utf16::slice(line, from, to)
+  let mut cut = false
+  for c in ["*", "_", "~", "`", "[", "]", "\\"] {
+    if inner.contains(c) { cut = true }
+  }
+  let before = utf16::slice(line, 0, from - w)
+  let after = utf16::slice(line, to + w, utf16::len(line))
+  if cut {
+    return (before + inner + after, lo - w, hi - w)
+  }
+  // (the rest of the stretch in its signs, its blanks at the ends out of them)
+  let kept = fn(x : Int, y : Int) -> String {
+    let (l, h) = unblanked(line, x, y)
+    if l >= h {
+      utf16::slice(line, x, y)
+    } else {
+      utf16::slice(line, x, l) + sign + utf16::slice(line, l, h) + sign + utf16::slice(line, h, y)
+    }
+  }
+  let head = before + kept(from, lo)
+  let at = utf16::len(head)
+  (head + utf16::slice(line, lo, hi) + kept(hi, to) + after, at, at + hi - lo)
+}
+
+// (`line`'s `a`..`z` in form `m`: one stretch with those it meets, their own signs taken away)
+fn mark_line_on(line : String, a : Int, z : Int, m : DocMark) -> (String, Int, Int) {
+  let sign = mark_signs(m)
+  let w = utf16::len(sign)
+  let mut lo = a
+  let mut hi = z
+  let met : Array[(Int, Int)] = []
+  for r in mark_runs(line, m) {
+    if r.0 - w < z && r.1 + w > a {
+      met.push(r)
+      if r.0 - w < lo { lo = r.0 - w }
+      if r.1 + w > hi { hi = r.1 + w }
+    }
+  }
+  let b = StringBuilder::new()
+  let mut at = lo
+  for r in met {
+    b.write_string(utf16::slice(line, at, r.0 - w))
+    b.write_string(utf16::slice(line, r.0, r.1))
+    at = r.1 + w
+  }
+  b.write_string(utf16::slice(line, at, hi))
+  let inner = b.to_string()
+  (utf16::slice(line, 0, lo) + sign + inner + sign + utf16::slice(line, hi, utf16::len(line)), lo + w, lo + w + utf16::len(inner))
+}
+
+///|
+/// `words` with form `m` put on what is selected of it (`a`..`z`, UTF-16), or taken off where all of it has it, and the
+/// same words' place in it, to stay selected. Each line by itself, as Markdown reads its marks; nothing but blanks
+/// selected: as it was.
+pub fn doc_mark_toggled(words : String, a : Int, z : Int, m : DocMark) -> (String, Int, Int) {
+  let off = doc_mark_on(words, a, z, m)
+  let b = StringBuilder::new()
+  let mut at = 0
+  let mut from = -1
+  let mut to = z
+  let mut first = true
+  for p in picked_lines(words, a, z) {
+    let (line, lo, hi) = p
+    if !first {
+      b.write_string("\n")
+      at += 1
+    }
+    first = false
+    let mut next = line
+    if lo < hi {
+      let over = mark_run_over(line, lo, hi, m)
+      let (l, x, y) = match over {
+        Some(r) if off => mark_line_off(line, lo, hi, r, m)
+        Some(_) => (line, lo, hi)
+        None => mark_line_on(line, lo, hi, m)
+      }
+      next = l
+      if from < 0 { from = at + x }
+      to = at + y
+    }
+    b.write_string(next)
+    at += utf16::len(next)
+  }
+  if from < 0 { (words, a, z) } else { (b.to_string(), from, to) }
+}
+
+///|
+/// The link in `words` that holds what is selected of it (`a`..`z`, UTF-16): its `[`, its label's end, and past its `)`.
+/// Its address stands from two past the label's end to one before the last.
+pub fn doc_link_over(words : String, a : Int, z : Int) -> Option[(Int, Int, Int)] {
+  let n = utf16::len(words)
+  let runs : Array[(Int, Int)] = []
+  for s in doc_inline_sets(words, 0L) {
+    if (s.style & ui::words_set_underline) == 0 {
+      continue
+    }
+    let k = runs.length()
+    if k > 0 && runs[k - 1].1 == s.from { runs[k - 1] = (runs[k - 1].0, s.to) } else { runs.push((s.from, s.to)) }
+  }
+  for r in runs {
+    // (its address to the `)` closing its own `(`, as doc_inline_sets reads it)
+    let mut depth = 0
+    let mut i = r.1 + 1
+    let mut end = -1
+    while i < n && end < 0 {
+      let c = utf16::code_unit_at(words, i).to_int()
+      if c == 0x5C {
+        i += 1
+      } else if c == 0x28 {
+        depth += 1
+      } else if c == 0x29 {
+        depth -= 1
+        if depth == 0 { end = i + 1 }
+      }
+      i += 1
+    }
+    if end > 0 && a >= r.0 - 1 && z <= end {
+      return Some((r.0 - 1, r.1, end))
+    }
+  }
+  None
+}
+
+///|
+/// The address of the link that holds what is selected ("" none).
+pub fn doc_link_address(words : String, a : Int, z : Int) -> String {
+  match doc_link_over(words, a, z) {
+    Some((_, label_end, end)) => utf16::slice(words, label_end + 2, end - 1)
+    None => ""
+  }
+}
+
+///|
+/// `words` with what is selected of it (`a`..`z`, UTF-16) a link to `address`, or the link there changed to it, or
+/// taken off where `address` is empty; and its label's place, to stay selected.
+pub fn doc_link_put(words : String, a : Int, z : Int, address : String) -> (String, Int, Int) {
+  let typed = address.trim(" \t\r\n").to_string()
+  if typed == doc_link_address(words, a, z) {
+    return (words, a, z)
+  }
+  let to = typed.replace(" ", "%20").replace("(", "%28").replace(")", "%29").replace("\\", "%5C")
+  let (lo, hi, from, end) = match doc_link_over(words, a, z) {
+    Some((open, label_end, past)) => (open, past, open + 1, label_end)
+    None => {
+      let (l, h) = unblanked(words, a, z)
+      (l, h, l, h)
+    }
+  }
+  if from >= end {
+    return (words, a, z)
+  }
+  let label = utf16::slice(words, from, end)
+  let before = utf16::slice(words, 0, lo)
+  let after = utf16::slice(words, hi, utf16::len(words))
+  if to == "" {
+    (before + label + after, lo, lo + end - from)
+  } else {
+    (before + "[" + label + "](" + to + ")" + after, lo + 1, lo + 1 + end - from)
+  }
+}
+
+// --- The toolbar -------------------------------------------------------------------------------------------------
+
+///|
+/// `.comma-document-format` `--comma-document-format-size`: `spacing-3xl + spacing-xs`.
+let format_button_size : Double = comma_tokens::space_3xl + comma_tokens::space_xs
+
+// (what is selected in `p`'s field, from its start to its end)
+fn picked_in(p : DocFocus) -> (Int, Int) {
+  let (a, z) = p.field.selection()
+  if a < z { (a, z) } else { (z, a) }
+}
+
+// (where the toolbar stands: over all the lines selected, from where the first starts, in the field's own terms. The
+// signs right before the words count as their start, so a form put on or taken off leaves the toolbar where it is)
+fn picked_piece(p : DocFocus) -> Option[(Double, Double, Double, Double)] {
+  if !p.view.alive() {
+    return None
+  }
+  let lines = match p.field.lines() { Some(l) => l; None => return None }
+  let words = p.field.text()
+  let (a, z) = picked_in(p)
+  let mut from = a
+  while from > 0 {
+    let c = utf16::code_unit_at(words, from - 1).to_int()
+    if c != 0x2A && c != 0x7E && c != 0x60 && c != 0x5B { break }
+    from -= 1
+  }
+  let (x, y) = lines.place(from)
+  let (x1, y1) = lines.place(z)
+  let (vx, vy, vw, _) = p.view.placed_window_now()
+  Some((x - vx, y - vy, if y1 > y { vx + vw - x } else { x1 - x }, y1 + lines.line_h() - y))
+}
+
+///|
+/// The toolbar over what is selected in `page`, `e`'s, in `layer`.
+fn format_bar(page : view::View, layer : comma_ui::Layer, e : DocEditing) -> Unit {
+  // (the pointer is down somewhere but on the toolbar: a selection being drawn is not done till it is let go)
+  let drawing = signals::signal(false)
+  // (the selection was made with the pointer, and drawn, not a word or a line pressed for)
+  let by_pointer = signals::ref_new(false)
+  let drawn = signals::ref_new(false)
+  // (the address being written, over the page's own focus: the selection it is for)
+  let linking : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
+  let card : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let on_card = fn(x : Double, y : Double) -> Bool {
+    match card.v {
+      Some(c) if c.alive() => {
+        let (cx, cy, cw, ch) = c.placed_window_now()
+        x >= cx && x <= cx + cw && y >= cy && y <= cy + ch
+      }
+      _ => false
+    }
+  }
+  page.reacts(fn() { page.window_held() }, fn(down : Bool) -> Unit {
+    if down {
+      let (x, y) = page.window_down_point()
+      if !on_card(x, y) {
+        by_pointer.v = true
+        linking.set(None)
+        drawing.set(true)
+      }
+    } else {
+      drawn.v = page.window_up_moved()
+      drawing.set(false)
+    }
+  })
+  let _ = page.on_key_first(fn(_k : view::Key) -> Bool {
+    by_pointer.v = false
+    false
+  })
+  let shown = fn() -> Bool {
+    if e.saving.get() || drawing.get() {
+      return false
+    }
+    if e.picking.get() is Some(_) {
+      return true
+    }
+    match e.focused.get() {
+      Some(p) if p.view.alive() => {
+        let (a, z) = picked_in(p)
+        let blocks = e.blocks.v
+        // (code and a block kept as its source are text as written: they take no form)
+        a < z && p.at < blocks.length() && (p.cell >= 0 || takes_inline(blocks[p.at].kind)) && (p.field.focused() || linking.get() is Some(_))
+      }
+      _ => false
+    }
+  }
+  let now = fn() -> Option[(DocFocus, Int, Int)] {
+    match e.focused.get() {
+      Some(p) => {
+        let (a, z) = picked_in(p)
+        Some((p, a, z))
+      }
+      None => None
+    }
+  }
+  // (what the page's words become, still selected, as one edit of the person's to undo)
+  let write = fn(p : DocFocus, was : String, next : (String, Int, Int)) {
+    if signals::untracked(fn() { e.saving.get() }) {
+      return
+    }
+    if next.0 != was {
+      p.field.replace_with_spans(0, utf16::len(was), next.0, caret=next.2)
+    }
+    p.field.pick(next.1, next.2)
+  }
+  let mark = fn(m : DocMark) {
+    match signals::untracked(now) {
+      Some((p, a, z)) => {
+        let was = p.field.text()
+        write(p, was, doc_mark_toggled(was, a, z, m))
+      }
+      None => ()
+    }
+  }
+  let marked = fn(m : DocMark) -> Bool {
+    match now() { Some((p, a, z)) => doc_mark_on(p.field.text(), a, z, m); None => false }
+  }
+  // (a list item's depth after `by`, where it can go there)
+  let depth_by = fn(by : Int) -> Option[(DocFocus, Int, Int, comma_app_state::DocBlock)] {
+    match now() {
+      Some((p, a, z)) if p.cell < 0 && p.at < e.blocks.v.length() => {
+        let b = e.blocks.v[p.at]
+        let d = b.depth + by
+        match b.kind {
+          comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) if d >= 0 && d <= 6 =>
+          Some((p, a, z, comma_app_state::DocBlock::{ ..b, depth: d }))
+          _ => None
+        }
+      }
+      _ => None
+    }
+  }
+  let indent = fn(by : Int) {
+    match signals::untracked(fn() { depth_by(by) }) {
+      Some((p, a, z, b)) if !signals::untracked(fn() { e.saving.get() }) => {
+        // (the page is made again: its new field takes the same selection, the toolbar standing meanwhile)
+        e.picking.set(Some((a, z)))
+        e.reshape(comma_app_state::doc_put(e.blocks.v, p.at, b), focus=p.at)
+      }
+      _ => ()
+    }
+  }
+  layer.holder(page).show(shown, fn(held : view::View) -> Unit {
+    // (its forms and its address field are each a card of their own, one there at once in the other's place: only the
+    // first comes in)
+    let first = signals::ref_new(true)
+    held.switch_by(fn() { linking.get() is Some(_) }, fn(slot : view::View, writing : Bool) -> Unit {
+      let comes = first.v && by_pointer.v
+      first.v = false
+      let enter = comma_ui::Eased::new(if comes { 0.0 } else { 1.0 })
+      // (it comes along the way the selection was drawn: `data-direction` forward -1, backward 1, none 0)
+      let travel = match signals::untracked(fn() { e.focused.get() }) {
+        Some(p) if comes && drawn.v => { let (a, z) = signals::untracked(fn() { p.field.selection() }); if a > z { 1.0 } else { -1.0 } }
+        _ => 0.0
+      }
+      let _ = slot.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true))
+        // (beside what is selected as that changes: a place beside is worked out as it is laid out, not as a signal says)
+        b.reacts(fn() {
+          match now() { Some((p, a, z)) => Some((p.view.id(), a, z)); None => None }
+        }, fn(_at) {
+          match signals::untracked(fn() { e.focused.get() }) {
+            Some(p) => { let _ = b.beside(p.view.id(), side=view::Side::Top, along=view::Along::Start, offset=comma_tokens::space_md, padding=comma_tokens::space_md, piece=fn(_w, _h) { picked_piece(p) }, while_seen=true) }
+            None => ()
+          }
+        })
+        let _ = b.box(fn(c : view::View) -> Unit {
+          card.v = Some(c)
+          let _ = c
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_xxs))
+          .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+          .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label=msg("file_preview_document_format")))))
+          comma_ui::face(c, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+          c.reacts(fn() { true }, fn(_ : Bool) { enter.go(c, 1.0, comma_tokens::ms_tooltip_enter, comma_tokens::ease_surface_smooth_out) })
+          let from = comma_tokens::motion_scale_menu_enter
+          let _ = c
+          .group_alpha(view::Live::By(fn() { enter.shown(c) }))
+          .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { from + (1.0 - from) * enter.shown(c) } }), about=view::Pivot::At(0.0, 1.0))
+          .offset(view::Live::By(fn() { if ui::reduced_motion() { (0.0, 0.0) } else { (travel * comma_tokens::space_md * (1.0 - enter.shown(c)), 0.0) } }))
+          if writing {
+            link_form(c, e, linking, write)
+            return
+          }
+          let _ = c.box(fn(r : view::View) -> Unit {
+            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+            format_button(r, layer, "BoldIcon", "file_preview_document_format_bold", fn() { mark(DocMark::MarkBold) }, on=fn() { marked(DocMark::MarkBold) })
+            format_button(r, layer, "ItalicIcon", "file_preview_document_format_italic", fn() { mark(DocMark::MarkItalic) }, on=fn() { marked(DocMark::MarkItalic) })
+            format_button(r, layer, "StrikeThroughIcon", "file_preview_document_format_strike", fn() { mark(DocMark::MarkStrike) }, on=fn() { marked(DocMark::MarkStrike) })
+            format_button(r, layer, "CodeIcon", "file_preview_document_format_code", fn() { mark(DocMark::MarkCode) }, on=fn() { marked(DocMark::MarkCode) })
+            // (a link's label is on one line)
+            format_button(r, layer, "ChainLinkIcon", "file_preview_document_format_link", fn() {
+              match signals::untracked(now) { Some((_, a, z)) => comma_ui::cause(fn() { linking.set(Some((a, z))) }); None => () }
+            }, on=fn() {
+              match now() { Some((p, a, z)) => doc_link_over(p.field.text(), a, z) is Some(_); None => false }
+            }, disabled=fn() {
+              match now() { Some((p, a, z)) => utf16::slice(p.field.text(), a, z).contains("\n"); None => true }
+            })
+            // (`.comma-document-format-rule`)
+            let _ = r.box(fn(rule : view::View) -> Unit {
+              let _ = rule.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).shrink(view::Live::Is(0.0))
+              let _ = rule.box(fn(s : view::View) -> Unit {
+                let _ = s.width(view::Live::Is(Some(comma_tokens::border_width_0_5))).height(view::Live::Is(Some(comma_tokens::space_xl))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+              })
+            })
+            format_button(r, layer, "TextOutdentIcon", "file_preview_document_format_outdent", fn() { indent(-1) }, disabled=fn() { depth_by(-1) is None })
+            format_button(r, layer, "TextIndentIcon", "file_preview_document_format_indent", fn() { indent(1) }, disabled=fn() { depth_by(1) is None })
+          })
+        })
+      })
+    })
+  }, at_once=true)
+}
+
+// (`.comma-document-format-button`: 28 square, radius-sm, bg-quaternary and fg-primary under the pointer; on, the
+// brand's ink on a tenth of it; its name over it)
+fn format_button(parent : view::View, layer : comma_ui::Layer, icon : String, name : String, press : () -> Unit, on~ : () -> Bool = fn() { false }, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let btn = comma_ui::plain_button_node(parent, fn() { msg(name) }, press, fn(b : view::View) -> Unit {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b
+    .width(view::Live::Is(Some(format_button_size)))
+    .height(view::Live::Is(Some(format_button_size)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_sm))
+    .ground(view::Live::By(fn() {
+      let c = comma_ui::colors()
+      if on() { comma_ui::alpha(c.fg_brand_primary, 0.1) } else { comma_ui::alpha(c.bg_quaternary, hand.shown(b)) }
+    }))
+    .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+    comma_ui::press_scale(b, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
+    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() {
+      let c = comma_ui::colors()
+      if disabled() { c.fg_quaternary } else if on() { c.fg_brand_primary } else { comma_ui::mix(c.fg_primary, hand.shown(b), c.fg_secondary) }
+    })
+  }, disabled~, hover_ground=false)
+  // (after the button's own name, which it says last)
+  let _ = btn.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg(name), pressed=on(), disabled=disabled())) }))
+  comma_ui::tooltip_node(layer, btn, fn() { msg(name) })
+}
+
+// (`.comma-document-format-link`: the link's address, Enter or Apply to put it on the words selected, empty to take the
+// link off, Escape to leave it as it was; the page's field takes the focus back)
+fn link_form(card : view::View, e : DocEditing, linking : signals::Signal[Option[(Int, Int)]], write : (DocFocus, String, (String, Int, Int)) -> Unit) -> Unit {
+  let (p, a, z) = match signals::untracked(fn() { (e.focused.get(), linking.get()) }) {
+    (Some(p), Some((a, z))) => (p, a, z)
+    _ => return
+  }
+  let field = ui::Field::new(text=signals::untracked(fn() { doc_link_address(p.field.text(), a, z) }))
+  let done = fn() {
+    linking.set(None)
+    p.field.focus()
+  }
+  let put = fn() {
+    let was = p.field.text()
+    write(p, was, doc_link_put(was, a, z, field.text()))
+    done()
+  }
+  let l = card.box(fn(l : view::View) -> Unit {
+    let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, 0.0, 0.0, 0.0)))
+  })
+  let _ = comma_ui::icon_node(l, ic("ChainLinkIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+  let _ = l.box(fn(w : view::View) -> Unit {
+    let _ = w.row(view::Live::Is(true)).width(view::Live::Is(Some(comma_tokens::space_11xl))).height(view::Live::Is(Some(format_button_size))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let f = ui::field(
+      w,
+      field,
+      placeholder="https://",
+      label=msg("file_preview_document_format_link"),
+      min_lines=1,
+      max_lines=1,
+      enter_sends=true,
+      submitted=fn(_s : String) { put() },
+      size_by=fn() { comma_tokens::type_small.size },
+      line=comma_tokens::type_small.line,
+      colors_by=fn() {
+        let c = comma_ui::colors()
+        (c.text_primary, c.text_quaternary, c.fg_brand_primary)
+      },
+    )
+    let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::Is(Some(view::Cursor::IBeam))).on_key_first(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_escape && k.mods == 0 && field.focused() && !field.composing() {
+        done()
+        return true
+      }
+      false
+    })
+    let _ = ui::after(f, 1.0, fn() { field.focus() })
+  })
+  let _ = comma_ui::button_node(l, fn() { msg("file_preview_document_format_apply") }, put, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
+}

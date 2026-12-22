@@ -234,3 +234,92 @@ test "drive delete confirmation sends the ETag frozen when the dialog opened" {
   t.dispose()
   debug_assert(asked(r, "DELETE", "/v1/comma/groups/g_demo/drive/file?path=audit.txt&expected_etag=original") == 1, "DELETE sent with frozen original ETag")
 }
+
+test "Home discovers its Router browser from participant SSE and stops watching off Home" {
+  let r = signed_in()
+  let h = r.app.host
+  let m = r.b.model
+  let path = "/v1/comma/workspaces/ws_demo/browsers?conversation_id=r-demo&participant_id=p_1"
+  debug_assert(m.route.get() == comma_app_state::Route::Home && m.agent_browser.get().header_binding is None && asked(r, "GET", path) == 0, "Home waits for a participant")
+  debug_assert(h.stream_push("/v1/comma/groups/g_demo/conversations/r-demo/events", "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"r-demo\",\"participant_id\":\"p_1\",\"state\":\"active\"}\n\n"), "Home stream open")
+  r.b.sync()
+  debug_assert(asked(r, "GET", path) == 1, "Home participant starts browser discovery")
+  match m.agent_browser.get().header_binding {
+    Some(b) => debug_assert(b.conversation_id == "r-demo" && b.participant_id == "p_1" && b.session_id == "another-session", "Router owns this ready session")
+    None => debug_assert(false, "Home renders the server binding")
+  }
+  let (t, _) = nt_window(r)
+  debug_assert(t.all(view::Role::Button, label=comma_app::msg("chat_browser_open")).length() == 1, "Home has a Browser button")
+  t.dispose()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.b.sync()
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(asked(r, "GET", path) == 1 && h.core.session_browser() is None && m.agent_browser.get().header_binding is None, "leaving Home unsubscribes and clears the header")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().header_binding is Some(_), "Home resumes discovery")
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path, 200, "{\"browsers\":[]}"), "empty discovery response")
+  r.b.sync()
+  debug_assert(m.agent_browser.get().header_binding is None, "empty discovery hides the trigger")
+}
+
+// useSessionBrowser #4710: a new send clears a stopped/error banner, not the browser it identified.
+fn home_browser_after_send(state : String) -> Run {
+  let r = signed_in()
+  let h = r.app.host
+  let m = r.b.model
+  let base = "/v1/comma/groups/g_demo/conversations/r-demo"
+  let path = "/v1/comma/workspaces/ws_demo/browsers?conversation_id=r-demo&participant_id=p_1"
+  r.app.router_quiet = true
+  debug_assert(h.stream_push(base + "/events", "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"r-demo\",\"participant_id\":\"p_1\",\"state\":\"" + state + "\"}\n\n"), "Router participant reported")
+  r.b.sync()
+  let binding = m.agent_browser.get().header_binding
+  debug_assert(binding is Some(_) && asked(r, "GET", path) == 1, "discovered once")
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+  r.b.sync()
+  let viewer = match h.core.browser_view() { Some(v) => v.viewer; None => "" }
+  debug_assert(viewer != "" && m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "floating browser open")
+  r.b.act(comma_app_state::AppAction::SendTo("home", "Continue the task"))
+  r.b.sync()
+  debug_assert(asked(r, "POST", base + "/messages") == 1, "Home sent the message")
+  match h.core.home_chat().chat {
+    Some(c) => debug_assert(c.participant_status is None, "sending clears the banner")
+    None => debug_assert(false, "Home chat remains open")
+  }
+  debug_assert(m.agent_browser.get().header_binding == binding, "sending after " + state + " keeps the header binding")
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "floating browser remains open")
+  debug_assert(match h.core.browser_view() { Some(v) => v.viewer == viewer; None => false }, "same core viewer")
+  debug_assert(asked(r, "GET", path) == 1, "no repeat discovery")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.b.sync()
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(m.agent_browser.get().header_binding is None && h.core.session_browser() is None && h.core.browser_view() is None && asked(r, "GET", path) == 1, "leaving Home still unsubscribes and closes the floating view")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().header_binding == binding && asked(r, "GET", path) == 2, "same Home scope resumes discovery")
+  r
+}
+
+test "Home browser survives sending after stopped and forgets the participant on sign-out" {
+  let r = home_browser_after_send("stopped")
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  r.b.sync()
+  debug_assert(r.app.host.core.home_chat().conversation_id == Some("r-demo"), "same Home in a new session")
+  debug_assert(r.b.model.agent_browser.get().header_binding is None && asked(r, "GET", "/v1/comma/workspaces/ws_demo/browsers") == 2, "no participant inherited across login")
+}
+
+test "Home browser survives sending after error and forgets the participant on workspace change" {
+  let r = home_browser_after_send("error")
+  r.b.team(comma_core::TeamCmd::CreateTeam("Test", "test-team"))
+  r.b.sync()
+  debug_assert(r.app.host.core.current_workspace() == Some("ws_team"), "entered another workspace")
+  debug_assert(r.app.host.core.session_browser() is None, "workspace switch clears Core discovery")
+  debug_assert(r.b.model.agent_browser.get().header_binding is None && asked(r, "GET", "/v1/comma/workspaces/ws_team/browsers") == 0, "no discovery for the previous workspace's participant")
+  r.app.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_demo"))
+  r.b.sync()
+  debug_assert(r.app.host.core.current_workspace() == Some("ws_demo") && r.b.model.agent_browser.get().header_binding is None && asked(r, "GET", "/v1/comma/workspaces/ws_demo/browsers") == 2, "returning after a workspace switch needs fresh status")
+}

@@ -44,6 +44,7 @@ import {
 } from "@comma/core-kernel";
 import type { SessionLifecycleSnapshot } from "@comma/session-contract";
 import { Effect, type Scope } from "effect";
+import { keepVerificationCodesInText } from "../chat/model/verificationCodes.ts";
 import { Core } from "../core.ts";
 import { base64, fromBase64 } from "../record.ts";
 import type {
@@ -540,6 +541,8 @@ let app: ClientId = 0;
 
 g.commaCore = {
   start(config: string): void {
+    // The apps draw a message's parts themselves and have no drawing for a code: it stays in its sentence.
+    keepVerificationCodesInText();
     core = new Core(new MobileHost(bridge, JSON.parse(config) as MobileStart));
     // A fiber that failed with a bug leaves the core in a state nobody chose: the app starts another.
     core.runner.onDefect = (error) =>

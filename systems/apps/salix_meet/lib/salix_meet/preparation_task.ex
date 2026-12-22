@@ -194,7 +194,8 @@ defmodule SalixMeet.PreparationTask do
     adapted to the meeting. Merge related records. Distinguish proposals,
     work in progress and completed outcomes. Briefly mark unrecorded follow-up outcomes.
     Give facts and 1-3 links. Omit unsupported sections and invented homework.
-    No supported work: submit an empty draft with originals; the basic reminder still goes out.
+    No supported work: submit an empty draft with originals; a basic reminder
+    goes out only if the meeting has no team channel notice.
     Failed reads or reviews remain unfinished. Continue other people, then repair failures.
     Let them choose what to share. Drain next_cursor until null, even after empty pages.
     Never put personal reports in Calendar, shared reports or Task checkpoints.

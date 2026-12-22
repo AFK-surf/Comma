@@ -26,3 +26,6 @@ text = { workspace = true }
 view = { workspace = true }
 ui = { workspace = true }
 hostapi = { workspace = true }
+url = { workspace = true }
+ecma_string = { workspace = true }
+strs = { workspace = true }

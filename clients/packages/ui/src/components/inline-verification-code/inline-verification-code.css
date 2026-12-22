@@ -1,0 +1,118 @@
+/*
+ * A verification code in a sentence: a word on a quiet ground, as an inline Task is. Its vertical padding is pulled
+ * back, so its line stays as tall as the others.
+ */
+.comma-verification-code {
+  position: relative;
+  display: inline-block;
+  margin: -1px var(--spacing-xxs) -1px 0;
+  padding: 1px var(--spacing-sm);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-fg-senary);
+  color: var(--color-text-primary);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+  outline: none;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    transform var(--motion-duration-press-recoil) var(--motion-easing-press-recoil);
+}
+
+/* 6 digits read as 3 + 3 and 8 as 4 + 4 by a margin, so what is selected or copied holds no space. */
+.comma-verification-code-second {
+  margin-left: 0.28em;
+}
+
+/* A larger target than the word. */
+.comma-verification-code::after {
+  position: absolute;
+  inset: -4px -3px;
+  content: "";
+}
+
+/* "Copied" takes the digits' place in the same box, so the sentence does not move. */
+.comma-verification-code::before {
+  position: absolute;
+  display: grid;
+  inset: 0;
+  content: attr(data-copied-label);
+  opacity: 0;
+  place-items: center;
+  pointer-events: none;
+}
+
+.comma-verification-code::before,
+.comma-verification-code-digits {
+  transition: opacity var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
+}
+
+.comma-verification-code[data-copied]::before {
+  opacity: 1;
+}
+
+.comma-verification-code[data-copied] .comma-verification-code-digits {
+  opacity: 0;
+}
+
+.comma-verification-code--superseded {
+  background-color: transparent;
+  color: var(--color-text-tertiary);
+  font-weight: var(--font-weight-regular);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-verification-code:hover {
+    background-color: var(--color-fg-quinary);
+  }
+}
+
+.comma-verification-code:active {
+  transform: scale(0.96);
+  transition-duration:
+    var(--motion-duration-state-change), var(--motion-duration-state-change),
+    var(--motion-duration-press-travel);
+  transition-timing-function:
+    var(--motion-easing-smooth-out), var(--motion-easing-smooth-out),
+    var(--motion-easing-press-travel);
+}
+
+.comma-verification-code:focus-visible {
+  box-shadow: 0 0 0 1.5px var(--color-text-tertiary);
+}
+
+.comma-verification-code[data-copied],
+.comma-verification-code[data-copied]:hover {
+  background-color: color-mix(
+    in srgb,
+    var(--color-utility-success-200) 60%,
+    transparent
+  );
+  color: var(--color-utility-success-700);
+}
+
+/* The larger target must not cover a link beside it. */
+.comma-verification-code ~ :is(a, .markdown-stream-link) {
+  position: relative;
+  z-index: 1;
+}
+
+@media (pointer: coarse) {
+  .comma-verification-code::after {
+    inset: -11px -6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-verification-code {
+    transition-property: background-color, color;
+  }
+
+  .comma-verification-code:active {
+    transform: none;
+  }
+}

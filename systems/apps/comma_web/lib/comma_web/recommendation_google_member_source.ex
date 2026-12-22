@@ -518,16 +518,46 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   defp promotion_items(_promo, _request, _inbox, _email, _terms, fetched, failed_ids, stressed?),
     do: {[], fetched, failed_ids, stressed?}
 
+  @promotions_query_max_encoded_bytes 900
+
   defp target_terms(opts) do
-    opts
-    |> Keyword.get(:targets, %{})
-    |> Map.get("terms", [])
+    targets = Keyword.get(opts, :targets, %{}) || %{}
+    work_terms = sanitize_target_terms(Map.get(targets, "work_terms"))
+    interest_terms = sanitize_target_terms(Map.get(targets, "interest_terms"))
+    all_terms = sanitize_target_terms(Map.get(targets, "terms"))
+
+    ordered =
+      (interleave_terms(work_terms, interest_terms) ++ all_terms)
+      |> Enum.uniq_by(&String.downcase/1)
+
+    fit_promotions_query_budget(ordered)
+  end
+
+  defp sanitize_target_terms(raw) do
+    raw
     |> List.wrap()
     |> Enum.filter(&is_binary/1)
     |> Enum.map(&(&1 |> String.replace(~r/["():\r\n]/u, " ") |> String.trim()))
     |> Enum.reject(&(&1 == ""))
     |> Enum.uniq_by(&String.downcase/1)
-    |> Enum.take(5)
+  end
+
+  defp interleave_terms([], right), do: right
+  defp interleave_terms(left, []), do: left
+  defp interleave_terms([l | ls], [r | rs]), do: [l, r | interleave_terms(ls, rs)]
+
+  defp fit_promotions_query_budget(terms) do
+    terms
+    |> Enum.reduce([], fn term, acc ->
+      candidate = acc ++ [term]
+
+      if byte_size(URI.encode_www_form(promotions_query(candidate))) <=
+           @promotions_query_max_encoded_bytes do
+        candidate
+      else
+        acc
+      end
+    end)
   end
 
   defp promotions_query(terms) do

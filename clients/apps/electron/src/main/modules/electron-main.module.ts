@@ -925,6 +925,9 @@ export async function createElectronMainContext(
       skydiveHost?.setDryRun(
         preferences.clientSettings?.quickControlComputerDryRun === true
       );
+      skydiveHost?.setAllowSensitive(
+        preferences.clientSettings?.quickControlComputerUnrestricted === true
+      );
       if (
         process.platform === "darwin" &&
         skydiveClient?.active &&
@@ -1917,6 +1920,10 @@ export async function createElectronMainContext(
       skydiveHost.setDryRun(
         appPreferencesService.state().clientSettings?.quickControlComputerDryRun ===
           true
+      );
+      skydiveHost.setAllowSensitive(
+        appPreferencesService.state().clientSettings
+          ?.quickControlComputerUnrestricted === true
       );
       if (process.platform === "win32" && deps.skydive.createOverlay) {
         skydiveOverlay = deps.skydive.createOverlay({

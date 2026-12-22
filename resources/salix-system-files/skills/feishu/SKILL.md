@@ -146,8 +146,10 @@ with it. Do not run `lark-cli auth login` or `lark-cli config init` there.
 Connect the person's account once and let Comma keep it:
 
 1. Check `oauth.list_credentials` for a `feishu` entry with `usable: true`.
-2. If there is none, call `oauth.request_authorization` with provider `feishu`,
-   an alias such as `feishu-<their name>`, and a reason. In Comma, also from a
+2. If there is none, prefer `plugin.request_install` (Plugins → Feishu) for
+   first-time setup; otherwise call `oauth.request_authorization` with provider
+   `feishu`, alias `feishu-member` (or omit `alias` — omitting it or passing
+   `feishu` resolves to `feishu-member` so Routine reads it too), and a reason. In Comma, also from a
    sandbox, a card asks the person; the call returns when they answer. Do not
    ask them for a secret in the chat. For a customer's own app, pass
    `own_app: true`: the card asks a Workspace owner for its App ID and App

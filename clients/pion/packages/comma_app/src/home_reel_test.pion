@@ -710,9 +710,13 @@ fn reel_peer_drawn(t : ui::Tester, title : String) -> (Double, Int64, Int64) {
   let mut ink = 0L
   for d in t.drawn() {
     if d.words == title {
-      words_alpha = d.alpha
+      words_alpha = dof_seen(d)
       ink = d.ink
     }
+  }
+  let mut opacity = 0.0
+  for face in reel_faces(t) {
+    if face.0 > 1000.0 && face.2 > opacity { opacity = face.2 }
   }
   let mut shadow = 0L
   for sh in t.drawn_shadows() {
@@ -720,7 +724,7 @@ fn reel_peer_drawn(t : ui::Tester, title : String) -> (Double, Int64, Int64) {
       shadow = sh.6 & 0xFFL
     }
   }
-  (words_alpha, ink, shadow)
+  (words_alpha, ink, (shadow.to_double() * opacity).round().to_int64())
 }
 
 test "HomeReel (P-41): side peers come and go at the card's 0.4 opacity under the scrim, never a solid dark card, and leave no later than the scrim" {
@@ -753,7 +757,7 @@ test "HomeReel (P-41): side peers come and go at the card's 0.4 opacity under th
   }
   let (open_wa, _, open_shadow) = reel_peer_drawn(t, peer)
   debug_assert((open_wa - reel_peer_opacity).abs() < 0.02, "open: peer at 0.4: \{open_wa}")
-  debug_assert(open_shadow > 0L, "open: the peer's card shadow is drawn (and so is checked)")
+  debug_assert(open_shadow > 0L, "open: the peer's card shadow is drawn (and so is checked): \{reel_faces_said(t)}")
   // 2. Closing (Escape), frame by frame: always under the scrim, falling, gone once the scrim's 150ms close ends.
   t.key(ui::key_escape)
   let mut last = open_wa
@@ -925,7 +929,7 @@ fn reel_title_drawn(t : ui::Tester, title : String) -> Array[(Double, Double)] {
   let out : Array[(Double, Double)] = []
   for d in t.drawn() {
     if d.words == title {
-      out.push((d.x, d.alpha))
+      out.push((d.x, dof_seen(d)))
     }
   }
   out
@@ -948,7 +952,7 @@ fn reel_faces(t : ui::Tester) -> Array[(Double, Double, Double)] {
   let out : Array[(Double, Double, Double)] = []
   for d in t.drawn() {
     if d.ground == card_bg() && d.h > 300.0 && d.w > 300.0 && d.w < 1000.0 {
-      out.push((d.x + d.w / 2.0, d.w, d.alpha))
+      out.push((d.x + d.w / 2.0, d.w, dof_seen(d)))
     }
   }
   out
@@ -1399,4 +1403,44 @@ test "HomeReel emptied then refilled: new cards after the last is cleared come i
   debug_assert(back > 0.99, "Undo puts the last card back in the middle: \{back}")
   t2.dispose()
   ui::set_reduced_motion(None)
+}
+
+test "HomeReel exits with a continuous desk blur and fading tools" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = reel_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    reel_test_row("one", "Review launch", "Summary", "Original", "https://example.com/one"),
+  ])))
+  t.run_for(400.0)
+
+  for path in ["escape", "close", "backdrop"] {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("one")))
+    t.run_for(400.0)
+    let close = t.get(view::Role::Button, label=msg("common_close")).rect
+    if path == "escape" { t.key(ui::key_escape) }
+    else if path == "close" { t.click(view::Role::Button, label=msg("common_close")) }
+    else { t.tap(20.0, 70.0) }
+    let mut previous = comma_tokens::space_3xl
+    for dt in [16.0, 32.0, 48.0, 44.0, 40.0] {
+      t.frame(ms=dt)
+      let mut blur = 0.0
+      let mut tools = 0.0
+      for d in t.drawn() {
+        if d.blur > blur { blur = d.blur }
+        if d.image is Some(_) && d.x >= close.0 && d.y >= close.1 && d.y < close.1 + close.3 { tools = dof_seen(d) }
+      }
+      let bezel_bad = t.corner_clearance_faults().length()
+      debug_assert(bezel_bad == 0, "exit bezel_bad=\{bezel_bad}")
+      if dt == 32.0 { debug_assert(t.frame_perf().tree_laid == 0, "exit does not relayout: \{t.frame_perf().tree_laid}") }
+      if dt == 16.0 || dt == 32.0 {
+        debug_assert(blur > 0.0 && tools > 0.0 && tools < 1.0, "closing \{path} blur=\{blur}, tools=\{tools}")
+      }
+      debug_assert(blur <= previous, "continuous blur on \{path}")
+      previous = blur
+    }
+    debug_assert(previous == 0.0 && t.query(view::Role::Dialog, label=msg("home_deck_decisions")) is None, "returned to Home")
+    t.run_for(400.0)
+    debug_assert(!t.wanted_after().is_finite(), "closed reel rests \{path} after=\{t.wanted_after()} why=\{t.wanted_why()}")
+  }
+  t.dispose()
 }

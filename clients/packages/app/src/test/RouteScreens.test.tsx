@@ -175,6 +175,7 @@ vi.mock("../components/tasks/useWorkspaceTasks", async (importOriginal) => {
 vi.mock("../components/chat/ChatProvider", () => ({
   isStaleChatSessionError: () => false,
   useChatApi: () => harness.chatApi,
+  useChatProductLease: () => null,
   useHomeConversationTarget: () => harness.homeConversationTarget,
   useChatRegistry: () => ({
     beginAttempt: () => {

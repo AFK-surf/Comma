@@ -1,0 +1,131 @@
+// A Task's details beside the Chat Sidebar (comma_app tasks.pion task_details_toggle_in, sidebar.pion): the details as
+// the header's popover, a file of them previewed in the sidebar with the popover still there for the next one, and a
+// Worker session's history opened from its row. With COMMA_SHOTS_FILM=1 the whole turn is filmed at 60 fps, light: the
+// details opened, one file then the next, a session, every tab closed (the sidebar with the last of them), and ⌥⌘B's
+// button, which opens a New tab. Made-up names and files.
+//
+//   task-details-sidebar-popover-light.png, -file-, -session-, -hover- (the pointer on a session) and -empty- (and dark), task-details-sidebar-light.mp4
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "view"
+
+let tds_task : String = "t-q4"
+
+let tds_report : String = "# Q4 report\n\nRevenue is 7.45M, up 8.3% on Q3. Nearly all of the growth is online.\n\n| Channel | Q3 | Q4 |\n| --- | --- | --- |\n| Online | 3.49M | 4.12M |\n| Stores | 2.36M | 2.36M |\n| Partners | 1.03M | 0.97M |\n\n## Next\n\n- Review the partner channel, down two quarters in a row\n- Keep the online budget as it is\n"
+
+let tds_notes : String = "# Channel check\n\nAll three channels match their exports, with no difference left.\n\n- Currency and dates follow one rule\n- Refunds are counted in the month they were paid\n"
+
+fn tds_thread() -> Array[comma_app_state::Message] {
+  let at = comma_app_state::fixture_now_ms
+  [
+    comma_app_state::Message::{ id: "q-1", from: "", at_ms: at - 1500000L, parts: [comma_app_state::Part::Said("Put the Q4 revenue of the three channels into one report. Check the numbers first.")] },
+    comma_app_state::Message::{ id: "q-2", from: "Worker", at_ms: at - 900000L, parts: [comma_app_state::Part::Markdown("The channels are checked and add up:\n\n- Online 4.12M, up 18%\n- Stores 2.36M, flat\n- Partners 0.97M, down 6%\n")] },
+    comma_app_state::Message::{ id: "q-3", from: "Worker", at_ms: at - 300000L, parts: [comma_app_state::Part::Markdown("The draft and the channel check are in the Task's files. I am adding the charts now.")] },
+  ]
+}
+
+fn tds_records() -> Array[comma_app_state::SessionHistoryRecord] {
+  let at = comma_app_state::fixture_now_ms - 1200000L
+  let row = fn(id : String, kind : String, lane : String, summary : String, after : Int64, ms : Int64) { comma_app_state::SessionHistoryRecord::{ id, kind, summary, input_text: "", timestamp_ms: at + after, lane, duration_ms: ms, live: false } }
+  [
+    row("r-1", "user", "input", "Check the three channels against their exports.", 0L, 0L),
+    row("r-2", "tool", "tool", "read_file revenue-online.csv", 2000L, 420L),
+    row("r-3", "tool", "tool", "read_file revenue-stores.csv", 4000L, 380L),
+    row("r-4", "assistant", "model", "All three channels match their exports.", 9000L, 3200L),
+  ]
+}
+
+// (the page: the Task open, its details read, three Worker sessions on it, session histories shown on this device)
+fn tds_model(w : Double, h : Double) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(tds_task)), w=w, h=h, threads=[(tds_task, tds_thread())])
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  let at = comma_app_state::fixture_now_ms
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+  let row = fn(key : String, name : String, size : Int64) { comma_app_state::TaskFileRow::{ key, message: "q-3", index: 0, name, mime: "text/markdown", image: false, size, at_ms: at } }
+  fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{
+    id: tds_task,
+    status: "",
+    labels_busy: false,
+    labels_failed: false,
+    run: Some(comma_app_state::TaskRunView::{ place: "salix", device_id: "", place_name: "", sandbox_state: "", repo: "", model_kind: "platform", model_name: "", model_provider: "", vendor: "comma" }),
+    workers: [
+      comma_app_state::TaskWorkerRow::{ participant: "p-writer", slot: "writer", label: "Writer", model: "claude-sonnet-4-6", runtime: "claude", primary: true, state: "active", status: "Adding the charts", live: true },
+      comma_app_state::TaskWorkerRow::{ participant: "p-checker", slot: "checker", label: "Checker", model: "gpt-5.3-codex", runtime: "codex", primary: false, state: "stopped", status: "", live: true },
+      comma_app_state::TaskWorkerRow::{ participant: "p-reviewer", slot: "reviewer", label: "Reviewer", model: "gemini-3-pro", runtime: "gemini", primary: false, state: "waiting", status: "Waiting for the charts", live: true },
+    ],
+    switching: false,
+    refusal: "",
+    refusal_words: "",
+    switched: 0,
+    blocked: None,
+    turn_failed: None,
+    activity: [comma_app_state::TaskActivityRow::{ request: "brief", text: "", at_ms: at - 1500000L, entries: [("Checked the three channels", at - 900000L, "q-2")] }],
+    activity_earlier: "",
+    live_milestone: "",
+    files: [row("file:/uploads/q4-report.md", "q4-report.md", 4200L), row("file:/uploads/channel-check.md", "channel-check.md", 1300L)],
+    files_status: "ready",
+  })))
+  fed(comma_app_state::MoreFeed::Media("file:/uploads/q4-report.md", comma_app_state::MediaState::MediaHere(tds_report.to_bytes(), "text/markdown")))
+  fed(comma_app_state::MoreFeed::Media("file:/uploads/channel-check.md", comma_app_state::MediaState::MediaHere(tds_notes.to_bytes(), "text/markdown")))
+  // (the host's answer to a history asked for)
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadSessionHistory(conversation, participant, _)) =>
+        fed(comma_app_state::MoreFeed::SessionHistory(Some(comma_app_state::SessionHistoryFeed::{ conversation, participant, records: tds_records(), loading: false, has_more: false, next_before: "", error: "" })))
+      _ => ()
+    }
+  })
+  m
+}
+
+fn tds_page(w : Double, h : Double) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    comma_app::set_web_views(None)
+    comma_ui::set_theme(None)
+    comma_app::app_root(root, tds_model(w, h))
+  }
+}
+
+fn tds_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let (w, h) = (1440.0, 900.0)
+  let tap = fn(words : String) -> String { "tap " + words + "\nwait 900" }
+  let details = tap(comma_app::msg("task_panel_toggle"))
+  let file = fn(name : String) -> String { tap(comma_app::msg("task_panel_file_open", args=[("name", name)])) }
+  // (the pointer over the tab, its middle at `x`, first: its Close shows there alone)
+  let shut = fn(x : Int, name : String) -> String { "move \{x} 64\nwait 250\n" + tap(comma_app::msg("common_close_named", args=[("name", name)])) }
+  let session = tap("GPT-5.3-codex")
+  let toggle = tap(comma_app::msg("settings_toggle_right_sidebar"))
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    for s in [("popover", details), ("file", details + "\n" + file("q4-report.md")), ("session", details + "\n" + session), ("hover", details + "\nmove 1190 372\nwait 1200"), ("empty", toggle)] {
+      let name = "task-details-sidebar-\{s.0}-\{mode}"
+      if !wanted(name) {
+        continue
+      }
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(tds_page(w, h), path~, w~, h~, scale=2.0, dark~, script=s.1, at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  let name = "task-details-sidebar-light"
+  if comma_ui_shots_film() && wanted(name) {
+    comma_ui::set_dark(Some(false))
+    let out = "\{dir}/\{name}.mp4"
+    let history = comma_app::msg("session_history_title") + " · Checker"
+    let script = [details, file("q4-report.md"), file("channel-check.md"), session, "tapxy 300 700\nwait 900", shut(1310, history), shut(1180, "channel-check.md"), shut(1050, "q4-report.md"), toggle].join("\n")
+    let ok = film::film(tds_page(w, h), script~, out~, w~, h~, scale=2.0, dark=false, prepare="wait 800", theme=comma_ui::ui_theme)
+    film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+    if !ok {
+      failed += 1
+    }
+  }
+  failed
+}

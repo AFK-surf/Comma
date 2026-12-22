@@ -631,7 +631,7 @@ pub enum VeloStart {
 /// A start of the main instance (§4.3, §4.5, §4.8): a hand-over under way judged (installed, or failed after waiting up
 /// to `wait_ms` for this root's Update.exe when it did not start this process), then a ready candidate handed over.
 /// `restarted`: VELOPACK_RESTART was set. `sleep_ms` waits.
-pub fn velo_start(w : World, c : VeloCtx, restarted : Bool, wait_ms : Int, sleep_ms : (Int) -> Unit) -> VeloStart {
+pub fn velo_start(w : World, c : VeloCtx, restarted : Bool, wait_ms : Int, sleep_ms : (Int) -> Unit, report : (String) -> Unit) -> VeloStart {
   velo_start_core(
     c.install.version,
     restarted,
@@ -642,7 +642,7 @@ pub fn velo_start(w : World, c : VeloCtx, restarted : Bool, wait_ms : Int, sleep
     fn() { let _ = fs_remove(w, velo_ledger_path(c)) },
     fn() { comma_velo_helpers(c.install.root.as_cstr()) },
     fn(how : String) { velo_hand_over(w, c, how) },
-    fn(msg : String) { io_eprintln(msg) },
+    report,
   )
 }
 
@@ -674,8 +674,11 @@ fn velo_start_core(
     // (whether an Update.exe still runs cannot be said, or it still runs when the wait is over: nothing is judged now,
     // the hand-over stays under way for the next start, and this one goes on as the version it is)
     if n < 0 || (n > 0 && waited >= wait_ms) {
-      log_fn("comma_desktop: velopack: " + (if n < 0 { "cannot tell whether Update.exe runs" } else { "Update.exe still runs" }) + "; the update is judged at the next start")
+      log_fn("comma_desktop: velopack: " + (if n < 0 { "cannot tell whether Update.exe runs" } else { "wait timed out after " + waited.to_string() + " ms, Update.exe still runs" }) + "; the update is judged at the next start")
       return VeloStart::VeloGoOn
+    }
+    if waited > 0 && n == 0 {
+      log_fn("comma_desktop: velopack: Update.exe exited after " + waited.to_string() + " ms")
     }
     let helpers = n > 0
     match velo_reconcile(l, installed, restarted, helpers) {
@@ -684,6 +687,7 @@ fn velo_start_core(
         return VeloStart::VeloGoOn
       }
       VeloReconcile::VeloWaitHelper => {
+        if waited == 0 { log_fn("comma_desktop: velopack: waiting for Update.exe for up to " + wait_ms.to_string() + " ms") }
         sleep_ms(250)
         waited = waited + 250
       }

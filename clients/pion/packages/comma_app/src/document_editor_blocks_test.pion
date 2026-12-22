@@ -187,7 +187,7 @@ test "P-216 pictures: dropped on the page each goes in as a block after the one 
   let (e, t) = de_tree("de-pics", "# Trip\n\nDay one\n")
   let png = png_of(40, 20, fn(_x : Int, _y : Int) { 0x3366CC })
   let page = t.get(view::Role::Group, label=msg("file_preview_document_editor"))
-  t.drop_files(page.rect.0 + 100.0, page.rect.1 + 100.0, [("map.png", png), ("notes.txt", "x".to_bytes())])
+  t.drop_files(page.rect.0 + 100.0, page.rect.1 + page.rect.3 * 0.5, [("map.png", png), ("notes.txt", "x".to_bytes())])
   t.run_for(400.0)
   debug_assert(kept.v.length() == 1 && kept.v.get("map.png") is Some(_), "the picture kept by the host, the text file not")
   debug_assert(e.markdown() == "# Trip\n\nDay one\n\n![map](map.png)\n", "a block of its own at the end:\n\{e.markdown()}")
@@ -297,4 +297,251 @@ test "CH2 editing reports each change and undo on a long page" {
     debug_assert(edits[i] == comma_app_state::document_markdown(e.front, e.blocks.v), "callback sees the current page")
   }
   doc_editing_close("long-page")
+}
+
+test "P-190 both picture edges persist width and a centered picture grows on both sides" {
+  let _kept = de_keep()
+  for align in ["", "center"] {
+    let pic = DocPicture::{ src: "map.png", alt: "Map", align, width: 240 }
+    let (e, t) = de_tree("edges", doc_picture_markdown(pic) + "\n")
+    let left = t.get(view::Role::Separator, label="picture-width-start:map.png").rect
+    let x = left.0 + left.2 / 2.0
+    let y = left.1 + left.3 / 2.0
+    t.drag(x, y, x + 30.0, y)
+    t.run_for(250.0)
+    let width = if align == "center" { 180 } else { 210 }
+    debug_assert(e.markdown() == doc_picture_markdown(DocPicture::{ ..pic, width }) + "\n", e.markdown())
+    let right = t.get(view::Role::Separator, label="picture-width:map.png").rect
+    t.drag(right.0 + 2.0, y, right.0 + 32.0, y)
+    t.run_for(250.0)
+    debug_assert(e.markdown() == e.baseline, "right drag restores the width")
+    t.dispose()
+    doc_editing_close("edges")
+  }
+  set_document_pictures(None)
+}
+
+test "P-327 nested folds end at peers, preserve Markdown and reveal the new line on Enter" {
+  let (e, t) = de_tree("fold", "# One\n\n## Two\n\nBody\n\n## Empty\n\n# End\n")
+  let before = e.markdown()
+  let collapse = msg("file_preview_document_section_collapse")
+  let buttons = t.all(view::Role::Button, label=collapse)
+  debug_assert(buttons.length() == 2, "no controls on empty sections")
+  let b = buttons[1].rect
+  t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+  t.run_for(250.0)
+  debug_assert(t.all(view::Role::TextField).length() == 4, "peer still visible")
+  t.click(view::Role::Button, label=collapse)
+  t.run_for(250.0)
+  debug_assert(t.all(view::Role::TextField).length() == 2 && !e.dirty() && before == e.markdown(), "only outer headings remain")
+  t.click(view::Role::Button, label=msg("file_preview_document_section_expand"))
+  t.run_for(250.0)
+  debug_assert(t.all(view::Role::TextField).length() == 4, "inner fold survives")
+  let h = t.all(view::Role::TextField)[1].rect
+  t.tap(h.0 + h.2 / 2.0, h.1 + h.3 / 2.0)
+  t.key(ui::key_enter)
+  t.run_for(250.0)
+  t.type_text("Here")
+  t.run_for(150.0)
+  debug_assert(t.all(view::Role::TextField).length() == 6 && e.blocks.v[2].text == "Here", "new line is visible and focused")
+  t.dispose()
+  doc_editing_close("fold")
+}
+
+test "P-327 table handles distinguish a click from row and column drags" {
+  let (e, t) = de_tree("moves", "| A | B |\n| --- | ---: |\n| a | b |\n| c | d |\n")
+  let rows = t.all(view::Role::Button, label=msg("file_preview_document_table_row"))
+  let r = rows[1].rect
+  let x = r.0 + r.2 / 2.0
+  let y = r.1 + r.3 / 2.0
+  t.drag(x, y, x + 2.0, y)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("file_preview_document_table_insert_below")) is Some(_), "short press opens menu")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.drag(x, y, x, rows[2].rect.1 + rows[2].rect.3)
+  t.run_for(300.0)
+  debug_assert(e.blocks.v[0].cells[1] == ["c", "d"], "body row moved")
+  let cols = t.all(view::Role::Button, label=msg("file_preview_document_table_column"))
+  let c = cols[0].rect
+  let cy = c.1 + c.3 / 2.0
+  t.drag(c.0 + c.2 / 2.0, cy, cols[1].rect.0 + cols[1].rect.2, cy)
+  t.run_for(300.0)
+  debug_assert(e.blocks.v[0].cells == [["B", "A"], ["d", "c"], ["b", "a"]] && e.blocks.v[0].aligns == ["right", ""], e.markdown())
+  t.dispose()
+  doc_editing_close("moves")
+}
+
+test "AWM-3 every document format action explains itself on hover" {
+  let (_e, t) = de_tree("tips", "# Plan\n\n- List\n  - Words\n")
+  dft_pick(t, 2, 0, 5)
+  for label in [msg("file_preview_document_format_bold"), msg("file_preview_document_format_italic"), msg("file_preview_document_format_strike"), msg("file_preview_document_format_code"), msg("file_preview_document_format_link"), msg("file_preview_document_format_outdent"), msg("file_preview_document_format_indent")] {
+    let b = t.get(view::Role::Button, label~).rect
+    t.move_to(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    t.run_for(1000.0)
+    debug_assert(t.query(view::Role::Tooltip, label~) is Some(_), label)
+  }
+  t.dispose()
+  doc_editing_close("tips")
+}
+
+test "P-327 a jump reveals all enclosing sections and a structural edit keeps folds on their own headings" {
+  let (e, t) = de_tree("jump", "# Outer\n\n## Inner\n\n### Target\n\nBody\n\n# Next\n")
+  let before = e.markdown()
+  e.toggle_section(1)
+  e.toggle_section(0)
+  t.run_for(300.0)
+  let seen = signals::ref_new(false)
+  e.show_block(2, reveal=fn(v : view::View) { seen.v = v.rect().2 > 0.0 })
+  t.run_for(300.0)
+  debug_assert(seen.v && t.all(view::Role::TextField).length() == 5 && before == e.markdown(), "jump renders its target without editing")
+  t.type_text("!")
+  t.run_for(100.0)
+  debug_assert(e.blocks.v[2].text.contains("!"), "focus reached the requested heading")
+  e.toggle_section(1)
+  let added = comma_app_state::doc_block(comma_app_state::DocKind::DocParagraph, "Intro")
+  e.reshape(comma_app_state::doc_insert_after(e.blocks.v, 0, added), splice=1)
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::TextField).length() == 4, "fold moved with Inner")
+  e.reshape(comma_app_state::doc_remove(e.blocks.v, 2), splice=2)
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::TextField).length() == 5, "deleting Inner leaves Target open")
+  t.dispose()
+  doc_editing_close("jump")
+}
+
+test "P-327 arrow at the end of a folded heading enters the revealed field" {
+  let (e, t) = de_tree("arrow", "# Heading\n\nBody\n")
+  t.click(view::Role::Button, label=msg("file_preview_document_section_collapse"))
+  t.run_for(250.0)
+  let h = t.get(view::Role::TextField).rect
+  t.tap(h.0 + h.2 / 2.0, h.1 + h.3 / 2.0)
+  t.key(ui::key_code_right)
+  t.run_for(250.0)
+  t.type_text("!")
+  t.run_for(150.0)
+  debug_assert(e.blocks.v[1].text.contains("!") && e.blocks.v[0].text == "Heading", e.markdown())
+  t.dispose()
+  doc_editing_close("arrow")
+}
+
+test "P-327 table menus move a row up and a column right" {
+  let (e, t) = de_tree("menus", "| A | B |\n| --- | ---: |\n| a | b |\n| c | d |\n")
+  let select = fn(label : String, index : Int, direction : String) {
+    let r = t.all(view::Role::Button, label~)[index].rect
+    t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    t.run_for(300.0)
+    t.click(view::Role::MenuItem, label=msg("drive_move") + " " + direction + " 2")
+    t.run_for(300.0)
+  }
+  select(msg("file_preview_document_table_row"), 2, "↑")
+  select(msg("file_preview_document_table_column"), 0, "→")
+  debug_assert(e.blocks.v[0].cells == [["B", "A"], ["d", "c"], ["b", "a"]] && e.blocks.v[0].aligns == ["right", ""], e.markdown())
+  t.dispose()
+  doc_editing_close("menus")
+}
+
+test "P-327 the drop rule follows the nearest row or column edge and cancellation leaves the table untouched" {
+  let (e, t) = de_tree("rule", "| A | B | C |\n| --- | --- | --- |\n| a | b | c |\n| d | e | f |\n")
+  let before = e.markdown()
+  for row in [true, false] {
+    let label = if row { msg("file_preview_document_table_row") } else { msg("file_preview_document_table_column") }
+    let handles = t.all(view::Role::Button, label~)
+    let source = handles[if row { 2 } else { 0 }].rect
+    let a = handles[if row { 0 } else { 1 }].rect
+    let b = handles[if row { 1 } else { 2 }].rect
+    let x = source.0 + source.2 / 2.0
+    let y = source.1 + source.3 / 2.0
+    let edge = if row { (a.1 + a.3 + b.1) / 2.0 } else { (a.0 + a.2 + b.0) / 2.0 }
+    t.touch(0, x, y)
+    t.touch(1, if row { x } else { edge }, if row { edge } else { y })
+    t.run_for(100.0)
+    let mut marked = false
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().fg_brand_primary && (if row { d.w > 100.0 && (d.y - edge).abs() <= 2.0 } else { d.h > 50.0 && (d.x - edge).abs() <= 2.0 }) {
+        marked = true
+      }
+    }
+    debug_assert(marked, "line at \{edge} for \{label}")
+    t.touch(3, x, y)
+    t.run_for(200.0)
+    debug_assert(before == e.markdown(), "no move on cancel")
+  }
+  t.dispose()
+  doc_editing_close("rule")
+}
+
+test "P-327 Drive outline reveals and focuses an edited heading inside a folded section" {
+  let filler = StringBuilder::new()
+  for _ in 0..<30 { filler.write_string("Text.\n\n") }
+  let body = "# Plan\n\n" + filler.to_string() + "## Draft\n\n" + filler.to_string()
+  let files = comma_app_state::fixture_files()
+  files.push(comma_app_state::DriveFile::{ id: "fold-outline", space: "s-smoke", path: [], name: "plan.md", folder: false, size: 1024L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body, mime: "" })
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), files~)
+  let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("fold-outline")))
+  let e = doc_editing_open("fold-outline", "# Plan\n\n" + filler.to_string() + "## Revised\n\n" + filler.to_string(), "v1")
+  e.toggle_section(0)
+  let t = gate_page(m)
+  let outline = msg("file_preview_document_outline")
+  let top = t.get(view::Role::Button, label=outline).rect.1
+  t.click(view::Role::Button, label=outline)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label="Revised")
+  t.run_for(500.0)
+  let y = t.get(view::Role::TextField, label="Revised").rect.1
+  debug_assert(y > top && y < top + 120.0, "jump scrolled to the heading at \{y} below \{top}")
+  t.type_text("!")
+  t.run_for(100.0)
+  debug_assert(e.blocks.v[31].text.contains("!"), "typing reaches the revealed heading")
+  t.dispose()
+  doc_editing_close("fold-outline")
+}
+
+test "P-190 picture grips appear together on hover or drag, then hide without losing the new width" {
+  let kept = de_keep()
+  kept.v.set("map.png", png_of(40, 20, fn(_x : Int, _y : Int) { 0x3366CC }))
+  let (e, t) = de_tree("grips", "<p><img src=\"map.png\" alt=\"Map\" width=\"240\"></p>\n")
+  let marks = fn() {
+    let mut count = 0
+    let c = comma_ui::colors()
+    for d in t.drawn() {
+      if d.alpha > 0.5 && d.h > d.w * 3.0 && (d.ground == c.fg_primary || d.ground == c.fg_tertiary) {
+        count += 1
+      }
+    }
+    count
+  }
+  let image = t.get(view::Role::Image, label="Map").rect
+  let y = image.1 + image.3 / 2.0
+  debug_assert(marks() == 0, "no grips at rest")
+  t.move_to(image.0 + image.2 / 2.0, y)
+  t.run_for(150.0)
+  debug_assert(marks() == 2, "hovering inside the picture shows both grips, saw \{marks()}")
+  t.move_to(2.0, 2.0)
+  t.run_for(150.0)
+  debug_assert(marks() == 0, "moving out hides both")
+  let left = t.get(view::Role::Separator, label="picture-width-start:map.png").rect
+  let x = left.0 + left.2 / 2.0
+  t.touch(0, x, y)
+  t.touch(1, x + 40.0, y)
+  t.run_for(150.0)
+  debug_assert(marks() == 2 && !e.dirty(), "both visible during drag, width still pending")
+  t.touch(2, x + 40.0, y)
+  t.move_to(2.0, 2.0)
+  t.run_for(150.0)
+  debug_assert(marks() == 0 && e.markdown().contains("width=\"200\"") && (t.get(view::Role::Image, label="Map").rect.2 - 200.0).abs() < 1.0, "grips hidden and width retained")
+  t.dispose()
+  doc_editing_close("grips")
+  set_document_pictures(None)
+}
+
+test "P-327 removing a range drops every fold in it without transferring one to a previous heading" {
+  let (e, t) = de_tree("cut", "# First\n\nIntro\n\n# Removed\n\nBody\n\nLast\n")
+  e.toggle_section(2)
+  let b = e.blocks.v
+  e.reshape([b[0], b[3], b[4]], splice=1)
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::TextField).length() == 3, "First stays open")
+  t.dispose()
+  doc_editing_close("cut")
 }

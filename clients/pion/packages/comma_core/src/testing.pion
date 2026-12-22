@@ -69,7 +69,9 @@ pub struct FakeHost {
   pub live_control_sends : Array[(Int, String)]; pub live_control_binaries : Array[(Int, ImmBytes)]; pub live_control_closes : Array[Int]
   // The mesh: endpoints asked for (id, key, relays, policy), requests to stations (id, request), those given up.
   pub mesh_opens : Array[(Int, String, Array[String], String)]
+  pub station_parts : Array[(Int, String, Int64, Int64, String)]
   pub mesh_asks : Array[(Int, MeshAskRequest)]
+  pub mesh_timeouts : Map[Int, Int]
   // Station event streams asked for and not ended (id, request).
   pub mesh_streams : Array[(Int, MeshAskRequest)]
   // Two-way streams asked for (id, request), what was written on them (id, bytes), their writing sides finished.
@@ -141,7 +143,7 @@ pub fn FakeHost::new(info : HostInfo, direct_media~ : Bool = false) -> FakeHost 
     voice_closes: [],
     live_control_opens: [], live_control_sends: [], live_control_binaries: [], live_control_closes: [],
     mesh_opens: [],
-    mesh_asks: [],
+    station_parts: [], mesh_asks: [], mesh_timeouts: Map::new(),
     mesh_streams: [],
     mesh_duplexes: [],
     mesh_writes: [],
@@ -272,6 +274,7 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
       self.take(id)
       self.downloads_asked.remove(id)
     }
+    Effect::SaveStationPart(id, name, offset, total, data) => self.station_parts.push((id, name, offset, total, data))
     Effect::Download(id, req, name) => {
       self.downloads_asked.set(id, name)
       self.send(id, req, false)
@@ -352,7 +355,7 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::LiveControlSendBinary(id, data) => self.live_control_binaries.push((id, data))
     Effect::LiveControlClose(id) => self.live_control_closes.push(id)
     Effect::MeshOpen(id, key, relays, policy) => self.mesh_opens.push((id, key, relays, policy))
-    Effect::MeshAsk(id, req, _timeout) => self.mesh_asks.push((id, req))
+    Effect::MeshAsk(id, req, timeout) => { self.mesh_timeouts.set(id, timeout); self.mesh_asks.push((id, req)) }
     Effect::MeshStream(id, req, _timeout) => self.mesh_streams.push((id, req))
     Effect::MeshDuplex(id, req, _timeout) => self.mesh_duplexes.push((id, req))
     Effect::MeshWrite(id, bytes) => self.mesh_writes.push((id, bytes))

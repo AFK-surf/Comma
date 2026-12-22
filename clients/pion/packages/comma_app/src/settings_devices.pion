@@ -259,23 +259,15 @@ fn device_mark(parent : view::View, feed : comma_app_state::DevicesFeed, r : com
   let _ = comma_ui::icon_node(parent, ic(icon), side, ink)
 }
 
-// (a state as the settings rows report it (SettingsStatusText): a dot in the state's colour and a quiet word; a
-// running one a spinner instead of its dot)
+// (a state as the settings rows report it (SettingsStatusText): wash pill badge with a tick when healthy, a spinner
+// while running, else words on the tone's wash)
 fn device_state_words(parent : view::View, words : String, tone : String, pending~ : Bool = false) -> Unit {
-  let _ = parent.box(fn(s : view::View) -> Unit {
-    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
-    if pending {
-      spins(comma_ui::icon_node(s, ic("LoadingCircleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_tertiary }, label=words))
-    } else if tone != "" {
-      let _ = s.box(fn(d : view::View) -> Unit {
-        let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() {
-          let c = comma_ui::colors()
-          match tone { "good" => c.fg_success_primary; "warning" => c.fg_warning_secondary; _ => c.fg_quaternary }
-        }))
-      })
-    }
-    let _ = words_node(s, fn() { words }, comma_tokens::type_mini, fn() { if tone == "warning" { comma_ui::colors().utility_warning_700 } else { comma_ui::colors().text_tertiary } })
-  })
+  let badge_tone = match tone {
+    "good" => comma_ui::Tone::Success
+    "warning" => comma_ui::Tone::Warning
+    _ => comma_ui::Tone::Gray
+  }
+  let _ = status_badge_node(parent, fn() { words }, tone=badge_tone, loading=pending)
 }
 
 // (a 0.5px border-primary rule along a card row's top: `.comma-devices__row + .comma-devices__row`)
@@ -625,6 +617,7 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
             let _ = words_node(w, fn() { sub.join(" · ") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
           }
         })
+        device_screen_action(t, m, feed, r, local, cloud)
       })
     })
     // (what keeps it from Tasks (SettingsBanner): the badge's warm wash and hairline, the warning's triangle)

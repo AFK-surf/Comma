@@ -174,17 +174,17 @@ test "model view: a route of a protocol Comma does not speak makes the catalog u
 
 test "model view: a spelling is lowered as toLowerCase lowers any letter" {
   debug_assert(model_key("vendor/ÉCHO-20261201") == "écho", "accented capital")
-  debug_assert(unicode_lower("\u{39F}\u{394}\u{39F}\u{3A3} \u{3A3}\u{391}") == "\u{3BF}\u{3B4}\u{3BF}\u{3C2} \u{3C3}\u{3B1}", "a word's last sigma")
-  debug_assert(unicode_lower("İSTANBUL") == "i\u{307}stanbul", "dotted capital I")
-  debug_assert(unicode_lower("\u{10400}X\u{1C4}") == "\u{10428}x\u{1C6}", "outside the first plane, and a digraph")
-  debug_assert(unicode_lower("a\xFFB") == "a\xFFb", "a byte that is no UTF-8 kept")
+  debug_assert(model_key("\u{39F}\u{394}\u{39F}\u{3A3} \u{3A3}\u{391}") == "\u{3BF}\u{3B4}\u{3BF}\u{3C2} \u{3C3}\u{3B1}", "a word's last sigma")
+  debug_assert(model_key("İSTANBUL") == "i\u{307}stanbul", "dotted capital I")
+  debug_assert(model_key("\u{10400}X\u{1C4}") == "\u{10428}x\u{1C6}", "outside the first plane, and a digraph")
+  debug_assert(model_key("a\xFFB") == "a\xFFb", "a byte that is no UTF-8 kept")
 }
 
 test "model view: a final sigma and the ends' white space are read as JavaScript reads them" {
   // (a combining accent between is skipped; ª is a cased letter; a no-break space is trimmed)
   debug_assert(model_key("\u{391}\u{301}\u{3A3}") == model_key("\u{3B1}\u{301}\u{3C2}"), "accent before the sigma")
-  debug_assert(unicode_lower("\u{39F}\u{3A3}\u{301}\u{391}") == "\u{3BF}\u{3C3}\u{301}\u{3B1}", "accent after the sigma")
-  debug_assert(unicode_lower("\u{AA}\u{3A3}") == "\u{AA}\u{3C2}", "a cased letter with no capital")
-  debug_assert(unicode_lower("\u{345}\u{3A3}") == "\u{345}\u{3C3}", "cased and case-ignorable is skipped")
+  debug_assert(model_key("\u{39F}\u{3A3}\u{301}\u{391}") == "\u{3BF}\u{3C3}\u{301}\u{3B1}", "accent after the sigma")
+  debug_assert(model_key("\u{AA}\u{3A3}") == "\u{AA}\u{3C2}", "a cased letter with no capital")
+  debug_assert(model_key("\u{345}\u{3A3}") == "\u{345}\u{3C3}", "cased and case-ignorable is skipped")
   debug_assert(model_key("\u{A0}TEST\u{3000}") == "test", "no-break and ideographic spaces")
 }

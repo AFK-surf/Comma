@@ -29,11 +29,10 @@ const okRing = (fa) =>
   fa.ringAlpha > 0.05;
 const anchorDx = (l1) =>
   Math.abs((l1?.["hover.card"]?.x ?? 0) - (l1?.["task.chip"]?.x ?? 0));
-const badBox = (a, b) =>
-  over(a.x, b.x, 500) ||
-  over(a.y, b.y, 500) ||
-  over(a.w, b.w, 400) ||
-  over(a.h, b.h, 400);
+// A documented header difference translates the entire checkpoint vertically.
+// Always check raw viewport bounds and the native baseline before calibration.
+const badBox = (a, b, dy) =>
+  over(a.y - b.y, dy, 2) || ["x", "w", "h"].some((axis) => over(a[axis], b[axis], 2));
 
 function loadSpecs(paths, fail, out = new Map()) {
   for (const p of paths) {
@@ -59,6 +58,16 @@ function checkEngine(spec, run, eng, fail) {
       continue;
     }
     checks += 1;
+    const delta = st.knownDelta;
+    if (
+      delta !== undefined &&
+      (!Number.isFinite(delta?.dy) ||
+        Math.abs(delta.dy) > 48 ||
+        typeof delta.reason !== "string" ||
+        !delta.reason.trim() ||
+        Object.keys(delta).some((key) => !["dy", "reason"].includes(key)))
+    )
+      fail(spec.id, eng, "L1", st.id, "invalid knownDelta");
     const cp = map.get(st.id);
     if (!cp) {
       fail(spec.id, eng, "L0", st.id, "missing checkpoint");
@@ -75,13 +84,20 @@ function checkEngine(spec, run, eng, fail) {
     const [exp, l0, l1, l2] = [st.expect ?? {}, cp.l0 ?? {}, cp.l1 ?? {}, cp.l2 ?? {}];
     if (typeof l0.route !== "string" || !l0.route)
       fail(spec.id, eng, "L0", st.id, "missing route");
-    for (const node of st.nodes ?? [])
+    for (const node of st.nodes ?? []) {
       if (
         node === "focused.active"
           ? typeof l1[node]?.focusRingVisible !== "boolean"
           : !okRect(l1[node])
       )
         fail(spec.id, eng, "L1", st.id, `missing or invalid ${node}`);
+      else if (
+        node !== "focused.active" &&
+        l1[node].visible &&
+        (!spec.env?.viewport || !inViewport(l1[node], spec.env.viewport))
+      )
+        fail(spec.id, eng, "L1", st.id, `${node} outside viewport`);
+    }
     for (const k of [...L0, "route"])
       if (k in exp && l0[k] !== exp[k])
         fail(spec.id, eng, "L0", st.id, `${k}: got ${l0[k]}, expected ${exp[k]}`);
@@ -167,7 +183,12 @@ function diffRuns(spec, pRun, jRun, bRun, hasBase, fail) {
         const [pv, jv] = [p.l1?.[nk], j.l1?.[nk]];
         if (Boolean(pv?.visible) !== Boolean(jv?.visible))
           fail(spec.id, "diff", "L1", st.id, `${nk} vis`);
-        else if (pv?.visible && okRect(pv) && okRect(jv) && badBox(pv, jv))
+        else if (
+          pv?.visible &&
+          okRect(pv) &&
+          okRect(jv) &&
+          badBox(pv, jv, st.knownDelta?.dy ?? 0)
+        )
           fail(spec.id, "diff", "L1", st.id, `${nk} geom diff`);
       }
     }

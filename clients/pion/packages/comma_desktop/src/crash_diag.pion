@@ -63,6 +63,8 @@ fn crash_prune(dir : String) -> Unit {
       let old = dir + "/" + latest[5].2
       let _ = latest.pop()
       let _ = ls_fs_remove(old + ".txt")
+      let _ = ls_fs_rmdir_empty(old + ".txt.sent")
+      let _ = ls_fs_rmdir_empty(old + ".txt.pending")
       let _ = ls_fs_remove(old + ".dmp")
     }
   }

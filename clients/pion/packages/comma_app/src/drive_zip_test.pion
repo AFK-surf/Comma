@@ -1,7 +1,7 @@
 // Download all in the browser as one archive (drive/zip.ts): the folder tree's paths, UTF-8 names, a path given twice
 // numbered, each file whole, and the same bytes each time.
 
-import "ooxml_zip"
+import "zip"
 
 test "drive zip: the tree's paths in order, UTF-8 names flagged, a path given twice numbered, each file read back whole" {
   let entries = [("Family/a.png", "AAAA".to_bytes()), ("Family/sub/deep/b.txt", "bee".to_bytes()), ("Family/报告/季度.pdf", "pdf".to_bytes()), ("Family/a.png", "second".to_bytes()), ("Family/README", "r1".to_bytes()), ("Family/README", "r2".to_bytes())]
@@ -12,7 +12,7 @@ test "drive zip: the tree's paths in order, UTF-8 names flagged, a path given tw
       return
     }
   }
-  let r = match ooxml_zip::ZipReader::open(zip) {
+  let r = match zip::ZipReader::open(zip) {
     Ok(r) => r
     Err(_) => {
       debug_assert(false, "a zip a reader opens")

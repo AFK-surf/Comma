@@ -229,7 +229,7 @@ test "task turn failed: cold switch reads run choices, repo sandbox hides switch
   t3.dispose()
 
   // 4. Multi-worker session task hides task-level Switch model while keeping standing Alert.
-  let worker = comma_app_state::TaskWorkerRow::{ label: "Primary", model: "A", runtime: "claude", primary: true, state: "idle", status: "" }
+  let worker = comma_app_state::TaskWorkerRow::{ participant: "p-1", slot: "primary", label: "Primary", model: "A", runtime: "claude", primary: true, state: "stopped", status: "", live: false }
   let m4 = comma_app_state::AppModel::new(
     route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")),
     threads=[("t-q4", [comma_app_state::Message::{ id: "m1", from: "Worker", at_ms: 1L, parts: [comma_app_state::Part::TurnFailed(tf)] }])],

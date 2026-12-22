@@ -285,6 +285,14 @@ defmodule Comma.RouterNotifications do
 
   defp visible_content?(_), do: false
 
+  defp message_preview(
+         %{"actor_type" => "agent", "metadata" => %{"proactive_pool" => "code"}} = message
+       ) do
+    message
+    |> SalixIM.ConversationMessage.verification_code_safe_preview()
+    |> preview_line()
+  end
+
   defp message_preview(%{"actor_type" => "agent", "content" => content}),
     do: content_preview(content)
 
@@ -298,6 +306,9 @@ defmodule Comma.RouterNotifications do
   defp content_preview(blocks) when is_list(blocks) do
     blocks
     |> Enum.flat_map(fn
+      %{"type" => "text", "verification_code" => vc} = block when is_map(vc) ->
+        [SalixIM.ConversationMessage.verification_code_safe_preview(block)]
+
       %{"type" => "text", "text" => text} when is_binary(text) ->
         case String.trim(text) do
           "" -> []

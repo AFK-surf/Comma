@@ -133,7 +133,13 @@ fn Core::refresh_drive(self : Core) -> Unit {
   d.hosted_rows = []
   d.epoch = d.epoch + 1
   d.error = None
-  d.loading_tree = self.live_request("GET", comma_protocol::drive_tree_path(w.group_id), None, LiveReq::DriveTree(d.epoch, ""))
+  let key = snapshot_key(w.id, "drive", w.group_id)
+  if d.hosted.length() == 0 && self.snapshot(key) is Some(v) && comma_protocol::decode_drive_tree(v, "$") is Ok(tree) &&
+    tree.next_cursor.unwrap_or("") == "" {
+    self.on_drive_tree(d.epoch, "", Ok(v), cached=true)
+  }
+  d.loading_tree = self.promote_list("drive", Pending::Live(self.lease_gen(), LiveReq::DriveTree(d.epoch, ""))) ||
+    self.live_request("GET", comma_protocol::drive_tree_path(w.group_id), None, LiveReq::DriveTree(d.epoch, ""))
   d.task_rows = []
   d.loading_tasks = self.live_request("GET", comma_protocol::task_files_path(w.group_id, None), None, LiveReq::TaskFiles(d.epoch, 0))
   self.bump_drive()
@@ -150,17 +156,20 @@ fn folder_of(path : String) -> Option[String] {
   None
 }
 
-fn Core::on_drive_tree(self : Core, epoch : Int, cursor : String, r : Result[json::Json, String]) -> Unit {
+fn Core::on_drive_tree(self : Core, epoch : Int, cursor : String, r : Result[json::Json, String], cached~ : Bool = false, denied~ : Bool = false) -> Unit {
   let d = self.live.drive
   if epoch != d.epoch {
     return
   }
+  let key = snapshot_key(self.current_workspace.unwrap_or(""), "drive", d.group)
   match r {
     Ok(v) =>
     match comma_protocol::decode_drive_tree(v, "$") {
       Ok(tree) => {
         let mut truncated = tree.truncated
-        let writable = tree.writable
+        // A retained listing can show names, but cannot confer write access.
+        let writable = !cached && tree.writable
+        if !cached && cursor == "" { self.keep_drive_list(key, v) }
         for e in tree.entries {
           if e.kind != "file" {
             continue
@@ -212,12 +221,15 @@ fn Core::on_drive_tree(self : Core, epoch : Int, cursor : String, r : Result[jso
       }
     }
     Err(code) => {
-      // A failed listing shows nothing of the hosted Drive (drive/index.ts:1131).
+      // A transient failure may retain names, never write authority.
       d.loading_tree = false
       d.hosted_writable = false
       d.hosted_rows = []
-      forget_changed_reads(d, d.hosted, [])
-      d.hosted = []
+      if denied {
+        self.save_snapshot(key, None)
+        forget_changed_reads(d, d.hosted, [])
+        d.hosted = []
+      }
       d.error = Some(code)
     }
   }
@@ -578,7 +590,7 @@ fn Core::delete_drive_file(self : Core, key : String, id : String, expected_etag
     _ => file.etag
   }
   let url = comma_protocol::drive_file_path(d.group, rel_path, expected_etag=etag)
-  if self.live_request("DELETE", url, None, LiveReq::DriveDelete(key, id)) {
+  if self.live_request("DELETE", url, None, LiveReq::DriveDelete(key, id, snapshot_key(self.current_workspace.unwrap_or(""), "drive", d.group))) {
     d.writes.set(key, DriveWriteState::Writing)
   } else {
     d.writes.set(key, DriveWriteState::WriteFailed("signed_out"))
@@ -586,10 +598,23 @@ fn Core::delete_drive_file(self : Core, key : String, id : String, expected_etag
   self.bump_drive()
 }
 
-fn Core::on_drive_delete(self : Core, key : String, id : String, r : Result[Unit, comma_protocol::ApiError]) -> Unit {
+fn Core::on_drive_delete(self : Core, key : String, id : String, owner : String, r : Result[Unit, comma_protocol::ApiError]) -> Unit {
   let d = self.live.drive
+  // The delete may finish after a workspace switch. Only its original tree owns it.
+  if r is Ok(_) && self.snapshot(owner, touch=false) is Some(tree) && tree.get("entries") is Some(json::Json::Array(entries)) {
+    let keep : Array[json::Json] = []
+    for e in entries {
+      if "synch:" + comma_protocol::DRIVE_HOSTED_SPACE + ":" + e.get_str("path").unwrap_or("") != id { keep.push(e) }
+    }
+    self.keep_drive_list(owner, comma_protocol::jobj([("entries", json::Json::Array(keep)), ("truncated", tree.get("truncated").unwrap_or(json::Json::Bool(false)))]))
+  }
+  if owner != snapshot_key(self.current_workspace.unwrap_or(""), "drive", d.group) { return }
   match r {
     Ok(_) => {
+      let next : Array[DriveFile] = []
+      for file in d.hosted { if file.id != id { next.push(file) } }
+      forget_changed_reads(d, d.hosted, next)
+      d.hosted = next
       d.writes.set(key, DriveWriteState::Written(id))
       self.refresh_drive()
     }

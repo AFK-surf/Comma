@@ -76,6 +76,7 @@ defmodule SalixIM.ConversationMessage do
          :ok <- reject_owner_identity(attrs),
          :ok <- reject_agent_text_markers(attrs),
          :ok <- reject_agent_serialized_content_blocks(attrs),
+         :ok <- validate_verification_code_actor(attrs),
          :ok <- SalixIM.ConversationQuestion.prepare(attrs) do
       {:ok, attrs}
     end
@@ -178,6 +179,7 @@ defmodule SalixIM.ConversationMessage do
         with :ok <- validate_dynamic_ui_blocks(content),
              :ok <- validate_mini_app_blocks(content),
              :ok <- validate_local_file_blocks(content),
+             :ok <- validate_verification_code_blocks(content),
              :ok <- SalixIM.ConversationQuestion.validate_blocks(content),
              :ok <- SalixIM.ConversationMilestone.validate_blocks(content) do
           {:ok, content}
@@ -430,6 +432,166 @@ defmodule SalixIM.ConversationMessage do
 
   defp valid_optional_media_type?(value),
     do: is_binary(value) and value != "" and byte_size(value) <= 255
+
+  # Stored messages may still carry `expires_at`; nothing reads it.
+  @verification_code_allowed_keys ~w(code expires_at service)
+  @cjk_re ~r/\p{Han}/u
+  @link_segment_re ~r/\]\([^\s)]+(?:\([^\s)]*\)[^\s)]*)*\)|https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/iu
+
+  @doc """
+  Whether `code` appears in `text` outside Markdown link targets (`](...)`) and
+  bare `http(s)://...` URLs, bounded by non-ASCII-alphanumeric characters and
+  allowing single space/hyphen segmentation (e.g. `482 910` or `482-910`).
+  """
+  @spec contains_verification_code?(String.t(), String.t()) :: boolean()
+  def contains_verification_code?(text, code) when is_binary(text) and is_binary(code) do
+    case verification_code_regex(code) do
+      {:ok, regex} ->
+        text
+        |> split_link_segments()
+        |> Enum.any?(fn
+          {:plain, segment} -> Regex.match?(regex, segment)
+          {:link, _segment} -> false
+        end)
+
+      :error ->
+        false
+    end
+  end
+
+  def contains_verification_code?(_text, _code), do: false
+
+  @doc """
+  Returns a plaintext-free summary for a text block carrying `verification_code`
+  or a direct verification-code message, suitable for persisted previews and
+  delayed push notifications.
+  """
+  @spec verification_code_safe_preview(map()) :: String.t()
+  def verification_code_safe_preview(%{"type" => "text", "verification_code" => vc} = block)
+      when is_map(vc) do
+    zh? = verification_code_zh?(block["text"])
+
+    service =
+      case vc["service"] do
+        s when is_binary(s) ->
+          trimmed = String.trim(s)
+          if trimmed == "", do: nil, else: trimmed
+
+        _ ->
+          nil
+      end
+
+    cond do
+      zh? and is_binary(service) -> "#{service} 验证码"
+      zh? -> "收到一条验证码"
+      is_binary(service) -> "#{service} verification code"
+      true -> "Verification code received"
+    end
+  end
+
+  def verification_code_safe_preview(%{"type" => "text", "text" => text}) do
+    if verification_code_zh?(text), do: "收到一条验证码", else: "Verification code received"
+  end
+
+  def verification_code_safe_preview(%{"content" => content}) when is_list(content) do
+    case Enum.find(
+           content,
+           &(is_map(&1) and &1["type"] == "text" and is_map(&1["verification_code"]))
+         ) do
+      %{} = vc_block ->
+        verification_code_safe_preview(vc_block)
+
+      nil ->
+        case Enum.find(content, &(is_map(&1) and &1["type"] == "text" and is_binary(&1["text"]))) do
+          %{} = text_block -> verification_code_safe_preview(text_block)
+          nil -> "Verification code received"
+        end
+    end
+  end
+
+  def verification_code_safe_preview(_block), do: "Verification code received"
+
+  defp verification_code_zh?(text) when is_binary(text) do
+    String.contains?(text, "验证码") or Regex.match?(@cjk_re, text)
+  end
+
+  defp verification_code_zh?(_text), do: false
+
+  defp verification_code_regex(code) do
+    compact = String.replace(code, ~r/[ -]+/u, "")
+
+    if compact == "" do
+      :error
+    else
+      pattern =
+        compact
+        |> String.graphemes()
+        |> Enum.map(&Regex.escape/1)
+        |> Enum.join("[ -]?")
+
+      Regex.compile("(?<![A-Za-z0-9])" <> pattern <> "(?![A-Za-z0-9])", "u")
+    end
+  end
+
+  defp split_link_segments(text) do
+    @link_segment_re
+    |> Regex.split(text, include_captures: true)
+    |> Enum.with_index()
+    |> Enum.map(fn {segment, idx} ->
+      if rem(idx, 2) == 0, do: {:plain, segment}, else: {:link, segment}
+    end)
+  end
+
+  defp validate_verification_code_blocks(content) do
+    Enum.reduce_while(content, :ok, fn block, :ok ->
+      cond do
+        not (Map.has_key?(block, "verification_code") or Map.has_key?(block, :verification_code)) ->
+          {:cont, :ok}
+
+        block["type"] == "text" and valid_verification_code_value?(block["verification_code"]) ->
+          {:cont, :ok}
+
+        true ->
+          {:halt, {:error, {:bad_request, "invalid verification_code content block"}}}
+      end
+    end)
+  end
+
+  defp valid_verification_code_value?(%{"code" => code} = vc) do
+    keys = Map.keys(vc)
+
+    Enum.all?(keys, &(is_binary(&1) and &1 in @verification_code_allowed_keys)) and
+      is_binary(code) and byte_size(code) in 1..64 and String.trim(code) != "" and
+      valid_optional_expires_at?(vc["expires_at"]) and
+      case Map.fetch(vc, "service") do
+        :error ->
+          true
+
+        {:ok, service} ->
+          is_binary(service) and String.trim(service) != "" and String.length(service) <= 100
+      end
+  end
+
+  defp valid_verification_code_value?(_vc), do: false
+
+  defp valid_optional_expires_at?(nil), do: true
+  defp valid_optional_expires_at?(at), do: is_integer(at) and at > 0
+
+  defp validate_verification_code_actor(attrs) when is_map(attrs) do
+    has_vc? =
+      is_list(attrs["content"]) and
+        Enum.any?(
+          attrs["content"],
+          &(is_map(&1) and
+              (Map.has_key?(&1, "verification_code") or Map.has_key?(&1, :verification_code)))
+        )
+
+    if has_vc? and trim(attrs["actor_type"]) != "agent" do
+      {:error, {:bad_request, "verification_code is only allowed on agent messages"}}
+    else
+      :ok
+    end
+  end
 
   @spec reject_owner_identity(map()) :: :ok | {:error, term()}
   def reject_owner_identity(attrs) when is_map(attrs) do

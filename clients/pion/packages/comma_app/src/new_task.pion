@@ -72,10 +72,10 @@ pub fn new_task_dialog(f : Frame) -> Unit {
   let together_sig = signals::signal(false)
   let asking_sig = signals::signal(false)
   let recipient_sig = signals::signal("")
-  let collab_sig = signals::signal("")
+  let first_collaborator = signals::signal("")
   let _ = f.layer.node().reacts(fn() {
     match m.new_task.get() {
-      Some(d) => Some((d.stage == comma_app_state::NewTaskStage::NewTaskStarting, d.collaborator_id != "", d.asking, d.recipient, d.collaborator_id))
+      Some(d) => Some((d.stage == comma_app_state::NewTaskStage::NewTaskStarting, d.collaborators.length() > 0, d.asking, d.recipient, if d.collaborators.length() > 0 { d.collaborators[0].0 } else { "" }))
       None => None
     }
   }, fn(now : Option[(Bool, Bool, Bool, String, String)]) -> Unit {
@@ -85,7 +85,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
         if tg != signals::untracked(fn() { together_sig.get() }) { together_sig.set(tg) }
         if ak != signals::untracked(fn() { asking_sig.get() }) { asking_sig.set(ak) }
         if rec != signals::untracked(fn() { recipient_sig.get() }) { recipient_sig.set(rec) }
-        if col != signals::untracked(fn() { collab_sig.get() }) { collab_sig.set(col) }
+        if col != signals::untracked(fn() { first_collaborator.get() }) { first_collaborator.set(col) }
       }
       None => ()
     }
@@ -135,7 +135,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
     match m.new_task.get() {
       Some(d) =>
         match d.target {
-          comma_app_state::NewTaskTarget::TargetRepo(o, _, _) if o == "" && d.collaborator_id == "" && !d.asking =>
+          comma_app_state::NewTaskTarget::TargetRepo(o, _, _) if o == "" && d.collaborators.length() == 0 && !d.asking =>
             match nt_repos().list {
               Some(xs) => if xs.length() > 0 { Some((xs[0].owner, xs[0].name, comma_app_state::new_task_model_code(d.model))) } else { None }
               None => None
@@ -206,7 +206,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
           ""
         })
         ask_avatar(p, m, fn() {
-          let col = collab_sig.get()
+          let col = first_collaborator.get()
           if col == "" { return "" }
           for person in people_of(m) {
             if person.id == col && person.avatar != "" { return person.avatar }
@@ -1176,7 +1176,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
 fn can_switch_kind(m : comma_app_state::AppModel) -> Bool {
   let sf = m.settings_feed.get()
   sf.swarm_targets.length() > 0 || sf.targets.length() > 0 || people_of(m).length() > 0 ||
-    (match m.new_task.get() { Some(d) => d.asking || d.collaborator_id != ""; None => false })
+    (match m.new_task.get() { Some(d) => d.asking || d.collaborators.length() > 0; None => false })
 }
 
 // (the title's chip: what the window makes, Task, Request or (where People is on) Together; a Task together from a
@@ -1186,13 +1186,13 @@ fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Fie
   let open = signals::signal(false)
   let words = nt_kept(m, fn() {
     match m.new_task.get() {
-      Some(d) => if d.collaborator_id != "" { msg("people_task_together") } else if d.asking { msg("station_task_new_request") } else { msg("station_task_new") }
+      Some(d) => if d.collaborators.length() > 0 { msg("people_task_together") } else if d.asking { msg("station_task_new_request") } else { msg("station_task_new") }
       None => msg("station_task_new")
     }
   })
   let chip = property_chip(parent, words, msg("station_task_kind"), field~, fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
   chip_menu(f.layer, chip, open, fn() {
-    let (asking, together, person) = match m.new_task.get() { Some(d) => (d.asking, d.collaborator_id != "", d.recipient_name); None => (false, false, "") }
+    let (asking, together, person) = match m.new_task.get() { Some(d) => (d.asking, d.collaborators.length() > 0, d.recipient_name); None => (false, false, "") }
     let rows = [
       comma_ui::menu_item(msg("station_task_new"), fn() { m.act(comma_app_state::AppAction::NewTaskKind("task")) }, checked=!asking && !together),
       comma_ui::menu_item(msg("station_task_new_request"), fn() {
@@ -1226,25 +1226,7 @@ fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Fie
     ]
     if m.people_enabled() {
       rows.push(comma_ui::menu_item(msg("people_task_together"), fn() {
-        m.act(comma_app_state::AppAction::NewTaskKind("together"))
-        let all = people_of(m)
-        let mut pick : Option[comma_app_state::PersonRow] = None
-        for p in all {
-          if pick is None && p.id != "" && (person == "" || person_words(p) == person) {
-            pick = Some(p)
-          }
-        }
-        if pick is None {
-          for p in all {
-            if pick is None && p.id != "" {
-              pick = Some(p)
-            }
-          }
-        }
-        match pick {
-          Some(p) => m.act(comma_app_state::AppAction::NewTaskPerson(p.id, person_words(p)))
-          None => ()
-        }
+        switch_to_together(m, preferred=person)
       }, checked=together))
     }
     rows
@@ -1375,61 +1357,75 @@ fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ 
   }, label=msg("task_requests_recipient"), width=comma_ui::tw(80.0), ground_first=true)
 }
 
-// (a Task together's person: the person's People, the one chosen ticked, with avatar)
+// Keep the selection summary to a single line beside the avatar stack.
+fn group_summary(people : Array[(String, String)]) -> String {
+  let n = people.length()
+  if n == 0 { return msg("people_add_people") }
+  if n == 1 { return people[0].1 }
+  people[0].1 + " +" + (n - 1).to_string()
+}
+
 fn person_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Field = Field::Chip) -> Unit {
   let m = f.model
   let open = signals::signal(false)
-  let words = nt_kept(m, fn() { match m.new_task.get() { Some(d) => if d.collaborator_name != "" { d.collaborator_name } else { msg("people_add_people") }; None => msg("people_add_people") } })
-  let avatar_key_for = fn(id : String) -> String {
-    for p in people_of(m) {
-      if p.id == id && p.avatar != "" { return p.avatar }
-    }
-    ""
-  }
-  let lead_state = nt_kept(m, fn() {
-    match m.new_task.get() {
-      Some(d) => (d.collaborator_id, d.collaborator_name, avatar_key_for(d.collaborator_id))
-      None => ("", "", "")
-    }
-  })
+  let picked = parent.memo_by(nt_kept(m, fn() { match m.new_task.get() { Some(d) => d.collaborators; None => [] } }), fn(a, b) { a == b })
+  let selected = parent.keyed_by(picked, fn(pair : (String, String)) { pair.0 })
+  let words = fn() { group_summary(picked()) }
   let chip = property_chip(parent, words, msg("people_add_people"), field~, raised=true, chevron=true, truncate=true, disabled=starting, lead=fn(l : view::View) {
-    l.switch_by(lead_state, fn(av : view::View, st : (String, String, String)) -> Unit {
-      let (_id, name, key) = st
-      if name != "" {
-        if key != "" {
-          let pic = face_picture(av, m, fn() { key })
-          let _ = comma_ui::avatar_node(av, fn() { name }, size=comma_ui::AvatarSize::Avatar2xs, src=pic)
-        } else {
-          let _ = comma_ui::avatar_node(av, fn() { name }, size=comma_ui::AvatarSize::Avatar2xs)
+    l.switch_by(picked, fn(av : view::View, people : Array[(String, String)]) -> Unit {
+      let pictures : Array[String] = []
+      let names : Array[String] = []
+      let all = people_of(m)
+      for pair in people {
+        let (id, name) = pair
+        if names.length() == 3 { break }
+        names.push(name)
+        let mut key = ""
+        for person in all {
+          if person.id == id { key = person.avatar; break }
         }
+        pictures.push(key)
+      }
+      if names.length() > 0 {
+        let _ = face_stack(av, names, size=comma_ui::AvatarSize::Avatar2xs, surface=fn() { comma_ui::colors().bg_popup_primary }, pictures~, model=m)
       }
     })
   }, fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
   chip_menu(f.layer, chip, open, fn() {
-    let now = match m.new_task.get() { Some(d) => d.collaborator_id; None => "" }
     let rows : Array[comma_ui::MenuRow] = []
+    let offered : Map[String, Bool] = Map::new()
     for p in people_of(m) {
-      if p.id != "" {
+      if p.id != "" && !p.blocked {
         let id = p.id
+        offered.set(id, true)
         let name = person_words(p)
         let person = p
-        rows.push(comma_ui::menu_item(name, fn() { m.act(comma_app_state::AppAction::NewTaskPerson(id, name)) }, checked=id == now, leading=fn(l : view::View) {
+        rows.push(comma_ui::menu_toggle(name, fn() { selected.get(id) is Some(_) }, fn() { m.act(comma_app_state::AppAction::NewTaskPerson(id, name)) }, key=id, leading=fn(l : view::View) {
           people_face(l, m, person, comma_ui::AvatarSize::Avatar2xs)
         }))
       }
     }
+    // A remembered selection can outlive the contact or their availability.
+    for pair in picked() {
+      let (id, name) = pair
+      if !offered.contains(id) {
+        rows.push(comma_ui::menu_toggle(name, fn() { selected.get(id) is Some(_) }, fn() {
+          m.act(comma_app_state::AppAction::NewTaskPerson(id, name))
+        }, key=id))
+      }
+    }
     rows
-  }, label=msg("people_add_people"), width=comma_ui::tw(60.0), ground_first=true)
+  }, label=msg("people_add_people"), width=comma_ui::tw(60.0), ground_first=true, live=true)
 }
 
 // (a chip's menu (`menu_node`, its ground before its words), made the first time it opens: the window's layer is made
 // after the chips)
-fn chip_menu(layer : comma_ui::Layer, chip : view::View, open : signals::Signal[Bool], items : () -> Array[comma_ui::MenuRow], label~ : String, width~ : Double, ground_first~ : Bool) -> Unit {
+fn chip_menu(layer : comma_ui::Layer, chip : view::View, open : signals::Signal[Bool], items : () -> Array[comma_ui::MenuRow], label~ : String, width~ : Double, ground_first~ : Bool, live~ : Bool = false) -> Unit {
   let made = signals::ref_new(false)
   let _ = chip.reacts(fn() { open.get() }, fn(on : Bool) {
     if on && !made.v {
       made.v = true
-      comma_ui::menu_node(layer, chip, open, items, label~, width~, ground_first~)
+      comma_ui::menu_node(layer, chip, open, items, label~, width~, ground_first~, live~)
     }
   })
 }
@@ -1641,18 +1637,22 @@ fn switch_to_request(m : comma_app_state::AppModel) -> Unit {
   }
 }
 
-fn switch_to_together(m : comma_app_state::AppModel) -> Unit {
-  m.act(comma_app_state::AppAction::NewTaskKind("together"))
-  let all = people_of(m)
+fn switch_to_together(m : comma_app_state::AppModel, preferred~ : String = "") -> Unit {
+  if m.new_task.get() is Some(d) && d.collaborators.length() > 0 { return }
   let mut pick : Option[comma_app_state::PersonRow] = None
-  for p in all {
-    if !p.blocked {
+  for p in people_of(m) {
+    if p.blocked || p.id == "" { continue }
+    if pick is None { pick = Some(p) }
+    if preferred == "" || person_words(p) == preferred {
       pick = Some(p)
       break
     }
   }
   match pick {
-    Some(p) => m.act(comma_app_state::AppAction::NewTaskPerson(p.id, person_words(p)))
+    Some(p) => {
+      m.act(comma_app_state::AppAction::NewTaskKind("together"))
+      m.act(comma_app_state::AppAction::NewTaskPerson(p.id, person_words(p)))
+    }
     None => ()
   }
 }
@@ -2651,7 +2651,7 @@ pub fn new_task_choices(parent : view::View, layer : comma_ui::Layer, m : comma_
   parent.show(fn() { bound() && m.pref_on(comma_app_state::slash_new_task_remember_pref, false) }, fn(box : view::View) -> Unit {
     // (`.comma-new-task-choices`: the card's head and form, with the card's own `padding-bottom lg`)
     let _ = box.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg)))
-    let kind = fn() { match m.new_task.get() { Some(d) => if d.collaborator_id != "" { 2 } else if d.asking { 1 } else { 0 }; None => 0 } }
+    let kind = fn() { match m.new_task.get() { Some(d) => if d.collaborators.length() > 0 { 2 } else if d.asking { 1 } else { 0 }; None => 0 } }
     let sandbox = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }
     slash_choices(box, f, kind, sandbox, fn() { false })
   })
@@ -2743,13 +2743,13 @@ fn task_create_card(card : view::View, m : comma_app_state::AppModel, a : comma_
       None => m.new_task.get() is None && m.new_task_asked(a.id)
     }
   }
-  let kind = fn() { match draft() { Some(d) => if d.collaborator_id != "" { 2 } else if d.asking { 1 } else { 0 }; None => 0 } }
+  let kind = fn() { match draft() { Some(d) => if d.collaborators.length() > 0 { 2 } else if d.asking { 1 } else { 0 }; None => 0 } }
   let sandbox = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => bound(); _ => false } }
   let ready = fn() {
     match draft() {
       Some(d) =>
         d.stage != comma_app_state::NewTaskStage::NewTaskStarting && d.text.trim(" ").to_string() != "" &&
-        (if d.asking { d.recipient != "" && !m.target_full(d.recipient) } else if d.collaborator_id != "" { true } else { place_ready(m) })
+        (if d.asking { d.recipient != "" && !m.target_full(d.recipient) } else if d.collaborators.length() > 0 { true } else { place_ready(m) })
       None => false
     }
   }
@@ -2763,8 +2763,8 @@ fn task_create_card(card : view::View, m : comma_app_state::AppModel, a : comma_
         Some(d) =>
           if d.asking {
             (d.recipient_name, "")
-          } else if d.collaborator_id != "" {
-            (d.collaborator_name, "")
+          } else if d.collaborators.length() > 0 {
+            (group_summary(d.collaborators), "")
           } else {
             let place = match m.new_task_place_now() {
               comma_app_state::NewTaskPlaceNow::PlaceReady(t) => match chosen_place(place_rows(m), t, m.new_task_devices.get()) { Some(r) => r.chip; None => "" }

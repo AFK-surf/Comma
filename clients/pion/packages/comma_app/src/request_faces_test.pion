@@ -151,3 +151,37 @@ test "request faces: an invitation open in the Inbox takes its host's People pho
   debug_assert(wf_picture(t, middle, key, 32.0), "the face over the preview turns to the photo")
   t.dispose()
 }
+
+test "request faces: a sent request's details show its status by its glyph and its recipient by their picture" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms)
+  let key = recipient_avatar_key("sr_1", "r2", "ws_1")
+  let sf = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    incoming_requests: Some([]),
+    sent_requests: Some([rf_sent("sr_1", "Bo Chen", "Review the copy", key, "accepted")]),
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sf)))
+  rf_here(m, key)
+  let t = page(m)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Review the copy")
+  t.run_for(400.0)
+  let panel = t.get(view::Role::Region, label=msg("task_panel_region")).rect
+  debug_assert(wf_picture(t, panel, key, 24.0), "the recipient's picture, 24 across, in the details")
+  let mut status : Option[(Double, Double)] = None
+  let mut person : Option[(Double, Double)] = None
+  for d in t.drawn() {
+    if d.x >= panel.0 && d.words == msg("task_requests_status_accepted") { status = Some((d.x, d.y)) }
+    if d.x >= panel.0 && d.words == "Bo Chen" { person = Some((d.x, d.y)) }
+  }
+  match (status, person) {
+    (Some((sx, sy)), Some((_, py))) => {
+      debug_assert(py > sy, "the recipient under the status")
+      // (the status's words stand after its glyph, not at the column's edge)
+      debug_assert(sx >= panel.0 + comma_tokens::space_lg + comma_tokens::space_xl, "room for the glyph before the status: \{sx} in \{panel.0}")
+    }
+    _ => debug_assert(false, "the status and the recipient are shown")
+  }
+  t.dispose()
+}

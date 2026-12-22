@@ -195,7 +195,7 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, f
       flush_held()
       flush_bytes()
       path_items.push(ui::DroppedPath::{ path: f.src, dir: false, size: f.size })
-      if f.size > 0.0 && f.size <= ATTACH_STREAM_MAX.to_double() && remaining > 0 {
+      if f.size > 0.0 && f.size <= (if bridge.attachment_station(thread) != "" { comma_app_state::station_file_limit } else { ATTACH_STREAM_MAX }).to_double() && remaining > 0 {
         remaining = remaining - 1
       }
     } else {
@@ -474,6 +474,10 @@ pub fn install_picker(bridge : comma_bridge::Bridge) -> Unit {
   bridge.on_shell(fn(e : comma_app_state::Effect) {
     match e {
       comma_app_state::Effect::Surface(fx) => pick_effect(bridge, waits, fx)
+      comma_app_state::Effect::OpenMacAppItem(item) =>
+      if comma_bridge::mac_app_item_url(item) is Some(u) {
+        let _ = hostapi::open_url(u)
+      }
       _ => ()
     }
   })

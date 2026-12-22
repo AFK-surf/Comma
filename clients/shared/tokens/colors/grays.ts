@@ -19,6 +19,10 @@ export const grayLightMode = {
   950: "#111213",
 } as const;
 
+/**
+ * 650, 750 and 850 are Comma's own half steps between the Figma steps: a dark floating surface
+ * stands one half step above the page surface it opens over (see `semantic-dark.ts`).
+ */
 export const grayDarkMode = {
   25: "#fafafa",
   50: "#f6f6f6",
@@ -28,8 +32,11 @@ export const grayDarkMode = {
   400: "#a4a5a9",
   500: "#7e8187",
   600: "#54565a",
+  650: "#3a3b3f",
   700: "#343538",
+  750: "#2d2e31",
   800: "#27282b",
+  850: "#1d1e20",
   900: "#18191b",
   950: "#0f0f10",
 } as const;

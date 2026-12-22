@@ -51,7 +51,6 @@ defmodule SalixAgent.Round do
     SessionDriver,
     AgentActor,
     ContextProviders,
-    ProjectKnowledgeContext,
     SendMessageDraftStream,
     DependencyJob,
     InternalSessionFleet,
@@ -443,7 +442,7 @@ defmodule SalixAgent.Round do
          authorization
        ) do
     with {:ok, session, activation_delta} <-
-           context_provider_activation(context, session_id, session, session_config),
+           context_provider_activation(session, session_config),
          {:ok, view} <- InternalSession.query(session, :round_view) do
       platform = InternalSession.get(session, :platform)
 
@@ -1073,31 +1072,17 @@ defmodule SalixAgent.Round do
   def prepare_prompt_snapshot(session, session_config) when InternalSession.is_session(session),
     do: InternalSession.prepare_prompt_snapshot(session, session_config.system_prompt)
 
-  defp context_provider_activation(context, session_id, session, session_config) do
+  defp context_provider_activation(session, session_config) do
     SystemsObservability.Trace.with_span(
       :salix_round_context_providers,
       %{component: "salix_agent", surface: SystemsObservability.Context.current_surface()},
-      fn -> traced_context_provider_activation(context, session_id, session, session_config) end
+      fn ->
+        case ContextProviders.prepare_activation_delta(session, session_config) do
+          :none -> {:ok, session, nil}
+          {:delta, delta} -> {:ok, session, delta}
+        end
+      end
     )
-  end
-
-  defp traced_context_provider_activation(context, session_id, session, session_config) do
-    base = ContextProviders.prepare_activation_delta(session, session_config)
-    knowledge = ProjectKnowledgeContext.prepare(context.agent_id, session_id, session)
-
-    delta = merge_activation_delta(base, knowledge)
-
-    {:ok, session, delta}
-  end
-
-  defp merge_activation_delta(:none, :none), do: nil
-
-  defp merge_activation_delta({:delta, delta}, :none), do: delta
-
-  defp merge_activation_delta(:none, {:messages, messages}), do: %{messages: messages}
-
-  defp merge_activation_delta({:delta, delta}, {:messages, messages}) do
-    Map.update(delta, :messages, messages, &(&1 ++ messages))
   end
 
   @doc false

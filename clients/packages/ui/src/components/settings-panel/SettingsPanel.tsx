@@ -14,7 +14,7 @@ import {
   type ReactNode,
 } from "react";
 import { Button, SegmentedIndicator, useSegmentedIndicator } from "../Button";
-import { Badge, type BadgeColor } from "../Badge";
+import type { BadgeColor } from "../Badge";
 import { Collapse, CollapseContent } from "../collapse";
 import { Dropdown, type DropdownItem } from "../dropdown";
 import { selectRowHeightClassName } from "../dropdown/select-primitives";
@@ -56,6 +56,7 @@ import {
 } from "./settingsIdentity";
 import { cx, definedProps } from "../utils";
 import {
+  SettingsStatusBadge,
   SettingsStatusText,
   settingsListIconClassName,
 } from "../settings/SettingsDetailHeader";
@@ -230,6 +231,11 @@ export interface SettingsPanelItem {
    * rows. State the row reports; not something the reader can press.
    */
   status?: { label: string; color: BadgeColor; loading?: boolean };
+  /**
+   * `title` reports the state beside the title, on a wash of its colour, and leaves the
+   * trailing edge to the row's buttons. Default: the trailing edge.
+   */
+  statusPlacement?: "title";
   keywords?: readonly string[];
   /**
    * `stack` puts the control under the copy so large instruments can use the
@@ -843,8 +849,6 @@ const SettingsRowView = ({
   if (item.integration) {
     const { integration } = item;
     const hasIcon = item.icon !== undefined && item.icon !== null;
-    // A neutral state needs no signal; any other reads in its dot's colour.
-    const neutral = integration.status.color === "gray";
     const hasSubtitle = Boolean(item.descriptionLoading || item.description);
     return (
       <div
@@ -882,21 +886,7 @@ const SettingsRowView = ({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-x-md gap-y-xxs">
               <p className="text-md font-medium text-primary">{item.title}</p>
-              <Badge
-                className={cx(
-                  "border-0 bg-transparent p-0 font-normal",
-                  neutral && "text-tertiary"
-                )}
-                color={integration.status.color}
-                dot={!neutral}
-                size="sm"
-              >
-                {integration.status.loading ? (
-                  <LoadingIndicator label={integration.status.label} />
-                ) : (
-                  integration.status.label
-                )}
-              </Badge>
+              <SettingsStatusBadge status={integration.status} />
             </div>
             {/* Only trouble or progress fills the subtitle. It stays mounted while
                 empty so its live region announces what arrives. */}
@@ -982,6 +972,34 @@ const SettingsRowView = ({
   // A row that opens its subject's page is a list row (a device's, a profile's): a settings row of
   // the native height and rule, with its mark in the list tile and a chevron, as the Devices list's.
   const listRow = Boolean(item.onOpen);
+  // A stacked row says its title to assistive tech alone or over a field: its status stays at the end.
+  const titleStatus =
+    item.statusPlacement === "title" && !stacked ? item.status : undefined;
+  const endStatus = titleStatus ? undefined : item.status;
+  const title = item.onOpen ? (
+    <button
+      type="button"
+      // Global press feedback sets `scale: 1`, which makes the button a containing block
+      // and traps `after:inset-0` inside the title line instead of covering the whole row.
+      data-no-press-feedback=""
+      className="max-w-full truncate text-left font-medium text-primary outline-none after:absolute after:inset-0 after:rounded-[inherit] after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-brand focus-visible:after:ring-inset"
+      onClick={item.onOpen}
+      {...(item.onPressTitleLabel ? { "aria-label": item.onPressTitleLabel } : {})}
+    >
+      {item.title}
+    </button>
+  ) : item.onPressTitle ? (
+    <button
+      type="button"
+      className="w-fit max-w-full truncate text-left text-primary outline-none focus-visible:ring-2 focus-visible:ring-brand"
+      onClick={item.onPressTitle}
+      {...(item.onPressTitleLabel ? { "aria-label": item.onPressTitleLabel } : {})}
+    >
+      {item.title}
+    </button>
+  ) : (
+    <p className="truncate text-primary">{item.title}</p>
+  );
   return (
     <div
       className={cx(
@@ -1045,33 +1063,13 @@ const SettingsRowView = ({
           className="flex min-w-0 flex-1 flex-col gap-xxs text-sm leading-5 tracking-normal"
           data-slot="settings-copy"
         >
-          {item.onOpen ? (
-            <button
-              type="button"
-              // Global press feedback sets `scale: 1`, which makes the button a containing block
-              // and traps `after:inset-0` inside the title line instead of covering the whole row.
-              data-no-press-feedback=""
-              className="max-w-full truncate text-left font-medium text-primary outline-none after:absolute after:inset-0 after:rounded-[inherit] after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-brand focus-visible:after:ring-inset"
-              onClick={item.onOpen}
-              {...(item.onPressTitleLabel
-                ? { "aria-label": item.onPressTitleLabel }
-                : {})}
-            >
-              {item.title}
-            </button>
-          ) : item.onPressTitle ? (
-            <button
-              type="button"
-              className="w-fit max-w-full truncate text-left text-primary outline-none focus-visible:ring-2 focus-visible:ring-brand"
-              onClick={item.onPressTitle}
-              {...(item.onPressTitleLabel
-                ? { "aria-label": item.onPressTitleLabel }
-                : {})}
-            >
-              {item.title}
-            </button>
+          {titleStatus ? (
+            <div className="flex min-w-0 items-center gap-md">
+              {title}
+              <SettingsStatusBadge status={titleStatus} />
+            </div>
           ) : (
-            <p className="truncate text-primary">{item.title}</p>
+            title
           )}
           {item.description && (
             <p
@@ -1093,7 +1091,7 @@ const SettingsRowView = ({
       item.controlLeading ||
       item.overflow ||
       item.action ||
-      item.status ? (
+      endStatus ? (
         <div
           className={cx(
             "flex max-w-full items-center gap-md",
@@ -1105,48 +1103,22 @@ const SettingsRowView = ({
           )}
           data-slot="settings-control"
         >
-          {item.status ? (
+          {endStatus ? (
             listRow ? (
-              // A list row reports as the Devices list does: a dot, and a word that is quiet
-              // unless it asks something of the reader.
               <SettingsStatusText
                 status={{
-                  label: item.status.label,
+                  label: endStatus.label,
                   tone:
-                    item.status.color === "success"
+                    endStatus.color === "success"
                       ? "good"
-                      : item.status.color === "warning" || item.status.color === "error"
+                      : endStatus.color === "warning" || endStatus.color === "error"
                         ? "warning"
                         : "neutral",
-                  ...(item.status.loading ? { loading: true } : {}),
+                  ...(endStatus.loading ? { loading: true } : {}),
                 }}
               />
-            ) : compact ? (
-              <Badge
-                className="gap-xs text-xs"
-                color={item.status.color}
-                data-slot="settings-status"
-                type="status"
-              >
-                {item.status.loading ? (
-                  <LoadingIndicator label={item.status.label} />
-                ) : null}
-                {item.status.label}
-              </Badge>
             ) : (
-              <Badge
-                className="border-0 bg-transparent p-0 font-normal text-tertiary"
-                color={item.status.color}
-                data-slot="settings-status"
-                dot
-                size="sm"
-              >
-                {item.status.loading ? (
-                  <LoadingIndicator label={item.status.label} />
-                ) : (
-                  item.status.label
-                )}
-              </Badge>
+              <SettingsStatusBadge status={endStatus} />
             )
           ) : null}
           {item.overflow ? (

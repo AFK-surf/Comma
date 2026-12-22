@@ -9,7 +9,7 @@ import { useTaskRequestsCategory } from "../useTaskRequestsCategory";
 const workspace = { id: "ws-a", groupId: "grp-a", name: "Workspace A" };
 const sender = { id: "u2", name: "Sam", email: "sam@example.com" };
 
-it("reviews a waiting request and accepts it with the owner's title", async () => {
+it("reviews a waiting request and accepts it without overriding its title", async () => {
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "workspace"
@@ -57,7 +57,7 @@ it("reviews a waiting request and accepts it with the owner's title", async () =
     await flush();
   });
   expect(core.sentTo("taskRequests.accept")).toEqual([
-    { workspace: workspace.id, request: "trq_1", title: "Summarize Q3" },
+    { workspace: workspace.id, request: "trq_1" },
   ]);
   expect(result.current.detail).toBeUndefined();
 });

@@ -104,6 +104,55 @@ static int pt_should_retry_ax_hit_in_window(int isSelfPid, int hasLeaf, int hasA
   if (!hasLeaf) return 1;
   return hasAxWindow && leafWid != targetWid && leafIsNonNormalSelf;
 }
+typedef enum {
+  PtAxWinAttrResolved = 0,
+  PtAxWinAttrAbsent = 1,
+  PtAxWinAttrUnresolvable = 2,
+} PtAxWindowAttrState;
+static PtAxWindowAttrState pt_classify_ax_window_attr(int32_t attrErr, int hasElement,
+                                                      int hasGetWindowSymbol, int32_t getWindowErr) {
+  if (attrErr == 0) {
+    return (hasElement && hasGetWindowSymbol && getWindowErr == 0)
+               ? PtAxWinAttrResolved
+               : PtAxWinAttrUnresolvable;
+  }
+  return pt_is_benign_absent_ax_error(attrErr) ? PtAxWinAttrAbsent : PtAxWinAttrUnresolvable;
+}
+typedef enum {
+  PtFocusedWinMatches = 0,
+  PtFocusedWinMainNeedsKey = 1,
+  PtFocusedWinPending = 2,
+  PtFocusedWinUnresolvable = 3,
+  PtFocusedWinMismatch = 4,
+} PtFocusedWindowCheck;
+static PtFocusedWindowCheck pt_classify_focused_window(PtAxWindowAttrState focusedState, CGWindowID focusedWid,
+                                                       PtAxWindowAttrState mainState, CGWindowID mainWid,
+                                                       CGWindowID expectedWid) {
+  if (expectedWid == 0) return PtFocusedWinMismatch;
+  if (focusedState == PtAxWinAttrResolved) {
+    return focusedWid == expectedWid ? PtFocusedWinMatches : PtFocusedWinMismatch;
+  }
+  if (focusedState == PtAxWinAttrUnresolvable) {
+    return PtFocusedWinUnresolvable;
+  }
+  if (mainState == PtAxWinAttrResolved) {
+    return mainWid == expectedWid ? PtFocusedWinMainNeedsKey : PtFocusedWinMismatch;
+  }
+  if (mainState == PtAxWinAttrAbsent) {
+    return PtFocusedWinPending;
+  }
+  return PtFocusedWinUnresolvable;
+}
+static int pt_is_focused_window_ready_for_paste(PtFocusedWindowCheck check) {
+  return check == PtFocusedWinMatches || check == PtFocusedWinMainNeedsKey;
+}
+static int pt_is_focused_window_transient(PtFocusedWindowCheck check) {
+  return check == PtFocusedWinPending || check == PtFocusedWinUnresolvable;
+}
+static int pt_should_yield_self_key_window_for_external_fill(int isVisible, int isKeyWindow,
+                                                             int isNonActivatingPanel) {
+  return isVisible && isKeyWindow && isNonActivatingPanel;
+}
 typedef struct { int climbing; int has_bounds; CGRect bounds; } PtClimbState;
 static int pt_clip_local_bounds(CGRect b, CGRect winB, CGPoint pt, CGRect *out) {
   if (winB.size.width <= 0.0 || winB.size.height <= 0.0 || !CGRectContainsPoint(b, pt)) return 0;
@@ -261,11 +310,11 @@ static int pt_refocused_selection_safe(int had_selection,
                                        int has_actual_range,
                                        long long actual_location,
                                        long long actual_length) {
-  if (!has_actual_range) return 0;
   if (!had_selection) {
-    return actual_length == 0;
+    if (!has_expected_range && !has_actual_range) return 1;
+    return has_actual_range && actual_length == 0;
   }
-  if (!has_expected_range) return 0;
+  if (!has_actual_range || !has_expected_range) return 0;
   return actual_location == expected_location && actual_length == expected_length;
 }
 
@@ -1690,27 +1739,53 @@ static BOOL pt_window_visible_for_pid(pid_t pid, CGWindowID wid) {
   }
   return NO;
 }
-static BOOL pt_focused_window_matches(AXUIElementRef appAx, CGWindowID expectedWid) {
-  if (!appAx || !_AXUIElementGetWindow) return NO;
-  CFStringRef attrs[2] = {kAXFocusedWindowAttribute, kAXMainWindowAttribute};
-  for (int i = 0; i < 2; ++i) {
-    CFTypeRef rawWin = NULL;
-    if (AXUIElementCopyAttributeValue(appAx, attrs[i], &rawWin) == kAXErrorSuccess && rawWin) {
-      id winObj = pt_take(rawWin);
-      CGWindowID axw = 0;
-      if (CFGetTypeID((__bridge CFTypeRef)winObj) == AXUIElementGetTypeID() &&
-          _AXUIElementGetWindow((__bridge AXUIElementRef)winObj, &axw) == kAXErrorSuccess) {
-        return axw == expectedWid;
-      }
-    }
+static PtAxWindowAttrState pt_read_ax_window_attr(AXUIElementRef appAx, CFStringRef attr,
+                                                  CGWindowID *widOut, id *winOut) {
+  if (widOut) *widOut = 0;
+  if (winOut) *winOut = nil;
+  CFTypeRef rawWin = NULL;
+  AXError attrErr = AXUIElementCopyAttributeValue(appAx, attr, &rawWin);
+  id winObj = rawWin ? pt_take(rawWin) : nil;
+  int hasElement = (attrErr == kAXErrorSuccess && winObj != nil &&
+                    CFGetTypeID((__bridge CFTypeRef)winObj) == AXUIElementGetTypeID());
+  CGWindowID wid = 0;
+  AXError getWinErr = (hasElement && _AXUIElementGetWindow)
+                          ? _AXUIElementGetWindow((__bridge AXUIElementRef)winObj, &wid)
+                          : kAXErrorFailure;
+  PtAxWindowAttrState state = pt_classify_ax_window_attr(
+      (int32_t)attrErr, hasElement, _AXUIElementGetWindow != NULL, (int32_t)getWinErr);
+  if (state == PtAxWinAttrResolved) {
+    if (widOut) *widOut = wid;
+    if (winOut) *winOut = winObj;
   }
-  return NO;
+  return state;
 }
-static PtEditableAxSnapshot pt_capture_editable_ax_snapshot(AXUIElementRef el) {
+static PtFocusedWindowCheck pt_inspect_focused_window(AXUIElementRef appAx, CGWindowID expectedWid,
+                                                      AXUIElementRef *mainWinOut) {
+  if (mainWinOut) *mainWinOut = NULL;
+  if (!appAx || !_AXUIElementGetWindow) return PtFocusedWinMismatch;
+  CGWindowID focusedWid = 0, mainWid = 0;
+  PtAxWindowAttrState focusedState = pt_read_ax_window_attr(appAx, kAXFocusedWindowAttribute, &focusedWid, NULL);
+  PtAxWindowAttrState mainState = PtAxWinAttrAbsent;
+  id mainWinObj = nil;
+  if (focusedState == PtAxWinAttrAbsent) {
+    mainState = pt_read_ax_window_attr(appAx, kAXMainWindowAttribute, &mainWid, &mainWinObj);
+  }
+  PtFocusedWindowCheck check = pt_classify_focused_window(focusedState, focusedWid, mainState, mainWid, expectedWid);
+  if (check == PtFocusedWinMainNeedsKey && mainWinOut && mainWinObj) {
+    *mainWinOut = (AXUIElementRef)CFRetain((__bridge CFTypeRef)mainWinObj);
+  }
+  return check;
+}
+static BOOL pt_focused_window_matches(AXUIElementRef appAx, CGWindowID expectedWid) {
+  return pt_is_focused_window_ready_for_paste(pt_inspect_focused_window(appAx, expectedWid, NULL)) ? YES : NO;
+}
+static void pt_set_ax_timeout(AXUIElementRef el) {
+  if (el) AXUIElementSetMessagingTimeout(el, 0.25f);
+}
+static PtEditableAxSnapshot pt_parse_editable_ax_snapshot(NSArray *a) {
   PtEditableAxSnapshot snap;
   memset(&snap, 0, sizeof(snap));
-  if (!el || comma_point_revoked()) return snap;
-  NSArray *a = pt_batch(el, @[(id)kAXNumberOfCharactersAttribute, (id)kAXSelectedTextRangeAttribute, (id)kAXValueAttribute]);
   if (!a || a.count != 3) return snap;
   if ([a[0] isKindOfClass:[NSNumber class]]) {
     snap.has_char_count = 1;
@@ -1734,45 +1809,139 @@ static PtEditableAxSnapshot pt_capture_editable_ax_snapshot(AXUIElementRef el) {
   snap.readable = (snap.has_char_count || snap.has_selection_range || snap.has_value) ? 1 : 0;
   return snap;
 }
-static BOOL pt_verify_focused_element_editable(AXUIElementRef appAx, CGWindowID expectedWid,
-                                               CGRect expectedBounds, const char *bid,
-                                               const char **errorOut, AXUIElementRef *editableOut) {
-  if (editableOut) *editableOut = NULL;
-  CFTypeRef rawFocused = NULL;
-  AXError err = AXUIElementCopyAttributeValue(appAx, kAXFocusedUIElementAttribute, &rawFocused);
-  id focused = rawFocused ? pt_take(rawFocused) : nil;
-  if (err != kAXErrorSuccess || !focused || CFGetTypeID((__bridge CFTypeRef)focused) != AXUIElementGetTypeID()) {
-    if (errorOut) *errorOut = "target_not_editable";
-    return NO;
+static PtEditableAxSnapshot pt_capture_editable_ax_snapshot(AXUIElementRef el) {
+  PtEditableAxSnapshot empty;
+  memset(&empty, 0, sizeof(empty));
+  if (!el || comma_point_revoked()) return empty;
+  pt_set_ax_timeout(el);
+  return pt_parse_editable_ax_snapshot(
+      pt_batch(el, @[(id)kAXNumberOfCharactersAttribute, (id)kAXSelectedTextRangeAttribute, (id)kAXValueAttribute]));
+}
+// Post-Cmd+V confirmation snapshot: ignores session cancellation (comma_point_revoked) so canceling a session
+// after Cmd+V has already been posted does not blind mutation detection and restore the old clipboard early.
+static PtEditableAxSnapshot pt_capture_post_paste_ax_snapshot(AXUIElementRef el) {
+  PtEditableAxSnapshot empty;
+  memset(&empty, 0, sizeof(empty));
+  if (!el || comma_point_is_screen_locked()) return empty;
+  pt_set_ax_timeout(el);
+  NSArray *keys = @[(id)kAXNumberOfCharactersAttribute, (id)kAXSelectedTextRangeAttribute, (id)kAXValueAttribute];
+  CFArrayRef values = NULL;
+  if (AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)keys, 0, &values) != kAXErrorSuccess || !values) {
+    return empty;
   }
-  AXUIElementRef focusedRef = (__bridge AXUIElementRef)focused;
-  CGWindowID axw = 0;
-  if (!_AXUIElementGetWindow ||
-      _AXUIElementGetWindow(focusedRef, &axw) != kAXErrorSuccess ||
-      axw != expectedWid) {
-    if (errorOut) *errorOut = "window_changed";
-    return NO;
+  NSArray *a = pt_take(values);
+  return pt_parse_editable_ax_snapshot(a);
+}
+typedef enum { PtElemIdMatches = 0, PtElemIdDifferent = 1, PtElemIdRefStale = 2 } PtElemIdentityResult;
+static PtElemIdentityResult pt_check_element_identity_with_ref(AXUIElementRef el, AXUIElementRef editableEl,
+                                                               AXUIElementRef refTarget, BOOL matchedInElAncestors,
+                                                               uint64_t deadlineNs) {
+  if (!refTarget) return PtElemIdMatches;
+  if (matchedInElAncestors || CFEqual(el, refTarget) || (editableEl && CFEqual(editableEl, refTarget))) {
+    return PtElemIdMatches;
   }
-  id curObj = focused, editableObj = nil;
-  BOOL safe = NO, hitWindow = NO;
-  for (int depth = 0; depth < 128 && curObj; ++depth) {
+  NSArray *keys = @[(id)kAXRoleAttribute, (id)kAXParentAttribute];
+  id curObj = (__bridge id)refTarget;
+  for (int depth = 0; depth < 32 && curObj; ++depth) {
+    if (deadlineNs != 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) {
+      return PtElemIdDifferent;
+    }
     AXUIElementRef cur = (__bridge AXUIElementRef)curObj;
+    pt_set_ax_timeout(cur);
+    CFArrayRef rawArr = NULL;
+    AXError batchErr = AXUIElementCopyMultipleAttributeValues(cur, (__bridge CFArrayRef)keys, 0, &rawArr);
+    if (batchErr != kAXErrorSuccess || !rawArr) {
+      return (depth == 0 && batchErr == kAXErrorInvalidUIElement) ? PtElemIdRefStale : PtElemIdDifferent;
+    }
+    NSArray *a = pt_take(rawArr);
+    if (a.count != 2) return PtElemIdDifferent;
+    if (CFGetTypeID((__bridge CFTypeRef)a[0]) != CFStringGetTypeID()) {
+      if (depth == 0) {
+        AXError attrErr = kAXErrorSuccess;
+        AXValueRef ax = (__bridge AXValueRef)a[0];
+        if (ax && CFGetTypeID(ax) == AXValueGetTypeID() &&
+            AXValueGetValue(ax, kAXValueTypeAXError, &attrErr) &&
+            attrErr == kAXErrorInvalidUIElement) {
+          return PtElemIdRefStale;
+        }
+      }
+      return PtElemIdDifferent;
+    }
+    NSString *role = pt_utf8(a[0], 128);
+    if ([role isEqualToString:@"AXWindow"] || [role isEqualToString:@"AXApplication"]) break;
+    id next = nil;
+    if (!pt_optional(cur, kAXParentAttribute, a[1], &next) || !next) break;
+    if (CFGetTypeID((__bridge CFTypeRef)next) != AXUIElementGetTypeID()) break;
+    AXUIElementRef nextEl = (__bridge AXUIElementRef)next;
+    if (CFEqual(nextEl, el) || (editableEl && CFEqual(nextEl, editableEl))) {
+      return PtElemIdMatches;
+    }
+    curObj = next;
+  }
+  return PtElemIdDifferent;
+}
+static BOOL pt_validate_editable_element(AXUIElementRef el, CGWindowID expectedWid,
+                                         CGRect expectedBounds, const char *bid,
+                                         AXUIElementRef refTarget, BOOL allowStaleRef,
+                                         uint64_t deadlineNs, const char **errorOut,
+                                         AXUIElementRef *editableOut, AXError *axErrOut) {
+  if (editableOut) *editableOut = NULL;
+  if (axErrOut) *axErrOut = kAXErrorSuccess;
+  if (!el || comma_point_revoked()) {
+    if (errorOut) *errorOut = comma_point_is_screen_locked() ? "locked" : "target_not_editable";
+    return NO;
+  }
+  pt_set_ax_timeout(el);
+  CGWindowID axw = 0;
+  AXError getWinErr = _AXUIElementGetWindow ? _AXUIElementGetWindow(el, &axw) : kAXErrorFailure;
+  if (axErrOut) *axErrOut = getWinErr;
+  if (!_AXUIElementGetWindow || getWinErr != kAXErrorSuccess || axw != expectedWid) {
+    if (errorOut) {
+      *errorOut = (allowStaleRef && deadlineNs != 0 && getWinErr == kAXErrorCannotComplete)
+                      ? "transient_window"
+                      : "window_changed";
+    }
+    return NO;
+  }
+  id curObj = (__bridge id)el, editableObj = nil;
+  BOOL safe = NO, hitWindow = NO, matchedRef = NO;
+  for (int depth = 0; depth < 128 && curObj; ++depth) {
+    if (deadlineNs != 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) {
+      if (errorOut) *errorOut = "transient_ax";
+      return NO;
+    }
+    AXUIElementRef cur = (__bridge AXUIElementRef)curObj;
+    pt_set_ax_timeout(cur);
     NSArray *v = pt_guard(cur, YES);
     id next = nil;
     if (!v || !pt_optional(cur, kAXParentAttribute, v[3], &next)) {
-      if (errorOut) *errorOut = "protected_target";
+      if (!v && !comma_point_revoked()) {
+        // Distinguish stale AX element (depth 0) and transient IPC failure from protected targets.
+        CFTypeRef probeRole = NULL;
+        AXError probeErr = AXUIElementCopyAttributeValue(cur, kAXRoleAttribute, &probeRole);
+        if (probeRole) CFRelease(probeRole);
+        if (depth == 0 && axErrOut && probeErr == kAXErrorInvalidUIElement) *axErrOut = probeErr;
+        if (probeErr == kAXErrorCannotComplete) {
+          if (errorOut) *errorOut = "transient_ax";
+          return NO;
+        }
+      }
+      if (errorOut) *errorOut = comma_point_is_screen_locked() ? "locked" : "protected_target";
       return NO;
     }
     NSString *name = pt_utf8(v[0], 128);
     if ([name isEqualToString:@"AXApplication"]) { safe = YES; break; }
     if ([name isEqualToString:@"AXWindow"]) hitWindow = YES;
-    if (!hitWindow && !editableObj) {
-      id subObj = nil;
-      NSString *sub = (pt_optional(cur, kAXSubroleAttribute, v[1], &subObj) && subObj) ? pt_text(subObj, 128) : @"";
-      const char *nameStr = name.UTF8String ?: "";
-      const char *subStr = sub.UTF8String ?: "";
-      if (depth == 0 || pt_is_editable_role(nameStr, subStr) || [name isEqualToString:@"AXWebArea"]) {
-        if (pt_check_element_editable(cur, nameStr, subStr, 0, 0, bid)) editableObj = curObj;
+    if (!hitWindow) {
+      if (refTarget && CFEqual(cur, refTarget)) matchedRef = YES;
+      if (!editableObj) {
+        id subObj = nil;
+        NSString *sub = (pt_optional(cur, kAXSubroleAttribute, v[1], &subObj) && subObj) ? pt_text(subObj, 128) : @"";
+        const char *nameStr = name.UTF8String ?: "";
+        const char *subStr = sub.UTF8String ?: "";
+        if (depth == 0 || pt_is_editable_role(nameStr, subStr) || [name isEqualToString:@"AXWebArea"]) {
+          if (pt_check_element_editable(cur, nameStr, subStr, 0, 0, bid)) editableObj = curObj;
+        }
       }
     }
     if ([name isEqualToString:@"AXWindow"] && !next) { safe = YES; break; }
@@ -1787,44 +1956,87 @@ static BOOL pt_verify_focused_element_editable(AXUIElementRef appAx, CGWindowID 
     return NO;
   }
   AXUIElementRef edRef = (__bridge AXUIElementRef)editableObj;
-  CGRect focusedRect = CGRectZero, editableRect = CGRectZero;
+  pt_set_ax_timeout(edRef);
+  CGRect elRect = CGRectZero, editableRect = CGRectZero;
   BOOL boundsMatch =
-      (pt_bounds(focusedRef, &focusedRect) && pt_focused_bounds_matches_target(focusedRect, expectedBounds)) ||
-      (edRef != focusedRef && pt_bounds(edRef, &editableRect) && pt_focused_bounds_matches_target(editableRect, expectedBounds));
+      (pt_bounds(el, &elRect) && pt_focused_bounds_matches_target(elRect, expectedBounds)) ||
+      (edRef != el && pt_bounds(edRef, &editableRect) && pt_focused_bounds_matches_target(editableRect, expectedBounds));
   if (!boundsMatch) {
     if (errorOut) *errorOut = "target_not_editable";
     return NO;
   }
+  if (refTarget) {
+    PtElemIdentityResult idRes = pt_check_element_identity_with_ref(el, edRef, refTarget, matchedRef, deadlineNs);
+    if (idRes == PtElemIdDifferent || (idRes == PtElemIdRefStale && !allowStaleRef)) {
+      if (errorOut) *errorOut = allowStaleRef ? "target_not_editable" : "window_changed";
+      return NO;
+    }
+  }
   if (editableOut) *editableOut = (AXUIElementRef)CFRetain(edRef);
   return YES;
 }
-static BOOL pt_try_focus_picked_target(AXUIElementRef appAx, pid_t pid, CGWindowID expectedWid, CGRect expectedBounds) {
-  AXUIElementRef candidate = NULL;
+static BOOL pt_verify_focused_element_editable(AXUIElementRef appAx, CGWindowID expectedWid,
+                                               CGRect expectedBounds, const char *bid,
+                                               AXUIElementRef refTarget, BOOL allowStaleRef,
+                                               uint64_t deadlineNs, const char **errorOut,
+                                               AXUIElementRef *editableOut) {
+  if (editableOut) *editableOut = NULL;
+  CFTypeRef rawFocused = NULL;
+  AXError err = AXUIElementCopyAttributeValue(appAx, kAXFocusedUIElementAttribute, &rawFocused);
+  id focused = rawFocused ? pt_take(rawFocused) : nil;
+  if (err != kAXErrorSuccess || !focused || CFGetTypeID((__bridge CFTypeRef)focused) != AXUIElementGetTypeID()) {
+    if (errorOut) *errorOut = (err == kAXErrorCannotComplete) ? "transient_ax" : "target_not_editable";
+    return NO;
+  }
+  return pt_validate_editable_element((__bridge AXUIElementRef)focused, expectedWid, expectedBounds, bid,
+                                      refTarget, allowStaleRef, deadlineNs, errorOut, editableOut, NULL);
+}
+typedef enum { PtFocusCandFocused = 0, PtFocusCandStale = 1, PtFocusCandRejected = 2 } PtFocusCandStatus;
+static PtFocusCandStatus pt_try_focus_candidate(AXUIElementRef candidate, CGWindowID expectedWid,
+                                                CGRect expectedBounds, const char *bid,
+                                                uint64_t deadlineNs) {
+  if (!candidate || comma_point_revoked()) return PtFocusCandRejected;
+  const char *err = NULL;
+  AXError axErr = kAXErrorSuccess;
+  if (!pt_validate_editable_element(candidate, expectedWid, expectedBounds, bid,
+                                    NULL, YES, deadlineNs, &err, NULL, &axErr)) {
+    return (!comma_point_revoked() && axErr == kAXErrorInvalidUIElement)
+               ? PtFocusCandStale
+               : PtFocusCandRejected;
+  }
+  pt_set_ax_timeout(candidate);
+  AXError setErr = AXUIElementSetAttributeValue(candidate, kAXFocusedAttribute, kCFBooleanTrue);
+  if (setErr == kAXErrorSuccess) return PtFocusCandFocused;
+  return (!comma_point_revoked() && setErr == kAXErrorInvalidUIElement)
+             ? PtFocusCandStale
+             : PtFocusCandRejected;
+}
+static BOOL pt_try_focus_picked_target(AXUIElementRef appAx, pid_t pid, CGWindowID expectedWid,
+                                       CGRect expectedBounds, const char *bid, uint64_t deadlineNs) {
+  AXUIElementRef saved = NULL;
   @synchronized (pt_guard_key) {
     if (pt_fill_pid == pid && pt_fill_wid == expectedWid && pt_fill_target) {
-      candidate = (AXUIElementRef)CFRetain(pt_fill_target);
+      saved = (AXUIElementRef)CFRetain(pt_fill_target);
     }
   }
-  if (!candidate && expectedBounds.size.width > 1.0 && expectedBounds.size.height > 1.0) {
+  if (saved) {
+    PtFocusCandStatus st = pt_try_focus_candidate(saved, expectedWid, expectedBounds, bid, deadlineNs);
+    CFRelease(saved);
+    if (st == PtFocusCandFocused) return YES;
+    // Only fall back to position hit-test if the saved AX element specifically went stale.
+    if (st == PtFocusCandRejected) return NO;
+  }
+  if (expectedBounds.size.width > 1.0 && expectedBounds.size.height > 1.0) {
     AXUIElementRef raw = NULL;
     if (AXUIElementCopyElementAtPosition(appAx, (float)CGRectGetMidX(expectedBounds), (float)CGRectGetMidY(expectedBounds), &raw) == kAXErrorSuccess && raw) {
-      candidate = raw;
+      PtFocusCandStatus st = pt_try_focus_candidate(raw, expectedWid, expectedBounds, bid, deadlineNs);
+      CFRelease(raw);
+      return st == PtFocusCandFocused;
     }
   }
-  if (!candidate) return NO;
-  BOOL ok = YES;
-  if (_AXUIElementGetWindow) {
-    CGWindowID axw = 0;
-    if (_AXUIElementGetWindow(candidate, &axw) != kAXErrorSuccess || axw != expectedWid) ok = NO;
-  }
-  if (ok && pt_prot(candidate)) ok = NO;
-  if (ok) {
-    ok = AXUIElementSetAttributeValue(candidate, kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
-  }
-  CFRelease(candidate);
-  return ok;
+  return NO;
 }
-static void pt_restore_pasteboard_items(NSPasteboard *pb, NSArray<NSDictionary<NSString *, NSData *> *> *saved) {
+static BOOL pt_restore_pasteboard_items(NSPasteboard *pb, NSArray<NSDictionary<NSString *, NSData *> *> *saved) {
   NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray arrayWithCapacity:saved.count];
   for (NSDictionary<NSString *, NSData *> *entries in saved) {
     NSPasteboardItem *item = [NSPasteboardItem new];
@@ -1840,8 +2052,9 @@ static void pt_restore_pasteboard_items(NSPasteboard *pb, NSArray<NSDictionary<N
   if (restored.count > 0) {
     NSString *marker = [NSString stringWithUTF8String:PT_INTERNAL_CLIPBOARD_RESTORE_TYPE];
     if (marker) [restored[0] setData:[NSData data] forType:marker];
-    [pb writeObjects:restored];
+    return [pb writeObjects:restored];
   }
+  return YES;
 }
 static char *pt_fill_json(BOOL ok, BOOL restored, const char *err, long long *len) {
   if (ok) {
@@ -1853,13 +2066,469 @@ static char *pt_fill_json(BOOL ok, BOOL restored, const char *err, long long *le
     @"error": [NSString stringWithUTF8String:(err && *err) ? err : "paste_failed"],
   }, len);
 }
+// Race-free main-thread execution with atomic claim handoff: a timed-out closure can never run mid-paste.
+enum { PtMainExecPending = 0, PtMainExecClaimed = 1, PtMainExecTimedOut = 2 };
+typedef struct {
+  _Atomic int refcount;
+  _Atomic int phase;
+  _Atomic int ok;
+} PtMainExecTask;
+static void pt_main_exec_task_release(PtMainExecTask *t) {
+  if (atomic_fetch_sub(&t->refcount, 1) == 1) free(t);
+}
+static BOOL pt_run_on_main_with_timeout(BOOL (^work)(void), int64_t timeoutMs) {
+  if ([NSThread isMainThread]) return work();
+  PtMainExecTask *task = (PtMainExecTask *)calloc(1, sizeof(PtMainExecTask));
+  if (!task) return NO;
+  atomic_init(&task->refcount, 2);
+  atomic_init(&task->phase, PtMainExecPending);
+  atomic_init(&task->ok, 0);
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  if (!sem) { free(task); return NO; }
+#if !__has_feature(objc_arc)
+  dispatch_retain(sem);
+#endif
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      int expected = PtMainExecPending;
+      if (atomic_compare_exchange_strong(&task->phase, &expected, PtMainExecClaimed)) {
+        atomic_store(&task->ok, work() ? 1 : 0);
+      }
+    }
+    dispatch_semaphore_signal(sem);
+    pt_main_exec_task_release(task);
+#if !__has_feature(objc_arc)
+    dispatch_release(sem);
+#endif
+  });
+  BOOL result = NO;
+  if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, timeoutMs * NSEC_PER_MSEC)) == 0) {
+    result = atomic_load(&task->ok) != 0;
+  } else {
+    int expected = PtMainExecPending;
+    if (!atomic_compare_exchange_strong(&task->phase, &expected, PtMainExecTimedOut)) {
+      if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0) {
+        result = atomic_load(&task->ok) != 0;
+      }
+    }
+  }
+  pt_main_exec_task_release(task);
+#if !__has_feature(objc_arc)
+  dispatch_release(sem);
+#endif
+  return result;
+}
+static const char *pt_fill_abort_reason(int gen) {
+  if (comma_point_is_screen_locked()) return "locked";
+  if (!pt_current(gen)) return "window_changed";
+  if (comma_point_revoked()) return "locked";
+  return NULL;
+}
+static NSArray<NSDictionary<NSString *, NSData *> *> *pt_snapshot_clipboard(
+    NSPasteboard *pb, NSInteger *initialCountOut, const char **errorOut) {
+  NSInteger initialCount = pb.changeCount;
+  if (initialCountOut) *initialCountOut = initialCount;
+  NSArray<NSPasteboardItem *> *items = pb.pasteboardItems ?: @[];
+  for (NSPasteboardItem *item in items) {
+    for (NSPasteboardType type in item.types) {
+      const char *t = type.UTF8String ?: "";
+      if (pt_is_internal_clipboard_restore_type(t)) continue;
+      if (pt_is_sensitive_pasteboard_type(t)) {
+        if (errorOut) *errorOut = "clipboard_sensitive";
+        return nil;
+      }
+    }
+  }
+  NSMutableArray<NSDictionary<NSString *, NSData *> *> *saved = [NSMutableArray arrayWithCapacity:items.count];
+  size_t totalBytes = 0;
+  for (NSPasteboardItem *item in items) {
+    NSMutableDictionary<NSString *, NSData *> *entries = [NSMutableDictionary dictionary];
+    for (NSPasteboardType type in item.types) {
+      if (pt_is_internal_clipboard_restore_type(type.UTF8String ?: "")) continue;
+      NSData *data = [item dataForType:type];
+      if (!data) continue;
+      totalBytes += data.length;
+      if (totalBytes > (size_t)PT_MAX_CLIPBOARD_SNAPSHOT_BYTES) {
+        if (errorOut) *errorOut = "clipboard_too_large";
+        return nil;
+      }
+      entries[[NSString stringWithString:type]] = [NSData dataWithData:data];
+    }
+    if (entries.count > 0) [saved addObject:entries];
+  }
+  if (pb.changeCount != initialCount) {
+    if (errorOut) *errorOut = "clipboard_changed";
+    return nil;
+  }
+  return saved;
+}
+static BOOL pt_yield_self_non_activating_panels_on_main(int gen) {
+  if (pt_fill_abort_reason(gen) != NULL) return NO;
+  // Two-phase yield prevents A->B->A key ping-pong across multiple non-activating panels.
+  NSUInteger maxPasses = [NSApp windows].count;
+  if (maxPasses < 4) maxPasses = 4;
+  NSMutableArray<NSWindow *> *yieldedWins = [NSMutableArray array];
+  NSMutableArray<NSNumber *> *yieldedBehaviors = [NSMutableArray array];
+  for (NSUInteger pass = 0; pass < maxPasses; ++pass) {
+    if (pt_fill_abort_reason(gen) != NULL) break;
+    NSWindow *kw = [NSApp keyWindow];
+    if (!kw || [yieldedWins containsObject:kw]) break;
+    int isNonActivating = (([kw styleMask] & NSWindowStyleMaskNonactivatingPanel) != 0) ? 1 : 0;
+    if (!pt_should_yield_self_key_window_for_external_fill(
+            [kw isVisible] ? 1 : 0, [kw isKeyWindow] ? 1 : 0, isNonActivating)) {
+      break;
+    }
+    [yieldedWins addObject:kw];
+    [yieldedBehaviors addObject:@((NSInteger)[kw animationBehavior])];
+    [kw setAnimationBehavior:NSWindowAnimationBehaviorNone];
+    [kw orderOut:nil];
+  }
+  BOOL aborted = (pt_fill_abort_reason(gen) != NULL);
+  NSArray<NSWindow *> *liveWindows = [NSApp windows];
+  for (NSUInteger i = 0; i < yieldedWins.count; ++i) {
+    NSWindow *w = yieldedWins[i];
+    // Point-to-Ask dismisses panels by hiding rather than closing (they remain in liveWindows).
+    // On abort, skip re-showing yieldedWins[0] (the Point-to-Ask panel that initiated yield) while
+    // still restoring any unrelated secondary panels that also gave up key focus.
+    if ([liveWindows containsObject:w]) {
+      if ((!aborted || i > 0) && ![w isVisible]) [w orderFrontRegardless];
+      [w setAnimationBehavior:(NSWindowAnimationBehavior)[yieldedBehaviors[i] integerValue]];
+    }
+  }
+  if (aborted) return NO;
+  NSWindow *kw = [NSApp keyWindow];
+  if (!kw) return YES;
+  int kwNonActivating = (([kw styleMask] & NSWindowStyleMaskNonactivatingPanel) != 0) ? 1 : 0;
+  return !pt_should_yield_self_key_window_for_external_fill(
+      [kw isVisible] ? 1 : 0, [kw isKeyWindow] ? 1 : 0, kwNonActivating);
+}
+static BOOL pt_activate_self_window_on_main(CGWindowID wid, int gen) {
+  if (pt_fill_abort_reason(gen) != NULL) return NO;
+  NSArray<NSWindow *> *wins = [[NSApp windows] copy];
+  for (NSWindow *w in wins) {
+    if ([w windowNumber] == (NSInteger)wid && [w isVisible] && ![w isMiniaturized] &&
+        [w isOnActiveSpace] && [w level] == NSNormalWindowLevel) {
+      [w makeKeyAndOrderFront:nil];
+      break;
+    }
+  }
+#if !__has_feature(objc_arc)
+  [wins release];
+#endif
+  NSWindow *kw = [NSApp keyWindow];
+  return kw != nil && [kw windowNumber] == (NSInteger)wid;
+}
+static BOOL pt_handoff_focus_to_target(NSRunningApplication *runningApp, pid_t pid, CGWindowID wid,
+                                       int gen, const char **errorOut) {
+  BOOL isSelf = (pid == getpid());
+  if (!isSelf) {
+    if (!pt_run_on_main_with_timeout(^BOOL { return pt_yield_self_non_activating_panels_on_main(gen); }, 250)) {
+      const char *abortErr = pt_fill_abort_reason(gen);
+      if (errorOut) *errorOut = abortErr ?: "window_changed";
+      return NO;
+    }
+    const char *abortErr = pt_fill_abort_reason(gen);
+    if (abortErr) { if (errorOut) *errorOut = abortErr; return NO; }
+  }
+  BOOL wasFrontmost = (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid);
+  if (!isSelf || !wasFrontmost) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [runningApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+  }
+  if (!wasFrontmost) {
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 400000000ULL;
+    while (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid &&
+           clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
+      const char *abortErr = pt_fill_abort_reason(gen);
+      if (abortErr) { if (errorOut) *errorOut = abortErr; return NO; }
+      usleep(20000);
+    }
+  }
+  const char *abortErr = pt_fill_abort_reason(gen);
+  if (abortErr) { if (errorOut) *errorOut = abortErr; return NO; }
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+    if (errorOut) *errorOut = "app_not_frontmost";
+    return NO;
+  }
+  if (isSelf && !pt_run_on_main_with_timeout(^BOOL { return pt_activate_self_window_on_main(wid, gen); }, 250)) {
+    const char *selfAbort = pt_fill_abort_reason(gen);
+    if (errorOut) *errorOut = selfAbort ?: "window_changed";
+    return NO;
+  }
+  return YES;
+}
+static BOOL pt_poll_editable_target(AXUIElementRef appAx, pid_t pid, CGWindowID wid,
+                                    CGRect expectedBounds, const char *bid,
+                                    AXUIElementRef savedTarget, int gen, uint64_t deadlineNs,
+                                    BOOL allowRaiseMain, BOOL *raisedMain,
+                                    PtFocusedWindowCheck *lastWinCheckOut,
+                                    AXUIElementRef *editableOut, const char **errorOut) {
+  *editableOut = NULL;
+  const char *focusErr = "target_not_editable";
+  for (;;) {
+    BOOL matched = NO, hardFail = NO;
+    @autoreleasepool {
+      const char *abortErr = pt_fill_abort_reason(gen);
+      if (abortErr) {
+        if (errorOut) *errorOut = abortErr;
+        hardFail = YES;
+      } else if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+        if (errorOut) *errorOut = "app_not_frontmost";
+        hardFail = YES;
+      } else {
+        AXUIElementRef mainWinToRaise = NULL;
+        *lastWinCheckOut = pt_inspect_focused_window(appAx, wid, allowRaiseMain ? &mainWinToRaise : NULL);
+        if (*lastWinCheckOut == PtFocusedWinMismatch) {
+          if (mainWinToRaise) CFRelease(mainWinToRaise);
+          if (errorOut) *errorOut = "window_changed";
+          hardFail = YES;
+        } else if (pt_is_focused_window_transient(*lastWinCheckOut)) {
+          if (mainWinToRaise) CFRelease(mainWinToRaise);
+          focusErr = "window_changed";
+        } else {
+          if (allowRaiseMain && *lastWinCheckOut == PtFocusedWinMainNeedsKey &&
+              pid != getpid() && !(*raisedMain) && mainWinToRaise) {
+            pt_set_ax_timeout(mainWinToRaise);
+            AXUIElementPerformAction(mainWinToRaise, kAXRaiseAction);
+            *raisedMain = YES;
+          }
+          if (mainWinToRaise) CFRelease(mainWinToRaise);
+          uint64_t walkDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ULL;
+          if (pt_verify_focused_element_editable(appAx, wid, expectedBounds, bid,
+                                                 savedTarget, YES, walkDeadline,
+                                                 &focusErr, editableOut)) {
+            matched = YES;
+          } else if (!focusErr ||
+                     (strcmp(focusErr, "target_not_editable") != 0 &&
+                      strcmp(focusErr, "transient_ax") != 0 &&
+                      strcmp(focusErr, "transient_window") != 0)) {
+            if (errorOut) *errorOut = focusErr ?: "target_not_editable";
+            hardFail = YES;
+          }
+        }
+      }
+    }
+    if (hardFail) return NO;
+    if (matched) return YES;
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) {
+      if (errorOut) {
+        *errorOut = (focusErr && strcmp(focusErr, "transient_ax") == 0)
+                        ? "protected_target"
+                        : ((focusErr && strcmp(focusErr, "transient_window") == 0)
+                               ? "window_changed"
+                               : (focusErr ?: "target_not_editable"));
+      }
+      return NO;
+    }
+    usleep(20000);
+  }
+}
+static BOOL pt_converge_editable_target(AXUIElementRef appAx, pid_t pid, CGWindowID wid,
+                                        CGRect expectedBounds, const char *bid, int gen,
+                                        AXUIElementRef *editableOut, const char **errorOut) {
+  *editableOut = NULL;
+  int hasSaved = 0;
+  AXUIElementRef savedTarget = NULL;
+  @synchronized (pt_guard_key) {
+    if (pt_fill_pid == pid && pt_fill_wid == wid) {
+      hasSaved = 1;
+      if (pt_fill_target) savedTarget = (AXUIElementRef)CFRetain(pt_fill_target);
+    }
+  }
+  BOOL raisedMain = NO;
+  PtFocusedWindowCheck lastWinCheck = PtFocusedWinMismatch;
+  const char *focusErr = "target_not_editable";
+
+  // Phase A: Wall-clock bounded native focus settle (250 ms) after key-window handoff.
+  uint64_t nativeDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ULL;
+  if (pt_poll_editable_target(appAx, pid, wid, expectedBounds, bid, savedTarget, gen,
+                              nativeDeadline, YES, &raisedMain, &lastWinCheck,
+                              editableOut, &focusErr)) {
+    if (savedTarget) CFRelease(savedTarget);
+    return YES;
+  }
+
+  // Phase B: Bounded explicit AX refocus fallback (200 ms) only if we have saved pick state and target window matched.
+  if (hasSaved && focusErr && strcmp(focusErr, "target_not_editable") == 0 &&
+      pt_is_focused_window_ready_for_paste(lastWinCheck)) {
+    uint64_t refocusDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 200000000ULL;
+    if (pt_try_focus_picked_target(appAx, pid, wid, expectedBounds, bid, refocusDeadline)) {
+      usleep(20000);
+      if (pt_poll_editable_target(appAx, pid, wid, expectedBounds, bid, savedTarget, gen,
+                                  refocusDeadline, NO, &raisedMain, &lastWinCheck,
+                                  editableOut, &focusErr)) {
+        if (savedTarget) CFRelease(savedTarget);
+        return YES;
+      }
+    }
+  }
+
+  if (savedTarget) CFRelease(savedTarget);
+  if (errorOut) *errorOut = focusErr ?: "target_not_editable";
+  return NO;
+}
+static char *pt_execute_safe_paste(NSPasteboard *pb, NSInteger initialCount,
+                                   NSArray<NSDictionary<NSString *, NSData *> *> *saved,
+                                   AXUIElementRef appAx, AXUIElementRef verifiedEditable,
+                                   pid_t pid, CGWindowID wid, CGRect expectedBounds, const char *bid,
+                                   const char *text, long long text_len, int gen, long long *len) {
+  const char *abortErr = pt_fill_abort_reason(gen);
+  if (abortErr) return pt_fill_json(NO, NO, abortErr, len);
+  NSString *nsText = [[NSString alloc] initWithBytes:text length:(NSUInteger)text_len encoding:NSUTF8StringEncoding];
+#if !__has_feature(objc_arc)
+  if (nsText) [nsText autorelease];
+#endif
+  if (nsText == nil) return pt_fill_json(NO, NO, "write_failed", len);
+  if (pb.changeCount != initialCount) return pt_fill_json(NO, NO, "clipboard_changed", len);
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+    return pt_fill_json(NO, NO, "app_not_frontmost", len);
+  }
+
+  NSInteger cleared = [pb clearContents];
+  if (cleared != initialCount + 1) return pt_fill_json(NO, NO, "clipboard_changed", len);
+  __block NSInteger ownedCount = cleared;
+  BOOL (^restoreIfOwned)(void) = ^BOOL {
+    if (!pt_can_restore_clipboard(ownedCount, pb.changeCount)) return NO;
+    return pt_restore_pasteboard_items(pb, saved);
+  };
+
+  NSPasteboardItem *tempItem = [NSPasteboardItem new];
+#if !__has_feature(objc_arc)
+  [tempItem autorelease];
+#endif
+  [tempItem setString:nsText forType:NSPasteboardTypeString];
+  [tempItem setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
+  [tempItem setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"];
+  BOOL wrote = [pb writeObjects:@[tempItem]];
+  if (!wrote) {
+    BOOL restored = restoreIfOwned();
+    return pt_fill_json(NO, restored, "write_failed", len);
+  }
+  ownedCount = pb.changeCount;
+  if (ownedCount != cleared) return pt_fill_json(NO, NO, "clipboard_changed", len);
+
+  // Final TOCTOU check immediately before posting Cmd+V (never Enter/Return):
+  // verify generation/lock, frontmost app, target window, exact focused element identity,
+  // fresh pre-paste AX snapshot, and selection safety.
+  abortErr = pt_fill_abort_reason(gen);
+  if (abortErr) {
+    BOOL restored = restoreIfOwned();
+    return pt_fill_json(NO, restored, abortErr, len);
+  }
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid ||
+      !pt_focused_window_matches(appAx, wid)) {
+    BOOL restored = restoreIfOwned();
+    return pt_fill_json(NO, restored, "window_changed", len);
+  }
+  uint64_t finalDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ULL;
+  const char *focusErr = NULL;
+  AXUIElementRef finalEditable = NULL;
+  if (!pt_verify_focused_element_editable(appAx, wid, expectedBounds, bid,
+                                          verifiedEditable, NO, finalDeadline,
+                                          &focusErr, &finalEditable) ||
+      !finalEditable) {
+    if (finalEditable) CFRelease(finalEditable);
+    BOOL restored = restoreIfOwned();
+    const char *finalErr = (focusErr && strcmp(focusErr, "transient_ax") == 0)
+                               ? "protected_target"
+                               : (focusErr ?: "window_changed");
+    return pt_fill_json(NO, restored, finalErr, len);
+  }
+  PtEditableAxSnapshot beforeSnap = pt_capture_editable_ax_snapshot(finalEditable);
+  if (!beforeSnap.readable) {
+    CFRelease(finalEditable);
+    BOOL restored = restoreIfOwned();
+    return pt_fill_json(NO, restored, "target_not_editable", len);
+  }
+  int hasSaved = 0, hadSel = 0, hasRange = 0;
+  long long selLoc = 0, selLen = 0;
+  @synchronized (pt_guard_key) {
+    hasSaved = (pt_fill_pid == pid && pt_fill_wid == wid) ? 1 : 0;
+    hadSel = pt_fill_had_selection;
+    hasRange = pt_fill_has_selection_range;
+    selLoc = pt_fill_sel_location;
+    selLen = pt_fill_sel_length;
+  }
+  if (hasSaved && !pt_refocused_selection_safe(hadSel, hasRange, selLoc, selLen,
+                                               beforeSnap.has_selection_range,
+                                               beforeSnap.sel_location,
+                                               beforeSnap.sel_length)) {
+    CFRelease(finalEditable);
+    BOOL restored = restoreIfOwned();
+    return pt_fill_json(NO, restored, "target_not_editable", len);
+  }
+  abortErr = pt_fill_abort_reason(gen);
+  if (abortErr) {
+    CFRelease(finalEditable);
+    BOOL restored = restoreIfOwned();
+    return pt_fill_json(NO, restored, abortErr, len);
+  }
+  if (pb.changeCount != ownedCount) {
+    CFRelease(finalEditable);
+    return pt_fill_json(NO, NO, "clipboard_changed", len);
+  }
+
+  // Commit point: once Cmd+V is posted, never shorten the clipboard-hold window on session cancellation
+  // or the target app may read the user's restored old clipboard instead of the pasted reply.
+  const CGKeyCode kAnsiVKeyCode = 9;
+  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  CGEventRef down = CGEventCreateKeyboardEvent(source, kAnsiVKeyCode, true);
+  CGEventRef up = CGEventCreateKeyboardEvent(source, kAnsiVKeyCode, false);
+  if (source) CFRelease(source);
+  if (!down || !up) {
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    CFRelease(finalEditable);
+    BOOL restored = restoreIfOwned();
+    return pt_fill_json(NO, restored, "paste_failed", len);
+  }
+  CGEventSetFlags(down, kCGEventFlagMaskCommand);
+  CGEventSetFlags(up, kCGEventFlagMaskCommand);
+  CGEventPostToPid(pid, down);
+  CGEventPostToPid(pid, up);
+  CFRelease(down);
+  CFRelease(up);
+
+  // Poll AX snapshot on the same verified element up to 1500 ms to confirm mutation before restoring clipboard.
+  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1500000000ULL;
+  BOOL mutated = NO;
+  BOOL hitScreenLock = NO;
+  while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
+    usleep(30000);
+    BOOL stopPoll = NO;
+    @autoreleasepool {
+      PtEditableAxSnapshot afterSnap = pt_capture_post_paste_ax_snapshot(finalEditable);
+      if (pt_did_paste_mutate_target(&beforeSnap, &afterSnap)) {
+        mutated = YES;
+        stopPoll = YES;
+      } else if (pb.changeCount != ownedCount) {
+        stopPoll = YES;
+      } else if (comma_point_is_screen_locked()) {
+        hitScreenLock = YES;
+        stopPoll = YES;
+      }
+    }
+    if (mutated) {
+      usleep(45000);
+      break;
+    }
+    if (stopPoll) break;
+  }
+  CFRelease(finalEditable);
+
+  BOOL restored = restoreIfOwned();
+  if (!mutated) return pt_fill_json(NO, restored, hitScreenLock ? "locked" : "paste_failed", len);
+  return pt_fill_json(YES, restored, "", len);
+}
 char *comma_point_fill_back(int gen, int pid_in, unsigned int wid_in,
                             double bx, double by, double bw, double bh,
                             const char *text, long long text_len, long long *len) {
   @autoreleasepool {
     *len = 0;
-    if (comma_point_is_screen_locked()) return pt_fill_json(NO, NO, "locked", len);
-    if (!pt_current(gen)) return pt_fill_json(NO, NO, "window_changed", len);
+    const char *abortErr = pt_fill_abort_reason(gen);
+    if (abortErr) return pt_fill_json(NO, NO, abortErr, len);
     if (!AXIsProcessTrusted()) return pt_fill_json(NO, NO, "no_accessibility", len);
     pid_t pid = (pid_t)pid_in;
     CGWindowID wid = (CGWindowID)wid_in;
@@ -1871,259 +2540,35 @@ char *comma_point_fill_back(int gen, int pid_in, unsigned int wid_in,
     if (!runningApp || runningApp.isTerminated) return pt_fill_json(NO, NO, "app_not_found", len);
     NSString *bidStr = pt_utf8(runningApp.bundleIdentifier, 128);
     const char *bid = bidStr.UTF8String ?: "";
-    if (pt_is_password_manager_bundle(bid)) {
-      return pt_fill_json(NO, NO, "protected_target", len);
-    }
+    if (pt_is_password_manager_bundle(bid)) return pt_fill_json(NO, NO, "protected_target", len);
     if (!pt_window_visible_for_pid(pid, wid)) return pt_fill_json(NO, NO, "window_changed", len);
 
-    // Snapshot clipboard before touching focus or pasteboard (fail closed on sensitive/oversized content).
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
-    NSInteger initialCount = pb.changeCount;
-    NSArray<NSPasteboardItem *> *items = pb.pasteboardItems ?: @[];
-    for (NSPasteboardItem *item in items) {
-      for (NSPasteboardType type in item.types) {
-        const char *t = type.UTF8String ?: "";
-        if (pt_is_internal_clipboard_restore_type(t)) continue;
-        if (pt_is_sensitive_pasteboard_type(t)) {
-          return pt_fill_json(NO, NO, "clipboard_sensitive", len);
-        }
-      }
-    }
-    NSMutableArray<NSDictionary<NSString *, NSData *> *> *saved = [NSMutableArray arrayWithCapacity:items.count];
-    size_t totalBytes = 0;
-    for (NSPasteboardItem *item in items) {
-      NSMutableDictionary<NSString *, NSData *> *entries = [NSMutableDictionary dictionary];
-      for (NSPasteboardType type in item.types) {
-        if (pt_is_internal_clipboard_restore_type(type.UTF8String ?: "")) continue;
-        NSData *data = [item dataForType:type];
-        if (!data) continue;
-        totalBytes += data.length;
-        if (totalBytes > (size_t)PT_MAX_CLIPBOARD_SNAPSHOT_BYTES) {
-          return pt_fill_json(NO, NO, "clipboard_too_large", len);
-        }
-        NSData *copied = [NSData dataWithData:data];
-        entries[[NSString stringWithString:type]] = copied;
-      }
-      if (entries.count > 0) [saved addObject:entries];
-    }
-    if (pb.changeCount != initialCount) return pt_fill_json(NO, NO, "clipboard_changed", len);
+    NSInteger initialCount = 0;
+    const char *err = NULL;
+    NSArray<NSDictionary<NSString *, NSData *> *> *saved = pt_snapshot_clipboard(pb, &initialCount, &err);
+    if (!saved) return pt_fill_json(NO, NO, err ?: "clipboard_changed", len);
 
-    // Activate the original target app and wait up to 400 ms for it to become frontmost.
-    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      [runningApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-#pragma clang diagnostic pop
-      for (int i = 0; i < 20; ++i) {
-        if (comma_point_is_screen_locked()) return pt_fill_json(NO, NO, "locked", len);
-        if (!pt_current(gen)) return pt_fill_json(NO, NO, "window_changed", len);
-        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) break;
-        usleep(20000);
-      }
-    }
-    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
-      return pt_fill_json(NO, NO, "app_not_frontmost", len);
-    }
-    if (pid == getpid()) {
-      BOOL (^activateSelf)(void) = ^BOOL {
-        for (NSWindow *w in [NSApp windows]) {
-          if ([w windowNumber] == (NSInteger)wid && [w isVisible] && ![w isMiniaturized] &&
-              [w isOnActiveSpace] && [w level] == NSNormalWindowLevel) {
-            [w makeKeyAndOrderFront:nil];
-            break;
-          }
-        }
-        NSWindow *kw = [NSApp keyWindow];
-        return kw != nil && [kw windowNumber] == (NSInteger)wid;
-      };
-      BOOL keyOk = NO;
-      if ([NSThread isMainThread]) {
-        keyOk = activateSelf();
-      } else {
-        __block _Atomic BOOL timedOut = NO;
-        __block _Atomic BOOL okOut = NO;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-#if !__has_feature(objc_arc)
-        dispatch_retain(sem);
-#endif
-        dispatch_async(dispatch_get_main_queue(), ^{
-          if (!atomic_load(&timedOut)) {
-            atomic_store(&okOut, activateSelf());
-          }
-          dispatch_semaphore_signal(sem);
-#if !__has_feature(objc_arc)
-          dispatch_release(sem);
-#endif
-        });
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) != 0) {
-          atomic_store(&timedOut, YES);
-        } else {
-          keyOk = atomic_load(&okOut);
-        }
-#if !__has_feature(objc_arc)
-        dispatch_release(sem);
-#endif
-      }
-      if (!keyOk) return pt_fill_json(NO, NO, "window_changed", len);
+    if (!pt_handoff_focus_to_target(runningApp, pid, wid, gen, &err)) {
+      return pt_fill_json(NO, NO, err ?: "window_changed", len);
     }
 
     AXUIElementRef appAx = AXUIElementCreateApplication(pid);
     if (!appAx) return pt_fill_json(NO, NO, "app_not_found", len);
-    AXUIElementSetMessagingTimeout(appAx, 0.25f);
-    if (!pt_focused_window_matches(appAx, wid)) {
-      CFRelease(appAx);
-      return pt_fill_json(NO, NO, "window_changed", len);
-    }
-    const char *focusErr = "target_not_editable";
+    pt_set_ax_timeout(appAx);
+
     AXUIElementRef verifiedEditable = NULL;
-    BOOL refocused = NO;
-    BOOL editableOk = pt_verify_focused_element_editable(appAx, wid, expectedBounds, bid, &focusErr, &verifiedEditable);
-    if (!editableOk && focusErr && strcmp(focusErr, "target_not_editable") == 0 &&
-        pt_try_focus_picked_target(appAx, pid, wid, expectedBounds)) {
-      refocused = YES;
-      for (int i = 0; i < 6; ++i) {
-        usleep(20000);
-        if (comma_point_is_screen_locked()) { CFRelease(appAx); return pt_fill_json(NO, NO, "locked", len); }
-        editableOk = pt_verify_focused_element_editable(appAx, wid, expectedBounds, bid, &focusErr, &verifiedEditable);
-        if (editableOk) break;
-      }
-    }
-    if (!editableOk || !verifiedEditable) {
-      if (verifiedEditable) CFRelease(verifiedEditable);
+    if (!pt_converge_editable_target(appAx, pid, wid, expectedBounds, bid, gen,
+                                     &verifiedEditable, &err)) {
       CFRelease(appAx);
-      return pt_fill_json(NO, NO, focusErr ?: "target_not_editable", len);
+      return pt_fill_json(NO, NO, err ?: "target_not_editable", len);
     }
-
-    // Capture lightweight AX snapshot before paste to verify refocus selection safety and confirm mutation after Cmd+V.
-    PtEditableAxSnapshot beforeSnap = pt_capture_editable_ax_snapshot(verifiedEditable);
-    if (!beforeSnap.readable) {
-      CFRelease(verifiedEditable);
-      CFRelease(appAx);
-      return pt_fill_json(NO, NO, "target_not_editable", len);
-    }
-    if (refocused) {
-      int hasSaved = 0, hadSel = 0, hasRange = 0;
-      long long selLoc = 0, selLen = 0;
-      @synchronized (pt_guard_key) {
-        hasSaved = (pt_fill_pid == pid && pt_fill_wid == wid) ? 1 : 0;
-        hadSel = pt_fill_had_selection;
-        hasRange = pt_fill_has_selection_range;
-        selLoc = pt_fill_sel_location;
-        selLen = pt_fill_sel_length;
-      }
-      if (!hasSaved || !pt_refocused_selection_safe(hadSel, hasRange, selLoc, selLen,
-                                                    beforeSnap.has_selection_range,
-                                                    beforeSnap.sel_location,
-                                                    beforeSnap.sel_length)) {
-        CFRelease(verifiedEditable);
-        CFRelease(appAx);
-        return pt_fill_json(NO, NO, "target_not_editable", len);
-      }
-    }
-
-    // Last check before writing clipboard.
-    if (comma_point_is_screen_locked()) {
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, "locked", len);
-    }
-    if (pb.changeCount != initialCount) {
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, "clipboard_changed", len);
-    }
-    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, "app_not_frontmost", len);
-    }
-
-    NSInteger cleared = [pb clearContents];
-    if (cleared != initialCount + 1) {
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, "clipboard_changed", len);
-    }
-    NSString *nsText = [[NSString alloc] initWithBytes:text length:(NSUInteger)text_len encoding:NSUTF8StringEncoding];
-#if !__has_feature(objc_arc)
-    if (nsText) [nsText autorelease];
-#endif
-    BOOL wrote = NO;
-    if (nsText != nil) {
-      NSPasteboardItem *tempItem = [NSPasteboardItem new];
-#if !__has_feature(objc_arc)
-      [tempItem autorelease];
-#endif
-      [tempItem setString:nsText forType:NSPasteboardTypeString];
-      [tempItem setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
-      [tempItem setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"];
-      wrote = [pb writeObjects:@[tempItem]];
-    }
-    if (!wrote) {
-      if (pt_can_restore_clipboard(cleared, pb.changeCount)) pt_restore_pasteboard_items(pb, saved);
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, "write_failed", len);
-    }
-    NSInteger writtenCount = pb.changeCount;
-    if (writtenCount != cleared) {
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, "clipboard_changed", len);
-    }
-
-    // Final TOCTOU check immediately before posting Cmd+V (never Enter/Return).
-    if (comma_point_is_screen_locked() || !pt_current(gen) ||
-        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid ||
-        !pt_focused_window_matches(appAx, wid)) {
-      BOOL locked = comma_point_is_screen_locked();
-      if (pt_can_restore_clipboard(writtenCount, pb.changeCount)) pt_restore_pasteboard_items(pb, saved);
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, locked ? "locked" : "window_changed", len);
-    }
-    if (pb.changeCount != writtenCount) {
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, "clipboard_changed", len);
-    }
-
-    const CGKeyCode kAnsiVKeyCode = 9;
-    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    CGEventRef down = CGEventCreateKeyboardEvent(source, kAnsiVKeyCode, true);
-    CGEventRef up = CGEventCreateKeyboardEvent(source, kAnsiVKeyCode, false);
-    if (source) CFRelease(source);
-    if (!down || !up) {
-      if (down) CFRelease(down);
-      if (up) CFRelease(up);
-      if (pt_can_restore_clipboard(writtenCount, pb.changeCount)) pt_restore_pasteboard_items(pb, saved);
-      CFRelease(verifiedEditable); CFRelease(appAx);
-      return pt_fill_json(NO, NO, "paste_failed", len);
-    }
-    CGEventSetFlags(down, kCGEventFlagMaskCommand);
-    CGEventSetFlags(up, kCGEventFlagMaskCommand);
-    CGEventPostToPid(pid, down);
-    CGEventPostToPid(pid, up);
-    CFRelease(down);
-    CFRelease(up);
-
-    // Poll AX snapshot on the same verified element up to 1500 ms to confirm mutation before restoring clipboard.
-    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1500000000ULL;
-    BOOL mutated = NO;
-    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
-      usleep(30000);
-      PtEditableAxSnapshot afterSnap = pt_capture_editable_ax_snapshot(verifiedEditable);
-      if (pt_did_paste_mutate_target(&beforeSnap, &afterSnap)) {
-        mutated = YES;
-        usleep(45000);
-        break;
-      }
-      if (pb.changeCount != writtenCount || comma_point_is_screen_locked()) break;
-    }
+    char *out = pt_execute_safe_paste(pb, initialCount, saved, appAx, verifiedEditable,
+                                      pid, wid, expectedBounds, bid,
+                                      text, text_len, gen, len);
     CFRelease(verifiedEditable);
     CFRelease(appAx);
-
-    BOOL restored = NO;
-    if (pt_can_restore_clipboard(writtenCount, pb.changeCount)) {
-      pt_restore_pasteboard_items(pb, saved);
-      restored = YES;
-    }
-    if (!mutated) {
-      return pt_fill_json(NO, restored, "paste_failed", len);
-    }
-    return pt_fill_json(YES, restored, "", len);
+    return out;
   }
 }
 void comma_point_free(void *p) { free(p); }

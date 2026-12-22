@@ -204,14 +204,14 @@ test "router threads: Home's thread rides the trailing rail at 380 or leaves the
   debug_assert(resolve_thread_rail_folds(rail_folds_open, 1100.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width) == RailFolds::{ greet: true, tasks: false }, "1100: Greeting yields first")
   debug_assert(resolve_thread_rail_folds(rail_folds_open, 820.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width) == RailFolds::{ greet: false, tasks: true }, "820: the thread a drawer")
   debug_assert(resolve_thread_rail_folds(rail_folds_open, 821.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width).tasks == false, "821: the chat's floor and the thread fit")
-  // (off: the folds Home had before threads, at 1050 with the Chat Sidebar open and a 420 Greeting)
+  // (off: only Greeting can occupy a rail)
   let off = AppModel::new(route=Route::Home, w=1440.0)
   let _ = off.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("homeGreetWidth", "420"))))
   for w in [1000.0, 1050.0, 1100.0, 1300.0] {
     let _ = off.dispatch(AppAction::Resized(w, 900.0, 1.0))
     let rw = off.route_width()
-    let before = resolve_rail_folds(rail_folds_open, rw, greet_width=420.0, tasks_first=off.right_sidebar_open.get())
-    debug_assert(off.folds.get() == before, "off at \{w}: as before threads")
+    let before = resolve_rail_folds(rail_folds_open, rw, greet_width=420.0, tasks_collapsed=true, tasks_first=off.right_sidebar_open.get())
+    debug_assert(off.folds.get().greet == before.greet && off.folds.get().tasks, "off at \{w}: Decision Deck stays folded")
   }
   // (the narrow picture's window: the thread a drawer)
   let m = rtt_model()

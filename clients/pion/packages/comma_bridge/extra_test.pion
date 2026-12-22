@@ -51,6 +51,12 @@ test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API
   debug_assert(r.opened == ["https://billing.example.com/portal"], "opened once")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
   debug_assert(m.settings_feed.get().briefing.unwrap_or(comma_app_state::BriefingView::{ member: true, auto_sources: false, schedule_on: false, hour: 0, minute: 0, timezone: "", sources: [] }).sources.length() == 2, "the briefing's sources")
+  let upstream = r.app.host.core.extra()
+  guard upstream.briefing is Some(b) else { debug_assert(false, "missing briefing"); return }
+  for checked in [true, false] {
+    let feed = settings_feed_of({ ..upstream, briefing: Some({ ..b, sources_checked: checked }) })
+    debug_assert(feed.briefing_sources_checked == checked, "bridge preserves sources_checked")
+  }
   settle_do(r, comma_app_state::SettingsCmd::SetBriefing("member", "false"))
   debug_assert(!m.settings_feed.get().briefing.unwrap_or(comma_app_state::BriefingView::{ member: true, auto_sources: false, schedule_on: false, hour: 0, minute: 0, timezone: "", sources: [] }).member, "member mode off")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))

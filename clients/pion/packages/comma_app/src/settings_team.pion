@@ -1382,7 +1382,6 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
           let remote = d.url != "" && (d.transport == "" || d.transport == "streamable-http" || d.transport == "sse")
           let row_menu_open = signals::signal(false)
           row(card, d.name, team_url_host(d.url), fn(x : view::View) {
-            let _ = comma_ui::badge_node(x, fn() { msg(if d.bound { "team_settings_mcp_enabled" } else { "team_settings_mcp_not_enabled" }) }, tone=if d.bound { comma_ui::Tone::Success } else { comma_ui::Tone::Gray }, kind=comma_ui::BadgeKind::Status)
             if remote && !d.bound {
               row_button(x, fn() { msg("team_settings_mcp_enable") }, fn() { more(comma_app_state::MoreCmd::BindMcp(d.id)) })
             }
@@ -1411,7 +1410,9 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
                 }
               })
             }
-          }, last=i == defs.length() - 1, dense=true, leading=mcp_cube)
+          }, last=i == defs.length() - 1, dense=true, leading=mcp_cube, title_status=fn(b : view::View) {
+            let _ = status_badge_node(b, fn() { msg(if d.bound { "team_settings_mcp_enabled" } else { "team_settings_mcp_not_enabled" }) }, tone=if d.bound { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+          })
         }
       })
       if org_note != "" {
@@ -1436,7 +1437,6 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
           }
           let conn_menu_open = signals::signal(false)
           row(card, sv.name, desc, fn(x : view::View) {
-            let _ = comma_ui::badge_node(x, fn() { st_label }, tone=st_tone, kind=comma_ui::BadgeKind::Status)
             if sv.status != "connected" {
               let btn_lbl = if sv.status == "needs_authorization" { msg("plugins_mcp_sign_in") } else { msg("plugins_mcp_reconnect") }
               row_button(x, fn() { btn_lbl }, fn() { more(comma_app_state::MoreCmd::ConnectMcp(sv.id)) })
@@ -1448,7 +1448,9 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
             menu_of(f.layer, trig, conn_menu_open, msg("team_settings_mcp_connection_actions", args=[("name", sv.name)]), fn() { [("disconnect", msg("team_settings_mcp_disconnect"))] }, fn() { "" }, fn(_id : String) {
               more(comma_app_state::MoreCmd::RemoveMcp(sv.id))
             })
-          }, last=i == servers.length() - 1 && (mcp_read == "" || mcp_read == "ready" || mcp_read == "loading"), dense=true, leading=mcp_cube)
+          }, last=i == servers.length() - 1 && (mcp_read == "" || mcp_read == "ready" || mcp_read == "loading"), dense=true, leading=mcp_cube, title_status=fn(b : view::View) {
+            let _ = status_badge_node(b, fn() { st_label }, tone=st_tone)
+          })
         }
         if mcp_read != "" && mcp_read != "ready" && mcp_read != "loading" {
           row(card, msg("plugins_mcp_load_failed"), "", fn(x : view::View) {

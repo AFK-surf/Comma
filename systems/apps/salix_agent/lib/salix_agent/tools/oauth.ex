@@ -92,7 +92,7 @@ defmodule SalixAgent.Tools.OAuth do
       {"oauth.list_credentials",
        "List OAuth credential aliases available to this agent group.\n\n" <>
          "Returns one entry per (provider, alias) binding, including disabled bindings. " <>
-         "An entry with usable=false is another person's, or its status is reauthorization_required or revoked: the provider refused its token, and the person reconnects it with oauth.request_authorization under the same alias. Only entries with enabled=true and usable=true can be passed into credential_env on compute.exec, process.start, or env.exec. Token values are never returned.",
+         "An entry with usable=false is another person's, or its status is reauthorization_required or revoked: the provider refused its token, and the person reconnects it with oauth.request_authorization under the same alias. For personal feishu/lark bindings, routine_alias_mismatch=true means the alias is not expected_routine_alias (which Routine reads); reconnect under expected_routine_alias or via plugin.request_install. Only entries with enabled=true and usable=true can be passed into credential_env on compute.exec, process.start, or env.exec. Token values are never returned.",
        &__MODULE__.list_oauth_credentials/2, @normal_auto_wait_seconds},
       {"oauth.request_authorization",
        "Start a managed OAuth authorization flow for this agent group.\n\n" <>
@@ -102,7 +102,7 @@ defmodule SalixAgent.Tools.OAuth do
          "Use the resulting provider and alias in a credential_env entry on compute.exec, process.start, or env.exec, with env_var and value. " <>
          "The credential belongs to the person who asked: only work done for them can use it. Pass shared: true only for an account the whole group is meant to use.\n\n" <>
          "Before you ask for a secret, find out how the service authenticates, and ask only for what it needs. " <>
-         "A service on Comma's Plugins page installs with plugin.request_install, which asks for its own credentials. " <>
+         "A service on Comma's Plugins page installs with plugin.request_install, which asks for its own credentials (prefer plugin.request_install for first-time Feishu/Lark setup). For personal feishu/lark accounts, omitting alias or passing feishu/lark resolves to feishu-member / lark-member so Routine reads the same binding. " <>
          "A remote MCP server connects with mcp_manager.connect (reuse mcp_manager.definition_list before mcp_manager.definition_create); one with OAuth authorizes with mcp_manager.authorize. " <>
          "When it takes an API key in its URL or a header, ask for that key here as a single-value secret and pass it to mcp_manager.connect in oauth_binding_refs: never have the person paste a key in the chat. In a multi-member Group, pass shared: true for a credential referenced by a Group-level MCP server binding (in a sole-owner Workspace, the owner's personal credential works directly).",
        &__MODULE__.request_oauth_authorization/2, @user_interaction_auto_wait_seconds,
@@ -138,9 +138,27 @@ defmodule SalixAgent.Tools.OAuth do
           {:ok, bindings} ->
             {acting_for, acting_origin} = OAuthCredentials.acting_context(ctx)
 
+            canonical_present =
+              for b <- bindings,
+                  p = to_string(b["provider"] || ""),
+                  p in ~w(feishu lark),
+                  owner = b["owner"],
+                  owner not in [nil, ""],
+                  to_string(b["alias"] || "") == "#{p}-member",
+                  into: MapSet.new(),
+                  do: {p, owner}
+
             entries =
               bindings
-              |> Enum.map(&credential_entry(&1, acting_for, group_id, acting_origin))
+              |> Enum.map(
+                &credential_entry(
+                  &1,
+                  acting_for,
+                  group_id,
+                  acting_origin,
+                  canonical_present
+                )
+              )
               |> Enum.sort_by(fn e -> {e["provider"], e["alias"]} end)
 
             Jason.encode!(%{"credentials" => entries})
@@ -155,10 +173,13 @@ defmodule SalixAgent.Tools.OAuth do
     end
   end
 
-  defp credential_entry(binding, acting_for, group_id, acting_origin) do
+  defp credential_entry(binding, acting_for, group_id, acting_origin, canonical_present) do
     provider = to_string(binding["provider"] || "")
     alias_ = to_string(binding["alias"] || "")
     enabled = Map.get(binding, "enabled", true) != false
+
+    owned_by_caller? =
+      OAuthCredentials.usable_by?(binding, acting_for, group_id, acting_origin: acting_origin)
 
     %{
       "provider" => provider,
@@ -171,12 +192,44 @@ defmodule SalixAgent.Tools.OAuth do
     |> Map.put("personal", binding["owner"] not in [nil, ""])
     |> Map.put(
       "usable",
-      OAuthCredentials.usable_by?(binding, acting_for, group_id, acting_origin: acting_origin) and
-        binding["status"] not in ~w(reauthorization_required revoked)
+      owned_by_caller? and binding["status"] not in ~w(reauthorization_required revoked)
     )
+    |> put_routine_alias_mismatch(binding, provider, alias_, owned_by_caller?, canonical_present)
     |> put_scopes(binding["scopes"])
     |> put_fields(binding["fields"])
   end
+
+  defp put_routine_alias_mismatch(
+         map,
+         binding,
+         provider,
+         alias_,
+         true,
+         canonical_present
+       )
+       when provider in ~w(feishu lark) do
+    owner = binding["owner"]
+    canonical = "#{provider}-member"
+
+    if owner not in [nil, ""] and alias_ != canonical and
+         not MapSet.member?(canonical_present, {provider, owner}) do
+      map
+      |> Map.put("routine_alias_mismatch", true)
+      |> Map.put("expected_routine_alias", canonical)
+    else
+      map
+    end
+  end
+
+  defp put_routine_alias_mismatch(
+         map,
+         _binding,
+         _provider,
+         _alias_,
+         _owned_by_caller?,
+         _canonical_present
+       ),
+       do: map
 
   # A secret with fields: what each is called (its credential_env value) and
   # whether it is a secret. Never a value.
@@ -375,7 +428,7 @@ defmodule SalixAgent.Tools.OAuth do
     {tenant, group_id} = oauth_context!(ctx.agent_id)
     ensure_governed_requester!(group_id, tenant, ctx)
     team_workspace? = team_workspace_lark_policy!(provider, group_id, args)
-    alias_ = resolve_oauth_alias!(args, provider, team_workspace?)
+    alias_ = resolve_oauth_alias!(args, provider, team_workspace?, raw(args, "shared") == true)
     owner = requested_owner!(args, ctx)
     ensure_alias_free!(group_id, provider, alias_, owner)
 
@@ -384,7 +437,7 @@ defmodule SalixAgent.Tools.OAuth do
       else: request_browser_authorization(args, ctx, provider, alias_, owner, team_workspace?)
   end
 
-  defp resolve_oauth_alias!(args, provider, true) when provider in ~w(feishu lark) do
+  defp resolve_oauth_alias!(args, provider, true, _shared?) when provider in ~w(feishu lark) do
     canonical = "#{provider}-member"
 
     case args |> arg("alias") |> String.trim() do
@@ -402,7 +455,17 @@ defmodule SalixAgent.Tools.OAuth do
     end
   end
 
-  defp resolve_oauth_alias!(args, _provider, _team_workspace?),
+  defp resolve_oauth_alias!(args, provider, false, false) when provider in ~w(feishu lark) do
+    canonical = "#{provider}-member"
+
+    case args |> arg("alias") |> String.trim() do
+      "" -> canonical
+      ^provider -> canonical
+      other -> other
+    end
+  end
+
+  defp resolve_oauth_alias!(args, _provider, _team_workspace?, _shared?),
     do: required_arg(args, "alias")
 
   # There is no callback to wait for: the person confirms on the provider's

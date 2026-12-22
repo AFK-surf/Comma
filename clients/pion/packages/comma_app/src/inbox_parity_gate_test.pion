@@ -5,6 +5,7 @@
 
 import "comma_app_state"
 import "comma_i18n"
+import "comma_tokens"
 import "comma_ui"
 import "ui"
 import "view"
@@ -461,4 +462,23 @@ test "Inbox: an unreachable sync and an unreachable next page both say why" {
     }
     t.dispose()
   }
+}
+
+test "Inbox task menu uses h-8 and shadow-2xl" {
+  let m = ib_model([ib_row("t-smoke", "Smoke task", comma_app_state::TaskState::Done, 60000L)], [])
+  let t = page(m)
+  t.run_for(300.0)
+  let (x, y) = drawn_at(t, "Smoke task")
+  t.right_click(x + 4.0, y + 4.0)
+  t.run_for(400.0)
+  let (rx, ry, rw, rh) = ib_rect(t, view::Role::MenuItem, msg("tasks_archive"))
+  debug_assert(rh == 32.0 && rw == 228.0, "Inbox menu row is 228 by 32")
+  let expected = comma_ui::elevation(comma_tokens::shadow_2xl, comma_tokens::shadow_dark_2xl)[0]
+  let mut found = false
+  for sh in t.drawn_shadows() {
+    if sh.0 <= rx + rw / 2.0 && sh.0 + sh.2 >= rx + rw / 2.0 && sh.1 <= ry + rh && sh.1 + sh.3 >= ry &&
+      sh.5 == expected.blur / 2.0 && sh.6 == expected.color { found = true }
+  }
+  debug_assert(found, "Inbox menu shadow-2xl")
+  t.dispose()
 }

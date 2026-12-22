@@ -623,8 +623,8 @@ pub fn comparisons_of(m : comma_app_state::AppModel, files : Array[comma_app_sta
     }
     let bf = files[b]
     let af = files[a]
-    let bk = comma_app_state::chat_file_key(bf)
-    let ak = comma_app_state::chat_file_key(af)
+    let bk = comma_app_state::picture_key(bf)
+    let ak = comma_app_state::picture_key(af)
     if !comma_app_state::chat_file_previews_as_image(bf) || !comma_app_state::chat_file_previews_as_image(af) ||
       unavailable_picture(m, bf, bk) || unavailable_picture(m, af, ak) {
       continue

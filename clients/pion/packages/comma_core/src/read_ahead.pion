@@ -1,0 +1,236 @@
+// The visible surface supplies a small ordered window. Only a task on the current
+// workspace's own list is eligible. No stream, read receipt, draft or ChatState
+// is installed for speculative work. Explicit opens take ownership of the same GET.
+import "comma_protocol"
+import "json"
+
+struct ReadAhead {
+  cooldown : Map[String, Int64]
+  mut queue : Array[String]
+  flights : Map[Int, String]
+  mut idle_attempts : Int
+  mut idled : Bool
+  mut idle_timer : Int
+  mut timer : Int
+  mut hover : String
+  mut hover_timer : Int
+  mut until_ms : Int64
+}
+
+fn new_read_ahead() -> ReadAhead {
+  ReadAhead::{ cooldown: Map::new(), idle_attempts: 0, idled: false, idle_timer: -1, queue: [], flights: Map::new(), timer: -1, hover: "", hover_timer: -1, until_ms: 0L }
+}
+
+fn Core::stop_ahead(self : Core, keep~ : String = "") -> Unit {
+  let p = self.ahead
+  for id in p.flights.keys() {
+    if keep == "" || p.flights.get(id) != Some(keep) {
+      if p.flights.get(id) == Some("") { p.idled = false }
+      p.flights.remove(id)
+      self.cancel_request(id)
+    }
+  }
+  if p.idle_timer >= 0 { self.cancel_timer(p.idle_timer); p.idle_timer = -1 }
+  if p.timer >= 0 { self.cancel_timer(p.timer); p.timer = -1 }
+  if p.hover_timer >= 0 { self.cancel_timer(p.hover_timer); p.hover_timer = -1 }
+  p.queue = []
+  p.hover = ""
+}
+
+fn Core::ahead_plan(self : Core, ids : Array[String]) -> Unit {
+  let p = self.ahead
+  // A pending idle list must not delay visible conversations.
+  for req in p.flights.keys() {
+    if p.flights.get(req) == Some("") {
+      self.cancel_request(req)
+      p.flights.remove(req)
+      if p.idle_attempts >= 3 { continue }
+      p.idled = false
+      if p.idle_timer < 0 { p.idle_timer = self.set_timer(Timer::Ahead, 1500L) }
+    }
+  }
+  if ids.length() == 0 { self.stop_ahead(); return }
+  if p.timer >= 0 { self.cancel_timer(p.timer) }
+  p.queue = []
+  for id in ids {
+    if id != "" && !p.queue.contains(id) { p.queue.push(id) }
+    if p.queue.length() == 4 { break }
+  }
+  p.timer = self.set_timer(Timer::Ahead, 120L)
+}
+
+fn Core::ahead_hover(self : Core, conv : String, over : Bool) -> Unit {
+  let p = self.ahead
+  if !over && p.hover != conv { return }
+  if p.hover_timer >= 0 { self.cancel_timer(p.hover_timer) }
+  p.hover = if over { conv } else { "" }
+  p.hover_timer = if over { self.set_timer(Timer::Ahead, 70L) } else { -1 }
+}
+
+fn Core::ahead_timer(self : Core, id : Int) -> Unit {
+  let p = self.ahead
+  if id == p.idle_timer {
+    p.idle_timer = -1
+    self.ahead_lists()
+    return
+  }
+  if id == p.hover_timer {
+    p.hover_timer = -1
+    let next = [p.hover]
+    for x in p.queue { if x != p.hover && next.length() < 4 { next.push(x) } }
+    p.queue = next
+  } else if id == p.timer {
+    p.timer = -1
+  } else { return }
+  self.pump_ahead()
+}
+
+fn Core::ahead_row(self : Core, id : String) -> Option[comma_protocol::TaskConversation] {
+  if comma_protocol::is_station_hosted_task_id(id) || self.chats.contains(id) { return None }
+  let w = match self.current_ws() { Some(w) => w; None => return None }
+  for t in self.tasks.items {
+    if t.id == id && t.group_id == w.group_id && t.kind == "agent_task" &&
+      !comma_protocol::inbox_item_deleted(self.live.deleted, comma_protocol::inbox_item_id(t.group_id, id), t.updated_at.unwrap_or(0.0)) &&
+      !comma_protocol::bucket_eq(comma_protocol::task_status_bucket(t.status, t.loop_state), comma_protocol::TaskBucket::Archived) {
+      return Some(t)
+    }
+  }
+  None
+}
+
+fn Core::pump_ahead(self : Core) -> Unit {
+  let p = self.ahead
+  if p.queue.length() == 0 || self.now < p.until_ms || self.lease().is_none() || self.is_guest() ||
+    self.tasks.down || self.tasks.error.is_some() || self.live.inflight_sends.length() > 0 { return }
+  for id in self.pending.keys() {
+    if self.pending.get(id) is Some(Pending::Detail(_, _, _)) { return }
+  }
+  while p.queue.length() > 0 && p.flights.length() < 2 {
+    let conv = p.queue.remove(0)
+    let mut busy = false
+    for id in p.flights.keys() { if p.flights.get(id) == Some(conv) { busy = true } }
+    if busy { continue }
+    let t = match self.ahead_row(conv) { Some(t) => t; None => continue }
+    if self.snapshot(self.task_key(t.group_id, conv), touch=false) is Some(v) {
+      let updated = match v.get("updated") {
+        Some(json::Json::Float(n)) => n
+        Some(json::Json::Int(n)) => n.to_double()
+        _ => 0.0
+      }
+      if t.updated_at.is_none() || updated >= t.updated_at.unwrap_or(0.0) { continue }
+    }
+    // At most four speculative GETs per task per minute, even if each list update
+    // overtakes an in-flight read. When all 64 slots are busy, skip speculation.
+    if p.cooldown.get(conv).unwrap_or(0L) > self.now { continue }
+    if p.cooldown.length() >= 64 {
+      for key in p.cooldown.keys() {
+        if p.cooldown.get(key).unwrap_or(0L) <= self.now { p.cooldown.remove(key) }
+      }
+      if p.cooldown.length() >= 64 { p.queue = []; break }
+    }
+    let path = comma_protocol::conversation_detail_path(t.group_id, conv, None)
+    if self.api_request("GET", path, None, Pending::Ahead(self.lease_gen(), t)) is Some(id) {
+      p.cooldown.set(conv, self.now + 15000L)
+      p.flights.set(id, conv)
+    }
+  }
+}
+
+fn Core::promote_ahead(self : Core, c : ChatState) -> Bool {
+  for id in self.ahead.flights.keys() {
+    if self.ahead.flights.get(id) == Some(c.conversation_id) && self.pending.get(id) is Some(Pending::Ahead(gen, t)) && t.group_id == c.group_id && gen == self.lease_gen() {
+      self.ahead.flights.remove(id)
+      self.pending.set(id, Pending::Detail(gen, c.conversation_id, c.detail_round))
+      c.detail_req = id
+      c.phase = ReadPhase::Reading
+      return true
+    }
+  }
+  return false
+}
+
+fn Core::ahead_done(self : Core, id : Int, gen : Int, t : comma_protocol::TaskConversation, r : HttpResult, timed_out : Bool) -> Unit {
+  let p = self.ahead
+  if p.flights.get(id) != Some(t.id) { return }
+  p.flights.remove(id)
+  if gen != self.lease_gen() { return }
+  let key = self.task_key(t.group_id, t.id)
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    if self.ahead_row(t.id) is Some(now) && now.group_id == t.group_id && now.updated_at == t.updated_at &&
+      comma_protocol::decode_conversation(v, "$") is Ok(d) && d.id == t.id && d.group_id == t.group_id && d.kind == "agent_task" &&
+      d.archived_at.is_none() && d.messages is Some(ms) && d.after_seq.is_none() {
+      let c = new_chat(t.group_id, t.id)
+      c.conv_updated = t.updated_at.unwrap_or(0.0)
+      let etag = match r {
+        HttpResult::Answered(_, headers, _) => comma_protocol::header_value(headers, "etag").unwrap_or("")
+        _ => ""
+      }
+      record_detail(c, d, v, etag)
+      merge_messages(c, ms)
+      let seqs : Array[Int64] = []
+      for m in ms { if m.seq is Some(s) { seqs.push(s) } }
+      c.coverage = cov_add_runs([], seqs)
+      self.keep_chat(c)
+    }
+  }, fn(e : comma_protocol::ApiError) {
+    if access_lost(e) {
+      self.save_snapshot(key, None)
+    }
+    self.stop_ahead()
+    p.until_ms = self.now + 15000L
+  })
+  self.pump_ahead()
+}
+
+// Tasks and Inbox share the existing task stream. Requests already has a live
+// workspace watcher. Only two cold navigation lists remain, once per workspace unless interrupted.
+fn Core::ahead_lists(self : Core) -> Unit {
+  let p = self.ahead
+  if p.idle_attempts >= 3 || p.idled || p.queue.length() > 0 || p.flights.length() > 0 || self.now < p.until_ms ||
+    self.lease().is_none() || self.is_guest() || self.tasks.down || self.tasks.error.is_some() ||
+    self.live.inflight_sends.length() > 0 { return }
+  let w = match self.current_ws() { Some(w) => w; None => return }
+  for id in self.pending.keys() {
+    if self.pending.get(id) is Some(Pending::Detail(_, _, _)) { return }
+  }
+  // One initial pair plus at most two interrupted retries per workspace visit.
+  p.idled = true
+  for kind in ["apps", "drive"] {
+    if kind == "drive" && (self.live.drive.open || self.live.drive.loading_tree) { continue }
+    if kind == "apps" && (self.mini.open || self.mini.loading) { continue }
+    let key = snapshot_key(w.id, kind, if kind == "drive" { w.group_id } else { "" })
+    if self.snapshot(key, touch=false).is_some() { continue }
+    let path = if kind == "drive" { comma_protocol::drive_tree_path(w.group_id) } else { comma_protocol::mini_apps_path(w.id) }
+    if self.api_request("GET", path, None, Pending::AheadList(self.lease_gen(), w.id, w.group_id, kind)) is Some(id) {
+      if p.flights.length() == 0 { p.idle_attempts += 1 }
+      p.flights.set(id, "")
+    }
+  }
+}
+
+fn Core::promote_list(self : Core, kind : String, owner : Pending) -> Bool {
+  for id in self.ahead.flights.keys() {
+    if self.pending.get(id) is Some(Pending::AheadList(gen, ws, _, k)) && kind == k && gen == self.lease_gen() && self.current_workspace == Some(ws) {
+      self.ahead.flights.remove(id)
+      self.pending.set(id, owner)
+      return true
+    }
+  }
+  return false
+}
+
+fn Core::ahead_list_done(self : Core, id : Int, gen : Int, ws : String, group : String, kind : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.ahead.flights.remove(id)
+  if self.current_workspace != Some(ws) || gen != self.lease_gen() { return }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    if kind == "drive" && comma_protocol::decode_drive_tree(v, "$") is Ok(_) {
+      self.keep_drive_list(snapshot_key(ws, kind, group), v)
+    } else if kind == "apps" && comma_protocol::decode_mini_app_list(v, "$") is Ok(apps) {
+      self.keep_app_list(ws, apps)
+    }
+  }, fn(_e : comma_protocol::ApiError) {
+    self.stop_ahead()
+    self.ahead.until_ms = self.now + 15000L
+  })
+  self.pump_ahead()
+}

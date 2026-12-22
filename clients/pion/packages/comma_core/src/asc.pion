@@ -1,0 +1,182 @@
+// One foreground sidebar. A read holds the status flight through its continuation
+// (summary or selected view). A switch invalidates the previous continuation.
+import "comma_protocol"
+import "json"
+
+struct AscState {
+  mut value : comma_protocol::AscSnapshot
+  mut locale : String
+  mut request : Option[Int]
+  mut flight : String
+  mut fresh : Bool
+  mut payload : Option[json::Json]
+}
+
+fn new_asc(ws : String) -> AscState {
+  AscState::{ value: comma_protocol::asc_empty(ws), locale: "", request: None, flight: "", fresh: false, payload: None }
+}
+
+fn Core::reset_asc(self : Core, ws : String) -> Unit {
+  if self.live.asc.request is Some(id) { self.cancel_request(id) }
+  self.live.asc = new_asc(ws)
+}
+
+pub fn Core::asc(self : Core) -> comma_protocol::AscSnapshot {
+  let v = self.live.asc.value
+  if self.current_workspace == Some(v.workspace) { v } else { comma_protocol::asc_empty("") }
+}
+
+pub fn Core::asc_installed(self : Core, ws : String) -> Bool {
+  let p = self.live.plugins
+  self.current_workspace == Some(ws) && p.workspace == ws && p.loaded &&
+    match self.catalog_plugin("app-store-connect") { Some(x) => x.installed; None => false }
+}
+
+fn Core::asc_command(self : Core, ws : String, locale : String, op : String, arg : String) -> Unit {
+  if op == "clear" { self.reset_asc(""); return }
+  if ws == "" || self.current_workspace != Some(ws) { return }
+  if self.live.asc.value.workspace != ws { self.reset_asc(ws) }
+  let a = self.live.asc
+  let v = a.value
+  // A change owns the next status read. Retarget it if the person selects
+  // another tab in the meantime, without starting a second change.
+  if v.acting != "" {
+    if op == "show" && (arg == "" || comma_protocol::asc_views.contains(arg)) {
+      a.locale = locale
+      a.payload = None
+      a.value = comma_protocol::AscSnapshot::{ ..v, view: arg, read_at: None, summary: None, reading: true }
+    }
+    return
+  }
+  if op == "connect" || op == "default-app" {
+    if op == "default-app" {
+      if arg == "" || arg.length() > 256 { return }
+      match v.status {
+        Some(s) if s.default_app_id != Some(arg) => {
+          let mut found = false
+          for x in s.apps { if x.id == arg { found = true } }
+          if !found { return }
+        }
+        _ => return
+      }
+    }
+    if op == "connect" && v.task.is_some() { return }
+    a.locale = locale
+    let body = if op == "connect" && locale == "" { comma_protocol::jobj([]) } else if op == "connect" { comma_protocol::jobj([("locale", comma_protocol::jstr(locale))]) }
+      else { comma_protocol::jobj([("app_id", comma_protocol::jstr(arg))]) }
+    a.value = comma_protocol::AscSnapshot::{ ..v, acting: op, failed_action: "" }
+    self.asc_send(op, "", Some(body))
+    return
+  }
+  if op != "show" && op != "refresh" { return }
+  if arg != "" && !comma_protocol::asc_views.contains(arg) { return }
+  let same = arg == v.view && locale == a.locale
+  if same && v.reading && !(op == "refresh" && a.flight == "summary" && !a.fresh) {
+    if op == "refresh" && a.flight == "status" { a.fresh = true }
+    return
+  }
+  if !same { a.payload = None }
+  a.value = comma_protocol::AscSnapshot::{ ..v, view: arg, reading: true, failed_action: "",
+    summary: if locale == a.locale { v.summary } else { None },
+    read_at: if same { v.read_at } else { None }, stale: same && v.stale }
+  a.locale = locale
+  a.fresh = op == "refresh"
+  if a.flight != "status" { self.asc_send("status", "", None) }
+}
+
+fn Core::asc_send(self : Core, op : String, app : String, body : Option[json::Json]) -> Unit {
+  let a = self.live.asc
+  let ws = a.value.workspace
+  // Remove the superseded request from Pending, including its timeout. A
+  // late host reply to its id can no longer reach the current tab.
+  if a.request is Some(id) { self.cancel_request(id) }
+  a.flight = op
+  let path = comma_protocol::asc_path(ws, op, app, a.locale, a.fresh)
+  a.request = self.api_request(if body.is_some() { "POST" } else { "GET" }, path, body, Pending::Live(self.lease_gen(), LiveReq::Asc(ws, op)))
+  if a.request is None {
+    self.asc_failure(comma_protocol::AscProblem::LoadFailed)
+  }
+}
+
+fn Core::asc_failure(self : Core, problem : comma_protocol::AscProblem) -> Unit {
+  let a = self.live.asc
+  a.flight = ""
+  let v = a.value
+  let resume = v.reading && v.acting != ""
+  let keep = problem == comma_protocol::AscProblem::LoadFailed
+  let stale = keep && (if v.view == "" { v.summary.is_some() } else { a.payload.is_some() })
+  if !keep { a.payload = None }
+  a.value = comma_protocol::AscSnapshot::{ ..v, reading: resume && keep, acting: "",
+    failed_action: if v.acting != "" { v.acting } else if keep { v.failed_action } else { "" },
+    status: if keep { v.status } else { None }, summary: if keep { v.summary } else { None },
+    read_at: if keep { v.read_at } else { None }, stale,
+    problem: if keep && v.acting != "" { v.problem } else { Some(problem) } }
+  // Resume the interrupted read with its original cache policy. A new user
+  // command would clear the action error before the person could see it.
+  if resume && keep { self.asc_send("status", "", None) }
+}
+
+fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpResult, timed_out : Bool) -> Unit {
+  let a = self.live.asc
+  if gen != self.lease_gen() || self.current_workspace != Some(ws) || a.flight != op { return }
+  a.request = None
+  a.flight = ""
+  let v = a.value
+  let bad = fn() { self.asc_failure(comma_protocol::AscProblem::LoadFailed) }
+  let body = match self.product_answer(r, timed_out, true) {
+    Ok(b) => b
+    Err(e) => {
+      if gen != self.lease_gen() || self.current_workspace != Some(ws) { return }
+      let mut problem = comma_protocol::asc_problem(e.code)
+      if problem == comma_protocol::AscProblem::LoadFailed && r is HttpResult::Answered(_, _, bytes) {
+        if comma_protocol::parse_body(bytes) is Some(detail) {
+          problem = comma_protocol::asc_problem(detail.get_str("code").unwrap_or(""))
+        }
+      }
+      self.asc_failure(problem)
+      return
+    }
+  }
+  match op {
+    "connect" | "default-app" => {
+      if op == "connect" {
+        match comma_protocol::decode_asc_connect(body) {
+          Err(_) => { bad(); return }
+          Ok(comma_protocol::AscConnectResult::TaskStarted(group, conv)) => {
+            a.value = comma_protocol::AscSnapshot::{ ..v, acting: "", reading: false, task: Some((group, conv)) }
+            return
+          }
+          _ => ()
+        }
+      }
+      a.payload = None
+      a.value = comma_protocol::AscSnapshot::{ ..comma_protocol::asc_empty(ws), reading: true, view: v.view }
+      a.fresh = true
+      self.asc_send("status", "", None)
+    }
+    "status" => {
+      let s = match comma_protocol::decode_asc_status(body) { Ok(s) => s; Err(_) => { bad(); return } }
+      if s.problem() is Some(p) { self.asc_failure(p); return }
+      let app = match s.app() { Some(x) => x.id; None => { bad(); return } }
+      if app == "" { bad(); return }
+      let same = match v.status { Some(old) => old.app() == s.app(); None => false }
+      if !same { a.payload = None }
+      a.value = comma_protocol::AscSnapshot::{ ..v, status: Some(s), problem: None, task: None,
+        summary: if same { v.summary } else { None }, read_at: if same { v.read_at } else { None }, stale: same && v.stale }
+      self.asc_send(if v.view == "" { "summary" } else { v.view }, app, None)
+    }
+    "summary" => {
+      let app = match v.status { Some(s) => s.app(); None => None }
+      match comma_protocol::decode_asc_summary(body) {
+        Ok(summary) if app is Some(x) && x.id == summary.app_id =>
+          a.value = comma_protocol::AscSnapshot::{ ..v, summary: Some(summary), stale: false, reading: false, problem: None }
+        _ => bad()
+      }
+    }
+    _ => {
+      if !(body is json::Json::Object(_)) { bad(); return }
+      a.payload = Some(body)
+      a.value = comma_protocol::AscSnapshot::{ ..v, reading: false, stale: false, read_at: Some(self.now_ms()), problem: None }
+    }
+  }
+}

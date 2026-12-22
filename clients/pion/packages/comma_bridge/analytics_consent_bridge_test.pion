@@ -172,3 +172,18 @@ test "analytics consent: an import with nothing to take, its record after the re
   b2.sync()
   debug_assert(b2.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "the next start: silent at once")
 }
+
+test "a newer Electron profile keeps its opt-out through staging and the first saved preferences" {
+  let text = "{\"launchAtLogin\":false,\"showInDock\":true,\"showInMenuBar\":true,\"clientSettings\":{\"localePreference\":\"system\",\"appShortcutOverrides\":{},\"appearance\":{\"customChroma\":0.1,\"customHue\":120,\"customLightness\":0.5,\"customScheme\":\"system\",\"fontSize\":\"default\",\"pointerCursors\":true,\"reducedMotion\":false,\"theme\":\"dark\"},\"routerThreadsEnabled\":true,\"showThreadRepliesInMain\":true,\"quickControlComputerEngine\":\"skydive\",\"usageAnalyticsEnabled\":false,\"futureFeature2027\":{\"enabled\":true}}}"
+  let app = DemoApp::new(test_info(), fn(_) { () })
+  app.host.store.set(comma_core::LEGACY_SETTINGS_ENTRY, comma_app_state::legacy_settings_staged(comma_app_state::legacy_settings(text)))
+  app.start()
+  let saved = app.host.store.get(comma_core::PREFS_KEY)
+  let (cold, b) = consent_after_start(saved)
+  debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOff, "opt-out survives restart")
+  for k in ["routerThreadsEnabled", "showThreadRepliesInMain"] {
+    debug_assert(cold.host.core.device_pref(k) == Some("true"), k)
+  }
+  debug_assert(cold.host.core.device_pref("quickControlComputerEngine") == Some("skydive") && cold.host.core.device_pref("theme") == Some("dark"), "known values")
+  debug_assert(cold.host.core.device_pref("futureFeature2027") is None, "unknown option ignored")
+}

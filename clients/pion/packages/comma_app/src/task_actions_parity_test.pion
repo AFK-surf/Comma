@@ -1,0 +1,313 @@
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+fn station_run_fixture() -> comma_app_state::TaskRunView {
+  comma_app_state::TaskRunView::{ place: "station", device_id: "mac-1", place_name: "Studio", sandbox_state: "", repo: "", model_kind: "runtime", model_name: "Codex", model_provider: "codex", vendor: "" }
+}
+
+test "Task environment reads the station once and offers its running simulator" {
+  let asks = sm_asks()
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  set_screen_view(Some(sc.port()))
+  let (m, _, t) = tfd_task_page(1920.0)
+  m.ui.workspace_id.set("ws_1")
+  let run = station_run_fixture()
+  tfd_fed(m, { ..tfd_detail("t-q4"), run: Some(run) })
+  t.run_for(400.0)
+  set_screen_view(None)
+  debug_assert(asks.lists.length() == 1, "one listing")
+  (asks.lists[0])(Ok(sm_listing([sm_device("simulator:A", "one", "iPhone Air · iOS 27")])))
+  t.run_for(400.0)
+  debug_assert(shows(t, "iPhone Air"), "the running simulator")
+  t.click(view::Role::Button, label="iPhone Air")
+  let mut opened = false
+  for tab in m.sidebar.tabs.get() {
+    match tab { comma_app_state::SideTab::Screen(s) => opened = s.device == "mac-1" && s.screen == "simulator:A"; _ => () }
+  }
+  debug_assert(opened, "the selected simulator in the task sidebar")
+  t.dispose()
+}
+
+test "Task review submits the visible conversation and version only" {
+  let (m, fx, t) = tfd_task_page(1440.0, id="t-trip")
+  let e = tlf_entry("t-trip", comma_app_state::TaskState::NeedsReview, 1L, version=7L)
+  let review = fn(version : Int64) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskReview(Some(("t-trip", "g-1", version))))))
+  }
+  review(7L)
+  tlf_feed(m, [e])
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("tasks_review_prompt")), "review prompt")
+  t.click(view::Role::Button, label=msg("tasks_accept_result"))
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedAccept("g-1", "t-trip", 7L)), "version seven")
+  let response = fn(status : String) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskFeed({ ..comma_app_state::task_feed_none, accept_versions: [("t-trip", 7L)], accepts: [("t-trip", status)] }))))
+    t.run_for(300.0)
+  }
+  response("sending")
+  debug_assert(t.get(view::Role::Button, label=msg("tasks_accepting_result")).disabled, "one press only")
+  response("conflict")
+  debug_assert(shows(t, msg("tasks_accept_result_failed")), "retry after refusal")
+  review(8L)
+  response("sending")
+  debug_assert(!shows(t, msg("tasks_accept_result_failed")), "old version cleared")
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("tasks_accept_result")), "new version is actionable")
+  m.act(comma_app_state::AppAction::SelectTask(Some("t-q4")))
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("tasks_review_prompt")), "other conversation")
+  t.dispose()
+}
+
+test "Devices offers a remote display only to a connected screen station" {
+  let base = devices_fixture()
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Devices)
+  let r = base.rows[1]
+  let remote = comma_app_state::DeviceRow::{ ..r, id: "mbp-2", station_id: "st-2", connected: true, screen_view: true, kind: "computer" }
+  let load = fn(row : comma_app_state::DeviceRow) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded({ ..base, workspace: "ws_1", local: "mac-1", rows: [row] })))
+    t.run_for(300.0)
+  }
+  load(remote)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", remote.name)]))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("remote_screen_view")), "view display")
+  load({ ..remote, screen_view: false })
+  debug_assert(!shows(t, msg("remote_screen_view")), "station lacks a display")
+  load({ ..remote, connected: false })
+  debug_assert(!shows(t, msg("remote_screen_view")), "offline")
+  t.dispose()
+}
+
+test "Models waits for consent before enabling a disabled account" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let p = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Studio", source: "openai", disabled: true }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sms_models_feed(profiles=[p]))))
+  sms_go(m, comma_app_state::ModelsPage::ModelsProfile("p1"))
+  t.run_for(400.0)
+  t.click(view::Role::Switch, label=msg("settings_providers_enabled"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_providers_enable_hint")), "quota notice")
+  t.click(view::Role::Button, label=msg("settings_providers_continue"))
+  debug_assert(m.pref("routerProfileNoticeSeen", "") == "true", "remember consent")
+  t.dispose()
+}
+
+test "Task membership loss replaces the conversation and offers Tasks" {
+  let (m, _, t) = tfd_task_page(1440.0)
+  let row = comma_app_state::TaskPeople::{ task: "t-q4", role: "host", membership: "", people: [], open: false, limit: 0, count: 0 }
+  tcm_work(m, comma_app_state::WorkFeed::People([row]))
+  t.run_for(250.0)
+  debug_assert(!shows(t, msg("people_not_in_task")), "hosted group")
+  tcm_work(m, comma_app_state::WorkFeed::People([{ ..row, role: "outside" }]))
+  t.run_for(250.0)
+  debug_assert(shows(t, msg("people_not_in_task")), "left the task")
+  t.click(view::Role::Button, label=msg("people_not_in_task_back"))
+  t.run_for(250.0)
+  debug_assert(!shows(t, msg("people_not_in_task")), "back to Tasks")
+  t.dispose()
+}
+
+test "Inbox can select a computer by its station" {
+  let (m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  let src = nt_source([])
+  src.machines.set((true, [nt_machine("st-2", "Studio", true)], []))
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st-2", true)]), true))
+  m.act(comma_app_state::AppAction::NewTaskComputerDevices([("st-2", "dev-2")]))
+  t.click(view::Role::Button, label="Audit release notes")
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("station_task_workspace_default"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Studio"), "connected computer")
+  t.click(view::Role::MenuItem, label="Studio")
+  t.run_for(300.0)
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::RequestStationRuns("st-2")), "read the station profiles")
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "wait for profiles")
+  let run = comma_app_state::NewTaskComputerRun::{ key: "p1", profile: "p1", profile_name: "Studio", runtime: "codex", model: "gpt-a" }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::RequestRuns({ ..comma_app_state::new_task_computer_none, station: "st-2", runs: [run] }))))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-1", comma_app_state::RequestPlace::RequestStation("dev-2", "codex", "gpt-a", ""))), "use the connector id")
+  src.machines.set((true, [], []))
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "lost connection")
+  set_new_task_source(None)
+  t.dispose()
+}
+
+test "Not now disables only the account just added" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Models)
+  sms_go(m, comma_app_state::ModelsPage::ModelsConnect("openai", "api_key"))
+  let p = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p2", name: "New", source: "openai" }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded({ ..sms_models_feed(), busy: ["model:profile"] })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sms_models_feed(profiles=[p]))))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_providers_not_now")), "new account notice")
+  t.click(view::Role::Button, label=msg("settings_providers_not_now"))
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ChangeProfile("p2", "disabled", "true"))), "roll back")
+  debug_assert(m.pref("routerProfileNoticeSeen", "") != "true", "still ask next time")
+  t.dispose()
+}
+
+test "Inbox says why the chosen run was refused" {
+  for item in [("device_offline", "task_run_refused_offline"), ("station_outdated", "station_task_create_station_outdated"), ("task_running", "station_task_create_failed"), ("sandbox_not_running", "task_run_refused_sandbox"), ("cloud_vm_not_running", "task_run_refused_cloud_vm"), ("device_not_found", "station_task_create_station_not_found")] {
+    debug_assert(task_request_refusal_words("task_run_refused:" + item.0 + ":server words") == msg(item.1), item.0)
+  }
+  debug_assert(task_request_refusal_words("task_run_refused") == msg("station_task_create_failed"), "missing reason")
+  debug_assert(task_request_refusal_words("task_request_edit_not_allowed") == msg("task_requests_edit_not_allowed"), "edit refused")
+}
+
+test "Devices opens a running local simulator on Home, never the local display" {
+  let asks = sm_asks()
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  set_screen_view(Some(sc.port()))
+  let base = devices_fixture()
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Devices)
+  let r = comma_app_state::DeviceRow::{ ..base.rows[0], id: "mac-1", station_id: "st-1", connected: true, screen_view: true }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded({ ..base, workspace: "ws_1", local: "mac-1", rows: [r] })))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", r.name)]))
+  t.run_for(400.0)
+  debug_assert(asks.lists.length() > 0 && !shows(t, msg("remote_screen_view")), "read models, never show own display")
+  (asks.lists[asks.lists.length() - 1])(Ok(sm_listing([sm_device("simulator:A", "one", "iPhone Air · iOS 27")])))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("remote_screen_view_simulators"))
+  t.run_for(300.0)
+  set_screen_view(None)
+  debug_assert(m.route.get() == comma_app_state::Route::Home && m.settings.get() is None, "Home")
+  let mut found = false
+  for tab in m.sidebar.tabs.get() {
+    match tab { comma_app_state::SideTab::Screen(s) => found = s.device == "mac-1" && s.screen == "simulator:A"; _ => () }
+  }
+  debug_assert(found, "local running simulator")
+  t.dispose()
+}
+
+test "Local screen action follows the latest running model, or offers models only where available" {
+  let m = comma_app_state::AppModel::new()
+  let a = sm_device("simulator:A", "a", "iPhone Air · iOS 27")
+  let b = sm_device("android:emulator-5554", "b", "Pixel · Android")
+  let l = sm_listing([a, b])
+  debug_assert(local_screen_target(m, "mac", l) == a.id, "station order")
+  m.remember_screen_model("mac", comma_app_state::ScreenPlatform::ScreenAndroid, b.name)
+  debug_assert(local_screen_target(m, "mac", l) == b.id, "recent Android model")
+  debug_assert(local_screen_target(m, "mac", sm_listing([])) == "models", "startable models")
+  debug_assert(local_screen_target(m, "mac", { ..l, screens: [], simulators: [], avds: [] }) == "", "no models")
+}
+
+test "A Task screen needs a workspace and mesh, and a hidden Task abandons its listing" {
+  let asks = sm_asks()
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  set_screen_view(Some(sc.port()))
+  let (m, _, t) = tfd_task_page(1920.0)
+  let run = station_run_fixture()
+  tfd_fed(m, { ..tfd_detail("t-q4"), run: Some(run) })
+  t.run_for(300.0)
+  debug_assert(asks.lists.length() == 0, "no workspace")
+  let mesh = fn(value : String) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerMesh", value))))
+  }
+  mesh("off")
+  m.ui.workspace_id.set("ws_1")
+  t.run_for(300.0)
+  debug_assert(asks.lists.length() == 0, "mesh off")
+  mesh("on")
+  t.run_for(300.0)
+  debug_assert(asks.lists.length() == 1, "visible sidebar host")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(400.0)
+  set_screen_view(None)
+  debug_assert(asks.gave_up == 1 && asks.lists.length() == 1, "no read without a task host")
+  t.dispose()
+}
+
+test "Standalone Task details never read screen listings, even for the active task" {
+  let asks = sm_asks()
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  set_screen_view(Some(sc.port()))
+  let (m, _) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-q4")))
+  m.ui.workspace_id.set("ws_1")
+  tfd_fed(m, { ..tfd_detail("t-q4"), run: Some(station_run_fixture()) })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = own_layer(root, None)
+    task_details_sections(root, Frame::{ layer, model: m }, "t-q4", signals::signal(false))
+  }, w=400.0, h=1000.0)
+  t.run_for(400.0)
+  set_screen_view(None)
+  debug_assert(shows(t, "Studio") && asks.lists.length() == 0, "station but no sidebar")
+  t.dispose()
+}
+
+fn request_computer_menu(team : Bool) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let (m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  m.workspace_team.set(team)
+  let src = nt_source([])
+  src.machines.set((true, [nt_machine("st-2", "Studio", true)], []))
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st-2", true)]), true))
+  m.act(comma_app_state::AppAction::NewTaskComputerDevices([("st-2", "dev-2")]))
+  t.click(view::Role::Button, label="Audit release notes")
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("station_task_workspace_default"))
+  t.run_for(300.0)
+  (m, fx, t)
+}
+
+test "An Inbox request in a Team Workspace offers no computer" {
+  let (_, _, t) = request_computer_menu(true)
+  let there = t.query(view::Role::MenuItem, label="Studio") is Some(_)
+  set_new_task_source(None)
+  t.dispose()
+  debug_assert(!there, "Studio offered in a Team Workspace")
+}
+
+test "An unclassified refusal describes task creation" {
+  debug_assert(task_request_refusal_words("task_run_refused:other:nope") == msg("station_task_create_failed"), "creation failed")
+}
+
+test "A switch to Team clears a computer already selected in the Inbox" {
+  let (m, _, t) = request_computer_menu(false)
+  t.click(view::Role::MenuItem, label="Studio")
+  t.run_for(300.0)
+  m.workspace_team.set(true)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("station_task_workspace_default")) is Some(_), "back to the workspace default")
+  m.workspace_team.set(false)
+  t.run_for(300.0)
+  debug_assert(!shows(t, "Studio"), "old selection stays cleared")
+  set_new_task_source(None)
+  t.dispose()
+}
+
+test "Task screens retry after five seconds from completion and stop while hidden" {
+  let asks = sm_asks()
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  set_screen_view(Some(sc.port()))
+  let (m, _, t) = tfd_task_page(1920.0)
+  m.ui.workspace_id.set("ws_1")
+  tfd_fed(m, { ..tfd_detail("t-q4"), run: Some(station_run_fixture()) })
+  t.run_for(6000.0)
+  debug_assert(asks.lists.length() == 1, "no concurrent listing")
+  (asks.lists[0])(Err(("offline", "x")))
+  t.run_for(4900.0)
+  debug_assert(asks.lists.length() == 1, "wait five seconds from failure")
+  t.run_for(200.0)
+  debug_assert(asks.lists.length() == 2, "retry failed listing")
+  (asks.lists[1])(Ok(sm_listing([])))
+  t.run_for(5100.0)
+  debug_assert(asks.lists.length() == 3, "refresh empty result")
+  (asks.lists[2])(Ok(sm_listing([sm_device("simulator:A", "one", "iPhone Air · iOS 27")])))
+  t.run_for(300.0)
+  debug_assert(shows(t, "iPhone Air"), "later simulator appears")
+  m.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  t.run_for(6000.0)
+  set_screen_view(None)
+  debug_assert(asks.lists.length() == 3, "switch cancels the scheduled read")
+  t.dispose()
+}

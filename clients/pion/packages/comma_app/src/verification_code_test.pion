@@ -1,0 +1,390 @@
+// The codes in an agent's words, pressed to copy (MessageVerificationCode.tsx), and what is told of their use.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "text"
+import "ui"
+import "utf16"
+import "view"
+
+fn vct_code(code : String, written : String, superseded~ : Bool = false) -> comma_app_state::MessageCode {
+  comma_app_state::MessageCode::{ code, written: [written], superseded }
+}
+
+fn vct_reply(words : String, codes : Array[comma_app_state::MessageCode], receipt~ : Bool = true) -> comma_app_state::Message {
+  ctc_msg("a-1", "Comma", 5L, [comma_app_state::Part::Proactive(comma_app_state::ProactiveMark::{ codes, receipt }), comma_app_state::Part::Markdown(words)])
+}
+
+fn vct_page(m : comma_app_state::AppModel) -> ui::Tester {
+  let t = page(m)
+  t.run_for(600.0)
+  t
+}
+
+fn vct_model(msg_ : comma_app_state::Message) -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Hello"), msg_], tasks=[])
+}
+
+fn vct_used(fx : Array[comma_app_state::Effect], action : String) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ProactiveUsed("a-1", action))) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn vct_ground(t : ui::Tester, tint : Int64) -> Bool {
+  for d in t.drawn() {
+    if d.ground == tint && d.words == "" && d.alpha > 0.9 {
+      return true
+    }
+  }
+  false
+}
+
+test "codes: 6 digits are 3 and 3, 8 are 4 and 4, any other whole, and the copy has no space" {
+  for c in [("482910", ["482", "910"]), ("48291056", ["4829", "1056"]), ("4829", ["4829"]), ("AB12C", ["AB12C"])] {
+    let (code, halves) = c
+    debug_assert(code_halves(code) == halves, code)
+    let m = vct_model(vct_reply("Acme Cloud sign-in code " + code + ", valid for 10 minutes.", [vct_code(code, code)]))
+    let t = vct_page(m)
+    for h in halves {
+      debug_assert(shows(t, h), "\{h} of \{code}: \{joined(drawn_words(t))}")
+    }
+    t.tap_by_name(msg("chat_code_copy", args=[("code", code.split("").join(" ").trim().to_string())]))
+    t.run_for(100.0)
+    debug_assert(t.clipboard() == code, "copied \{t.clipboard()}")
+    t.dispose()
+  }
+}
+
+test "codes: a code is found as it is written, never within a longer word or a link" {
+  let c = vct_code("482910", "482 910")
+  let (runs, at) = code_runs([text::plain("验证码：482 910，请勿转发")], [c], 14.0)
+  debug_assert(runs.length() == 3 && at.length() == 1, "\{runs.length()} runs")
+  debug_assert(at[0].from == utf16::len("验证码：") && at[0].to - at[0].from == 6, "its place in the words")
+  debug_assert(runs[1].text == "482910" && runs[1].drawing is Some(_), "what is selected has no space")
+  let plain = vct_code("482910", "482910")
+  debug_assert(code_runs([text::plain("order 14829107 and x482910")], [plain], 14.0).1.length() == 0, "digits of another number")
+  debug_assert(code_runs([text::link("482910", "https://example.com")], [plain], 14.0).1.length() == 0, "a link's own words")
+}
+
+test "codes: pressed and written, the word turns green in its own box for 1200ms, and its use is told once a press" {
+  let m = vct_model(vct_reply("Acme Cloud sign-in code 482910, valid for 10 minutes.", [vct_code("482910", "482910")]))
+  let t = vct_page(m)
+  let fx = cas_effects(m)
+  let name = msg("chat_code_copy", args=[("code", "4 8 2 9 1 0")])
+  let was = t.get(view::Role::Button, label=name).rect
+  debug_assert(vct_ground(t, comma_ui::colors().fg_senary), "on its quiet ground")
+  t.tap_by_name(name)
+  t.run_for(400.0)
+  debug_assert(t.clipboard() == "482910", "the digits alone")
+  debug_assert(shows(t, msg("common_copied")) && !shows(t, "482"), "Copied in their place: \{joined(drawn_words(t))}")
+  debug_assert(vct_ground(t, comma_ui::alpha(comma_ui::colors().utility_success_200, 0.6)), "green")
+  debug_assert(t.get(view::Role::Button, label=msg("common_copied")).rect == was, "the same box")
+  debug_assert(vct_used(fx, "copied") == 1, "told once")
+  t.run_for(1500.0)
+  debug_assert(shows(t, "482") && !shows(t, msg("common_copied")), "the digits again")
+  debug_assert(t.idle_said() is None, "at rest: \{t.idle_said().unwrap_or("")}")
+  t.dispose()
+}
+
+test "codes: a second press while it says Copied starts its time again" {
+  let m = vct_model(vct_reply("Code 482910.", [vct_code("482910", "482910")]))
+  let t = vct_page(m)
+  t.tap_by_name(msg("chat_code_copy", args=[("code", "4 8 2 9 1 0")]))
+  t.run_for(900.0)
+  t.tap_by_name(msg("common_copied"))
+  t.run_for(700.0)
+  debug_assert(shows(t, msg("common_copied")), "still, 1600ms after the first")
+  t.run_for(900.0)
+  debug_assert(shows(t, "482"), "then the digits")
+  t.dispose()
+}
+
+test "codes: a write refused shows no green, tells no use, and says it failed" {
+  let m = vct_model(vct_reply("Code 482910.", [vct_code("482910", "482910")]))
+  let t = vct_page(m)
+  let fx = cas_effects(m)
+  t.clipboard_refuses(true)
+  t.tap_by_name(msg("chat_code_copy", args=[("code", "4 8 2 9 1 0")]))
+  t.run_for(400.0)
+  debug_assert(shows(t, "482") && !shows(t, msg("common_copied")), "the digits stay")
+  debug_assert(vct_used(fx, "copied") == 0, "nothing told")
+  debug_assert(shows(t, msg("chat_code_copy_failed_retry")), "it says so: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "codes: a replaced one is as wide, on no ground, still copies" {
+  let m = vct_model(vct_reply("Old 482910 and new 731164.", [vct_code("482910", "482910", superseded=true), vct_code("731164", "731164")]))
+  let t = vct_page(m)
+  let old = msg("chat_code_copy_old", args=[("code", "4 8 2 9 1 0")])
+  let r = t.get(view::Role::Button, label=old).rect
+  let n = t.get(view::Role::Button, label=msg("chat_code_copy", args=[("code", "7 3 1 1 6 4")])).rect
+  debug_assert(r.1 == n.1 && r.3 == n.3, "on one line, as tall")
+  t.tap_by_name(old)
+  t.run_for(300.0)
+  debug_assert(t.clipboard() == "482910", "still copied")
+  t.dispose()
+}
+
+test "codes: a link out of a proactive message tells of its use; one of any other message does not" {
+  for receipt in [true, false] {
+    let words = "Code 482910. [View email](https://mail.example.com/1)"
+    let m = vct_model(if receipt { vct_reply(words, [vct_code("482910", "482910")]) } else { ctc_reply("a-1", 5L, words) })
+    let t = vct_page(m)
+    let fx = cas_effects(m)
+    t.tap_run("View email")
+    t.run_for(200.0)
+    debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://mail.example.com/1"))), "opened")
+    debug_assert(vct_used(fx, "link_opened") == (if receipt { 1 } else { 0 }), "\{vct_used(fx, "link_opened")} told")
+    t.dispose()
+  }
+}
+
+test "codes: the pointer on one and a press lay nothing out; Copied leaves the sentence where it stands" {
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  let one = vct_reply("Acme Cloud sign-in code 482910, valid for 10 minutes.", [vct_code("482910", "482910")])
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = message_node(root, one, [], model=m) }, w=640.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_for(300.0)
+  t.assert_ui_craft()
+  let laid = fn() {
+    let mut n = 0
+    for f in t.tree_frames() {
+      n += f.laid
+    }
+    n
+  }
+  let sentence = fn() { match ctc_words(t, "sign-in code") { Some(d) => (d.x, d.y, d.w, d.h); None => abort("the sentence") } }
+  let was = sentence()
+  let r = t.get(view::Role::Button, label=msg("chat_code_copy", args=[("code", "4 8 2 9 1 0")])).rect
+  t.tree_frames_from_now()
+  t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  debug_assert(vct_ground(t, comma_ui::colors().fg_quinary), "its hover ground")
+  debug_assert(laid() == 0, "\{laid()} laid under the pointer")
+  t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("common_copied")) && sentence() == was, "Copied, the sentence where it stood")
+  t.assert_ui_craft()
+  t.run_for(1500.0)
+  // (at rest: no frame of the tree works)
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(laid() == 0 && t.idle_said() is None, "at rest")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+// (`one` alone in a page, by a mouse or a finger)
+fn vct_alone(one : comma_app_state::Message, by : ui::Pointing) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  let fx = cas_effects(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.padding(view::Live::Is((40.0, 40.0, 40.0, 40.0)))
+    let _ = message_node(root, one, [], model=m)
+  }, w=640.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  ui::set_pointing(Some(by))
+  t.run_for(300.0)
+  (m, t, fx)
+}
+
+// (the code's word as it is drawn: its ground)
+fn vct_chip(t : ui::Tester) -> view::Drawn {
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().fg_senary && d.radius == comma_tokens::radius_sm && d.alpha > 0.9 {
+      return d
+    }
+  }
+  abort("no code on its ground")
+}
+
+test "codes: a short code's word is as wide as Copied, in each language, and as tall as a line of its words" {
+  for l in [comma_i18n::Locale::En, comma_i18n::Locale::ZhCn] {
+    set_locale(l)
+    let (_, t, _) = vct_alone(vct_reply("Code 4829 for you.", [vct_code("4829", "4829")]), ui::Pointing::Mouse)
+    let was = vct_chip(t)
+    debug_assert(was.h == md_role().line + 2.0, "\{was.h} tall")
+    t.tap(was.x + was.w / 2.0, was.y + was.h / 2.0)
+    t.run_for(300.0)
+    let d = match ctc_words(t, msg("common_copied")) { Some(d) => d; None => abort("Copied") }
+    debug_assert(d.x >= was.x + comma_tokens::space_sm - 0.6 && d.x + d.w <= was.x + was.w - comma_tokens::space_sm + 0.6, "Copied \{d.x}+\{d.w} in \{was.x}+\{was.w}")
+    t.dispose()
+  }
+  set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+}
+
+test "codes: a press reaches past the word, 3 and 4 with a mouse, 6 and 11 with a finger, and no further" {
+  for by in [(ui::Pointing::Mouse, 3.0, 4.0), (ui::Pointing::Finger, 6.0, 11.0)] {
+    let (hand, rx, ry) = by
+    let (_, t, fx) = vct_alone(vct_reply("Code 482910 for you.", [vct_code("482910", "482910")]), hand)
+    let c = vct_chip(t)
+    let (mx, my) = (c.x + c.w / 2.0, c.y + c.h / 2.0)
+    let mut n = 0
+    for p in [(c.x - rx + 0.5, my, true), (c.x + c.w + rx - 0.5, my, true), (mx, c.y - ry + 0.5, true), (mx, c.y + c.h + ry - 0.5, true),
+      (c.x - rx - 0.5, my, false), (c.x + c.w + rx + 0.5, my, false), (mx, c.y - ry - 0.5, false), (mx, c.y + c.h + ry + 0.5, false)] {
+      t.tap(p.0, p.1)
+      t.run_for(1600.0)
+      if p.2 {
+        n += 1
+      }
+      debug_assert(t.clipboard_writes() == n && vct_used(fx, "copied") == n, "\{t.clipboard_writes()} copied, not \{n}, at \{p.0}, \{p.1} of \{c.x}, \{c.y}, \{c.w}, \{c.h}")
+    }
+    t.dispose()
+  }
+  ui::set_pointing(None)
+}
+
+test "codes: a link beside a code or under it is pressed where it is drawn, the rest of the code's reach stays its own" {
+  // (the link right after the code; on the next line, shorter than the code; and one that runs over lines from beside it)
+  let long = "the whole of the original email as it was sent to you by Acme Cloud this very morning, with all that it says"
+  for link in [("482910", "Open"), ("482910  \n", "Go"), ("482910 ", long)] {
+    for by in [ui::Pointing::Mouse, ui::Pointing::Finger] {
+      let (_, t, fx) = vct_alone(vct_reply(link.0 + "[" + link.1 + "](https://mail.example.com/1)", [vct_code("482910", "482910")]), by)
+      let c = vct_chip(t)
+      let rs = t.run_rects(link.1)
+      debug_assert(rs.length() == (if link.1 == long { 2 } else { 1 }), "\{rs.length()} lines of it")
+      let opened = fn() {
+        let mut n = 0
+        for e in fx {
+          if e == comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://mail.example.com/1")) {
+            n += 1
+          }
+        }
+        n
+      }
+      let mut n = 0
+      for r in rs {
+        // (its corner nearest the code)
+        t.tap(r.0 + 0.6, r.1 + 0.6)
+        t.run_for(200.0)
+        n += 1
+        debug_assert(opened() == n && t.clipboard_writes() == 0, "\{opened()} opened, \{t.clipboard_writes()} copied")
+      }
+      debug_assert(vct_used(fx, "link_opened") == n && vct_used(fx, "copied") == 0, "told of the link alone")
+      // (under the code, past the short link's end)
+      if link.1 == "Go" {
+        t.tap(c.x + c.w - 4.0, c.y + c.h + 3.0)
+        t.run_for(200.0)
+        debug_assert(t.clipboard_writes() == 1 && opened() == n, "beside the link the code's reach is its own")
+      }
+      t.dispose()
+    }
+  }
+  ui::set_pointing(None)
+}
+
+test "codes: a drag from a code, or over it, copies nothing and tells nothing" {
+  let (_, t, fx) = vct_alone(vct_reply("Code 482910 for you, valid for 10 minutes.", [vct_code("482910", "482910")]), ui::Pointing::Mouse)
+  let c = vct_chip(t)
+  let my = c.y + c.h / 2.0
+  t.drag(c.x + c.w / 2.0, my, c.x + c.w + 80.0, my)
+  t.run_for(300.0)
+  t.drag(c.x - 20.0, my, c.x + c.w + 80.0, my)
+  t.run_for(300.0)
+  t.drag(c.x - 20.0, my, c.x + c.w / 2.0, my)
+  t.run_for(300.0)
+  debug_assert(t.clipboard_writes() == 0 && vct_used(fx, "copied") == 0, "\{t.clipboard_writes()} copied")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "codes: a drag within a code copies nothing and tells nothing; a press of 4 along it, Enter, Space and a reader do" {
+  for by in [ui::Pointing::Mouse, ui::Pointing::Finger] {
+    let (_, t, fx) = vct_alone(vct_reply("Code 482910 for you.", [vct_code("482910", "482910")]), by)
+    let c = vct_chip(t)
+    let (mx, my) = (c.x + c.w / 2.0, c.y + c.h / 2.0)
+    // (from its first digit to its last, back, down it, and the least that is a drag)
+    for d in [(c.x + 8.0, my, c.x + c.w - 8.0, my), (c.x + c.w - 8.0, my, c.x + 8.0, my), (mx, c.y + 2.0, mx, c.y + c.h - 2.0), (mx, my, mx + 5.0, my), (mx, my, mx + 3.0, my + 4.0)] {
+      t.drag(d.0, d.1, d.2, d.3)
+      t.run_for(300.0)
+      debug_assert(t.clipboard_writes() == 0 && vct_used(fx, "copied") == 0, "\{t.clipboard_writes()} copied, \{vct_used(fx, "copied")} told, by \{d.0}, \{d.1} to \{d.2}, \{d.3}")
+    }
+    let mut n = 0
+    let did = fn(what : String) {
+      t.run_for(1600.0)
+      n += 1
+      debug_assert(t.clipboard_writes() == n && vct_used(fx, "copied") == n, "\{what}: \{t.clipboard_writes()} copied, \{vct_used(fx, "copied")} told, not \{n}")
+    }
+    t.drag(mx, my, mx + 4.0, my)
+    did("a press that moved 4")
+    // (let go where no move said it was yet: by where it is let go, not where it last moved to)
+    let let_go = fn(moved : Double, up : Double) {
+      t.touch(0, mx, my)
+      t.touch(1, mx + moved, my)
+      t.touch(2, mx + up, my)
+    }
+    let_go(4.0, 8.0)
+    t.run_for(300.0)
+    debug_assert(t.clipboard_writes() == n && vct_used(fx, "copied") == n, "let go 8 away: \{t.clipboard_writes()} copied, \{vct_used(fx, "copied")} told, not \{n}")
+    let_go(8.0, 4.0)
+    did("let go 4 away")
+    t.tap(mx, my)
+    did("a press")
+    // (the hand's last press a drag: the keys' press is none of it)
+    t.drag(c.x + 8.0, my, c.x + c.w - 8.0, my)
+    t.run_for(300.0)
+    t.key(ui::key_tab)
+    t.key(ui::key_enter)
+    did("Enter")
+    t.key(ui::key_space)
+    did("Space")
+    // (a reader's, the hand's last press a drag again)
+    t.drag(c.x + 8.0, my, c.x + c.w - 8.0, my)
+    t.run_for(300.0)
+    t.act(view::Role::Button, view::Action::Activate, label=msg("chat_code_copy", args=[("code", "4 8 2 9 1 0")]))
+    did("a reader's press")
+    t.dispose()
+  }
+  ui::set_pointing(None)
+}
+
+test "codes: the keyboard's ring is round the word, in the colour of the theme as it is now" {
+  let (_, t, _) = vct_alone(vct_reply("Code 482910 for you.", [vct_code("482910", "482910")]), ui::Pointing::Mouse)
+  let c = vct_chip(t)
+  let ring = fn() {
+    for d in t.drawn() {
+      if d.ring.0 > 0.0 {
+        return Some((d.x, d.y, d.w, d.h, d.ring.2))
+      }
+    }
+    None
+  }
+  debug_assert(ring() is None, "none at rest")
+  t.key(ui::key_tab)
+  t.run_for(200.0)
+  debug_assert(ring() == Some((c.x, c.y, c.w, c.h, comma_ui::colors().text_tertiary)), "round the word")
+  let light = comma_ui::colors().text_tertiary
+  comma_ui::set_dark(Some(true))
+  t.run_for(400.0)
+  debug_assert(comma_ui::colors().text_tertiary != light, "another theme")
+  debug_assert(ring() == Some((c.x, c.y, c.w, c.h, comma_ui::colors().text_tertiary)), "the ring follows it")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == "482910", "and Enter copies")
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "codes: in a table a code is on its one line, copies, and its link tells of its use" {
+  let words = "| Service | Code | Mail |\n|---|---|---|\n| Acme | 482910 | [View email](https://mail.example.com/1) |"
+  let (_, t, fx) = vct_alone(vct_reply(words, [vct_code("482910", "482910")]), ui::Pointing::Mouse)
+  let c = vct_chip(t)
+  let link = t.run_rects("View email")[0]
+  debug_assert((link.1 + link.3 / 2.0 - c.y - c.h / 2.0).abs() < 1.0 && c.x + c.w < link.0, "on one line: \{c.x}, \{c.y}, \{c.w}, \{c.h}; \{link.0}, \{link.1}")
+  t.tap(c.x + c.w / 2.0, c.y + c.h / 2.0)
+  t.run_for(200.0)
+  t.tap_run("View email")
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == "482910" && vct_used(fx, "copied") == 1 && vct_used(fx, "link_opened") == 1, "\{vct_used(fx, "copied")} and \{vct_used(fx, "link_opened")} told")
+  ui::set_pointing(None)
+  t.dispose()
+}

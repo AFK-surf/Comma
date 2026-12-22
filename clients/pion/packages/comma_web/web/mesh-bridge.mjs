@@ -544,7 +544,9 @@ export function createMeshBridge(getHost, options = {}) {
           headers,
         })
       );
-      if (typeof spec.body === "string" && spec.body.length > 0) {
+      if (typeof spec.binary === "string") {
+        await s.write(Uint8Array.from(atob(spec.binary), (c) => c.charCodeAt(0)));
+      } else if (typeof spec.body === "string" && spec.body.length > 0) {
         await s.write(enc.encode(spec.body));
       }
       await s.finish();
@@ -598,16 +600,18 @@ export function createMeshBridge(getHost, options = {}) {
         cleanup();
         post({ kind: "done", id, result: "answered", status: reply.status, headers: respHeaders });
       } else {
+        const maxResponse = spec.method === "GET" && /^\/sessions\/[^/]+\/(files|parts)\?/.test(spec.path)
+          ? 10_000_000 : MAX_RESPONSE_BYTES;
         const parts = [];
         let total = 0;
         for await (const chunk of reader.body()) {
           if (state.aborted) return;
           total += chunk.length;
-          if (total > MAX_RESPONSE_BYTES) {
+          if (total > maxResponse) {
             streamFinished = true;
             s.reset(StreamCode.cancelled).catch(() => {});
             cleanup();
-            post({ kind: "done", id, result: "failed", code: "frame_too_large", message: "response exceeds 4 MiB" });
+            post({ kind: "done", id, result: "failed", code: "frame_too_large", message: "response exceeds the byte limit" });
             return;
           }
           parts.push(chunk);

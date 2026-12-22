@@ -1,0 +1,115 @@
+// Diagnostics have a smaller schema than product events. Do not inherit attribution,
+// page, error or other free-form properties from the general allowlist.
+import "json"
+
+let summary_places : Array[String] = ["home", "chat", "inbox", "tasks", "settings", "login", "people", "drive", "apps", "plugins"]
+
+fn summary_hex(s : String, start : Int) -> Bool {
+  for i in start..<s.length() {
+    let c = s.code_unit_at(i)
+    if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+  }
+  true
+}
+
+// Release components are decimal. Windows inherits Velopack versions
+// such as 2.0.0-pion.613. Keep only lowercase SemVer prerelease identifiers.
+fn summary_identifier(s : String, prerelease : Bool) -> Bool {
+  if s.length() == 0 { return false }
+  let mut numeric = true
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 48 && c <= 57 { continue }
+    if !prerelease || !(c >= 97 && c <= 122 || c == 45) { return false }
+    numeric = false
+  }
+  !numeric || s.length() == 1 || !s.starts_with("0")
+}
+
+fn summary_version(s : String) -> Bool {
+  if s.length() > 32 { return false }
+  let dash = s.index_of("-")
+  let core = if dash < 0 { s } else { s.slice(0, dash).to_string() }
+  let parts = core.split(".")
+  if parts.length() != 3 { return false }
+  for p in parts {
+    if !summary_identifier(p, false) { return false }
+  }
+  if dash >= 0 {
+    if dash + 1 == s.length() { return false }
+    for p in s.slice(dash + 1, s.length()).to_string().split(".") {
+      if !summary_identifier(p, true) { return false }
+    }
+  }
+  true
+}
+
+fn summary_string(crash : Bool, key : String, s : String) -> Bool {
+  if s.length() > 40 { return false }
+  match key {
+    "runtime" => s == "electron"
+    "client_engine" => s == "pion"
+    "window_role" => s == "main-window"
+    "channel" => ["prod", "staging", "dev"].contains(s)
+    "app_version" => summary_version(s)
+    "build_sha" => s == "unknown" || (s.length() == 40 && summary_hex(s, 0))
+    "$lib" => s == "web"
+    "$device_type" => s == "Desktop"
+    "$os" => ["Mac OS X", "Windows", "Linux"].contains(s)
+    "$os_version" => s == "10" || s == "10.15.7"
+    "route" => !crash && summary_places.contains(s)
+    "crash_version" => crash && summary_version(s)
+    "crash_commit" => crash && s.length() == 40 && summary_hex(s, 0)
+    "crash_channel" => crash && ["prod", "staging", "dev"].contains(s)
+    "crash_kind" => crash && (["sigsegv", "sigabrt", "sigbus", "sigfpe", "sigill"].contains(s) ||
+      (s.starts_with("exception:0x") && s.length() >= 13 && s.length() <= 20 && summary_hex(s, 12)))
+    "last_breadcrumb" => crash && (["boot", "window:open", "shutdown"].contains(s) ||
+      (s.starts_with("route:") && summary_places.contains(s.slice(6, s.length()).to_string())))
+    _ => false
+  }
+}
+
+fn sanitize_summary(e : AnalyticsEvent) -> Option[AnalyticsEvent] {
+  let crash = e.name == "comma_crash_summary"
+  let props : Array[(String, json::Json)] = []
+  for p in e.props {
+    let valid = match p.1 {
+      json::Json::Str(s) => summary_string(crash, p.0, s)
+      json::Json::Bool(_) => p.0 == "$process_person_profile"
+      json::Json::Int(n) => !crash && n >= 0L && n <= 2147483647L &&
+      ["long_frames_50ms", "long_frames_100ms", "max_frame_ms", "idle_redraw_count"].contains(p.0)
+      _ => false
+    }
+    if valid { an_set(props, p.0, p.1) }
+  }
+  if crash && an_get(props, "crash_kind") is None { return None }
+  Some(AnalyticsEvent::{ name: e.name, props })
+}
+
+///|
+/// Fixed desktop histogram slot, with no route payload.
+pub fn summary_slot(r : Route, settings : Bool) -> Int {
+  if settings { return 4 }
+  match r {
+    Route::Home => 0
+    Route::Chat(_) => 1
+    Route::InboxOpen(_) => 2
+    Route::Tasks(_, _, _) => 3
+    Route::Login => 5
+    Route::Place(nav) => match nav {
+      Nav::Home => 0
+      Nav::Inbox => 2
+      Nav::Tasks => 3
+      Nav::People => 6
+      Nav::Drive => 7
+      Nav::Apps => 8
+      Nav::Plugins => 9
+    }
+  }
+}
+
+///|
+/// The enum name for a desktop histogram slot.
+pub fn summary_place(slot : Int) -> String {
+  summary_places[slot]
+}

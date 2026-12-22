@@ -1,0 +1,59 @@
+// The codes in an agent's words from the core to the model and back: which a newer one of its service replaced, and
+// the receipt of a copy.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn vcb_msg(id : String, seq : Int, text : String, code : String, service : String, root~ : String = "") -> String {
+  let r = if root == "" { "" } else { ",\"thread_root_message_id\":\"" + root + "\"" }
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_demo\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\",\"verification_code\":{\"code\":\"" + code + "\",\"service\":\"" + service + "\"}}],\"metadata\":{\"proactive_pool\":\"code\",\"proactive_owner\":\"u_demo\",\"mail_source\":\"gmail\"}" + r + "}"
+}
+
+fn vcb_marks(msgs : Array[comma_app_state::Message]) -> String {
+  let out : Array[String] = []
+  for m in msgs {
+    match m.proactive() {
+      Some(mark) => { for c in mark.codes { out.push(m.id + ":" + c.code + (if c.superseded { ":old" } else { "" })) } }
+      None => ()
+    }
+  }
+  out.join(" ")
+}
+
+test "codes bridge: a newer code of the same service replaces the one before; another service's does not" {
+  let rows = ctb_rows([
+    vcb_msg("a1", 1, "Acme Cloud code 482910", "482910", "Acme Cloud"),
+    vcb_msg("a2", 2, "Northwind code 5521", "5521", "Northwind"),
+    vcb_msg("a3", 3, "Acme Cloud code 731164", "731164", "acme cloud"),
+  ])
+  let msgs = thread_rows_of(rows)
+  debug_assert(vcb_marks(msgs) == "a1:482910:old a2:5521 a3:731164", vcb_marks(msgs))
+  debug_assert(msgs[0].proactive() != thread_rows_of([rows[0]])[0].proactive(), "the row is another when it is replaced: it is drawn again")
+}
+
+test "codes bridge: a copy is told once to the server, and the code stays however long after" {
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")])
+  let h = r.app.host
+  rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + vcb_msg("a-2", 2, "Acme Cloud code 482910", "482910", "Acme Cloud") + "}")
+  debug_assert(vcb_marks(r.b.model.chat.get()) == "a-2:482910", "working: " + vcb_marks(r.b.model.chat.get()))
+  r.b.model.ask_work(comma_app_state::WorkCmd::ProactiveUsed("a-2", "copied"))
+  r.app.settle()
+  let path = "/v1/comma/groups/g_demo/conversations/r-demo/messages/a-2/interactions"
+  debug_assert(rtb_bodies(r, "POST", path) == ["{\"action\":\"copied\"}"], "told: " + rtb_bodies(r, "POST", path).join(" "))
+  h.advance(86400000L)
+  r.app.settle()
+  debug_assert(vcb_marks(r.b.model.chat.get()) == "a-2:482910", "a day later: " + vcb_marks(r.b.model.chat.get()))
+}
+
+test "codes bridge: in a thread's pane a reply's code replaces the root's" {
+  let sum = rtb_sum("a-1", 1, "a-2", 2)
+  let root = vcb_msg("a-1", 1, "Acme Cloud code 482910", "482910", "Acme Cloud")
+  let r = rtb_home([root])
+  rtb_open(r, "a-1", root, [vcb_msg("a-2", 2, "Acme Cloud code 731164", "731164", "Acme Cloud", root="a-1")], sum)
+  let pane = rtb_pane(r)
+  let all : Array[comma_app_state::Message] = []
+  match pane.root { Some(m) => all.push(m); None => () }
+  for m in pane.replies { all.push(m) }
+  debug_assert(vcb_marks(all) == "a-1:482910:old a-2:731164", vcb_marks(all))
+}

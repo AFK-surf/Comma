@@ -50,5 +50,9 @@ export function validateClientGate(
   options?: {
     /** False for a pull request without the `full-e2e` label: its full E2E jobs skip. */
     fullE2e?: boolean;
+    /** Allowlisted job ids skipped on `push: main` after `reuseJob` succeeded. */
+    reusedJobs?: Iterable<string>;
+    /** Gate job whose success authorizes `reusedJobs` (`"queue-reuse"` by default). */
+    reuseJob?: "queue-reuse" | "changes";
   }
 ): string[];

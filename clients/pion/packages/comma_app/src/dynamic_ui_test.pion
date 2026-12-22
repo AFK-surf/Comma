@@ -398,3 +398,52 @@ test "declarative UI line chart keeps latest label intact and CJK bar labels wra
   ct.dispose()
   set_web_views(None)
 }
+
+test "declarative UI tabs and segmented options wider than the card go on to a next line inside it" {
+  let labels = ["14-day trend of visitors", "Sources and landing pages", "Conversions by channel", "7-day comparison"]
+  let tabs = "{\"type\":\"tabs\",\"id\":\"report\",\"items\":[{\"id\":\"a\",\"label\":\"14-day trend of visitors\",\"body\":[]},{\"id\":\"b\",\"label\":\"Sources and landing pages\",\"body\":[]},{\"id\":\"c\",\"label\":\"Conversions by channel\",\"body\":[]},{\"id\":\"d\",\"label\":\"7-day comparison\",\"body\":[{\"type\":\"text\",\"text\":\"Week on week\"}]}]}"
+  let seg = "{\"type\":\"segmented\",\"bind\":\"mode\",\"label\":\"Report\",\"options\":[{\"value\":\"a\",\"label\":\"14-day trend of visitors\"},{\"value\":\"b\",\"label\":\"Sources and landing pages\"},{\"value\":\"c\",\"label\":\"Conversions by channel\"},{\"value\":\"d\",\"label\":\"7-day comparison\"}]}"
+  for control in [tabs, seg] {
+    let payload = "{\"version\":4,\"state\":{\"mode\":\"a\"},\"view\":{\"type\":\"surface\",\"title\":\"Daily report\",\"children\":[" + control + "]},\"summary\":\"Report\"}"
+    let (_, t, _, _) = du_open(true, widget=comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Report" })
+    let left = match ux_word_rect(t, "Daily report") { Some(r) => r.0; None => -1.0 }
+    debug_assert(left >= 0.0, "the card's title")
+    for l in labels {
+      let (x, _, w, _) = t.get(view::Role::Radio, label=l).rect
+      // (the card is at most 440 wide, its insets on both sides)
+      debug_assert(x >= left - 1.0 && x + w <= left + 440.0, "\{l} inside the card: \{x} + \{w}, card from \{left}")
+    }
+    t.dispose()
+  }
+  set_web_views(None)
+}
+
+test "generated UI stands `lg` under the bubble above it, and `lg` over the words after it" {
+  let slot_of = fn(parts : Array[comma_app_state::Part]) -> (ui::Tester, (Double, Double, Double, Double)) {
+    set_web_views(Some(fn(slot : view::View, what : WebSlot) -> Bool {
+      match what {
+        WebSlot::DynamicUiSlot(_) => {
+          let _ = slot.says(view::Live::Is(Some(view::said(view::Role::Group, label="dynamic-ui-slot"))))
+          true
+        }
+        _ => false
+      }
+    }))
+    let (_, t) = b4_task([comma_app_state::Message::{ id: "m-ui", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts }])
+    (t, t.get(view::Role::Group, label="dynamic-ui-slot").rect)
+  }
+  let card = comma_app_state::Part::Card(comma_app_state::Card::UiWidget(du_widget))
+  let (t, slot) = slot_of([comma_app_state::Part::Markdown("Words above"), card, comma_app_state::Part::Markdown("Words below")])
+  let (_, y, _, h) = slot
+  // (`.markdown-stream-bubble`'s own inset, 10 over and under its words)
+  match ux_word_rect(t, "Words above") {
+    Some((_, wy, _, wh)) => debug_assert((y - (wy + wh + 10.0) - comma_tokens::space_lg).abs() <= 1.0, "lg under the bubble: \{y - (wy + wh + 10.0)}")
+    None => debug_assert(false, "the words above")
+  }
+  match ux_word_rect(t, "Words below") {
+    Some((_, wy, _, _)) => debug_assert((wy - 10.0 - (y + h) - comma_tokens::space_lg).abs() <= 1.0, "lg over the next bubble: \{wy - 10.0 - (y + h)}")
+    None => debug_assert(false, "the words below")
+  }
+  t.dispose()
+  set_web_views(None)
+}

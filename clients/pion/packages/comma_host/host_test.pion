@@ -1741,3 +1741,20 @@ test "HTML preview host: fixed script-free shell framing sandboxed /document wit
   debug_assert(!t.site_media_ask_enabled(1), "HTML preview keeps media_ask disabled")
   t.dispose()
 }
+
+test "picker forwards only validated Mac app items to the native opener" {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { abort("not a general link") }, comma_app_state::Platform::MacOS, false))
+  let t = ui::Tester::tree(fn(_root : view::View) { install_picker(b) })
+  t.frame(ms=16.0)
+  let opened : Array[String] = []
+  let native = hostapi::host()
+  let prior = native.open_url
+  native.open_url = fn(u) { opened.push(u); true }
+  let item = comma_app_state::MacAppItemCard::{ id: "map", app: "maps", item_id: "", title: "Cafe", start: "", end: "", all_day: false, calendar: "", color: "", location: "", due: "", completed: false, list: "", folder: "", detail: "", address: "", latitude: None, longitude: None, category: "" }
+  b.effect(comma_app_state::Effect::OpenMacAppItem(item))
+  b.effect(comma_app_state::Effect::OpenMacAppItem(comma_app_state::MacAppItemCard::{ ..item, app: "file" }))
+  b.effect(comma_app_state::Effect::OpenMacAppItem(comma_app_state::MacAppItemCard::{ ..item, app: "contacts", item_id: "file:///tmp/bad" }))
+  native.open_url = prior
+  debug_assert(opened == ["maps://?q=Cafe"], "one native map only")
+}

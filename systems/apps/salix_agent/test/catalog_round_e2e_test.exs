@@ -61,18 +61,12 @@ defmodule SalixAgent.CatalogRoundE2ETest do
     def resolve(_agent_id), do: {:ok, SystemsRuntime.PersistentTerm.get({__MODULE__, :route})}
   end
 
-  defmodule NoKnowledge do
-    @moduledoc false
-    def retrieve(_agent_id, _question, _context), do: {:ok, []}
-  end
-
   setup do
     settings = [
       {:salix_store, :s3_backend},
       {:salix_agent, :llm},
       {:salix_agent, :llm_metering_mod},
       {:salix_agent, :llm_resolver},
-      {:salix_agent, :project_knowledge_provider_mod},
       {:req, :default_options}
     ]
 
@@ -97,7 +91,6 @@ defmodule SalixAgent.CatalogRoundE2ETest do
     SystemsRuntime.put_env(:salix_agent, :llm, SalixLlm.Provider)
     SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, Metering)
     SystemsRuntime.put_env(:salix_agent, :llm_resolver, Resolver)
-    SystemsRuntime.put_env(:salix_agent, :project_knowledge_provider_mod, NoKnowledge)
 
     agent = SalixAgent.TestSupport.new_agent_id()
     group_id = SalixStore.Ids.group_id_from_agent!(agent)

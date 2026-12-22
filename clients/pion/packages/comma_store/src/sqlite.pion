@@ -5,7 +5,10 @@ extern "C" fn comma_kv_temp_dir(out_len : Ptr) -> Ptr
 extern "C" fn comma_kv_free(p : Ptr) -> Unit
 
 pub struct SqliteStore {
-  db : sqlite::Db
+  world : World
+  path : String
+  mut db : sqlite::Db
+  mut needs_reopen : Bool
   mut closed : Bool
 }
 
@@ -119,8 +122,8 @@ fn decode_ckv1_entries(b : Bytes) -> Array[(String, String)] {
   }
 }
 
-fn open_raw_sqlite(world : World, path : String) -> Result[SqliteStore, String] {
-  let flags = sqlite::OPEN_READWRITE | sqlite::OPEN_CREATE | sqlite::OPEN_FULLMUTEX
+fn open_raw_sqlite(world : World, path : String, create~ : Bool = true) -> Result[SqliteStore, String] {
+  let flags = sqlite::OPEN_READWRITE | (if create { sqlite::OPEN_CREATE } else { 0 }) | sqlite::OPEN_FULLMUTEX
   let db = match sqlite::Db::open_with_flags(world, path, flags, busy_timeout_ms=5000) {
     Ok(d) => d
     Err(e) => return Err("cannot open the cache at " + path + " (" + e.code.to_string() + ": " + e.message + ")")
@@ -133,7 +136,7 @@ fn open_raw_sqlite(world : World, path : String) -> Result[SqliteStore, String] 
       return Err("cannot initialize the cache at " + path + " (" + e.code.to_string() + ": " + e.message + ")")
     }
   }
-  Ok(SqliteStore::{ db, closed: false })
+  Ok(SqliteStore::{ world, path, db, needs_reopen: false, closed: false })
 }
 
 fn cleanup_tmp_sqlite(world : World, tmp : String) -> Unit {
@@ -143,40 +146,33 @@ fn cleanup_tmp_sqlite(world : World, tmp : String) -> Unit {
   let _ = fs_remove(world, tmp + "-journal")
 }
 
-fn migrate_ckv1_to_sqlite(world : World, path : String, raw : Bytes) -> Result[Unit, String] {
-  let migrated = decode_ckv1_entries(raw)
-  let tmp = path + ".migrating.tmp"
+fn stage_cache(world : World, tmp : String, writes : Array[StoreWrite]) -> Result[Unit, String] {
   cleanup_tmp_sqlite(world, tmp)
   let flags = sqlite::OPEN_READWRITE | sqlite::OPEN_CREATE | sqlite::OPEN_FULLMUTEX
   let db = match sqlite::Db::open_with_flags(world, tmp, flags, busy_timeout_ms=5000) {
     Ok(d) => d
     Err(e) => {
       cleanup_tmp_sqlite(world, tmp)
-      return Err("cannot stage legacy CKV1 migration at " + tmp + " (" + e.code.to_string() + ": " + e.message + ")")
+      return Err("cannot stage cache at " + tmp + " (" + e.code.to_string() + ": " + e.message + ")")
     }
   }
-  // Use DELETE journal mode during migration so all committed pages live inside the single temp file before rename.
+  // Use DELETE journal mode while staging so all committed pages live inside the single temp file before rename.
   let init_sql = "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY NOT NULL, v TEXT NOT NULL) WITHOUT ROWID;"
   match db.exec_all(init_sql) {
     Ok(_) => ()
     Err(e) => {
       let _ = db.close()
       cleanup_tmp_sqlite(world, tmp)
-      return Err("cannot initialize legacy CKV1 migration at " + tmp + " (" + e.code.to_string() + ": " + e.message + ")")
+      return Err("cannot initialize cache at " + tmp + " (" + e.code.to_string() + ": " + e.message + ")")
     }
   }
-  let store = SqliteStore::{ db, closed: false }
-  let writes : Array[StoreWrite] = []
-  for item in migrated {
-    let (k, v) = item
-    writes.push(StoreWrite::Put(k, v))
-  }
+  let store = SqliteStore::{ world, path: "", db, needs_reopen: false, closed: false }
   match store.batch(writes) {
     Ok(_) => ()
     Err(e) => {
       store.close()
       cleanup_tmp_sqlite(world, tmp)
-      return Err("cannot write legacy CKV1 migration at " + tmp + " (" + e + ")")
+      return Err("cannot write cache at " + tmp + " (" + e + ")")
     }
   }
   store.closed = true
@@ -184,9 +180,21 @@ fn migrate_ckv1_to_sqlite(world : World, path : String, raw : Bytes) -> Result[U
     Ok(_) => ()
     Err(e) => {
       cleanup_tmp_sqlite(world, tmp)
-      return Err("cannot close legacy CKV1 migration at " + tmp + " (" + e.code.to_string() + ": " + e.message + ")")
+      return Err("cannot close cache at " + tmp + " (" + e.code.to_string() + ": " + e.message + ")")
     }
   }
+  Ok(())
+}
+
+fn migrate_ckv1_to_sqlite(world : World, path : String, raw : Bytes) -> Result[Unit, String] {
+  let migrated = decode_ckv1_entries(raw)
+  let tmp = path + ".migrating.tmp"
+  let writes : Array[StoreWrite] = []
+  for item in migrated {
+    let (k, v) = item
+    writes.push(StoreWrite::Put(k, v))
+  }
+  stage_cache(world, tmp, writes)?
   if !fs_rename(world, tmp, path) {
     cleanup_tmp_sqlite(world, tmp)
     return Err("cannot atomically replace legacy CKV1 cache at " + path)
@@ -194,12 +202,53 @@ fn migrate_ckv1_to_sqlite(world : World, path : String, raw : Bytes) -> Result[U
   Ok(())
 }
 
-pub fn SqliteStore::open(world : World, path : String) -> Result[SqliteStore, String] {
+// The stage must contain the complete kv table. Leave transient failures
+// alone. Rebuild a damaged stage with the same privacy defaults as recovery.
+fn resume_cache(w : World, path : String, tmp : String, keys : Array[(String, Option[String])], log : (String) -> Unit) -> Result[Unit, String] {
+  let checked = match sqlite::Db::open_with_flags(w, tmp, sqlite::OPEN_READONLY) {
+    Ok(db) => {
+      let result = scan(db)
+      if db.close() is Err(e) { return Err("cannot close staged cache: " + e.message) }
+      result
+    }
+    Err(e) => Err(e)
+  }
+  if checked is Err(e) {
+    if e.code != sqlite::SQLITE_CORRUPT && e.code != sqlite::SQLITE_NOTADB && e.code != sqlite::SQLITE_ERROR {
+      return Err("cannot read staged cache: " + e.message)
+    }
+    let writes : Array[StoreWrite] = []
+    for item in keys {
+      if item.1 is Some(value) { writes.push(StoreWrite::Put(item.0, value)) }
+    }
+    let replacement = tmp + ".new"
+    stage_cache(w, replacement, writes)?
+    let backup = quarantine(w, tmp)?
+    log("cache: damaged staged cache preserved at " + backup + ": " + e.message)
+    if !fs_rename(w, replacement, tmp) {
+      let _ = fs_rename(w, backup, tmp)
+      return Err("cannot replace damaged staged cache at " + tmp)
+    }
+  }
+  if !fs_rename(w, tmp, path) { return Err("cannot install staged cache at " + path) }
+  Ok(())
+}
+
+pub fn SqliteStore::open(world : World, path : String, keys~ : Array[(String, Option[String])] = [], log~ : (String) -> Unit = fn(_) { () }) -> Result[SqliteStore, String] {
   // Legacy Android cache upgrade: old `kv_android.c` wrote `CKV1` append-only logs at `cache.sqlite`.
   // Probe only the first 4 bytes so normal SQLite databases are never read into memory; only files with the exact
   // `CKV1` magic are migrated via a sibling temp SQLite file + atomic rename. Any other unreadable/corrupt file is
   // left untouched.
   if path != "" && path != ":memory:" {
+    // A crash after quarantine can leave the completed replacement under its staging name.
+    let tmp = path + ".recover.tmp"
+    // A second interruption after the bad stage moved leaves the privacy defaults here.
+    if !fs_exists(world, path) && !fs_exists(world, tmp) && fs_exists(world, tmp + ".new") {
+      if !fs_rename(world, tmp + ".new", tmp) { return Err("cannot restore staged cache at " + tmp) }
+    }
+    if !fs_exists(world, path) && fs_exists(world, tmp) {
+      resume_cache(world, path, tmp, keys, log)?
+    }
     let sz = fs_size(world, path)
     if sz >= 4L {
       match fs_read_range_nofollow(world, path, 0L, 4, sz) {
@@ -223,10 +272,10 @@ pub fn SqliteStore::open(world : World, path : String) -> Result[SqliteStore, St
   open_raw_sqlite(world, path)
 }
 
-pub fn SqliteStore::close(self : SqliteStore) -> Unit {
+fn SqliteStore::shutdown(self : SqliteStore) -> Unit {
   if !self.closed {
     self.closed = true
-    let _ = self.db.close()
+    if !self.needs_reopen { let _ = self.db.close() }
   }
 }
 
@@ -274,175 +323,123 @@ fn decode_dump_entries(b : Bytes) -> Result[Array[(String, String)], String] {
   Ok(out)
 }
 
-fn run_kv_1(db : sqlite::Db, sql : String, a : String, what : String) -> Result[Unit, String] {
-  let st = match db.prepare(sql) {
-    Ok(s) => s
-    Err(e) => return Err(what + " prepare failed (" + e.code.to_string() + ": " + e.message + ")")
-  }
-  if st.bind_text(1, a) is Err(e) {
-    let _ = st.finalize()
-    return Err(what + " bind failed (" + e.code.to_string() + ": " + e.message + ")")
-  }
-  let res = match st.step() {
-    Ok(sqlite::StepResult::Done) => Ok(())
-    Ok(sqlite::StepResult::Row) => Err(what + " returned unexpected row")
-    Err(e) => Err(what + " step failed (" + e.code.to_string() + ": " + e.message + ")")
-  }
+// Finish every statement before a rollback or a connection change.
+fn statement[T](db : sqlite::Db, sql : String, use_stmt : (sqlite::Stmt) -> Result[T, sqlite::SqliteError]) -> Result[T, sqlite::SqliteError] {
+  let st = db.prepare(sql)?
+  let result = use_stmt(st)
   let _ = st.finalize()
-  res
+  result
 }
 
-fn run_kv_2(db : sqlite::Db, sql : String, a : String, b : String, what : String) -> Result[Unit, String] {
-  let st = match db.prepare(sql) {
-    Ok(s) => s
-    Err(e) => return Err(what + " prepare failed (" + e.code.to_string() + ": " + e.message + ")")
-  }
-  if st.bind_text(1, a) is Err(e) {
-    let _ = st.finalize()
-    return Err(what + " bind1 failed (" + e.code.to_string() + ": " + e.message + ")")
-  }
-  if st.bind_text(2, b) is Err(e) {
-    let _ = st.finalize()
-    return Err(what + " bind2 failed (" + e.code.to_string() + ": " + e.message + ")")
-  }
-  let res = match st.step() {
-    Ok(sqlite::StepResult::Done) => Ok(())
-    Ok(sqlite::StepResult::Row) => Err(what + " returned unexpected row")
-    Err(e) => Err(what + " step failed (" + e.code.to_string() + ": " + e.message + ")")
-  }
-  let _ = st.finalize()
-  res
+fn lookup(db : sqlite::Db, key : String) -> Result[Option[String], sqlite::SqliteError] {
+  statement(db, "SELECT v FROM kv WHERE k = ?1", fn(st) {
+    st.bind_text(1, key)?
+    match st.step()? {
+      sqlite::StepResult::Done => Ok(None)
+      sqlite::StepResult::Row => Ok(Some(st.column_text(0)?))
+    }
+  })
 }
+
+fn scan(db : sqlite::Db) -> Result[Array[(String, String)], sqlite::SqliteError] {
+  statement(db, "SELECT k, v FROM kv ORDER BY k", fn(st) {
+    let rows : Array[(String, String)] = []
+    while st.step()? is sqlite::StepResult::Row {
+      rows.push((st.column_text(0)?, st.column_text(1)?))
+    }
+    Ok(rows)
+  })
+}
+
+fn write_one(db : sqlite::Db, op : StoreWrite) -> Result[Unit, sqlite::SqliteError] {
+  let (sql, key, value) = match op {
+    StoreWrite::Put(k, v) => ("INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, Some(v))
+    StoreWrite::Delete(k) => ("DELETE FROM kv WHERE k = ?1", k, None)
+    StoreWrite::DeletePrefix(p) => ("DELETE FROM kv WHERE substr(k, 1, length(?1)) = ?1", p, None)
+    StoreWrite::PutIfExists(k, v) => ("UPDATE kv SET v = ?2 WHERE k = ?1", k, Some(v))
+  }
+  statement(db, sql, fn(st) {
+    st.bind_text(1, key)?
+    if value is Some(v) { st.bind_text(2, v)? }
+    let _ = st.step()?
+    Ok(())
+  })
+}
+
+fn SqliteStore::reopen(self : SqliteStore) -> Result[Unit, String] {
+  // A missing volume must not become an empty replacement database.
+  let fresh = open_raw_sqlite(self.world, self.path, create=false)?
+  self.db = fresh.db
+  self.needs_reopen = false
+  Ok(())
+}
+
+// Only the file-backed cache can be reopened. Replay a complete operation at most once.
+// If the second handle also fails, leave it disconnected until the next call.
+fn SqliteStore::attempt[T](self : SqliteStore, what : String, op : (sqlite::Db) -> Result[T, sqlite::SqliteError]) -> Result[T, String] {
+  if self.closed { return Err(what + " failed (closed)") }
+  if self.needs_reopen { self.reopen()? }
+  let mut retried = false
+  while true {
+    match op(self.db) {
+      Ok(v) => return Ok(v)
+      Err(e) => {
+        let why = what + " failed (" + e.code.to_string() + ": " + e.message + ")"
+        if self.path == "" || self.path == ":memory:" ||
+        (e.code != sqlite::SQLITE_IOERR && e.code != sqlite::SQLITE_FULL && e.code != sqlite::SQLITE_CANTOPEN) {
+          return Err(why)
+        }
+        self.needs_reopen = true
+        let _ = self.db.close()
+        if retried { return Err(why) }
+        if self.reopen() is Err(reason) { return Err(why + ", reopen failed: " + reason) }
+        retried = true
+      }
+    }
+  }
+  Err(what + " failed")
+}
+
+pub fn SqliteStore::close(self : SqliteStore) -> Unit { self.shutdown() }
 
 impl KvStore for SqliteStore {
-  // (as SQLite says of the database it opened: an in-memory or temporary one is not on the device past its handle)
   fn on_device(self : SqliteStore) -> Bool {
-    !self.closed && self.db.db_filename("main").length() > 0
+    !self.closed && !self.needs_reopen && self.db.db_filename("main").length() > 0
   }
 
-  fn close(self : SqliteStore) -> Unit {
-    if !self.closed {
-      self.closed = true
-      let _ = self.db.close()
-    }
-  }
+  fn close(self : SqliteStore) -> Unit { self.shutdown() }
 
   fn get(self : SqliteStore, key : String) -> Option[String] {
-    if self.closed {
-      return None
+    match self.attempt("get", fn(db) { lookup(db, key) }) {
+      Ok(value) => value
+      Err(_) => None
     }
-    let st = match self.db.prepare("SELECT v FROM kv WHERE k = ?1") {
-      Ok(s) => s
-      Err(_) => return None
-    }
-    if st.bind_text(1, key) is Err(_) {
-      let _ = st.finalize()
-      return None
-    }
-    let out = match st.step() {
-      Ok(sqlite::StepResult::Row) => match st.column_text(0) {
-        Ok(v) => Some(v)
-        Err(_) => None
-      }
-      _ => None
-    }
-    let _ = st.finalize()
-    out
   }
 
   fn put(self : SqliteStore, key : String, value : String) -> Result[Unit, String] {
-    if self.closed {
-      return Err("put failed (closed)")
-    }
-    run_kv_2(self.db, "INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", key, value, "put")
+    self.attempt("put", fn(db) { write_one(db, StoreWrite::Put(key, value)) })
   }
 
   fn delete(self : SqliteStore, key : String) -> Result[Unit, String] {
-    if self.closed {
-      return Err("delete failed (closed)")
-    }
-    run_kv_1(self.db, "DELETE FROM kv WHERE k = ?1", key, "delete")
+    self.attempt("delete", fn(db) { write_one(db, StoreWrite::Delete(key)) })
   }
 
   fn delete_prefix(self : SqliteStore, prefix : String) -> Result[Unit, String] {
-    if self.closed {
-      return Err("delete_prefix failed (closed)")
-    }
-    run_kv_1(self.db, "DELETE FROM kv WHERE substr(k, 1, length(?1)) = ?1", prefix, "delete_prefix")
+    self.attempt("delete_prefix", fn(db) { write_one(db, StoreWrite::DeletePrefix(prefix)) })
   }
 
   fn batch(self : SqliteStore, writes : Array[StoreWrite]) -> Result[Unit, String] {
-    if self.closed {
-      return Err("batch failed (closed)")
-    }
-    if writes.length() == 0 {
-      return Ok(())
-    }
-    match self.db.exec("BEGIN IMMEDIATE") {
-      Ok(_) => ()
-      Err(e) => return Err("batch begin failed (" + e.code.to_string() + ": " + e.message + ")")
-    }
-    for w in writes {
-      let r = match w {
-        StoreWrite::Put(k, v) => run_kv_2(self.db, "INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v, "batch put")
-        StoreWrite::Delete(k) => run_kv_1(self.db, "DELETE FROM kv WHERE k = ?1", k, "batch delete")
-        StoreWrite::DeletePrefix(p) => run_kv_1(self.db, "DELETE FROM kv WHERE substr(k, 1, length(?1)) = ?1", p, "batch delete_prefix")
-        StoreWrite::PutIfExists(k, v) => run_kv_2(self.db, "UPDATE kv SET v = ?2 WHERE k = ?1", k, v, "batch put_if_exists")
-      }
-      if r is Err(_) {
-        let _ = self.db.exec("ROLLBACK")
-        return r
-      }
-    }
-    match self.db.exec("COMMIT") {
-      Ok(_) => Ok(())
-      Err(e) => {
-        let _ = self.db.exec("ROLLBACK")
-        Err("batch commit failed (" + e.code.to_string() + ": " + e.message + ")")
-      }
-    }
+    self.attempt("batch", fn(db) {
+      if writes.length() == 0 { return Ok(()) }
+      db.transaction(fn(tx) {
+        for w in writes { write_one(tx, w)? }
+        Ok(())
+      })
+    })
   }
 
   fn entries(self : SqliteStore) -> Result[Array[(String, String)], String] {
-    if self.closed {
-      return Err("the store does not read (closed)")
-    }
-    let st = match self.db.prepare("SELECT k, v FROM kv ORDER BY k") {
-      Ok(s) => s
-      Err(e) => return Err("the store does not read (" + e.code.to_string() + ": " + e.message + ")")
-    }
-    let out : Array[(String, String)] = []
-    while true {
-      match st.step() {
-        Ok(sqlite::StepResult::Row) => {
-          let k = match st.column_text(0) {
-            Ok(s) => s
-            Err(e) => {
-              let _ = st.finalize()
-              return Err("the store does not read key (" + e.code.to_string() + ": " + e.message + ")")
-            }
-          }
-          let v = match st.column_text(1) {
-            Ok(s) => s
-            Err(e) => {
-              let _ = st.finalize()
-              return Err("the store does not read value (" + e.code.to_string() + ": " + e.message + ")")
-            }
-          }
-          out.push((k, v))
-        }
-        Ok(sqlite::StepResult::Done) => {
-          let _ = st.finalize()
-          return Ok(out)
-        }
-        Err(e) => {
-          let _ = st.finalize()
-          return Err("the store does not read (" + e.code.to_string() + ": " + e.message + ")")
-        }
-      }
-    }
-    let _ = st.finalize()
-    Ok(out)
+    self.attempt("scan", scan)
   }
 }
 
@@ -457,13 +454,105 @@ pub fn temp_dir() -> String {
   }
 }
 
-///|
-/// The cache a native app keeps on its disk at `path`: its SQLite store, or, where that does not open, one kept in
-/// memory for this run that says so (`UnkeptStore`): its cold read is not the cache's whole and no write is kept on the
-/// device, so nothing takes this run's empty memory for the cache or a write to it for one kept.
-pub fn open_cache(world : World, path : String) -> dyn KvStore {
-  match SqliteStore::open(world, path) {
-    Ok(s) => s
-    Err(why) => UnkeptStore::new(why)
+// Keep the original family together. Move the main file last and put sidecars
+// back if a move fails. Never reuse even a partially occupied backup name.
+fn quarantine(w : World, path : String) -> Result[String, String] {
+  let suffixes = ["-wal", "-shm", "-journal", ""]
+  for i in 0..<1000 {
+    let backup = path + ".corrupt" + (if i == 0 { "" } else { "." + i.to_string() })
+    let mut occupied = false
+    for suffix in suffixes {
+      if fs_exists(w, backup + suffix) { occupied = true }
+    }
+    if occupied { continue }
+    let moved : Array[String] = []
+    for suffix in suffixes {
+      if suffix != "" && !fs_exists(w, path + suffix) { continue }
+      if !fs_rename(w, path + suffix, backup + suffix) {
+        for prior in moved {
+          let _ = fs_rename(w, backup + prior, path + prior)
+        }
+        return Err("cannot isolate damaged cache at " + path + " into " + backup)
+      }
+      moved.push(suffix)
+    }
+    return Ok(backup)
   }
+  Err("no free backup name for " + path)
+}
+
+// The pinned engine materializes a SELECT before the first step. A failed scan
+// yields no prefix to copy, but indexed lookups can still reach other leaves.
+fn recover_cache(s : SqliteStore, keys : Array[(String, Option[String])], log : (String) -> Unit) -> Result[SqliteStore, String] {
+  let writes : Array[StoreWrite] = []
+  let lost : Array[String] = []
+  for item in keys {
+    let (key, fallback) = item
+    match lookup(s.db, key) {
+      Ok(Some(value)) => writes.push(StoreWrite::Put(key, value))
+      Ok(None) => ()
+      Err(_) => {
+        lost.push(key)
+        if fallback is Some(value) { writes.push(StoreWrite::Put(key, value)) }
+      }
+    }
+  }
+  // A failed rebuild must leave the original available for the next launch.
+  let tmp = s.path + ".recover.tmp"
+  if stage_cache(s.world, tmp, writes) is Err(why) {
+    s.close()
+    return Err(why)
+  }
+  s.closed = true
+  if s.db.close() is Err(e) {
+    cleanup_tmp_sqlite(s.world, tmp)
+    return Err("cannot close damaged cache: " + e.message)
+  }
+  let backup = match quarantine(s.world, s.path) {
+    Ok(b) => b
+    Err(why) => {
+      cleanup_tmp_sqlite(s.world, tmp)
+      return Err(why)
+    }
+  }
+  if !fs_rename(s.world, tmp, s.path) {
+    let mut restored = true
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+      if fs_exists(s.world, backup + suffix) && !fs_rename(s.world, backup + suffix, s.path + suffix) {
+        restored = false
+      }
+    }
+    cleanup_tmp_sqlite(s.world, tmp)
+    return Err(if restored { "cannot install recovered cache at " + s.path } else { "incomplete cache rollback from " + backup })
+  }
+  log("cache: damaged database preserved at " + backup)
+  if lost.length() > 0 { log("cache: unreadable rescue keys: " + lost.join(", ")) }
+  open_raw_sqlite(s.world, s.path, create=false)
+}
+
+// Return the same cold read to the worker log and the core. Unknown files
+// that fail to open, transient I/O errors and busy databases stay in place.
+pub fn read_cache(w : World, path : String, keys : Array[(String, Option[String])], log : (String) -> Unit) -> (dyn KvStore, Result[Array[(String, String)], String]) {
+  let s = match SqliteStore::open(w, path, keys~, log~) {
+    Ok(store) => store
+    Err(why) => return (UnkeptStore::new(why), Err(why))
+  }
+  match scan(s.db) {
+    Ok(rows) => (s, Ok(rows))
+    Err(e) => {
+      if s.on_device() && (e.code == sqlite::SQLITE_CORRUPT || e.code == sqlite::SQLITE_NOTADB) {
+        match recover_cache(s, keys, log) {
+          Ok(fresh) => (fresh, fresh.entries())
+          Err(why) => (UnkeptStore::new(why), Err(why))
+        }
+      } else {
+        (s, s.entries())
+      }
+    }
+  }
+}
+
+pub fn open_cache(world : World, path : String) -> dyn KvStore {
+  let (store, _) = read_cache(world, path, [], fn(_line) { () })
+  store
 }

@@ -163,6 +163,22 @@ defmodule CommaWeb.HostedModelGovernanceTest do
              })
   end
 
+  test "admin agent-models projection names the hosted allowance default model",
+       %{workspace: workspace} do
+    subscribe!(workspace["billing_account_id"], "comma_personal")
+
+    assert {:ok,
+            %{
+              "agents" => %{
+                "router" => %{"source" => "org_policy", "selection" => %{"kind" => "builtin"}}
+              },
+              "platform_defaults" => %{
+                "router" => %{"model" => "deepseek-flash"},
+                "worker" => %{"model" => "deepseek-flash"}
+              }
+            }} = Comma.Admin.get_user_workspace_agent_models(workspace["owner_user_id"])
+  end
+
   defp subscribe!(account_id, package_code) do
     Ecto.Adapters.SQL.query!(
       BillingCore.Repo,

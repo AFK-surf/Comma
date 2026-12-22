@@ -219,7 +219,20 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
 
       nil ->
         with {:ok, true} <- Proactive.automatic?(group_id, owner_id) do
-          locale = Comma.Accounts.locale(owner_id)
+          history =
+            case CommaWeb.ProactiveDirectHome.snapshot_history(group_id, home_id) do
+              {:ok, messages, _tail_seq} -> messages
+              _ -> []
+            end
+
+          locale =
+            CommaWeb.ProactiveOwnerContext.resolve_home_locale(
+              group_id,
+              home_id,
+              history,
+              Comma.Accounts.locale(owner_id)
+            )
+
           text = closure_message_text(args, locale)
           client_request_id = "close-advice-morning:" <> obs
 

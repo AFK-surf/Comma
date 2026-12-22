@@ -1,0 +1,47 @@
+// What the person used of an Agent's proactive message in Home (`proactive-receipt.ts`).
+
+import "comma_protocol"
+
+// Message `id` where the live Home conversation shows it: in its chat, or in one of its threads as the root or a reply;
+// with the group to tell.
+fn Core::home_message(self : Core, id : String) -> Option[(String, comma_protocol::SalixMessage)] {
+  let home = match self.home_conversation() { Some(h) => h; None => return None }
+  let chat = self.chats.get(home)
+  match chat {
+    Some(c) => {
+      for m in c.messages {
+        if m.message_id == id {
+          return Some((c.group_id, m))
+        }
+      }
+    }
+    None => ()
+  }
+  for key in self.rt.threads.keys() {
+    let d = match self.rt.threads.get(key) { Some(d) => d; None => continue }
+    let t = d.target
+    if t.conversation != home || t.workspace != self.live.home.workspace || (chat is Some(c) && c.group_id != t.group) {
+      continue
+    }
+    match d.root {
+      Some(root) if root.message_id == id => return Some((t.group, root))
+      _ => ()
+    }
+    for m in d.messages {
+      if m.message_id == id {
+        return Some((t.group, m))
+      }
+    }
+  }
+  None
+}
+
+// The person used message `id` (`copied` its code, `link_opened`): told to the server once, where it is a proactive
+// message of Home. Nothing waits on the answer and a failure is told to no one: what the person did already happened.
+fn Core::record_proactive(self : Core, id : String, action : String) -> Unit {
+  let (group, m) = match self.home_message(id) { Some(x) => x; None => return }
+  if m.proactive_receipt() {
+    let body = comma_protocol::jobj([("action", comma_protocol::jstr(action))])
+    let _ = self.api_request("POST", comma_protocol::message_interactions_path(group, self.home_conversation().unwrap_or(""), id), Some(body), Pending::ProactiveReceipt)
+  }
+}

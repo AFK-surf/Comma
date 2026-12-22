@@ -11,7 +11,7 @@ fn cd_model() -> (comma_app_state::AppModel, String, String) {
     ])],
   )
   let v1 = comma_app_state::ChatFile::{ message: "m-1", index: 0, kind: "file", name: "plan.md", mime: "text/markdown", size: 40L, local: false, path: "", hosted: false }
-  let v2 = comma_app_state::ChatFile::{ ..v1, message: "m-2" }
+  let v2 = comma_app_state::ChatFile::{ ..v1, message: "m-2", index: 1 }
   let k1 = comma_app_state::chat_file_key(v1)
   let k2 = comma_app_state::chat_file_key(v2)
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([v1, v2]))))
@@ -104,9 +104,22 @@ test "chat document: an earlier version shown, compared with and restored as the
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is Some(_), "the earlier version's bar")
   cd_audit(t, "chat-document-earlier")
+  let latest = comma_app_state::doc_edit_key("t-doc", k2, "plan.md")
+  m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocSave(latest, "Local draft")))
   t.click(view::Role::Button, label=msg("file_preview_document_restore"))
   t.run_for(300.0)
-  let latest = comma_app_state::doc_edit_key("t-doc", k2, "plan.md")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_restore_confirm")) is Some(_), "P-337 confirm before replacing edits")
+  t.click(view::Role::Button, label=msg("drive_editor_cancel"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is Some(_), "cancel keeps version")
+  debug_assert(m.doc_edit(latest) == Some("Local draft"), "cancel preserves draft")
+  t.click(view::Role::Button, label=msg("file_preview_document_versions", args=[("fileName", "plan.md")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_restore"))
+  t.run_for(300.0)
+  debug_assert(m.doc_edit(latest) == Some("Local draft"), "menu waits for confirmation too")
+  t.click(view::Role::Button, label=msg("file_preview_document_restore_confirm"))
+  t.run_for(300.0)
   debug_assert(m.doc_edit(latest).unwrap_or("").contains("Monday"), "the newest's edits are the earlier text")
   debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is None && shows(t, msg("file_preview_document_version_unsent")), "the newest shown, with the restored edits")
   t.dispose()
@@ -191,8 +204,115 @@ test "desktop document keeps the original thread and switches versions within th
   debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is Some(_), "opened on the chosen version")
   t.click(view::Role::Button, label=msg("file_preview_document_restore"))
   t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_restore_confirm")) is Some(_), "P-337 confirm before replacing edits")
+  t.click(view::Role::Button, label=msg("drive_editor_cancel"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is Some(_), "cancel keeps version")
+  t.click(view::Role::Button, label=msg("file_preview_document_restore"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("file_preview_document_restore_confirm"))
+  t.run_for(300.0)
   let key = comma_app_state::doc_edit_key("t-doc", newest, "plan.md")
   debug_assert(m.doc_edit(key).unwrap_or("").contains("Monday") && shows(t, msg("file_preview_document_version_unsent")), "the restored edit stays with its conversation")
   debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_open_window")) is None, "no nested document windows")
   t.dispose()
+}
+
+fn cd_share_panel(m : comma_app_state::AppModel, id : String) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = own_layer(root, None)
+    preview_tab_panel(root, m, id, layer)
+    share_dialog(layer, m)
+  }, w=800.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  t
+}
+
+test "document share: create and update use the earlier attachment shown in the sidebar" {
+  let (m, first, _) = cd_model()
+  let fx = effects_of(m)
+  let t = cd_share_panel(m, first)
+  let label = msg("task_share_button")
+  debug_assert(t.query(view::Role::Button, label~) is Some(_), "share the displayed Markdown attachment")
+  t.click(view::Role::Button, label~)
+  t.run_for(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReadShare("t-doc", "plan.md")), "read by document name")
+  more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-doc", file: "plan.md", state: comma_app_state::LinkState::LinkNone, busy: false }))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("document_share_intro")) && !shows(t, "First draft"), "only the document")
+  t.click(view::Role::Button, label=msg("task_share_create"))
+  t.run_for(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::PublishDocument("t-doc", "plan.md", "m-1", 0)), "publish the shown attachment")
+  let linked = fn(message : String, index : Int) {
+    let state = comma_app_state::LinkState::LinkDocument("https://share.example.com/d/demo", message, index)
+    more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-doc", file: "plan.md", state, busy: false }))
+    t.run_for(300.0)
+  }
+  let other = msg("document_share_other_version")
+  ui::clipboard_set("")
+  linked("m-1", 0)
+  debug_assert(t.clipboard() == "https://share.example.com/d/demo", "Create copies the document URL")
+  ui::clipboard_set("")
+  debug_assert(!shows(t, other) && t.query(view::Role::Button, label=msg("task_share_update")) is None, "same version")
+  linked("m-1", 1)
+  debug_assert(t.clipboard() == "", "later link reads do not overwrite the clipboard")
+  debug_assert(shows(t, other), "different attachment")
+  linked("m-2", 0)
+  debug_assert(shows(t, other) && !shows(t, msg("task_share_newer")), "different message")
+  fx.clear()
+  t.click(view::Role::Button, label=msg("task_share_update"))
+  t.run_for(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::PublishDocument("t-doc", "plan.md", "m-1", 0)), "update to the shown version")
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_for(300.0)
+  t.dispose()
+}
+
+test "document share: exclude non-task previews, separate windows, local files, workspace paths, other formats and Drive" {
+  let (m, first, _) = cd_model()
+  let hidden = fn(key : String) {
+    let t = cd_share_panel(m, key)
+    debug_assert(t.query(view::Role::Button, label=msg("task_share_button")) is None, "no share for " + key)
+    t.dispose()
+  }
+  m.route.set(comma_app_state::Route::Home)
+  hidden(first)
+  m.route.set(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-doc")))
+  let window = ui::Tester::tree(fn(root : view::View) {
+    desktop_document_page(root, m, first, "t-doc")
+  }, w=600.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  window.set_a11y(true)
+  window.run_for(300.0)
+  debug_assert(window.query(view::Role::Button, label=msg("task_share_button")) is None, "no Share in the separate window")
+  window.dispose()
+  hidden("f-brief")
+  let md = comma_app_state::ChatFile::{ message: "m-1", index: 0, kind: "file", name: "plan.md", mime: "text/markdown", size: 40L, local: false, path: "", hosted: false }
+  for f in [comma_app_state::ChatFile::{ ..md, name: "plan.png", mime: "image/png" }, comma_app_state::ChatFile::{ ..md, name: "plan.csv", mime: "text/csv" }, comma_app_state::ChatFile::{ ..md, local: true }, comma_app_state::ChatFile::{ ..md, index: -1, path: "/uploads/plan.md" }] {
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([f]))
+    hidden(comma_app_state::chat_file_key(f))
+  }
+}
+
+test "document share: a team explains its restriction without a read, a guest can read" {
+  for team in [true, false] {
+    let (m, first, _) = cd_model()
+    let ws = comma_app_state::WorkspaceRef::{ id: "ws", name: "Workspace", kind: if team { "team" } else { "guest" }, org_name: "", icon_hash: "", status: "", org_status: None }
+    let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([ws], ws.id)))
+    more_fed(m, comma_app_state::MoreFeed::GuestState(true, !team, false))
+    let fx = effects_of(m)
+    let t = cd_share_panel(m, first)
+    let label = msg("task_share_button")
+    debug_assert(t.query(view::Role::Button, label~) is Some(_), "both workspaces have Share")
+    t.click(view::Role::Button, label~)
+    t.run_for(300.0)
+    debug_assert(shows(t, msg("team_workspace_public_link_unavailable")) == team, "only a team explains the restriction")
+    debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReadShare("t-doc", "plan.md")) == !team, "only the guest reads the link")
+    let title = msg("task_share_title", args=[("title", "plan.md")])
+    let (_, _, width, _) = t.get(view::Role::Dialog, label=title).rect
+    debug_assert(width == comma_tokens::dialog_width_default, "document dialog uses the default width")
+    t.click(view::Role::Button, label=msg("common_close"))
+    t.run_for(300.0)
+    t.dispose()
+  }
 }

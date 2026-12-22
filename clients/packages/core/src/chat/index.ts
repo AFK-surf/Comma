@@ -84,6 +84,10 @@ import type { ChatEnv } from "./env.ts";
 import { createChatApi } from "./http.ts";
 import { messageContextInputSchema, readMessageContext } from "./message-context.ts";
 import {
+  proactiveInteractionInputSchema,
+  recordProactiveInteraction,
+} from "./proactive-receipt.ts";
+import {
   peekKeptInputSchema,
   prepareInputSchema,
   readKeptPreparedConversations,
@@ -1162,6 +1166,16 @@ export class Chat {
                 )
               : readMessageContext(this.#ctx, input);
           }).pipe(Effect.catchDefect((defect) => Effect.fail(asCoreError(defect)))),
+      },
+      /** The person used a proactive message in Home; nothing waits for the answer, and a failure is dropped. */
+      "chat.recordProactiveInteraction": {
+        run: (p) =>
+          Effect.suspend(() =>
+            recordProactiveInteraction(
+              this.#ctx,
+              parse(proactiveInteractionInputSchema, p)
+            )
+          ).pipe(Effect.catchDefect((defect) => Effect.fail(asCoreError(defect)))),
       },
       // A preview the window let go (nobody waits for it) stops its request.
       "chat.readGroupImage": {

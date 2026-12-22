@@ -6,13 +6,13 @@
 // and its mark.
 
 import "comma_app_state"
-import "ooxml_zip"
+import "zip"
 import "signals"
 import "ui"
 import "view"
 
 fn w45_zip(parts : Array[(String, String)]) -> Bytes {
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   for p in parts {
     match z.add_file_stored(p.0, p.1.to_bytes()) {
       Ok(_) => ()

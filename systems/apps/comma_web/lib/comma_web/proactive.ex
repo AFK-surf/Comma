@@ -11,6 +11,7 @@ defmodule CommaWeb.Proactive do
 
   require Logger
   import Ecto.Query, only: [from: 2]
+  import Comma.MemberSourceItems, only: [json_int: 2]
   alias Comma.Data.{MemberSourceItem, TaskCollaborator}
   alias Comma.Repo
   alias SalixIM.{ConversationServer, Conversations, MailInteraction}
@@ -79,53 +80,6 @@ defmodule CommaWeb.Proactive do
   end
 
   @doc """
-  The owner's proactive notification level for connected still.fail chats
-  (`"off"`, `"action_needed"`, `"issues"`, or `"all"`). Defaults to
-  `"action_needed"` when unset or before the Home Conversation exists.
-  """
-  def stillfail_notification_level(group, owner) when is_binary(group) and is_binary(owner) do
-    with {:ok, record} <- SalixIM.GroupDirectory.get_group(group),
-         {:ok, home} <- SalixIM.ConversationIds.group_router(record),
-         {:ok, conversation} <- Conversations.get_group_conversation_record(group, home) do
-      MailInteraction.stillfail_notification_level(conversation, owner)
-    else
-      _ -> "action_needed"
-    end
-  end
-
-  def stillfail_notification_level(_group, _owner), do: "action_needed"
-
-  @doc """
-  Sets the owner's proactive notification level for connected still.fail chats
-  on the Home Conversation.
-  """
-  def set_stillfail_notification_level(user, session, group, level) when is_binary(level) do
-    if level in MailInteraction.stillfail_notification_levels() do
-      with {:ok, workspace, _ctx, home} <- HomeMail.context(user, session, group),
-           true <- workspace["owner_user_id"] == user["id"],
-           request_id = "stillfail-level:" <> SalixStore.Ids.new_message_id(),
-           {:ok, saved} <-
-             ConversationServer.configure_stillfail_notifications(
-               group,
-               home,
-               user["id"],
-               level,
-               request_id
-             ) do
-        {:ok, %{"level" => saved["level"]}}
-      else
-        false -> {:error, :forbidden}
-        error -> error
-      end
-    else
-      {:error, {:bad_request, "invalid stillfail notification level"}}
-    end
-  end
-
-  def set_stillfail_notification_level(_user, _session, _group, _level),
-    do: {:error, {:bad_request, "invalid stillfail notification level"}}
-
-  @doc """
   A reminder as a chat message: the model's text, then its source link. Text
   that already names the link keeps it once.
   """
@@ -136,6 +90,136 @@ defmodule CommaWeb.Proactive do
   end
 
   def message(text, _title, _url), do: text
+
+  @doc """
+  Appends a localized inline Markdown source link (`[原邮件](url)` for `zh*`
+  locales, `[Original email](url)` otherwise) after a space when `url` is a
+  valid `http://`/`https://` URL not already present in `text`.
+  """
+  def inline_source_link(text, url, locale) when is_binary(text) and is_binary(url) do
+    trimmed = String.trim(url)
+
+    if valid_http_url?(trimmed) and not contains_url?(text, trimmed) do
+      label =
+        if is_binary(locale) and String.starts_with?(String.downcase(String.trim(locale)), "zh"),
+          do: "原邮件",
+          else: "Original email"
+
+      text <> " [" <> label <> "](" <> link_target(trimmed) <> ")"
+    else
+      text
+    end
+  end
+
+  def inline_source_link(text, _url, _locale), do: text
+
+  defp valid_http_url?(url) when is_binary(url) do
+    case URI.parse(url) do
+      %URI{scheme: scheme, host: host}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  @doc """
+  Records an idempotent strong interaction receipt (`"copied"` or `"link_opened"`)
+  for a proactive Home message owned by `user`.
+  """
+  def record_interaction_receipt(user, session, group_id, conversation_id, message_id, body) do
+    with :ok <- check_unrestricted_session(session),
+         {:ok, action} <- parse_interaction_receipt_body(body),
+         {:ok, workspace, _ctx, home} <- HomeMail.context(user, session, group_id),
+         true <- workspace["owner_user_id"] == user["id"] || {:error, :forbidden},
+         true <-
+           (SalixStore.Ids.valid_conversation_id?(conversation_id) and conversation_id == home) ||
+             {:error, :not_found},
+         true <- SalixStore.Ids.valid_message_id?(message_id) || {:error, :not_found},
+         {:ok, message} <-
+           Conversations.get_group_conversation_message(group_id, home, message_id),
+         {:ok, key, pool} <- validate_interaction_receipt_message(message, user["id"], action),
+         {:ok, _} <-
+           ConversationServer.record_proactive_interaction_receipt(
+             group_id,
+             home,
+             user["id"],
+             %{
+               "message_id" => message_id,
+               "action" => action,
+               "key" => key,
+               "pool" => pool
+             }
+           ) do
+      :ok
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp check_unrestricted_session(%{"restricted" => true}), do: {:error, :forbidden}
+  defp check_unrestricted_session(_session), do: :ok
+
+  defp parse_interaction_receipt_body(%{"action" => action} = body)
+       when is_map(body) and map_size(body) == 1 and action in ["copied", "link_opened"],
+       do: {:ok, action}
+
+  defp parse_interaction_receipt_body(_body),
+    do: {:error, {:bad_request, "invalid proactive interaction"}}
+
+  defp validate_interaction_receipt_message(
+         %{"actor_type" => "agent", "metadata" => metadata} = message,
+         owner_id,
+         action
+       )
+       when is_map(metadata) do
+    if metadata["proactive_owner"] != owner_id do
+      {:error, :not_found}
+    else
+      key_and_pool =
+        cond do
+          is_binary(metadata["mail_source"]) and String.trim(metadata["mail_source"]) != "" ->
+            pool =
+              case metadata["proactive_pool"] do
+                p when is_binary(p) ->
+                  trimmed = String.trim(p)
+                  if trimmed == "", do: nil, else: trimmed
+
+                _ ->
+                  nil
+              end
+
+            {:ok, String.trim(metadata["mail_source"]), pool}
+
+          metadata["proactive_morning_brief"] == true ->
+            {:ok, "morning_brief", "morning_brief"}
+
+          true ->
+            {:error, :not_found}
+        end
+
+      with {:ok, key, pool} <- key_and_pool do
+        if action == "copied" and not verification_code_message?(message, metadata) do
+          {:error, :interaction_not_applicable}
+        else
+          {:ok, key, pool}
+        end
+      end
+    end
+  end
+
+  defp validate_interaction_receipt_message(_message, _owner_id, _action),
+    do: {:error, :not_found}
+
+  defp verification_code_message?(message, metadata) do
+    metadata["proactive_pool"] == "code" or
+      Enum.any?(List.wrap(message["content"]), fn
+        %{"verification_code" => vc} when is_map(vc) -> true
+        _ -> false
+      end)
+  end
 
   @md_or_http_url_re ~r/\[(?:\\.|[^\]\\])*\]\((https?:\/\/(?:\\.|[^\s()\\]|\([^\s()]*\))+)\)|(https?:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+)/u
 
@@ -498,34 +582,20 @@ defmodule CommaWeb.Proactive do
   defp reschedule_profile_items(nil, _target_ms, _now_ms), do: :ok
 
   defp reschedule_profile_items(profile_id, target_ms, now_ms) when is_binary(profile_id) do
-    from(i in MemberSourceItem,
-      where:
-        i.profile_id == ^profile_id and
-          not is_nil(i.attention) and
-          fragment("?->>'outcome' = 'deferred'", i.attention) and
-          fragment("?->>'reason' = 'quiet_hours'", i.attention) and
-          fragment("(?->>'next_at') ~ '^\\d+$'", i.attention) and
-          fragment("(?->>'next_at')::bigint > ?", i.attention, ^target_ms),
-      update: [
-        set: [
-          attention:
-            fragment(
-              "jsonb_set(?, '{next_at}', to_jsonb(?::bigint))",
-              i.attention,
-              ^target_ms
-            )
-        ]
-      ]
+    from(i in MemberSourceItem, where: i.profile_id == ^profile_id)
+    |> Comma.MemberSourceItems.move_quiet_deferrals(
+      target_ms,
+      now_ms,
+      CommaWeb.ProactiveCheck.QuietHours.pierce_due_ms(),
+      allow_extend?: true
     )
-    |> Repo.update_all([])
 
     from(i in MemberSourceItem,
       where:
         i.profile_id == ^profile_id and
           not is_nil(i.attention) and
           fragment("?->>'prep_deferred_reason' = 'quiet_hours'", i.attention) and
-          fragment("(?->>'prep_deferred_until') ~ '^\\d+$'", i.attention) and
-          fragment("(?->>'prep_deferred_until')::bigint > ?", i.attention, ^target_ms),
+          json_int(i.attention, "prep_deferred_until") > ^target_ms,
       update: [
         set: [
           attention:
@@ -567,8 +637,7 @@ defmodule CommaWeb.Proactive do
           not is_nil(i.attention) and
           fragment("?->>'outcome' = 'deferred'", i.attention) and
           fragment("?->>'reason' = 'quiet_hours'", i.attention) and
-          fragment("(?->>'next_at') ~ '^\\d+$'", i.attention) and
-          fragment("(?->>'next_at')::bigint <= ?", i.attention, ^now_ms),
+          json_int(i.attention, "next_at") <= ^now_ms,
       limit: 1
     )
     |> Repo.exists?()
@@ -865,9 +934,7 @@ defmodule CommaWeb.Proactive do
 
               {:ok, current} ->
                 if is_map(current) and
-                     current["state"] == "snoozed" and
-                     current["followup_reason"] == "quiet_hours" and
-                     quiet_auto_request_id?(current["request_id"]) and
+                     MailInteraction.quiet_snooze?(current) and
                      is_integer(current["run_at"]) and
                      current["run_at"] > run_at do
                   suffix =
@@ -881,7 +948,7 @@ defmodule CommaWeb.Proactive do
                     "generation" => current["generation"],
                     "request_id" => "qw-resched:" <> suffix,
                     "run_at" => run_at,
-                    "reason" => "quiet_hours"
+                    "snooze_cause" => "quiet_hours"
                   }
 
                   case ConversationServer.mail_interaction(
@@ -920,9 +987,27 @@ defmodule CommaWeb.Proactive do
     end
   end
 
-  defp build_quiet_window_params(%{"clear" => true}), do: {:ok, %{"clear" => true}}
+  @doc false
+  # The conversation may run on a node of the previous release, which clears
+  # every window on a top-level `clear` or `until_ms: nil`. One window is
+  # therefore named in `clear_window`, which that release refuses.
+  def build_quiet_window_params(%{"clear" => true} = args) do
+    with {:ok, from_ms} <- parse_quiet_window_ts(args["quiet_from_at"], true),
+         {:ok, until_ms} <- parse_quiet_window_ts(args["quiet_until_at"], true) do
+      case {from_ms, until_ms} do
+        {nil, nil} ->
+          {:ok, %{"clear" => true}}
 
-  defp build_quiet_window_params(args) when is_map(args) do
+        {from_ms, until_ms} when is_integer(from_ms) and is_integer(until_ms) ->
+          {:ok, %{"clear_window" => %{"from_ms" => from_ms, "until_ms" => until_ms}}}
+
+        _half ->
+          {:error, :invalid_proactive_quiet_window}
+      end
+    end
+  end
+
+  def build_quiet_window_params(args) when is_map(args) do
     with {:ok, until_ms} <- parse_quiet_window_ts(args["quiet_until_at"], false),
          {:ok, from_ms} <- parse_quiet_window_ts(args["quiet_from_at"], true) do
       {:ok,
@@ -1010,6 +1095,13 @@ defmodule CommaWeb.Proactive do
 
   def source_account(%{"tool" => tool}) when tool in ~w(web.search web.read_pages),
     do: "web"
+
+  def source_account(%{"tool" => "im_api." <> rest, "arguments" => args}) when is_map(args) do
+    case String.split(rest, ".", parts: 2) do
+      [provider, _op] when provider in ~w(feishu lark) -> args["connect_id"] || provider
+      _ -> args["connected_account_id"] || "internal"
+    end
+  end
 
   def source_account(read),
     do: get_in(read, ["arguments", "connected_account_id"]) || "internal"

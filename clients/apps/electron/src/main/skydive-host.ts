@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { homedir } from "node:os";
 import type { SkydiveAuthState } from "@comma/native-bridge";
 import log from "electron-log/main";
 import { realMainClock, type MainClock } from "./clock";
@@ -261,6 +262,19 @@ export interface SkydiveHostOptions {
 
 const MAX_LINE = 1024 * 1024;
 const DEFAULT_SIGNALING = "https://chatgpt.com/realtime/sd";
+const EXCLUDED_WINDOWS = [
+  "Quick Control Computer",
+  "QuickChatHost",
+  "Comma Quick Chat",
+];
+const EXCLUDED_BUNDLES = ["surf.comma.QuickChatHost"];
+
+function skydiveLogDir(): string {
+  if (process.platform === "darwin") return join(homedir(), "Library/Logs/Comma");
+  if (process.platform === "win32" && process.env.LOCALAPPDATA)
+    return join(process.env.LOCALAPPDATA, "Comma", "logs");
+  return "";
+}
 
 const spawnHost = (path: string): SkydiveChild =>
   spawn(path, [], {
@@ -289,6 +303,7 @@ export class SkydiveHost implements SkydiveAuthProvider {
   #stored: SkydiveTokens | undefined;
   #reasoning = "medium";
   #dryRun = false;
+  #allowSensitive = false;
   #running = false;
   // Each new helper starts at generation one.
   #genOffset = 0;
@@ -470,6 +485,17 @@ export class SkydiveHost implements SkydiveAuthProvider {
     if (this.#child) this.#write({ type: "set_dry_run", dry_run: dryRun });
   }
 
+  /** Settings' unrestricted switch: each new helper hears it before anything runs, off or on. */
+  setAllowSensitive(allow: boolean) {
+    if (allow === this.#allowSensitive) return;
+    this.#allowSensitive = allow;
+    this.#tellAllowSensitive();
+  }
+
+  #tellAllowSensitive() {
+    this.#write({ type: "set_allow_sensitive", allow: this.#allowSensitive });
+  }
+
   confirmReply(commandId: string, review: "continued" | "cancelled" | "elapsed") {
     if (!this.#child || !commandId) return;
     this.#write({ type: "confirm_reply", command_id: commandId, review });
@@ -616,7 +642,11 @@ export class SkydiveHost implements SkydiveAuthProvider {
         mock_mode: false,
         signaling_url: this.opts.signalingUrl ?? DEFAULT_SIGNALING,
         dry_run: this.#dryRun,
+        exclude_windows: EXCLUDED_WINDOWS,
+        exclude_bundles: EXCLUDED_BUNDLES,
+        log_dir: skydiveLogDir(),
       });
+      this.#tellAllowSensitive();
       if (this.#stored) this.#write({ type: "auth_set", ...this.#stored });
       return true;
     })();

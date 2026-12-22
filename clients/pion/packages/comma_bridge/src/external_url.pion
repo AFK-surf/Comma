@@ -1,0 +1,82 @@
+// The native bridge's shellOpenExternalInputSchema. Validate the original
+// bytes before a URL parser can trim whitespace or supply a missing host.
+import "comma_protocol"
+import "ecma_string"
+import "strs"
+import "url"
+
+pub fn external_url_ok(raw : String) -> Bool {
+  if raw.length() == 0 || raw.length() > 8192 || has_space_or_control(raw) {
+    return false
+  }
+  let s = comma_protocol::ascii_lower(raw)
+  if s.starts_with("http://") || s.starts_with("https://") {
+    let start = if s.starts_with("https://") { 8 } else { 7 }
+    if start == s.length() || "/?#\\".contains(s.slice(start, start + 1).to_string()) {
+      return false
+    }
+    return match url::Url::parse(raw) {
+      Ok(u) => u.hostname() != ""
+      Err(_) => false
+    }
+  }
+  if s.starts_with("sms:") {
+    let sep = s.index_of("&body=")
+    return sep > 4 && compose_part(s.slice(4, sep).to_string(), "+_.@-", target=true) &&
+    compose_part(s.slice(sep + 6, s.length()).to_string(), "_.~-", encoded=true)
+  }
+  if !s.starts_with("mailto:") { return false }
+  let at = s.index_of("@")
+  let query = s.index_of("?")
+  let end = if query < 0 { s.length() } else { query }
+  if at <= 7 || end <= at + 1 || !compose_part(s.slice(7, at).to_string(), "+_.-") ||
+  !compose_part(s.slice(at + 1, end).to_string(), ".-") {
+    return false
+  }
+  if query < 0 { return true }
+  let args = s.slice(query, s.length()).to_string()
+  if !args.starts_with("?subject=") { return false }
+  let body = args.index_of("&body=")
+  let extra = "_.~!'()*-"
+  if body < 0 { return compose_part(args.slice(9, args.length()).to_string(), extra, encoded=true) }
+  body >= 9 && compose_part(args.slice(9, body).to_string(), extra, encoded=true) &&
+  compose_part(args.slice(body + 6, args.length()).to_string(), extra, encoded=true)
+}
+
+// (bytes that are no UTF-8, C0 or C1 controls, or JavaScript's white space anywhere)
+fn has_space_or_control(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let (ch, len) = strs::decode_scalar(s, i)
+    let c = ch.to_int()
+    if (c == 0xFFFD && len == 1) || c < 32 || (c >= 127 && c <= 159) || ecma_string::is_white_space(c) { return true }
+    i += len
+  }
+  false
+}
+
+// ASCII alphanumerics plus the punctuation and escapes of this field.
+// A phone target permits only escaped @ or +, never an escaped separator.
+fn compose_part(s : String, extra : String, encoded~ : Bool = false, target~ : Bool = false) -> Bool {
+  let hex = "0123456789abcdef"
+  let mut i = 0
+  while i < s.length() {
+    let b = s.code_unit_at(i).to_int()
+    if b == 37 && (encoded || target) {
+      if i + 3 > s.length() { return false }
+      let pair = s.slice(i + 1, i + 3).to_string()
+      if target {
+        if pair != "40" && pair != "2b" { return false }
+      } else if !hex.contains(pair.slice(0, 1).to_string()) || !hex.contains(pair.slice(1, 2).to_string()) {
+        return false
+      }
+      i += 3
+    } else {
+      if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || extra.contains(s.slice(i, i + 1).to_string())) {
+        return false
+      }
+      i += 1
+    }
+  }
+  true
+}

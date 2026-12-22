@@ -3,7 +3,7 @@
 # (clients/packages/ui, clients/packages/i18n, clients/packages/config, the clients' Central Icons imports, the brand
 # PNGs, pnpm-lock.yaml's pins) and that the Pion packages use only messages that exist. Fetches the pinned Central Icons
 # packages into <central-dir> first (kept when current) and touches $CENTRAL_READY, if set, once they are there.
-# comma-pion-ci.yml runs it for clients/pion changes, comma-pion-generated.yml for changes to those sources.
+# comma-pion-generated.yml runs this script. comma-pion-ci.yml runs check-i18n-usage.mjs and check-pion-guards.mjs directly.
 set -euo pipefail
 central=${1:?usage: check-generated.sh <central-dir>}
 cd "$(dirname "$0")/../../.."
@@ -19,6 +19,7 @@ fi
 node clients/pion/scripts/gen-tokens.mjs --check
 node clients/pion/scripts/gen-i18n.mjs --check
 node clients/pion/scripts/check-i18n-usage.mjs
+node clients/pion/scripts/check-pion-guards.mjs
 bash clients/pion/scripts/fetch-central.sh "$central"
 if [ -n "${CENTRAL_READY:-}" ]; then touch "$CENTRAL_READY"; fi
 node clients/pion/scripts/gen-icons.mjs --central "$central" --check

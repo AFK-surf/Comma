@@ -1122,6 +1122,7 @@ fn Core::listed_task(self : Core, conv : String) -> Option[comma_protocol::TaskC
 
 // (the list with `t` in place of its listed self)
 fn Core::put_listed_task(self : Core, t : comma_protocol::TaskConversation) -> Unit {
+  if comma_protocol::normalize_task_status(t.status) == "archived" { self.forget_task_snapshot(t.group_id, t.id) }
   for i, x in self.tasks.items {
     if x.id == t.id {
       self.tasks.items[i] = t

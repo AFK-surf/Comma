@@ -269,3 +269,17 @@ test "A removed Swarm cannot be submitted as a personal grant" {
   let _ = m.dispatch(AppAction::Settings(SettingsAction::Loaded(settings_feed_empty)))
   debug_assert(m.target_full(key) && m.dispatch(AppAction::NewTaskSubmit).length() == 0, "no send after removal")
 }
+
+test "station new task: file alone is accepted without injecting an attachment path into the words" {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_lab")))
+  let r = NewTaskComputerRun::{ key: "codex", profile: "p", profile_name: "Default", runtime: "codex", model: "" }
+  let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [r] }))
+  let (draft, _) = Attachments::new().add([("file", "report.pdf", 50L)], false)
+  let feed = fn(a : Attachments) { let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Attachments(ThreadAttachments::new().with(new_task_thread, a))))) }
+  feed(draft.uploaded("file", Err("machine_offline")))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "wait for retry")
+  feed(draft.uploaded("file", Ok("file")))
+  let fx = m.dispatch(AppAction::NewTaskSubmit)
+  debug_assert(fx.length() == 1 && fx[0] is Effect::StartComputerTask(_, "", "st_lab", _, _, _), "no footer")
+}

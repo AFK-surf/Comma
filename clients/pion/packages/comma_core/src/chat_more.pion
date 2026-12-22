@@ -29,6 +29,8 @@ pub let PERSISTED_ICON_MAX_TOTAL_BYTES : Int = 4194304
 /// What the chat asks of the core beyond sending.
 pub enum ChatMoreCmd {
   // A file whole (kept), a span of it (offset, length), drop a consumed span, its media link; the cache emptied.
+  CancelStationPreview(comma_protocol::FileSource)
+  LoadThumbnail(comma_protocol::FileSource)
   LoadMedia(comma_protocol::FileSource)
   LoadMediaRange(comma_protocol::FileSource, Int64, Int64)
   // A span read let go of once its asker took it (the source, its offset).
@@ -115,8 +117,8 @@ enum ChatXReq {
   // (epoch, workspace, memberships | hosted)
   Targets(Int, String, Bool)
   Forward(String)
-  // (workspace/task)
-  Roster(String)
+  // (workspace/task, adding members)
+  Roster(String, Bool)
   Removed(String)
   Resend(String)
   Answer(String, String, String)
@@ -542,6 +544,7 @@ fn Core::forget_chat_more(self : Core) -> Unit {
 
 // The lease closed: what was under way stops (the cache stays: it is this account's).
 fn Core::close_chat_more(self : Core) -> Unit {
+  self.cancel_station_files("")
   let x = self.chatx
   x.loading.clear()
   // (a span under way says it stopped: its asker waits on it no more)
@@ -592,8 +595,8 @@ fn Core::close_chat_more(self : Core) -> Unit {
 
 ///|
 /// What is known of a source's bytes (whole).
-pub fn Core::media(self : Core, src : comma_protocol::FileSource) -> MediaRead {
-  let key = comma_protocol::file_source_key(src)
+pub fn Core::media(self : Core, src : comma_protocol::FileSource, thumb~ : Bool = false) -> MediaRead {
+  let key = comma_protocol::file_source_key(src) + (if thumb { "@thumb" } else { "" })
   let x = self.chatx
   for e in x.cache {
     if e.0 == key {
@@ -689,10 +692,7 @@ fn Core::own_group(self : Core, group : String) -> Bool {
   false
 }
 
-// The route on Comma's server every read, download and media link of a source goes by, or why there is none: a file a
-// station keeps (`comma_protocol::file_source_owner`) is refused `station_mesh_unavailable` (this client has no channel
-// to its station), never asked of the server's conversation; one no client reads `invalid`. A conversation of a Group
-// the account does not have, nor hosts a Task in, is read as a member's.
+// Server-only routes. Station reads and downloads branch to station_files before reaching this point.
 fn Core::file_route(self : Core, src : comma_protocol::FileSource) -> Result[String, String] {
   match comma_protocol::file_source_owner(src) {
     comma_protocol::AttachmentOwner::HostStation(_) => return Err(comma_protocol::STATION_MESH_UNAVAILABLE)
@@ -956,7 +956,7 @@ fn decode_persisted_icon(raw : String) -> Option[(Int64, comma_protocol::FileSpa
       }
       match comma_protocol::base64_decode(b64) {
         Some(bytes) if bytes.length() > 0 && bytes.length() <= PERSISTED_ICON_MAX_BYTES =>
-          Some((seq, comma_protocol::FileSpan::{ bytes, media_type, size: bytes.length().to_int64() }))
+          Some((seq, comma_protocol::FileSpan::{ is_thumbnail: false, bytes, media_type, size: bytes.length().to_int64() }))
         _ => None
       }
     }
@@ -1062,8 +1062,8 @@ fn Core::persist_icon(self : Core, owner_prefix : String, rel_key : String, span
   self.emit(Effect::StorePut(full_key, encoded))
 }
 
-fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
-  let key = comma_protocol::file_source_key(src)
+fn Core::load_media(self : Core, src : comma_protocol::FileSource, thumb~ : Bool = false) -> Unit {
+  let key = comma_protocol::file_source_key(src) + (if thumb { "@thumb" } else { "" })
   let x = self.chatx
   match self.cache_touch(key) {
     Some(_) => return self.bump_chatx()
@@ -1079,6 +1079,9 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
   match src {
     comma_protocol::FileSource::WebImage(url) => return self.load_web_image(key, url)
     _ => ()
+  }
+  if comma_protocol::file_source_owner(src) is comma_protocol::AttachmentOwner::HostStation(_) {
+    return self.station_file_start(src, key, thumb~)
   }
   match (src, self.file_route(src)) {
     (_, Err(why)) => x.failed.set(key, why)
@@ -1193,7 +1196,7 @@ fn Core::on_web_image(self : Core, key : String, url : String, hops : Int, r : H
           Err("too_large")
         } else {
           let ty = comma_protocol::web_image_type(body)
-          if ty == "" { Err("not_image") } else { Ok(comma_protocol::FileSpan::{ bytes: body, media_type: ty, size: body.length().to_int64() }) }
+          if ty == "" { Err("not_image") } else { Ok(comma_protocol::FileSpan::{ is_thumbnail: false, bytes: body, media_type: ty, size: body.length().to_int64() }) }
         }
       } else {
         Err("http_" + status.to_string())
@@ -1214,6 +1217,9 @@ fn Core::download_media(self : Core, key : String, src : comma_protocol::FileSou
   let x = self.chatx
   if x.downloads.get(key) == Some(MediaDownload::Downloading) {
     return
+  }
+  if comma_protocol::file_source_owner(src) is comma_protocol::AttachmentOwner::HostStation(_) {
+    return self.station_file_start(src, key, name~, saving=true, length=8388608L)
   }
   let path = match self.file_route(src) {
     Ok(p) => p
@@ -1243,6 +1249,7 @@ fn Core::on_download_done(self : Core, id : Int, r : Result[(String, Int64), Str
     Some(g) => g
     None => return
   }
+  self.stations.saves.remove(id)
   x.download_ids.remove(id)
   x.download_progress.remove(key)
   if gen != self.lease_gen() {
@@ -1269,6 +1276,9 @@ fn Core::on_download_progress(self : Core, id : Int, got : Int64, total : Int64)
     Some((gen, key)) =>
       if gen == self.lease_gen() && x.downloads.get(key) == Some(MediaDownload::Downloading) {
         x.download_progress.set(key, (got, total))
+        if self.stations.saves.get(id) is Some(q) {
+          if got == q.offset && got < total && total == q.total { self.station_file_ask(q) }
+        }
         self.bump_chatx()
       }
     None => ()
@@ -1289,8 +1299,9 @@ fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64
     x.failed.set(k, "invalid")
     return self.bump_chatx()
   }
-  // (a Task a station hosts keeps its files on that station (files.ts `hostedAttachment`, read by its station's
-  // `readAttachmentPart`): refused by `file_route`, never asked of the server's conversation)
+  if comma_protocol::file_source_owner(src) is comma_protocol::AttachmentOwner::HostStation(_) {
+    return self.station_file_start(src, k, offset~, length=if length > 8388608L { 8388608L } else { length })
+  }
   match self.file_route(src) {
     Err(why) => x.failed.set(k, why)
     Ok(p) => {
@@ -1753,11 +1764,16 @@ fn Core::ask_forward_targets(self : Core, source : String) -> Unit {
 fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
   let x = self.chatx
   match cmd {
+    ChatMoreCmd::CancelStationPreview(src) => self.cancel_station_files("", media=comma_protocol::file_source_key(src))
+    ChatMoreCmd::LoadThumbnail(src) => self.load_media(src, thumb=true)
     ChatMoreCmd::LoadMedia(src) => self.load_media(src)
     ChatMoreCmd::DownloadMedia(key, src, name) => self.download_media(key, src, name)
     ChatMoreCmd::LoadMediaRange(src, offset, length) => self.load_span(src, offset, length)
     ChatMoreCmd::ForgetMediaRange(src, offset) => {
       let k = comma_protocol::file_source_key(src) + "@" + offset.to_string()
+      if comma_protocol::file_source_owner(src) is comma_protocol::AttachmentOwner::HostStation(_) && x.spans_loading.contains(k) {
+        self.cancel_station_files("", media=k)
+      }
       let _ = self.span_remove_key(k)
       x.failed.remove(k)
     }
@@ -1805,13 +1821,13 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
       self.bump_chatx()
     }
     ChatMoreCmd::ReadMembers(ws, task) => {
-      let _ = self.chatx_json("GET", comma_protocol::collaboration_members_path(ws, task), None, ChatXReq::Roster(ws + "/" + task))
+      let _ = self.chatx_json("GET", comma_protocol::collaboration_members_path(ws, task), None, ChatXReq::Roster(ws + "/" + task, false))
     }
     ChatMoreCmd::AddPeople(ws, task, people) =>
       match comma_protocol::add_people_body(people.to_array()) {
         Ok(body) => {
           let k = "add:" + ws + "/" + task
-          if self.chatx_json("POST", comma_protocol::collaboration_members_path(ws, task), Some(body), ChatXReq::Roster(ws + "/" + task)) {
+          if self.chatx_json("POST", comma_protocol::collaboration_members_path(ws, task), Some(body), ChatXReq::Roster(ws + "/" + task, true)) {
             x.changes.set(k, SendState::Sending)
           }
           self.bump_chatx()
@@ -2106,29 +2122,25 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
     }
     ChatXReq::Forward(key) =>
       x.forwards.set(key, match r { Ok(_) => SendState::Sent; Err((c, _)) => SendState::SendFailed(c) })
-    ChatXReq::Roster(k) => {
+    ChatXReq::Roster(k, adding) => {
       let add = "add:" + k
       match r {
         Ok(v) =>
           match comma_protocol::decode_roster(v, "$") {
             Ok(roster) => {
               x.rosters.set(k, roster)
-              match x.changes.get(add) {
-                Some(SendState::Sending) => x.changes.set(add, SendState::Sent)
-                _ => ()
-              }
+              if adding { x.changes.set(add, SendState::Sent) }
             }
-            Err(_) =>
-              match x.changes.get(add) {
-                Some(SendState::Sending) => x.changes.set(add, SendState::SendFailed("bad_response"))
-                _ => ()
-              }
+            Err(_) => if adding { x.changes.set(add, SendState::SendFailed("bad_response")) }
           }
-        Err((c, _)) =>
-          match x.changes.get(add) {
-            Some(SendState::Sending) => x.changes.set(add, SendState::SendFailed(c))
-            _ => ()
+        Err((c, status)) => {
+          if adding {
+            x.changes.set(add, SendState::SendFailed(c))
+          } else if status == 403 || status == 404 {
+            // A refused roster read means no members. A failed invitation says nothing about the roster.
+            x.rosters.set(k, comma_protocol::Roster::{ members: [], open: false, limit: 0L, count: 0L })
           }
+        }
       }
     }
     ChatXReq::Removed(k) => {
@@ -2150,7 +2162,7 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
           }
         }
         if s2 > 0 {
-          let _ = self.chatx_json("GET", comma_protocol::collaboration_members_path(wt.slice(0, s2), wt.slice(s2 + 1, wt.length())), None, ChatXReq::Roster(wt))
+          let _ = self.chatx_json("GET", comma_protocol::collaboration_members_path(wt.slice(0, s2), wt.slice(s2 + 1, wt.length())), None, ChatXReq::Roster(wt, false))
         }
       }
     }

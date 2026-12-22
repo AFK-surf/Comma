@@ -288,3 +288,32 @@ test "session_history gate: near_top auto-loads older page without manual Load m
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::LoadSessionHistory("t-q4", "worker-q4-real", Some("cursor-0"))), "near_top auto-dispatched older page load")
   t.dispose()
 }
+
+test "timeline wheel zooms under the pointer" {
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(sample_rich_history_feed("t-q4", "worker-q4-real"))))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-q4", participant: "worker-q4-real", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  let lane = drawn_rect(t, msg("session_timeline_model"))
+  t.wheel(230.0, lane.1 + lane.3 / 2.0, -300.0)
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("session_timeline_zoom_all"), disabled=false) is Some(_), "wheel enabled All")
+  t.dispose()
+}
+
+test "timeline wheel keeps the pointer time, clamps pans and lets the outer page scroll at full width" {
+  let w = view::Wheel::{ x: 25.0, y: 0.0, wx: 125.0, wy: 0.0, w: 100.0, h: 50.0, dx: 0.0, dy: -300.0, mods: 0, at: 0.0 }
+  guard sh_wheel(0.0, 1.0, false, w) is Some(Some((lo, hi))) else { debug_assert(false, "zoom"); return }
+  debug_assert(hi - lo < 1.0 && (lo + (hi - lo) * 0.25 - 0.25).abs() < 0.000001, "25% anchor fixed")
+  debug_assert(sh_wheel(lo, hi, true, { ..w, dy: 600.0 }) == Some(None), "all")
+  let shift = view::Wheel::{ ..w, mods: ui::mod_shift_key }
+  let sideways = view::Wheel::{ ..w, dx: 450.0 }
+  debug_assert(sh_wheel(0.0, 1.0, false, shift) == None && sh_wheel(0.0, 1.0, false, sideways) == None, "neither pan consumes a full plot event")
+  debug_assert(sh_wheel(0.25, 0.75, true, shift) == Some(Some((0.0, 0.5))), "left edge")
+  debug_assert(sh_wheel(0.25, 0.75, true, sideways) == Some(Some((0.5, 1.0))), "right edge")
+  debug_assert(sh_wheel(0.25, 0.75, true, { ..shift, dy: 25.0 }) == Some(Some((0.375, 0.875))), "pan in visible units")
+}

@@ -117,6 +117,7 @@ pub enum StoreOp {
 /// each), where the station may be found (relays, `ip:port` addresses), the member credential it takes, and the
 /// request (`body` JSON, or none).
 pub struct MeshAskRequest {
+  pub file : Option[FileSlice]
   pub link : String
   pub station : String
   pub relays : Array[String]
@@ -152,6 +153,8 @@ pub enum Effect {
   // A file fetched and written where downloads go as its bytes arrive, never held whole (id, the GET, the file's
   // name): answered by `DownloadDone`; `Abort` stops it.
   Download(Int, HttpRequest, String)
+  // One station part, acknowledged with DownloadProgress or DownloadDone. Abort discards the partial.
+  SaveStationPart(Int, String, Int64, Int64, String)
   // A picture of the web read whole (id, its absolute `https://` address, the most bytes kept): a GET with no
   // credential, no cookie and no lease, to the address' own origin (`comma_protocol::web_image_address`), never the
   // API's; answered by `HttpDone` (a body past the bound fails `too_large`); `Abort` stops it.
@@ -382,6 +385,9 @@ pub enum CoreCmd {
   MarkHomeRead
   // --- The Inbox (inbox.pion); rows by id `<group>:<conversation>` ---
   // (Lists cross threads as `ImmArray`: a command is `Send`, comma_net's `NetEvent::Command` carries it.)
+  AheadLists
+  AheadTasks(ImmArray[String])
+  AheadHover(String, Bool)
   OpenInboxItem(String)
   MarkInboxRead(ImmArray[String])
   MarkInboxUnread(ImmArray[String])
@@ -442,6 +448,8 @@ pub enum CoreCmd {
   BrowserViewInput(comma_protocol::BrowserViewInput)
   // A file sent into the current workspace's files (drive_io.pion): its key (the host's, its answer's), its name and
   // its bytes.
+  UploadStationFile(String, String, String, String, String, Int64, ImmArray[Byte])
+  StartStationWithFiles(String, String, String, String, String, String, ImmArray[String])
   UploadGroupFile(String, String, ImmArray[Byte])
   // A file sent into a specific workspace's files (key, workspace id, name, bytes) so retries stay bound to the
   // workspace where the recording or upload originated even if the user switched workspaces.
@@ -473,6 +481,7 @@ pub enum CoreCmd {
   // files (name, the upload's key): one request once they are all in.
   SendAfterUploads(String, String, ImmArray[(String, String)])
   // --- Plugins and channels (plugins.pion) ---
+  Asc(String, String, String, String)
   OpenPlugins
   // An uninstall (`plugin.uninstall`): (workspace, plugin).
   UninstallPlugin(String, String)
@@ -569,6 +578,7 @@ pub enum CoreCmd {
   // A plain ask of a computer's station about its devices (station_duplex.pion `ask_screen_station`): its key, the
   // workspace ("" the current), the device, the method, the path and the body ("" none); closed as a stream is.
   AskScreenStation(String, String, String, String, String, String)
+  ChooseScreenQuality(String)
   OpenScreenView(String, String, String, String, ImmArray[(String, String)])
   // One debug action on a device's screen (screen_debug.pion, `screen-debug.ts`): its key, the workspace ("" the
   // current), the device, the screen (`android:…`, `simulator:…`), the action and its query (the screen's `instance`
@@ -651,6 +661,7 @@ pub enum CoreCmd {
   StartGuestSession
   BeginGuestSignUp
   // --- Desktop Voice Call (voice_call.pion) ---
+  ReadTaskSummaries(String, ImmArray[String])
   VoiceCall(VoiceCallCmd)
   LiveControl(LiveControlCmd)
   // --- Desktop Local Station / Connector / Local File Snapshots (local_station.pion) ---

@@ -6,6 +6,8 @@
 // (sidebar.pion `browser_partition_of`), kept by name so that a workspace's sign-ins can all be let go of: at
 // Settings › Browser's clear, and once a Team workspace is no longer the account's (browser-sidebar/partition-store.ts).
 
+import "ecma_string"
+
 ///|
 /// A link the app was opened with: Home, a task (its workspace, group and task ids), a Mini App's link token. A
 /// navigation hint only: the server authorizes what it names; none sends or grants anything on its own.
@@ -202,7 +204,7 @@ pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
   }
   if same_ci(host, "home") && bare == "/compose" && only(["text"]) {
     let text = param("text")
-    if js_trim(text) == "" || code_points(text) > launcher_compose_max {
+    if ecma_string::trim(text) == "" || code_points(text) > launcher_compose_max {
       return None
     }
     return Some(AppLink::LinkCompose(text))

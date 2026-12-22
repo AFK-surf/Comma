@@ -333,23 +333,50 @@ const fullE2eOnly = new Set([
   "synch-binary-smoke",
 ]);
 
+// Jobs that `push: main` may skip when `queue-reuse` confirms green same-SHA
+// Queue CI results and warm `refs/heads/main` caches. Release, mobile, desktop
+// packaging, website smoke, and E2E jobs are never reusable through this path.
+const queueReusableJobs = new Set([
+  "workflow-checks",
+  "typecheck-lint-format",
+  "unit-test",
+  "unit-node-linux",
+  "unit-jsdom",
+  "browser-component-test",
+  "build-web",
+]);
+
+const validReuseJobs = new Set(["queue-reuse", "changes"]);
+
 /**
  * Checks each client job's result against what the run asked of it. `fullE2e` is false for a pull request without
- * the `full-e2e` label: its full E2E and binary smoke jobs are expected to skip.
+ * the `full-e2e` label: its full E2E and binary smoke jobs are expected to skip. `reusedJobs` names allowlisted
+ * jobs skipped on `push: main` after the authorized `reuseJob` (`"queue-reuse"` or `"changes"`) succeeded and
+ * verified identical green Queue CI coverage.
  */
-export function validateClientGate(needs, { fullE2e = true } = {}) {
+export function validateClientGate(
+  needs,
+  { fullE2e = true, reusedJobs = [], reuseJob = "queue-reuse" } = {}
+) {
   const changes = needs.changes;
   if (!changes || changes.result !== "success") {
     return ["Client change detection did not succeed."];
   }
 
+  const reused =
+    validReuseJobs.has(reuseJob) && needs[reuseJob]?.result === "success"
+      ? new Set([...reusedJobs].filter((name) => queueReusableJobs.has(name)))
+      : new Set();
+
   const jobResults = Object.entries(needs)
-    .filter(([name]) => name !== "changes")
+    .filter(([name]) => name !== "changes" && name !== "queue-reuse")
     .map(([name, job]) => [name, job.result]);
   return jobResults.flatMap(([name, result]) => {
     const output = gateOutputs[name] ?? "client";
     const expected =
-      changes.outputs?.[output] === "true" && (fullE2e || !fullE2eOnly.has(name))
+      changes.outputs?.[output] === "true" &&
+      (fullE2e || !fullE2eOnly.has(name)) &&
+      !reused.has(name)
         ? "success"
         : "skipped";
     return result === expected

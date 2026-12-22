@@ -72,3 +72,15 @@ test "decode_task_worker: reads bound_worker and active state even when particip
   }
   debug_assert(decode_task_worker(tc_json("{\"type\":\"task_participant_statuses\",\"group_id\":\"g\",\"conversation_id\":\"t\",\"bound_worker\":{\"participant_id\":\"w1\"},\"participants\":[]}"), "$") is Err(_), "bound_worker requires name")
 }
+
+test "P-338 subscription funding choices survive status decoding" {
+  let status = fn(detail : String) {
+    match decode_conversation_event(tc_json("{\"type\":\"participant_status\",\"conversation_id\":\"t\",\"participant_id\":\"w\",\"state\":\"error\",\"issue\":\"quota_exhausted\",\"issue_detail\":" + detail + "}"), "$") {
+      Ok(e) => e.participant_status
+      Err(_) => None
+    }
+  }
+  let available = status("{\"profile_id\":\"p1\",\"credits\":true}")
+  debug_assert(available != None && available != status("{\"profile_id\":\"p1\",\"credits\":false}"), "P-338 credit eligibility")
+  debug_assert(available != status("{\"profile_id\":\"p2\",\"credits\":true}"), "P-338 profile identity")
+}

@@ -1558,6 +1558,7 @@ defmodule CommaWeb.ProactiveResearchTest do
         "automatic" => true,
         "account_id" => "ca-slack",
         "state" => "active",
+        "home_message_id" => "msg-k1",
         "subject" => "Staging deploy finished #101",
         "channel" => "#deploy-bot",
         "source_url" => "https://acme.slack.com/archives/C1/p1",
@@ -1571,6 +1572,7 @@ defmodule CommaWeb.ProactiveResearchTest do
         "automatic" => true,
         "account_id" => "ca-slack",
         "state" => "active",
+        "home_message_id" => "msg-k2",
         "subject" => "Staging deploy finished #102",
         "channel" => "#deploy-bot",
         "source_url" => "https://acme.slack.com/archives/C1/p2",
@@ -1584,6 +1586,7 @@ defmodule CommaWeb.ProactiveResearchTest do
         "automatic" => true,
         "account_id" => "ca-slack",
         "state" => "active",
+        "home_message_id" => "msg-k2b",
         "subject" => "Staging deploy finished #103",
         "channel" => "#deploy-bot",
         "source_url" => "https://acme.slack.com/archives/C1/p2b",
@@ -3209,5 +3212,136 @@ defmodule CommaWeb.ProactiveResearchTest do
     refute "web_read" in List.wrap(allowed_sources)
     assert_received {:memory_called, "PR #1"}
     refute_received {:web_read_called, _}
+  end
+
+  test "ProactiveResearch projects GitHub assignees and ProactiveEvidence.changed_entries detects head_sha, comments_count, and assignees changes" do
+    # 1. ProactiveEvidence.read/2 projects assignees and comments_count on GitHub issues/PRs.
+    pr_url = "https://github.com/acme/console/pull/404"
+
+    targets =
+      ProactiveEvidence.targets(%{
+        "url" => pr_url,
+        "toolkit" => "github",
+        "title" => "Fix retry backoff"
+      })
+
+    [pr_entry] =
+      ProactiveEvidence.read(targets, fn :github, _req_url ->
+        {:ok,
+         %{
+           "html_url" => pr_url,
+           "title" => "Fix retry backoff",
+           "state" => "open",
+           "merged" => false,
+           "draft" => false,
+           "user" => %{"login" => "maya"},
+           "assignees" => [%{"login" => "lin"}, %{"login" => "sam"}],
+           "head" => %{"sha" => "sha-aaa111"},
+           "comments" => 2
+         }}
+      end)
+
+    assert pr_entry["assignees"] == ["lin", "sam"]
+    assert pr_entry["comments_count"] == 2
+    assert pr_entry["head_sha"] == "sha-aaa111"
+
+    # Unchanged signature (including reordered assignees) produces no diff.
+    assert ProactiveEvidence.changed_entries([pr_entry], [pr_entry]) == []
+
+    assert ProactiveEvidence.changed_entries(
+             [pr_entry],
+             [Map.put(pr_entry, "assignees", ["sam", "lin"])]
+           ) == []
+
+    # Detecting head_sha, synchronized comment count, and assignee set mutations.
+    assert [_] =
+             ProactiveEvidence.changed_entries(
+               [pr_entry],
+               [Map.put(pr_entry, "head_sha", "sha-bbb222")]
+             )
+
+    assert [_] =
+             ProactiveEvidence.changed_entries(
+               [pr_entry],
+               [pr_entry |> Map.put("comments_count", 3) |> Map.put("comments", 3)]
+             )
+
+    assert [_] =
+             ProactiveEvidence.changed_entries(
+               [pr_entry],
+               [Map.put(pr_entry, "assignees", ["lin"])]
+             )
+
+    # Fallback to single `assignee.login` when `assignees` is empty.
+    [issue_entry] =
+      ProactiveEvidence.read(
+        ProactiveEvidence.targets(%{
+          "url" => "https://github.com/acme/console/issues/405",
+          "toolkit" => "github",
+          "title" => "Track quota"
+        }),
+        fn :github, _req_url ->
+          {:ok,
+           %{
+             "html_url" => "https://github.com/acme/console/issues/405",
+             "title" => "Track quota",
+             "state" => "open",
+             "user" => %{"login" => "maya"},
+             "assignee" => %{"login" => "lin"},
+             "comments" => 1
+           }}
+        end
+      )
+
+    assert issue_entry["assignees"] == ["lin"]
+    assert issue_entry["comments_count"] == 1
+
+    # 2. ProactiveResearch.from_replay/1 exercises format_github_issue/3 for assignees list and assignee.login fallback.
+    replay_env =
+      ProactiveResearch.from_replay(%{
+        "github_issues" => [
+          %{
+            "repo" => "acme/console",
+            "number" => 404,
+            "issue" => %{
+              "html_url" => pr_url,
+              "title" => "Fix retry backoff",
+              "state" => "open",
+              "merged" => false,
+              "user" => %{"login" => "maya"},
+              "assignees" => [%{"login" => "lin"}, %{"login" => "sam"}],
+              "head" => %{"sha" => "sha-aaa111"},
+              "comments" => 2
+            },
+            "recent_comments" => []
+          },
+          %{
+            "repo" => "acme/console",
+            "number" => 405,
+            "issue" => %{
+              "html_url" => "https://github.com/acme/console/issues/405",
+              "title" => "Track quota",
+              "state" => "open",
+              "user" => %{"login" => "maya"},
+              "assignee" => %{"login" => "lin"},
+              "comments" => 1
+            },
+            "recent_comments" => []
+          }
+        ]
+      })
+
+    assert [
+             %{"source" => "github_issue", "matches" => [%{"assignees" => ["lin", "sam"]}]},
+             %{"source" => "github_issue", "matches" => [%{"assignees" => ["lin"]}]}
+           ] =
+             ProactiveResearch.run(
+               [
+                 %{"source" => "github_issue", "query" => "acme/console#404"},
+                 %{"source" => "github_issue", "query" => "acme/console#405"}
+               ],
+               replay_env,
+               allowed_sources: ~w(github_issue)
+             )
   end
 end

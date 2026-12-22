@@ -544,17 +544,20 @@ pub fn read_task_run(v : json::Json) -> Option[TaskRunInfo] {
 }
 
 // A Worker session of a Task several sessions work on (`commaWorkerSessionSchema`, api-schemas.ts:513): its
-// participant, its label, its model and runtime ("" not said), whether it is the primary one, its state (`active`,
-// `waiting`, `error`, `stopped`) and what it does now.
+// participant, its mention handle, its label, its model and runtime ("" not said), whether it is the primary one, its
+// state (`active`, `waiting`, `error`, `stopped`), what it does now, and whether it has been live (none of one only set
+// up yet: WorkerSessionsRoster.tsx `hasWorkerSessionLiveState`).
 #derive(Eq)
 pub struct WorkerSessionInfo {
   pub participant_id : String
+  pub slot : String
   pub label : String
   pub model : String
   pub runtime : String
   pub primary : Bool
   pub state : String
   pub status : String
+  pub live : Bool
 }
 
 // The run and Worker sessions a `task_participant_statuses` event says of its Task (`commaTaskParticipantStatusesSchema`
@@ -575,12 +578,14 @@ pub fn read_task_run_event(v : json::Json) -> Option[(String, Option[TaskRunInfo
         }
         sessions.push(WorkerSessionInfo::{
           participant_id: id,
+          slot: str_in(x, "slot"),
           label: str_in(x, "label"),
           model: str_in(x, "model"),
           runtime: str_in(x, "runtime"),
           primary: match x.get("is_primary") { Some(json::Json::Bool(b)) => b; _ => false },
           state,
           status: str_in(x, "status"),
+          live: x.get("subscribed") is Some(json::Json::Bool(true)) || state != "stopped" || str_in(x, "status") != "" || feed_num(x, "updated_at") is Some(_) || str_in(x, "issue") != "",
         })
       }
     }

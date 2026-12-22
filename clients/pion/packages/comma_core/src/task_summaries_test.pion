@@ -1,0 +1,36 @@
+test "Desktop surfaces: a task reload drops stale replies, bounds the cache and scopes its keys" {
+  let h = vc_signed_in_host(team=true)
+  let path = "/v1/comma/groups/grp_1/task-summaries?ids="
+  h.cmd(CoreCmd::ReadTaskSummaries("grp_1", ["old"].to_imm()))
+  let mut pending = -1
+  for req in h.waiting() {
+    if req.req.path == path + "old" { pending = req.id }
+  }
+  debug_assert(pending >= 0, "pending before reload")
+  h.core.refresh_task_summaries()
+  h.cmd(CoreCmd::ReadTaskSummaries("grp_1", ["old"].to_imm()))
+  h.answer_id(pending,200,[],"{\"data\":[]}".to_bytes())
+  debug_assert(!h.core.task_summary_answered("grp_1","old"), "stale response cannot complete the new lookup")
+  debug_assert(h.respond("GET",path + "old",200,"{\"data\":[]}"), "reloaded")
+  debug_assert(h.core.task_summary_answered("grp_1","old") && !h.core.task_summary_requested("grp_t","old"), "group scoped")
+  let ids : Array[String] = []
+  for i in 0..<1001 { ids.push("id\{i}") }
+  h.cmd(CoreCmd::ReadTaskSummaries("grp_1", ids.to_imm()))
+  debug_assert(h.core.tasks.summaries.known.length() == 1000 && !h.core.task_summary_requested("grp_1","id999"), "bounded queue and answers")
+}
+
+test "Desktop surfaces: hosted tasks stay local and a timed out summary stays unanswered until reload" {
+  let h = vc_signed_in_host(team=true)
+  let hosted = "station:st1:th1"
+  let path = "/v1/comma/groups/grp_1/task-summaries?ids=remote"
+  h.cmd(CoreCmd::ReadTaskSummaries("grp_1", [hosted, "remote"].to_imm()))
+  debug_assert(!h.core.task_summary_requested("grp_1", hosted), "never queued a hosted id")
+  h.advance(15001L)
+  debug_assert(!h.core.task_summary_answered("grp_1", "remote"), "a timeout is no answer")
+  h.cmd(CoreCmd::ReadTaskSummaries("grp_1", ["remote"].to_imm()))
+  debug_assert(h.core.tasks.summaries.serial == 0, "no immediate retry")
+  h.core.refresh_task_summaries()
+  h.cmd(CoreCmd::ReadTaskSummaries("grp_1", ["remote"].to_imm()))
+  debug_assert(h.respond("GET", path, 200, "{\"data\":[]}"), "asked again")
+  debug_assert(h.core.task_summary_answered("grp_1", "remote"), "an omission is an answer")
+}

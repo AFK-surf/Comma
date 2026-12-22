@@ -575,40 +575,40 @@ test "store: interrupted CKV1 migration recovers cleanly from stale temp file an
 // `wal_autocheckpoint=0` and a second committed batch, so that batch is only in KILLED_WAL's one frame and no `-shm`
 // is left. Hex, `z<4 hex digits>` a run of that many zero bytes.
 let C_SQLITE_WAL_CLEAN : String =
-  "53514c69746520666f726d61742033001000020200402020z000302z000302z000b01z000304z000b01z002302002e99b00dz0003010fa" +
-  "1000fa1z0f335d01071711110181257461626c656b766b7602435245415445205441424c45206b7620286b2054455854205052494d4152" +
-  "59204b4559204e4f54204e554c4c2c20762054455854204e4f54204e554c4c2920574954484f555420524f5749440az0003050e9d000ed" +
-  "f0e9d0f730f310f0fz0e8b41033363616363743a755f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f3122" +
-  "2c226e616d65223a22e8aebee8aea1e7bb84227d5d7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5" +
-  "bdefbc8ce4b896e7958c20f09f8c8f21034115636f6d6d612e6c65676163792d73657474696e67732d646f6e65747275654103375f636f" +
-  "6d6d612e636c69656e742d73657474696e67737b226c6f63616c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08f" +
-  "e99ba8227d810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c226461726b225d2c5b22757361676541" +
-  "6e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f727463757473222c22676f2d7461736b733d2d225d" +
-  "2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
+"53514c69746520666f726d61742033001000020200402020z000302z000302z000b01z000304z000b01z002302002e99b00dz0003010fa" +
+"1000fa1z0f335d01071711110181257461626c656b766b7602435245415445205441424c45206b7620286b2054455854205052494d4152" +
+"59204b4559204e4f54204e554c4c2c20762054455854204e4f54204e554c4c2920574954484f555420524f5749440az0003050e9d000ed" +
+"f0e9d0f730f310f0fz0e8b41033363616363743a755f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f3122" +
+"2c226e616d65223a22e8aebee8aea1e7bb84227d5d7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5" +
+"bdefbc8ce4b896e7958c20f09f8c8f21034115636f6d6d612e6c65676163792d73657474696e67732d646f6e65747275654103375f636f" +
+"6d6d612e636c69656e742d73657474696e67737b226c6f63616c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08f" +
+"e99ba8227d810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c226461726b225d2c5b22757361676541" +
+"6e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f727463757473222c22676f2d7461736b733d2d225d" +
+"2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
 
 let C_SQLITE_WAL_KILLED : String =
-  "53514c69746520666f726d61742033001000020200402020z000302z000302z000b01z000304z000b01z002302002e99b00dz0003010fa" +
-  "1000fa1z0f335d01071711110181257461626c656b766b7602435245415445205441424c45206b7620286b2054455854205052494d4152" +
-  "59204b4559204e4f54204e554c4c2c20762054455854204e4f54204e554c4c2920574954484f555420524f5749440az0003050e9d000ed" +
-  "f0e9d0f730f310f0fz0e8b41033363616363743a755f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f3122" +
-  "2c226e616d65223a22e8aebee8aea1e7bb84227d5d7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5" +
-  "bdefbc8ce4b896e7958c20f09f8c8f21034115636f6d6d612e6c65676163792d73657474696e67732d646f6e65747275654103375f636f" +
-  "6d6d612e636c69656e742d73657474696e67737b226c6f63616c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08f" +
-  "e99ba8227d810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c226461726b225d2c5b22757361676541" +
-  "6e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f727463757473222c22676f2d7461736b733d2d225d" +
-  "2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
+"53514c69746520666f726d61742033001000020200402020z000302z000302z000b01z000304z000b01z002302002e99b00dz0003010fa" +
+"1000fa1z0f335d01071711110181257461626c656b766b7602435245415445205441424c45206b7620286b2054455854205052494d4152" +
+"59204b4559204e4f54204e554c4c2c20762054455854204e4f54204e554c4c2920574954484f555420524f5749440az0003050e9d000ed" +
+"f0e9d0f730f310f0fz0e8b41033363616363743a755f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f3122" +
+"2c226e616d65223a22e8aebee8aea1e7bb84227d5d7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5" +
+"bdefbc8ce4b896e7958c20f09f8c8f21034115636f6d6d612e6c65676163792d73657474696e67732d646f6e65747275654103375f636f" +
+"6d6d612e636c69656e742d73657474696e67737b226c6f63616c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08f" +
+"e99ba8227d810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c226461726b225d2c5b22757361676541" +
+"6e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f727463757473222c22676f2d7461736b733d2d225d" +
+"2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
 
 let C_SQLITE_WAL_KILLED_WAL : String =
-  "377f0682002de218000010z0004019f94a1210cbd9bacf78897b25d0c2c63z000302z0003029f94a1210cbd9bacf9673429290054950a0" +
-  "f3100070e19000e6d0edf0e9d0f730e190f0f0f4bz0e035304378101636f6d6d612e636c69656e742d73657474696e67737b226c6f6361" +
-  "6c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08fe99ba8222c22666f6e7453697a65223a22e5a4a7227d2f032f" +
-  "43616363743a755f313a636861743a635f315b22e58faae59ca82057414c20e9878ce79a84e6b688e681af225d41033363616363743a75" +
-  "5f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f31222c226e616d65223a22e8aebee8aea1e7bb84227d5d" +
-  "7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5bdefbc8ce4b896e7958c20f09f8c8f21034115636f" +
-  "6d6d612e6c65676163792d73657474696e67732d646f6e6574727565z00031az00162703313177616c3a6f6e6c793ae4b8ade69687e994" +
-  "aee5bcbae69d80e5898de5b7b2e68f90e4baa4810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c2264" +
-  "61726b225d2c5b227573616765416e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f72746375747322" +
-  "2c22676f2d7461736b733d2d225d2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
+"377f0682002de218000010z0004019f94a1210cbd9bacf78897b25d0c2c63z000302z0003029f94a1210cbd9bacf9673429290054950a0" +
+"f3100070e19000e6d0edf0e9d0f730e190f0f0f4bz0e035304378101636f6d6d612e636c69656e742d73657474696e67737b226c6f6361" +
+"6c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08fe99ba8222c22666f6e7453697a65223a22e5a4a7227d2f032f" +
+"43616363743a755f313a636861743a635f315b22e58faae59ca82057414c20e9878ce79a84e6b688e681af225d41033363616363743a75" +
+"5f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f31222c226e616d65223a22e8aebee8aea1e7bb84227d5d" +
+"7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5bdefbc8ce4b896e7958c20f09f8c8f21034115636f" +
+"6d6d612e6c65676163792d73657474696e67732d646f6e6574727565z00031az00162703313177616c3a6f6e6c793ae4b8ade69687e994" +
+"aee5bcbae69d80e5898de5b7b2e68f90e4baa4810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c2264" +
+"61726b225d2c5b227573616765416e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f72746375747322" +
+"2c22676f2d7461736b733d2d225d2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
 
 fn c_sqlite_clean_rows() -> Array[(String, String)] {
   [
@@ -718,5 +718,197 @@ test "store: a WAL cache C SQLite was killed over (commits only in -wal, no -shm
   debug_assert(!fs_exists(world, path + "-shm"), "no -shm, as after the old app was killed and its machine restarted")
   c_sqlite_upgrade_holds(world, path, c_sqlite_killed_rows(), "killed C SQLite WAL cache")
   cleanup_sqlite(path)
+  let _ = remove_scratch_dir(dir)
+}
+
+fn must_open_raw(w : World, path : String) -> SqliteStore {
+  match open_raw_sqlite(w, path) {
+    Ok(s) => s
+    Err(e) => abort(e)
+  }
+}
+
+fn failed_commit(w : World, delay : Bool) -> Unit {
+  let dir = scratch_dir("comma_store_io")
+  let path = dir + "/cache.sqlite"
+  let seed = must_open_raw(w, path)
+  debug_assert(seed.put("before", "saved").is_ok(), "seed")
+  seed.close()
+  // Remove the checkpointed WAL before reopening so no handle refers to it.
+  let wal = path + "-wal"
+  if fs_exists(w, wal) { debug_assert(fs_size(w, wal) == 0L && fs_remove(w, wal), "remove empty WAL") }
+  let s = must_open_raw(w, path)
+  debug_assert(s.db.exec_all("BEGIN IMMEDIATE; INSERT INTO kv VALUES('lost', 'x');").is_ok(), "stage")
+  // Block WAL creation at commit without renaming the open database's directory on Windows.
+  let block = wal + "/block"
+  debug_assert(fs_mkdir_p(w, wal) && fs_write_bytes(w, block, "x".to_bytes()).is_ok(), "block WAL")
+  let commit = s.db.exec("COMMIT")
+  let probe = s.db.exec("BEGIN")
+  let failed = if delay { s.put("blocked", "x") } else { Ok(()) }
+  debug_assert(fs_remove(w, block) && remove_scratch_dir(wal), "unblock WAL")
+  debug_assert(commit.is_err(), "WAL commit failed")
+  match probe {
+    Err(e) => debug_assert(e.message.contains("must be reopened"), e.message)
+    Ok(_) => abort("expected a failed connection")
+  }
+  if delay {
+    debug_assert(failed.is_err() && !s.on_device(), "reopen failed while still unavailable")
+    debug_assert(s.get("before") == Some("saved"), "read recovers after a failed reopen")
+    debug_assert(s.put("after", "ok").is_ok(), "write recovers")
+  } else {
+    debug_assert(s.put("after", "ok").is_ok(), "retry this write on a fresh handle")
+  }
+  debug_assert(s.batch([StoreWrite::Put("batch", "ok")]).is_ok(), "batch recovers")
+  debug_assert(all_of(s).length() == 3, "only committed rows")
+  s.close()
+  cleanup_sqlite(path)
+  let _ = remove_scratch_dir(dir)
+}
+
+test "store: after a failed commit the first write retries immediately" (w : World) {
+  failed_commit(w, false)
+}
+
+test "store: after a failed commit and failed reopen the next call can recover" (w : World) {
+  failed_commit(w, true)
+}
+
+test "store: quarantine a malformed middle leaf and keep writing across launches" (w : World) {
+  let dir = scratch_dir("comma_store_leaf")
+  let path = dir + "/cache.sqlite"
+  let s = must_open_raw(w, path)
+  let writes : Array[StoreWrite] = []
+  for i in 0..<1200 {
+    writes.push(StoreWrite::Put("key" + i.to_string(), "abcdefghijklmnopqrstuvwx"))
+  }
+  debug_assert(s.batch(writes).is_ok(), "seed many pages")
+  s.close()
+  let bytes = match fs_read_bytes(w, path) {
+    Ok(b) => b
+    Err(_) => abort("read seed")
+  }
+  let page = bytes[16].to_int() * 256 + bytes[17].to_int()
+  let offset = bytes.length() / page / 2 * page
+  debug_assert(offset > page && bytes[offset].to_int() == 10, "middle index leaf")
+  bytes[offset] = (0).to_byte()
+  debug_assert(fs_write_bytes(w, path, bytes).is_ok(), "damage leaf")
+  let bad = must_open_raw(w, path)
+  match bad.entries() {
+    Err(why) => debug_assert(why.contains("(11:"), why)
+    Ok(_) => abort("expected scan failure")
+  }
+  let mut damaged = ""
+  for i in 0..<1200 {
+    let key = "key" + i.to_string()
+    if lookup(bad.db, key).is_err() {
+      damaged = key
+      break
+    }
+  }
+  debug_assert(damaged != "", "a lookup fails on the damaged leaf")
+  bad.close()
+  let keys = [("key0", Some("wrong")), ("absent", Some("wrong")), (damaged, Some("unknown"))]
+  let tmp = path + ".recover.tmp"
+  debug_assert(fs_mkdir_p(w, tmp) && fs_write_bytes(w, tmp + "/block", bytes).is_ok(), "block staging")
+  debug_assert(fs_write_bytes(w, path + "-journal", "sidecar".to_bytes()).is_ok(), "seed sidecar")
+  let sidecars = fn() -> Array[Option[Bytes]] {
+    let out : Array[Option[Bytes]] = []
+    for suffix in ["-wal", "-shm", "-journal"] {
+      match fs_read_bytes_if_exists(w, path + suffix) {
+        Ok(b) => out.push(b)
+        Err(_) => abort("cannot check " + suffix)
+      }
+    }
+    out
+  }
+  let before = sidecars()
+  let (blocked, failed) = read_cache(w, path, keys, fn(_line) { () })
+  blocked.close()
+  debug_assert(failed.is_err() && !fs_exists(w, path + ".corrupt"), "stage before quarantine")
+  debug_assert(sidecars() == before, "sidecars unchanged")
+  debug_assert(fs_read_bytes(w, path) is Ok(original) && original == bytes, "original unchanged")
+  debug_assert(fs_remove(w, tmp + "/block") && remove_scratch_dir(tmp), "unblock staging")
+  let logs : Array[String] = []
+  let (repaired, read) = read_cache(w, path, keys, fn(line) { logs.push(line) })
+  debug_assert(logs.contains("cache: unreadable rescue keys: " + damaged), "name only failed lookups")
+  debug_assert(repaired.get(damaged) == Some("unknown") && repaired.get("absent").is_none(), "fallback only on error")
+  debug_assert(read.is_ok(), "cold read succeeds")
+  debug_assert(repaired.on_device() && repaired.entries().is_ok(), "whole again")
+  debug_assert(repaired.get("key0") == Some("abcdefghijklmnopqrstuvwx"), "recover a readable key")
+  debug_assert(repaired.put("new", "saved").is_ok(), "write again")
+  repaired.close()
+  let next = open_cache(w, path)
+  debug_assert(next.get("new") == Some("saved"), "survives restart")
+  next.close()
+  match fs_read_bytes(w, path + ".corrupt") {
+    Ok(b) => debug_assert(b == bytes, "original bytes retained")
+    Err(_) => abort("missing backup")
+  }
+  cleanup_sqlite(path)
+  cleanup_sqlite(path + ".corrupt")
+  cleanup_sqlite(tmp)
+  let _ = remove_scratch_dir(dir)
+}
+
+test "store: quarantine keeps sidecars together without overwriting a backup" (w : World) {
+  let dir = scratch_dir("comma_store_sidecars")
+  let path = dir + "/cache.sqlite"
+  let prior = path + ".corrupt"
+  debug_assert(fs_write_bytes(w, prior + "-wal", "old".to_bytes()).is_ok(), "prior backup")
+  for suffix in ["", "-shm", "-wal", "-journal"] {
+    debug_assert(fs_write_bytes(w, path + suffix, ("db" + suffix).to_bytes()).is_ok(), "fixture")
+  }
+  let backup = match quarantine(w, path) {
+    Ok(b) => b
+    Err(e) => abort(e)
+  }
+  debug_assert(backup == prior + ".1", "reserve the whole family")
+  for suffix in ["", "-shm", "-wal", "-journal"] {
+    debug_assert(!fs_exists(w, path + suffix), "no old sidecars under the active name")
+    match fs_read_bytes(w, backup + suffix) {
+      Ok(b) => debug_assert(b.to_string() == "db" + suffix, "backup bytes")
+      Err(_) => abort("missing backup file")
+    }
+  }
+  match fs_read_bytes(w, prior + "-wal") {
+    Ok(b) => debug_assert(b.to_string() == "old", "previous backup unchanged")
+    Err(_) => abort("missing prior backup")
+  }
+  cleanup_sqlite(backup)
+  cleanup_sqlite(prior)
+  let _ = remove_scratch_dir(dir)
+}
+
+test "store: a restart between quarantine and rename installs the staged cache" (w : World) {
+  let dir = scratch_dir("comma_store_interrupted")
+  let path = dir + "/cache.sqlite"
+  let tmp = path + ".recover.tmp"
+  debug_assert(stage_cache(w, tmp, [StoreWrite::Put("prefs", "saved")]).is_ok(), "stage recovery")
+  let s = open_cache(w, path)
+  debug_assert(s.get("prefs") == Some("saved") && !fs_exists(w, tmp), "installed without creating an empty cache")
+  s.close()
+  cleanup_sqlite(path)
+  cleanup_sqlite(tmp)
+  let _ = remove_scratch_dir(dir)
+}
+
+test "restart isolates an unreadable staged replacement and opens a durable cache" (w : World) {
+  let dir = scratch_dir("comma_store_bad_stage")
+  let path = dir + "/cache.sqlite"
+  let tmp = path + ".recover.tmp"
+  let bad = "interrupted replacement".to_bytes()
+  debug_assert(fs_write_bytes(w, tmp, bad).is_ok(), "write broken stage")
+  let lines : Array[String] = []
+  let (s, rows) = read_cache(w, path, [("consent", Some("silent"))], fn(line) { lines.push(line) })
+  debug_assert(s.on_device() && rows.is_ok() && s.put("prefs", "saved").is_ok(), "fresh durable cache")
+  debug_assert(s.get("consent") == Some("silent"), "lost consent stays silent")
+  s.close()
+  debug_assert(lines.join("\n").contains(tmp + ".corrupt") && !fs_exists(w, tmp), "logged quarantine")
+  debug_assert(fs_read(w, tmp + ".corrupt") == Ok("interrupted replacement"), "preserved original")
+  let again = open_cache(w, path)
+  debug_assert(again.get("prefs") == Some("saved"), "second boot")
+  again.close()
+  cleanup_sqlite(path)
+  cleanup_sqlite(tmp + ".corrupt")
   let _ = remove_scratch_dir(dir)
 }

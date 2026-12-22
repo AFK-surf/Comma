@@ -57,3 +57,60 @@ test "screen asks: a refusal is the station's code and words, out of reach is un
   h.cmd(CoreCmd::AskScreenStation("e", "", "dev_1", "POST", "/screens/start", ""))
   debug_assert(sa_view(h, "e").error == "invalid", "a start with nothing to start")
 }
+
+test "screen posture choices follow hinge capability, not a device name" {
+  let caps = json::Json::obj([("hinge", json::Json::Bool(true))])
+  let item = json::Json::obj([("capabilities", caps)])
+  debug_assert(listed_screen("simulator:A", item).poses == ["coverPortrait", "coverLandscape", "tent", "laptop", "innerLandscape", "innerPortrait"], "all six in menu order")
+  debug_assert(listed_screen("display", item).poses.length() == 0, "no hinge on a display")
+}
+
+test "screen quality belongs to the account and rejects unknown values" {
+  let h = signed_in_host()
+  debug_assert(h.core.screen_quality() == "auto", "initial choice")
+  h.cmd(CoreCmd::ChooseScreenQuality("original"))
+  h.cmd(CoreCmd::ChooseScreenQuality("unknown"))
+  debug_assert(h.core.screen_quality() == "original", "valid choice kept")
+  h.cmd(CoreCmd::ChooseScreenQuality("auto"))
+  debug_assert(h.core.screen_quality() == "auto", "automatic again")
+}
+
+test "screen: quality: kept across a restart, an illegal stored value is auto, gone at sign out" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::ChooseScreenQuality("hd"))
+  let mut key = ""
+  for k in h.store.keys() { if k.ends_with("screens:quality") { key = k } }
+  debug_assert(h.store.get(key) == Some("\"hd\""), "stored")
+  let restored = FakeHost::new(test_host_info())
+  restored.store.set(key, h.store.get(key).unwrap_or(""))
+  restored.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  restored.start()
+  debug_assert(restored.core.screen_quality() == "hd", "restored")
+  h.core.kept.set(key, "\"4k\"")
+  debug_assert(h.core.screen_quality() == "auto", "illegal")
+  h.core.kept.set(key, "{bad")
+  debug_assert(h.core.screen_quality() == "auto", "not JSON")
+  h.cmd(CoreCmd::ChooseScreenQuality("smooth"))
+  debug_assert(h.core.screen_quality() == "smooth", "chosen over an illegal one")
+  h.core.account_key = "u_other"
+  debug_assert(h.core.screen_quality() == "auto", "another account")
+  h.core.account_key = "u_1"
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.screen_quality() == "auto" && h.store.get(key) is None, "signed out: \{h.core.screen_quality()}")
+  h.cmd(CoreCmd::ChooseScreenQuality("hd"))
+  debug_assert(h.core.screen_quality() == "auto", "no account: refused")
+}
+
+test "screen: via: read in the stream's own workspace after another is selected" {
+  let h = signed_in_host()
+  let id = dx_asked(h, "v1")
+  h.mesh_head(id, 200, [])
+  let ep = h.core.stations.mesh_epoch
+  h.mesh_via("mac-1@ws_1", "relay", epoch=ep)
+  h.mesh_via("mac-1@ws_2", "direct", epoch=ep)
+  debug_assert(h.core.screen_via("v1") == "relay", "own: \{h.core.screen_via("v1")}")
+  h.core.current_workspace = Some("ws_2")
+  debug_assert(h.core.screen_via("v1") == "relay", "after a switch: \{h.core.screen_via("v1")}")
+  h.mesh_via("mac-1@ws_1", "", epoch=ep)
+  debug_assert(h.core.screen_via("v1") == "" && h.core.screen_via("nope") == "", "gone")
+}

@@ -2,6 +2,7 @@
 // `usageSchema`; router.ex `…/coding/sessions/:task/history`, CommaWeb.Coding.Endpoints): a page of its Session's
 // transcript entries as its station reads them, made into items, with what its model calls used.
 
+import "ecma_string"
 import "json"
 
 ///|
@@ -322,7 +323,7 @@ fn step_of(id : String, tool : String, hint : String, kind : String, body : Stri
 fn shell_stripped(command : String) -> String {
   let gap = fn(from : Int) -> Int {
     let mut j = from
-    while j < command.length() && is_space(command.code_unit_at(j)) {
+    while j < command.length() && ecma_string::is_white_space(command.code_unit_at(j)) {
       j += 1
     }
     j
@@ -344,7 +345,7 @@ fn shell_stripped(command : String) -> String {
 // (an apply_patch's text: whether it is one)
 fn is_patch(text : String) -> Bool {
   let mut i = 0
-  while i < text.length() && is_space(text.code_unit_at(i)) {
+  while i < text.length() && ecma_string::is_white_space(text.code_unit_at(i)) {
     i += 1
   }
   text.slice(i, text.length()).starts_with("*** Begin Patch")

@@ -14,8 +14,8 @@ defmodule BridgeForTeams.SourcedContext.Grounding do
   produced only after BFT Triage has revalidated its Salix source authority.
   The capability binds the active organization, project, Agent caller, Slack
   destination, connect generation, and fixed audience scope.
-  `ground_for_project_agent/4` is the separate source-neutral path for the
-  exact active project Agent used by Salix runtime retrieval. The generic
+  `ground_for_project_agent/4` is an internal entry point for tests that
+  verify the capability of the active project Agent. The generic
   `ground_for_agent/3` remains an internal/test seam and must not be wired into
   a live request path that lacks one of those capabilities.
 
@@ -271,17 +271,6 @@ defmodule BridgeForTeams.SourcedContext.Grounding do
       observer when is_function(observer, 1) -> observer.(candidates)
       _other -> :ok
     end
-  end
-
-  @doc "Merge the existing ProjectKnowledge result with the sourced-context overlay."
-  @spec merge_results({:ok, map()} | {:error, term()}, {:ok, map()} | :none | {:error, term()}) ::
-          {:ok, map()} | {:error, term()}
-  def merge_results(base, :none), do: base
-  def merge_results(base, {:error, _overlay_reason}), do: base
-  def merge_results({:error, reason}, _overlay), do: {:error, reason}
-
-  def merge_results({:ok, base}, {:ok, overlay}) do
-    merge_resolved_results(base, overlay)
   end
 
   # Import runs are provenance/rollback units, not separately stacked context
@@ -733,59 +722,6 @@ defmodule BridgeForTeams.SourcedContext.Grounding do
   defp knowledge_kind_rank(:project), do: 1
   defp knowledge_kind_rank(:decision), do: 2
   defp knowledge_kind_rank(:context), do: 3
-
-  defp merge_resolved_results(base, overlay) do
-    statuses = {value(base, :status), value(overlay, :status)}
-
-    cond do
-      :incomplete in Tuple.to_list(statuses) ->
-        {:ok, empty_result(:incomplete)}
-
-      :ambiguous in Tuple.to_list(statuses) ->
-        {:ok, empty_result(:ambiguous)}
-
-      value(base, :status) == :unknown ->
-        {:ok, overlay}
-
-      value(overlay, :status) == :unknown ->
-        {:ok, base}
-
-      value(base, :status) == :resolved and value(overlay, :status) == :resolved ->
-        merge_two_resolved(base, overlay)
-
-      true ->
-        {:ok, empty_result(:unknown)}
-    end
-  end
-
-  defp merge_two_resolved(base, overlay) do
-    entities = value(base, :entities, []) ++ value(overlay, :entities, [])
-    facts = value(base, :facts, []) ++ value(overlay, :facts, [])
-
-    alias_targets =
-      Enum.group_by(entities, &normalize_alias(value(&1, :matched_alias)), fn entity ->
-        {value(entity, :kind), value(entity, :id)}
-      end)
-
-    cond do
-      Enum.any?(alias_targets, fn {_alias, keys} -> length(Enum.uniq(keys)) > 1 end) ->
-        {:ok, empty_result(:ambiguous)}
-
-      length(entities) > 20 or length(facts) > 20 ->
-        {:ok, empty_result(:incomplete)}
-
-      true ->
-        result = %{
-          status: :resolved,
-          entities: Enum.uniq_by(entities, &{value(&1, :kind), value(&1, :id)}),
-          facts: Enum.uniq_by(facts, &value(&1, :id))
-        }
-
-        if source_ref_count(result) <= bound(:grounding_source_refs, 500),
-          do: {:ok, result},
-          else: {:ok, empty_result(:incomplete)}
-    end
-  end
 
   defp active_agent(id) do
     case BridgeForTeams.Agents.get_agent(id) do

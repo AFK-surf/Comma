@@ -63,6 +63,65 @@ defmodule SalixIM.TaskActivityProjectionTest do
     assert {:ok, %{"data" => []}} = Conversations.list_group_activity_tasks(group)
   end
 
+  test "Workspace activity excludes scheduled Tasks and Loop Tasks without starving ordinary Tasks",
+       %{group: group} do
+    ordinary_a = create(group, 101, "in_progress", 10, "comma")
+    ordinary_b = create(group, 102, "ready_for_review", 20, "slack")
+
+    for n <- 103..112 do
+      create(group, n, "in_progress", 100 + n, "comma", %{
+        "schedule" => %{"schedule_id" => "sch_#{n}", "command" => "check"}
+      })
+    end
+
+    loop_task = create(group, 113, "in_progress", 500, "comma")
+
+    {:ok, _} =
+      SalixStore.Loops.put_task_request(%{
+        "id" => Ids.new_loop_id(),
+        "tenant_id" => Ids.tenant_id_from_group!(group),
+        "group_id" => group,
+        "agent_id" => Ids.new_agent_id(group),
+        "task_conversation_id" => loop_task["conversation_id"],
+        "name" => "watch",
+        "status" => "pending",
+        "trigger" => %{"every_minutes" => 15},
+        "created_at" => 1,
+        "updated_at" => 1
+      })
+
+    assert {:ok, %{"data" => [first, second]}} = Conversations.list_group_activity_tasks(group)
+    assert first["conversation_id"] == ordinary_b["conversation_id"]
+    assert second["conversation_id"] == ordinary_a["conversation_id"]
+
+    # Default TaskActivityProjection.list/2 (used by voice persona and thread rollup) still sees them.
+    assert {:ok, %{"data" => unfiltered}} = SalixIM.TaskActivityProjection.list(group, 5)
+    assert loop_task["conversation_id"] in Enum.map(unfiltered, & &1["conversation_id"])
+  end
+
+  test "Workspace activity keeps ordinary Tasks with an incidental trigger-less Loop", %{
+    group: group
+  } do
+    ordinary = create(group, 114, "in_progress", 600, "comma")
+
+    assert {:ok, _} =
+             SalixStore.Loops.create(%{
+               "id" => Ids.new_loop_id(),
+               "tenant_id" => Ids.tenant_id_from_group!(group),
+               "group_id" => group,
+               "agent_id" => Ids.new_agent_id(group),
+               "task_conversation_id" => ordinary["conversation_id"],
+               "name" => "poll-status",
+               "status" => "active",
+               "trigger" => nil,
+               "created_at" => 1,
+               "updated_at" => 1
+             })
+
+    assert {:ok, %{"data" => [found]}} = Conversations.list_group_activity_tasks(group)
+    assert found["conversation_id"] == ordinary["conversation_id"]
+  end
+
   test "Group keyset filters in SQL and archived Tasks keep their frozen list position", %{
     group: group
   } do

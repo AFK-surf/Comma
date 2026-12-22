@@ -280,6 +280,12 @@ test "Settings › Devices: this Mac's page shows its sandbox while the host has
   t.click(view::Role::Button, label=msg("compute_back"))
   t.run_for(600.0)
   debug_assert(shows(t, msg("settings_devices_rename")) && shows(t, msg("compute_capability_title")), "back on this Mac's page")
+  t.key(ui::key_code_right, mods=ui::mod_alt)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("compute_sandbox_maintenance_title")), "Forward restores devices.compute")
+  t.key(ui::key_code_left, mods=ui::mod_alt)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_devices_rename")), "Back keeps the device")
   // (another computer's page: no sandbox)
   let _ = settings_pop_subpage()
   t.run_for(400.0)
@@ -493,4 +499,55 @@ test "page: leaving recovery lets it go: what it found or asked never comes back
 
 test "compute settings: unknown node problems have localized copy" {
   debug_assert(compute_problem_message("future_state_xyz", node("failed")) == msg("compute_setup_unknown"), "unknown problem")
+}
+
+fn recovery_history() -> (comma_app_state::AppModel, ui::Tester, Array[String]) {
+  let seen : Array[String] = []
+  let p = { ..port(Some(node("action_required", action="recover", bound="")), Some(host()), []), workspace_id: "" }
+  set_compute_port(Some(p))
+  set_compute_recovery_port(Some(ComputeRecoveryPort::{
+    page: signals::signal(None), pick: signals::signal(""), pending: signals::signal(false), error: signals::signal(""),
+    discover: fn(ws, _cursor) { seen.push(ws) }, recover: fn(_key, _id) { () }, forget: fn() { () },
+  }))
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Beta", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_b")))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("compute_recovery_title"))
+  t.run_for(400.0)
+  debug_assert(seen == ["ws_b"] && shows(t, msg("compute_recovery_explanation")), "Recovery starts in Beta")
+  (m, t, seen)
+}
+
+test "Devices: Forward reopens Recovery in the active workspace with a desktop port" {
+  let (_, t, seen) = recovery_history()
+  t.key(ui::key_code_left, mods=ui::mod_alt)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_devices_rename")), "Back to the device")
+  t.key(ui::key_code_right, mods=ui::mod_alt)
+  t.run_for(400.0)
+  let restored = seen == ["ws_b", "ws_b"] && compute_recovery_ws.v == "ws_b" && shows(t, msg("compute_recovery_explanation"))
+  compute_recovery_forget()
+  t.dispose()
+  set_compute_recovery_port(None)
+  set_compute_port(None)
+  debug_assert(restored, "Recovery rediscovered Beta on Forward: " + seen.join("|"))
+}
+
+test "Devices: returning from General drops stale Recovery and preserves Forward" {
+  let (m, t, seen) = recovery_history()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(400.0)
+  t.key(ui::key_code_left, mods=ui::mod_alt)
+  t.run_for(400.0)
+  let sandbox = shows(t, msg("compute_sandbox_maintenance_title")) && !shows(t, msg("compute_recovery_explanation"))
+  t.key(ui::key_code_right, mods=ui::mod_alt)
+  t.run_for(400.0)
+  let forward = m.settings.get() == Some(comma_app_state::SettingsTab::General)
+  t.dispose()
+  set_compute_recovery_port(None)
+  set_compute_port(None)
+  debug_assert(forward && sandbox && seen == ["ws_b"], "Forward still reaches General without rediscovery")
 }

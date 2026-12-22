@@ -9,6 +9,7 @@ defmodule SalixIM.GroupTriage.Telemetry do
 
   @batch_event [:salix_im, :group_triage, :batch]
   @intake_gate_event [:salix_im, :group_triage, :intake_gate]
+  @ingest_error_event [:salix_im, :group_triage, :ingest_error]
   @team_memory_view_event [:salix_im, :group_triage, :team_memory_view]
 
   @providers ~w(slack feishu lark telegram other)
@@ -43,10 +44,15 @@ defmodule SalixIM.GroupTriage.Telemetry do
     billing_unavailable
     group_unavailable
     connect_unavailable
+    bot_rate_limited
+    bot_rate_limit_check_failed
+    source_check_failed
+    send_authority_check_failed
     none
     other
   )
   @gate_outcomes ~w(silence_chatter silence_no_addition investigate unconfigured error other)
+  @ingest_stages ~w(source_lookup append other)
   @team_memory_view_variants ~w(recency channel_priority topic_index other)
 
   @batch_duration_buckets [5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 15_000]
@@ -86,6 +92,13 @@ defmodule SalixIM.GroupTriage.Telemetry do
         tags: [:provider, :outcome],
         tag_values: &intake_gate_tags/1,
         reporter_options: [buckets: @gate_duration_buckets]
+      ),
+      # How often was a source lookup or append still unconfirmed after one
+      # retry? Alert on it as an intake fault, not as a count of lost messages.
+      counter("salix_im.group_triage.ingest_errors.total",
+        event_name: @ingest_error_event,
+        tags: [:provider, :operation],
+        tag_values: &ingest_error_tags/1
       ),
       counter("salix_im.group_triage.team_memory_view.total",
         event_name: @team_memory_view_event,
@@ -144,6 +157,18 @@ defmodule SalixIM.GroupTriage.Telemetry do
       metadata
     )
 
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  @doc "Emits one content-free event for an intake step still unconfirmed after its retry."
+  @spec emit_ingest_error(String.t() | nil, String.t()) :: :ok
+  def emit_ingest_error(provider, stage) do
+    metadata = ingest_error_tags(%{provider: provider, operation: stage})
+    SystemsRuntime.Telemetry.execute(@ingest_error_event, %{count: 1}, metadata)
     :ok
   rescue
     _ -> :ok
@@ -219,6 +244,13 @@ defmodule SalixIM.GroupTriage.Telemetry do
     %{
       provider: finite(meta[:provider], @providers),
       outcome: finite(meta[:outcome], @gate_outcomes)
+    }
+  end
+
+  defp ingest_error_tags(meta) do
+    %{
+      provider: finite(meta[:provider], @providers),
+      operation: finite(meta[:operation], @ingest_stages)
     }
   end
 

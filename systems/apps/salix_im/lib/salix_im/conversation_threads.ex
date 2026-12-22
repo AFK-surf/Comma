@@ -2151,15 +2151,21 @@ defmodule SalixIM.ConversationThreads do
   end
 
   defp extract_preview(message) do
-    primary = message["content"] |> content_text() |> normalize_preview()
-
-    if is_binary(primary) do
-      primary
-    else
+    if get_in(message, ["metadata", "proactive_pool"]) == "code" do
       message
-      |> get_in(["platform_message", "content"])
-      |> content_text()
+      |> SalixIM.ConversationMessage.verification_code_safe_preview()
       |> normalize_preview()
+    else
+      primary = message["content"] |> content_text() |> normalize_preview()
+
+      if is_binary(primary) do
+        primary
+      else
+        message
+        |> get_in(["platform_message", "content"])
+        |> content_text()
+        |> normalize_preview()
+      end
     end
   end
 
@@ -2168,6 +2174,9 @@ defmodule SalixIM.ConversationThreads do
   defp content_text(blocks) when is_list(blocks) do
     blocks
     |> Enum.flat_map(fn
+      %{"type" => "text", "verification_code" => vc} = block when is_map(vc) ->
+        [SalixIM.ConversationMessage.verification_code_safe_preview(block)]
+
       %{"type" => "text", "text" => text} when is_binary(text) ->
         case String.trim(text) do
           "" -> []

@@ -1,0 +1,182 @@
+// Disposable account snapshots. Slots bound both the startup map and persistent keys, even after
+// an interrupted write. The directory is a hint only: every payload identifies its own owner.
+// Drafts, pending sends and session credentials never enter this cache.
+import "json"
+import "comma_protocol"
+
+let snapshot_limit : Int = 16
+let snapshot_index : String = "snapshots:v1"
+
+fn snapshot_key(workspace : String, resource : String, id : String) -> String {
+  workspace + "\u{0}" + resource + "\u{0}" + id
+}
+
+fn snapshot_slot(n : Int) -> String { snapshot_index + ":" + n.to_string() }
+
+fn Core::snapshot_slots(self : Core) -> Array[(String, Int)] {
+  let out : Array[(String, Int)] = []
+  if self.kept_json(snapshot_index) is Some(json::Json::Array(xs)) {
+    for x in xs {
+      if x is json::Json::Array(pair) && pair.length() == 2 && pair[0] is json::Json::Str(key) && pair[1] is json::Json::Int(n) && n >= 0L && n < snapshot_limit.to_int64() {
+        out.push((key, n.to_int()))
+      }
+    }
+  }
+  out
+}
+
+fn Core::save_slots(self : Core, slots : Array[(String, Int)]) -> Unit {
+  let rows : Array[json::Json] = []
+  for s in slots {
+    rows.push(json::Json::Array([comma_protocol::jstr(s.0), json::Json::Int(s.1.to_int64())]))
+  }
+  self.put_kept(snapshot_index, json::Json::Array(rows))
+}
+
+fn Core::snapshot(self : Core, key : String, touch~ : Bool = true) -> Option[json::Json] {
+  let slots = self.snapshot_slots()
+  for i, s in slots {
+    if s.0 == key && self.kept_json(snapshot_slot(s.1)) is Some(v) && v.get_str("key") == Some(key) {
+      if touch && i + 1 < slots.length() {
+        let _ = slots.remove(i)
+        slots.push(s)
+        self.save_slots(slots)
+      }
+      return v.get("value")
+    }
+  }
+  None
+}
+
+fn Core::save_snapshot(self : Core, key : String, value : Option[json::Json]) -> Unit {
+  if self.account_key == "" || self.is_guest() { return }
+  let slots = self.snapshot_slots()
+  let mut slot = -1
+  for i, s in slots {
+    if s.0 == key {
+      slot = s.1
+      let _ = slots.remove(i)
+      break
+    }
+  }
+  match value {
+    None => if slot >= 0 { self.kept_drop(snapshot_slot(slot)); self.save_slots(slots) }
+    Some(v) => {
+      if slot < 0 {
+        if slots.length() >= snapshot_limit {
+          slot = slots[0].1
+          let _ = slots.remove(0)
+        } else {
+          let used : Map[Int, Bool] = Map::new()
+          for s in slots { used.set(s.1, true) }
+          slot = 0
+          while used.contains(slot) { slot = slot + 1 }
+        }
+      }
+      slots.push((key, slot))
+      self.put_kept(snapshot_slot(slot), comma_protocol::jobj([("key", comma_protocol::jstr(key)), ("value", v)]))
+      self.save_slots(slots)
+    }
+  }
+}
+
+fn Core::task_key(self : Core, group : String, id : String) -> String {
+  snapshot_key(self.current_workspace.unwrap_or(""), "task:" + group, id)
+}
+
+fn Core::keep_task_snapshot(self : Core, c : ChatState, rows : Array[json::Json], ranges : Array[json::Json]) -> Unit {
+  if c.conv_status == "archived" || self.current_workspace != Some(self.chat_workspace(c)) || comma_protocol::is_station_hosted_task_id(c.conversation_id) { return }
+  if self.listed_task(c.conversation_id) is Some(t) && (comma_protocol::normalize_task_status(t.status) == "archived" ||
+    comma_protocol::inbox_item_deleted(self.live.deleted, comma_protocol::inbox_item_id(t.group_id, t.id), t.updated_at.unwrap_or(0.0))) { return }
+  let v = comma_protocol::jobj([
+    ("messages", json::Json::Array(rows)), ("ranges", json::Json::Array(ranges)),
+    ("title", comma_protocol::jstr(c.title)), ("status", comma_protocol::jstr(c.conv_status)),
+    ("activity", comma_protocol::jstr(c.activity_status)), ("updated", json::Json::Float(c.conv_updated)),
+    ("review", json::Json::Int(c.review_version)), ("etag", comma_protocol::jstr(c.etag)),
+    ("run", c.saved_run.unwrap_or(json::Json::Null)),
+  ])
+  self.save_snapshot(self.task_key(c.group_id, c.conversation_id), Some(v))
+  for prefix in ["chat:", "chat_ranges:", "chat_scope:", "chat_qd:", "chat_uqd:"] {
+    self.kept_drop(prefix + c.conversation_id)
+  }
+}
+
+fn Core::restore_task_metadata(self : Core, c : ChatState, v : json::Json) -> Unit {
+  c.kind = "agent_task"
+  c.title = jfield(v, "title")
+  c.conv_status = jfield(v, "status")
+  c.activity_status = jfield(v, "activity")
+  c.conv_updated = match v.get("updated") {
+    Some(json::Json::Float(n)) => n
+    Some(json::Json::Int(n)) => n.to_double()
+    _ => 0.0
+  }
+  if v.get("review") is Some(json::Json::Int(n)) { c.review_version = n }
+  c.saved_run = v.get("run")
+  if comma_protocol::conversation_run(v) is Some(run) { self.remember_run(c, run) }
+  c.etag = jfield(v, "etag")
+  c.history_known = true
+}
+
+fn access_lost(e : comma_protocol::ApiError) -> Bool {
+  e.status == Some(401) || e.status == Some(403) || e.status == Some(404)
+}
+
+// Never store an app's capabilities or grants, links, broker state, or session payload.
+fn Core::keep_app_list(self : Core, ws : String, apps : Array[comma_protocol::MiniApp]) -> Unit {
+  let rows : Array[json::Json] = []
+  for app in apps {
+    if app.workspace_id != ws { continue }
+    let fields : Array[(String, json::Json)] = []
+    for name in ["id", "slug", "workspace_id", "name", "description", "visibility", "status", "installed",
+      "has_backend", "live_version", "latest_version", "created_at", "updated_at"] {
+      if app.raw.get(name) is Some(v) { fields.push((name, v)) }
+    }
+    rows.push(comma_protocol::jobj(fields))
+  }
+  self.save_snapshot(snapshot_key(ws, "apps", ""), Some(comma_protocol::jobj([("data", json::Json::Array(rows))])))
+}
+
+fn Core::keep_drive_list(self : Core, key : String, v : json::Json) -> Unit {
+  // Never present a partial first page as the whole drive.
+  if v.get_str("next_cursor").unwrap_or("") == "" {
+    self.save_snapshot(key, Some(v))
+  } else {
+    self.save_snapshot(key, None)
+  }
+}
+
+// Active conversations and outbox entries are owners of state, never disposable cache.
+fn Core::drop_idle_task(self : Core, id : String) -> Unit {
+  if self.chats.get(id) is Some(c) && !c.open && c.sends.length() == 0 &&
+    !self.has_held_for_conv(id) && !self.live.inflight_sends.contains(id) {
+    self.read_close(c)
+    if c.reply_timer >= 0 { self.cancel_timer(c.reply_timer) }
+    self.chats.remove(id)
+  }
+}
+
+fn Core::forget_task_snapshot(self : Core, group : String, conv : String) -> Unit {
+  self.save_snapshot(self.task_key(group, conv), None)
+  self.drop_idle_task(conv)
+  for req in self.ahead.flights.keys() {
+    if self.ahead.flights.get(req) == Some(conv) {
+      self.ahead.flights.remove(req)
+      self.cancel_request(req)
+    }
+  }
+}
+
+fn Core::reset_navigation_reads(self : Core) -> Unit {
+  self.stop_ahead()
+  self.ahead.idle_attempts = 0
+  self.ahead.cooldown.clear()
+  self.ahead.idled = false
+  // Keep epochs monotone so a late listing cannot populate the next workspace.
+  let epoch = self.live.drive.epoch
+  self.live.drive = new_drive()
+  self.live.drive.epoch = epoch + 1
+  self.bump_drive()
+  self.mini_workspace()
+  self.bump_mini()
+}

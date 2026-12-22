@@ -26,7 +26,7 @@ export type CommaSettingsOverlayValue = {
   closeSettings: () => void;
 };
 
-const CommaSettingsOverlayContext = createContext<CommaSettingsOverlayValue>({
+export const CommaSettingsOverlayContext = createContext<CommaSettingsOverlayValue>({
   open: false,
   openSettings: () => {},
   closeSettings: () => {},

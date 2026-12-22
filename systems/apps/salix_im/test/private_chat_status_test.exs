@@ -530,9 +530,25 @@ defmodule SalixIM.PrivateChatStatusTest do
                c.session_id
              )
 
-    settle_receive({:api, "typing", %{"senderId" => "pho_usr_line", "typing" => true}})
+    settle_receive(
+      {:api, "messages",
+       %{
+         "senderId" => "pho_usr_line",
+         "spaceId" => "pho_spc_status",
+         "content" => %{"type" => "typing", "active" => true}
+       }}
+    )
+
     Runtime.put({:ok, %{"state" => "stopped"}})
-    settle_receive({:api, "typing", %{"typing" => false}})
+
+    settle_receive(
+      {:api, "messages",
+       %{
+         "senderId" => "pho_usr_line",
+         "spaceId" => "pho_spc_status",
+         "content" => %{"type" => "typing", "active" => false}
+       }}
+    )
 
     # Another Space is not this connect's chat; a rate limit waits instead of failing.
     refute SalixIM.IMessageStatusTransport.authorized?(
@@ -540,29 +556,31 @@ defmodule SalixIM.PrivateChatStatusTest do
              Map.put(c.target, "chat_id", "pho_spc_other")
            )
 
-    API.respond("typing", 429)
+    API.respond("messages", 429)
 
     assert {:error, {:retry_after, _}} =
              SalixIM.IMessageStatusTransport.send(c.connect, c.target, :typing, nil, "")
   end
 
   @tag imessage: "photon"
-  test "Photon SMS fallback skips typing indicators", c do
+  test "Photon SMS and RCS fallbacks skip typing indicators", c do
     Runtime.put({:ok, active(c, "is thinking...")})
-    sms_target = Map.put(c.target, "message_transport", "sms")
 
-    refute SalixIM.IMessageStatusTransport.authorized?(c.connect, sms_target)
+    for non_imsg <- ["sms", "RCS"] do
+      target = Map.put(c.target, "message_transport", non_imsg)
+      refute SalixIM.IMessageStatusTransport.authorized?(c.connect, target)
 
-    assert :ok =
-             PrivateChatStatus.record_inbound(
-               c.connect["group_id"],
-               sms_target,
-               c.source,
-               c.agent_id,
-               c.session_id
-             )
+      assert :ok =
+               PrivateChatStatus.record_inbound(
+                 c.connect["group_id"],
+                 target,
+                 c.source,
+                 c.agent_id,
+                 c.session_id
+               )
+    end
 
-    settle_refute_receive({:api, "typing", _}, 100)
+    settle_refute_receive({:api, "messages", _}, 100)
   end
 
   @tag imessage: "product_relay"
@@ -578,7 +596,7 @@ defmodule SalixIM.PrivateChatStatusTest do
                c.session_id
              )
 
-    settle_refute_receive({:api, "typing", _}, 100)
+    settle_refute_receive({:api, "messages", _}, 100)
   end
 
   @tag line_chat: true

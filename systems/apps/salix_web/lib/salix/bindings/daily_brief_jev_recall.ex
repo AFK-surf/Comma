@@ -88,6 +88,7 @@ defmodule Salix.Bindings.DailyBriefJevRecall do
                args,
                ctx,
                entrypoint: "bft_daily_brief_jev_recall",
+               settlement: "record",
                admission_deadline: deadline
              ) do
           {:ok, %{"answers" => answers}} when is_map(answers) ->

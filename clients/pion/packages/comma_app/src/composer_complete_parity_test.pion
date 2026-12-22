@@ -281,3 +281,46 @@ test "P1-197 two composers at once (Home's and a Task's in the sidebar): the str
   debug_assert(tv == "hi你好" && hv == "", "the words in the Task's alone (old behavior: in both): '\{hv}' '\{tv}'")
   t.dispose()
 }
+
+test "station composer: a ready file alone submits its upload key without a workspace file footer" {
+  let conv = "station:lab:7"
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(conv)), threads=[(conv, [agent_msg("a1", "Ready")])])
+  let fx = effects_of(m)
+  let (a, _) = comma_app_state::Attachments::new().add([("f1", "report.pdf", 12L)], false)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with(conv, a.uploaded("f1", Ok("f1")))))
+  let t = cp_page(m)
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendAfterUploads(conv, "", [("report.pdf", "f1")])), "station attachment alone")
+  t.dispose()
+}
+
+test "composer: Enter sends saved Markdown edits with hello on a Station and in cloud chat" {
+  for conv in ["station:lab:7", "t-doc"] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(conv)), threads=[(conv, [agent_msg("a1", "Ready")])])
+    let fx = effects_of(m)
+    let f = comma_app_state::ChatFile::{ message: "a1", index: 0, kind: "file", name: "plan.md", mime: "text/markdown", size: 4L, local: false, path: "", hosted: conv.starts_with("station:") }
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([f]))
+    let edit = comma_app_state::doc_edit_key(conv, comma_app_state::chat_file_key(f), "plan.md")
+    m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocSave(edit, "# Edited")))
+    debug_assert(m.documents_to_carry(conv).length() == 1, "pending edit")
+    let t = cp_page(m)
+    t.type_text("hello")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    let mut key = ""
+    for e in fx {
+      match e {
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::UploadCarried(thread, files)) if thread == conv && files.length() == 1 && files[0].2.to_string() == "# Edited" => key = files[0].0
+        _ => ()
+      }
+    }
+    debug_assert(key != "" && fx.contains(comma_app_state::Effect::SendAfterUploads(conv, "hello", [("plan.md", key)])), "edit sent with text on " + conv)
+    debug_assert(cp_value(t) == "" && m.documents_to_carry(conv).length() == 0, "composer cleared")
+    t.type_text("next")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    debug_assert(fx.contains(comma_app_state::Effect::SendMessage(conv, "next")), "plain follow-up without the edit")
+    t.dispose()
+  }
+}

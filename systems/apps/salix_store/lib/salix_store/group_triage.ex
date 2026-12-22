@@ -784,35 +784,41 @@ defmodule SalixStore.GroupTriage do
   end
 
   defp update_batch(t, batch, message, now) do
-    messages =
-      (batch.messages_json ++ [message_json(message)])
-      |> Enum.sort_by(&message_order(batch.provider, &1))
-      |> Enum.take(-@max_messages)
+    if message.message_id in batch.message_ids do
+      {:ok, :duplicate, nil}
+    else
+      messages =
+        (batch.messages_json ++ [message_json(message)])
+        |> Enum.sort_by(&message_order(batch.provider, &1))
+        |> Enum.take(-@max_messages)
 
-    target = List.last(messages)
-    deadline = NaiveDateTime.add(batch.inserted_at, @max_wait_ms, :millisecond)
-    due = Enum.min([NaiveDateTime.add(now, @debounce_ms, :millisecond), deadline], NaiveDateTime)
+      target = List.last(messages)
+      deadline = NaiveDateTime.add(batch.inserted_at, @max_wait_ms, :millisecond)
 
-    case Repo.query(
-           """
-           UPDATE #{t.batches} SET
-             message_ids = $2, messages_json = $3, target_message_id = $4,
-             latest_message_at_ms = $5, due_at = $6, updated_at = $7
-           WHERE id = $1 AND state = 'collecting'
-           """,
-           [
-             batch.id,
-             Enum.uniq(batch.message_ids ++ [message.message_id]),
-             messages,
-             target["message_id"],
-             max(batch.latest_message_at_ms, message.sent_at_ms),
-             due,
-             now
-           ]
-         ) do
-      {:ok, %{num_rows: 1}} -> {:ok, :appended, batch.id}
-      {:ok, _} -> {:error, :batch_conflict}
-      {:error, _reason} = error -> error
+      due =
+        Enum.min([NaiveDateTime.add(now, @debounce_ms, :millisecond), deadline], NaiveDateTime)
+
+      case Repo.query(
+             """
+             UPDATE #{t.batches} SET
+               message_ids = $2, messages_json = $3, target_message_id = $4,
+               latest_message_at_ms = $5, due_at = $6, updated_at = $7
+             WHERE id = $1 AND state = 'collecting'
+             """,
+             [
+               batch.id,
+               Enum.uniq(batch.message_ids ++ [message.message_id]),
+               messages,
+               target["message_id"],
+               max(batch.latest_message_at_ms, message.sent_at_ms),
+               due,
+               now
+             ]
+           ) do
+        {:ok, %{num_rows: 1}} -> {:ok, :appended, batch.id}
+        {:ok, _} -> {:error, :batch_conflict}
+        {:error, _reason} = error -> error
+      end
     end
   end
 
@@ -974,9 +980,12 @@ defmodule SalixStore.GroupTriage do
   queue takes one source id once, so a retried hand-off delivers nothing
   twice). With `check_superseded: true` as well (an AI colleague's wake-up),
   a newer batch of the thread refuses the hand-off as it refuses a write.
-  `:ok`, or `:refused`.
+  `:ok`, `:refused`, or `{:error, reason}`: no answer, so the caller must not
+  send. If the statement committed and only its answer was lost, a stored
+  `effect_started_at` settles the lapsed claim `failed` (`effect_unknown`), so
+  nothing is sent twice; without one, the batch is claimed again.
   """
-  @spec confirm_send_authority(batch(), keyword()) :: :ok | :refused
+  @spec confirm_send_authority(batch(), keyword()) :: :ok | :refused | {:error, term()}
   def confirm_send_authority(batch, opts \\ []) do
     t = family(opts)
     handoff? = Keyword.get(opts, :handoff, false)
@@ -1002,7 +1011,8 @@ defmodule SalixStore.GroupTriage do
            [batch.id, batch.lease_holder, now(opts)]
          ) do
       {:ok, %{num_rows: 1}} -> :ok
-      _refused_or_unknown -> :refused
+      {:ok, _none} -> :refused
+      {:error, _reason} = error -> error
     end
   end
 
@@ -1389,7 +1399,7 @@ defmodule SalixStore.GroupTriage do
         messages,
         &Map.take(
           &1,
-          ~w(message_id sender_id sender_name text sent_at_ms sent_at_verified reply_to sender_type bot_user_id bot_team_id file_attachments)
+          ~w(message_id sender_id sender_name text query_text sent_at_ms sent_at_verified reply_to sender_type bot_user_id bot_team_id file_attachments directed_elsewhere)
         )
       )
 
@@ -1490,13 +1500,15 @@ defmodule SalixStore.GroupTriage do
          sender_id: bounded(message[:sender_id] || "", 128),
          sender_name: bounded(message[:sender_name] || "", 256),
          text: stored_text(message[:text]),
+         query_text: if(is_binary(message[:query_text]), do: stored_text(message[:query_text])),
          sent_at_ms: message[:sent_at_ms],
          sent_at_verified: message[:sent_at_verified] == true,
          reply_to: reply_to_json(message[:reply_to]),
          sender_type: if(message[:sender_type] in ~w(user app), do: message[:sender_type]),
          bot_user_id: optional_bounded(message[:bot_user_id], 64),
          bot_team_id: optional_bounded(message[:bot_team_id], 64),
-         file_attachments: file_attachments_json(message[:file_attachments])
+         file_attachments: file_attachments_json(message[:file_attachments]),
+         directed_elsewhere: message[:directed_elsewhere] == true
        }}
     end
   end
@@ -1549,6 +1561,11 @@ defmodule SalixStore.GroupTriage do
       "sent_at_ms" => message.sent_at_ms
     }
 
+    json =
+      if is_binary(message[:query_text]),
+        do: Map.put(json, "query_text", message.query_text),
+        else: json
+
     json = if message.reply_to, do: Map.put(json, "reply_to", message.reply_to), else: json
 
     json =
@@ -1565,8 +1582,13 @@ defmodule SalixStore.GroupTriage do
     json =
       if message.bot_team_id, do: Map.put(json, "bot_team_id", message.bot_team_id), else: json
 
-    if is_list(message[:file_attachments]) and message[:file_attachments] != [],
-      do: Map.put(json, "file_attachments", message.file_attachments),
+    json =
+      if is_list(message[:file_attachments]) and message[:file_attachments] != [],
+        do: Map.put(json, "file_attachments", message.file_attachments),
+        else: json
+
+    if message[:directed_elsewhere],
+      do: Map.put(json, "directed_elsewhere", true),
       else: json
   end
 

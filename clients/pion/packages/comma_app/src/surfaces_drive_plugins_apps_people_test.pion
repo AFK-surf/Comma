@@ -245,37 +245,8 @@ test "People & Chat Sidebar journey: personal vs team Add button, Block/Unblock 
   })))
   t.run_for(200.0)
   debug_assert(shows(t, msg("people_load_failed")), "people load failure message shown")
-  // Chat Sidebar: 4 tabs, live Workers reactivity, Browser multi-tab + BrowseTo address sync + external open + resize clamp
+  // Chat Sidebar: Browser multi-tab + BrowseTo address sync + external open + resize clamp
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
-  m.act(comma_app_state::AppAction::ToggleRightSidebar)
-  t.run_for(300.0)
-  debug_assert(m.right_sidebar_open.get(), "right sidebar open")
-  // Workers tab reacts live to new InProgress task
-  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
-  t.run_for(200.0)
-  let next_tasks = m.tasks.get().copy()
-  next_tasks.push(comma_app_state::TaskItem::{
-    id: "t-worker-live",
-    title: "Compile release bundle",
-    state: comma_app_state::TaskState::InProgress,
-    assignee: "Lin",
-    priority: 1,
-    updated_ms: comma_app_state::fixture_now_ms + 3000L,
-    report: "Building",
-  })
-  m.act(comma_app_state::AppAction::TasksLoaded(next_tasks))
-  t.run_for(200.0)
-  debug_assert(shows(t, "Compile release bundle"), "Workers tab reacts to live TasksLoaded")
-  // Workers tab header updates live on locale switch
-  set_locale(comma_i18n::Locale::ZhCn)
-  t.run_for(150.0)
-  debug_assert(shows(t, msg("tasks_in_progress") + " · 3"), "Workers tab header reacts to live locale switch: \{joined(drawn_words(t))}")
-  set_locale(comma_i18n::Locale::En)
-  t.run_for(150.0)
-  // Files tab shows Drive fallback & opens preview on tap
-  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
-  t.run_for(200.0)
-  debug_assert(shows(t, "smoke-brief.md"), "Files tab lists files")
   // Browser tab: open tabs, BrowseTo syncs address, OpenExternal emits OpenUrl, close tab
   m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
   m.act(surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com/docs")))

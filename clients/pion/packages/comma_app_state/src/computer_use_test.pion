@@ -127,7 +127,7 @@ fn cu_model(on~ : Bool = true, active~ : Bool = true) -> AppModel {
     let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
   }
   let _ = m.dispatch(AppAction::Navigate(Route::Chat("t1")))
-  m.more.participant_status.set(Some(ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: if active { "active" } else { "stopped" }, issue: "", trigger: "", source: "", profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
+  m.more.participant_status.set(Some(ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: if active { "active" } else { "stopped" }, issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
   m
 }
 

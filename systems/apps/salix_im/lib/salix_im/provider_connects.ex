@@ -3824,6 +3824,31 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
+  def clear_wechat_im_context(group_id, connect_id, expected_context_token) do
+    expected = trim(expected_context_token)
+
+    if expected == "" or trim(group_id) == "" or trim(connect_id) == "" do
+      :ok
+    else
+      update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
+        if rec["provider"] == "wechat" and is_nil(rec["deleted_at"]) and
+             is_nil(rec["disabled_at"]) and trim(rec["latest_context_token"]) == expected do
+          rec
+          |> Map.delete("latest_context_token")
+          |> Map.delete("latest_context_message_id")
+          |> Map.put("updated_at", now())
+        else
+          {:unchanged, rec}
+        end
+      end)
+      |> case do
+        {:ok, _} -> :ok
+        {:error, :not_found} -> :ok
+        other -> other
+      end
+    end
+  end
+
   # The IM Connect owns unfinished polling work. Revision comparisons and the
   # pending head share one CAS object; a lease only reduces duplicate requests.
   # Never truncate a provider batch and then acknowledge its next cursor.
@@ -3853,7 +3878,7 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  def advance_wechat_poll(connect, context_token, event_id) do
+  def advance_wechat_poll(connect) do
     update_wechat_poll(connect, fn current ->
       if wechat_poll_revision(current) == wechat_poll_revision(connect) and
            is_map(current["pending_wechat_poll"]) do
@@ -3864,15 +3889,6 @@ defmodule SalixIM.ProviderConnects do
           current
           |> Map.put("wechat_poll_revision", wechat_poll_revision(current) + 1)
           |> Map.put("updated_at", now())
-
-        current =
-          if trim(context_token) == "" do
-            current
-          else
-            current
-            |> Map.put("latest_context_token", trim(context_token))
-            |> Map.put("latest_context_message_id", trim(event_id))
-          end
 
         if remaining == [] do
           current

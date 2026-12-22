@@ -1414,14 +1414,16 @@ defmodule Comma.Conversations do
          # Restricted bearer scopes remain exact; Group activity never widens one.
          {:ok, data} <-
            conversations
-           |> Enum.reject(&(parent_reported_child_task?(&1) or quick_cua_task?(&1)))
+           |> Enum.reject(
+             &(parent_reported_child_task?(&1) or quick_cua_task?(&1) or scheduled_task?(&1))
+           )
            |> Enum.filter(fn conversation ->
              Workspaces.group_session_scope(session, group_id, conversation["conversation_id"]) ==
                :ok and
                authorized_canonical_conversation?(workspace, conversation)
            end)
            |> then(&present_tasks(workspace, &1, user, "include", session: session)) do
-      {:ok, %{"data" => data}}
+      {:ok, %{"data" => Enum.reject(data, &is_map(&1["loop"]))}}
     else
       false -> {:error, :salix_conversation_list_not_supported}
       {:error, _} = error -> error

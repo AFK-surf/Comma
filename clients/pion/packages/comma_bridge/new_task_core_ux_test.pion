@@ -1214,14 +1214,19 @@ test "meetingHideRecorder still surfaces in-app Open Settings and Stop when susp
   debug_assert(open_settings_count == 1, "in-app Open Settings visible under meetingHideRecorder=true: \{open_settings_count}")
   debug_assert(stop_count == 1, "in-app Stop visible under meetingHideRecorder=true: \{stop_count}")
 
-  // Clicking Open Settings on macOS opens Privacy_AudioCapture (system audio capture privacy pane)
+  // The native settings button uses its own port, never a free-form URL.
+  let prior = comma_app::meeting_open_mic_settings_port.v
+  let settings : Array[String] = []
+  comma_app::meeting_open_mic_settings_port.v = Some(fn() { settings.push(comma_app::meeting_mic_settings_url(m.platform)) })
   t.click(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings"))
   r.b.sync()
   t.run_shown(100.0)
   debug_assert(
-    r.opened.contains("x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"),
+    settings == ["x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"] && r.opened.length() == 0,
     "Open Settings opens macOS Privacy_AudioCapture pane",
   )
+
+  comma_app::meeting_open_mic_settings_port.v = prior
 
   // Stop control works cleanly to end the recording
   t.click(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop"))

@@ -1,0 +1,169 @@
+// A draft belongs to a station and its workspace. Only a validated receipt may reach the outbox.
+import "json"
+import "comma_protocol"
+
+let station_upload_part_bytes : Int64 = 4194304L
+
+struct StationUpload {
+  key : String
+  owner : String
+  station : String
+  ws : String
+  name : String
+  size : Int64
+  path : String
+  mut data : ImmArray[Byte]
+  id : String
+  mut have : Int64
+  mut receipt : Option[json::Json]
+}
+
+// Retry and the file picker must agree on which draft still owns a usable source.
+fn Core::station_upload_source(self : Core, conv : String, key : String) -> Option[StationUpload] {
+  let u = self.stations.uploads.get(key)?
+  if u.owner != conv || Some(u.ws) != self.current_workspace { return None }
+  if u.path == "" && u.data.length().to_int64() != u.size { return None }
+  Some(u)
+}
+
+fn Core::station_upload(self : Core, key : String, owner : String, station : String, name : String, path : String, size : Int64, data : ImmArray[Byte]) -> Unit {
+  let ws = self.current_workspace.unwrap_or("")
+  let st = self.stations
+  let d = self.live.drive
+  if d.uploads.get(key) == Some(GroupUpload::Uploading) || d.uploads.get(key) is Some(GroupUpload::Uploaded(_)) { return }
+  let fail = fn(code : String) -> Unit {
+    d.uploads.set(key, GroupUpload::UploadFailed(code))
+    self.bump_drive()
+  }
+  if ws == "" || station == "" || self.lease() is None { return fail("signed_out") }
+  if !station_leaf(name) || name.length() > 1024 || size < 0L || (path == "" && data.length().to_int64() != size) { return fail("invalid") }
+  if size > 1073741824L { return fail("too_large") }
+  let previous = st.uploads.get(key)
+  let resume = match previous {
+    Some(old) => old.owner == owner && old.station == station && old.ws == ws && old.name == name && old.size == size && old.path == path
+    None => false
+  }
+  if owner != "new-task" && !resume {
+    match (station_chat_of(owner), st.open.get(owner)) {
+      (Some((s, _)), Some(o)) if s == station && o.ws == ws => ()
+      _ => return fail("not_found")
+    }
+  }
+  let mut count = 0
+  for k in st.uploads.keys() {
+    if st.uploads.get(k) is Some(u) {
+      if u.owner == owner && k != key { count = count + 1 }
+    }
+  }
+  if count >= 8 { return fail("too_many_files") }
+  let u = match previous {
+    Some(old) if resume => old
+    _ => StationUpload::{ key, owner, station, ws, name, path, size, data, id: self.random_id("file"), have: 0L, receipt: None }
+  }
+  st.uploads.set(key, u)
+  d.uploads.set(key, GroupUpload::Uploading)
+  self.bump_drive()
+  st.upload_queue.push(key)
+  if st.upload_queue.length() == 1 { self.station_upload_part(u) }
+}
+
+fn Core::station_upload_part(self : Core, u : StationUpload) -> Unit {
+  let chunked = u.size > station_upload_part_bytes
+  let left = u.size - u.have
+  let n = if left > station_upload_part_bytes { station_upload_part_bytes.to_int() } else { left.to_int() }
+  let name = comma_protocol::enc(u.name)
+  let path = if chunked {
+    "/uploads/parts?id=" + comma_protocol::enc(u.id) + "&name=" + name + "&size=" + u.size.to_string() + "&offset=" + u.have.to_string()
+  } else { "/uploads?name=" + name }
+  let body = if u.path == "" {
+    let bytes = Bytes::new(n)
+    for i in 0..<n { bytes[i] = u.data[u.have.to_int() + i] }
+    Some(bytes.to_string())
+  } else { None }
+  let file = if u.path != "" { Some(FileSlice::{ path: u.path, offset: u.have, length: n, size: u.size }) } else { None }
+  self.station_ask(u.ws, u.station, "POST", path, body, u.id + ":" + u.have.to_string(), StationPurpose::Upload(u), file~)
+}
+
+fn Core::station_upload_next(self : Core, key : String) -> Unit {
+  let queue = self.stations.upload_queue
+  let first = queue.length() > 0 && queue[0] == key
+  drop_from(queue, key)
+  if first && queue.length() > 0 {
+    if self.stations.uploads.get(queue[0]) is Some(u) { self.station_upload_part(u) }
+  }
+}
+
+fn Core::station_upload_answer(self : Core, u : StationUpload, r : Result[json::Json, (String, String)]) -> Unit {
+  let d = self.live.drive
+  let fail = fn(code : String) -> Unit {
+    d.uploads.set(u.key, GroupUpload::UploadFailed(code))
+    self.bump_drive()
+    self.release_held()
+    self.station_upload_next(u.key)
+  }
+  let answer = match r {
+    Ok(v) => v
+    Err((code, _)) => return fail(if code == "http_413" { "too_large" } else { code })
+  }
+  let chunked = u.size > station_upload_part_bytes
+  let receipt = if chunked {
+    let have = match answer.get("have") {
+      Some(json::Json::Int(n)) if n > u.have && n <= u.size => n
+      _ => return fail("upload")
+    }
+    if have < u.size {
+      u.have = have
+      d.upload_progress.set(u.key, GroupUploadProgress::{ uploaded_bytes: have, total_bytes: u.size, uploaded_parts: (have / station_upload_part_bytes).to_int(), total_parts: ((u.size + station_upload_part_bytes - 1L) / station_upload_part_bytes).to_int(), chunked: true })
+      self.bump_drive()
+      return self.station_upload_part(u)
+    }
+    answer.get("file").unwrap_or(json::Json::Null)
+  } else { answer }
+  let path = station_str(receipt, "path")
+  let name = station_str(receipt, "name")
+  if path == "" || path.length() > 8192 || !station_leaf(name) || (match receipt.get("size") { Some(json::Json::Int(n)) => n != u.size; _ => true }) { return fail("bad_response") }
+  u.data = [].to_imm()
+  u.receipt = Some(json::Json::obj([("name", json::Json::Str(name)), ("path", json::Json::Str(path)), ("size", json::Json::Int(u.size))]))
+  d.uploads.set(u.key, GroupUpload::Uploaded(u.key))
+  d.upload_progress.remove(u.key)
+  self.bump_drive()
+  self.release_held()
+  self.station_upload_next(u.key)
+}
+
+fn Core::station_receipts(self : Core, owner : String, station : String, keys : Array[String]) -> Option[Array[json::Json]] {
+  let out : Array[json::Json] = []
+  if keys.length() > 8 { return None }
+  for key in keys {
+    let u = self.stations.uploads.get(key)?
+    if u.owner != owner || u.station != station || Some(u.ws) != self.current_workspace { return None }
+    out.push(u.receipt?)
+  }
+  Some(out)
+}
+
+/// The station a draft upload belongs to, empty for a workspace upload.
+pub fn Core::upload_station(self : Core, key : String) -> String {
+  match self.stations.uploads.get(key) { Some(u) => u.station; None => "" }
+}
+
+// Once queued, retries use the outbox copy. A failed session creation still needs the draft.
+fn Core::consume_station_uploads(self : Core, keys : Array[String]) -> Unit {
+  for key in keys {
+    self.stations.uploads.remove(key)
+  }
+}
+
+fn Core::post_station_files(self : Core, c : ChatState, station : String, crid : String, text : String, attachments : Array[HeldAttachment]) -> Bool {
+  let keys : Array[String] = []
+  for f in attachments { keys.push(f.upload_key) }
+  match self.station_receipts(c.conversation_id, station, keys) {
+    Some(files) => {
+      self.live.held_files.remove(crid)
+      self.station_chat_add(c, crid, text, files~)
+      self.consume_station_uploads(keys)
+      true
+    }
+    None => false
+  }
+}

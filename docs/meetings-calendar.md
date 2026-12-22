@@ -38,7 +38,7 @@ The setting's bot (`connect_id`) gets reminders, join notices, and minutes. With
 
 ## Personal preparation
 
-A Worker researches; the Router never rewrites its output. Sources are only public Slack channels or Feishu/Lark notice and public chats via `read_shared_source`; private channels, DMs, email, and memory are out of scope, and missing sources prove nothing. Every eligible attendee gets the basic title, time, and links; research only adds advice and never suppresses the reminder.
+A Worker researches; the Router never rewrites its output. Sources are only public Slack channels or Feishu/Lark notice and public chats via `read_shared_source`; private channels, DMs, email, and memory are out of scope, and missing sources prove nothing. An eligible attendee with authorized advice gets a DM with the title, time, links, and advice. Without advice, the attendee gets the basic DM only when the meeting has no team-channel notice; with one, the DM is skipped. The skip follows the plan's configured team-channel notice, not its delivery: the two notices run and settle on separate schedules, and a failed or unsent channel notice does not send the skipped DMs later.
 
 ## Draft and review sequence
 

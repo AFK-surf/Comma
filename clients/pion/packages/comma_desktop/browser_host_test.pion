@@ -6,6 +6,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
+import "comma_core"
 import "comma_host"
 import "comma_protocol"
 import "comma_ui"
@@ -817,4 +818,54 @@ test "browser W24: the app reset closes the browser's pages and lets go of every
   let b = rig.open("https://example.com/")
   debug_assert(rig.view(b) != 0 && rig.view(b) != old && rig.t.browser_reloads(old) == 0, "a new web view, the old one never reloaded")
   rig.done()
+}
+
+fn late_browser_clear(change_workspace : Bool, fail_local~ : Bool = false) -> Unit {
+  let (h, sigs, b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session ok")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_cloud", "Cloud", "team"), bh_ws("ws_other", "Lin", "standard")])), "workspaces")
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_cloud"))
+  bh_sync(h, sigs, b)
+  let rig = browser_rig(bridge=b)
+  if fail_local {
+    comma_app::set_browser_view(Some(comma_app::BrowserPort::{ ..rig.port, clear_workspace_logins: fn(_ws : String, _team : Bool) { false } }))
+  }
+  bh_seed_partitions(b, ["comma-browser", "comma-browser-ws-ws_cloud", "comma-browser-ws-ws_cloud.task-test"])
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Browser))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ClearBrowserStorage("ws_cloud"))))
+  bh_sync(h, sigs, b)
+  b.act(comma_app_state::AppAction::CloseSettings)
+  if change_workspace {
+    h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_other"))
+    b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+  }
+  bh_sync(h, sigs, b)
+  if change_workspace { debug_assert(b.model.ui.workspace_id.get() == "ws_other", "switched before the response") }
+  debug_assert(rig.t.browser_drops().length() == 0, "nothing before the answer")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_cloud/browsers/clear-storage", 200, "{\"cleared\":true}"), "cloud cleared")
+  bh_sync(h, sigs, b)
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Browser))
+  bh_sync(h, sigs, b)
+  let drops = rig.t.browser_drops()
+  if fail_local {
+    debug_assert(drops.length() == 0 && b.model.settings_feed.get().browser_clear == Some(("ws_cloud", "failed")), "host failure survives reopening")
+  } else {
+    debug_assert(drops.length() == 2 && drops.contains("comma-browser-ws-ws_cloud") && drops.contains("comma-browser-ws-ws_cloud.task-test"), "only the original team: \{drops.length()}")
+    debug_assert(b.model.settings_feed.get().browser_clear == Some(("ws_cloud", "cleared")), "result still names its workspace")
+  }
+  rig.done()
+}
+
+test "P-336 a late clear drops the original team partition once after leaving settings" {
+  late_browser_clear(false)
+}
+
+test "P-336 a late clear never drops the newly selected workspace" {
+  late_browser_clear(true)
+}
+
+test "P-336 cloud success with local failure stays failed after reopening settings" {
+  late_browser_clear(false, fail_local=true)
 }

@@ -337,21 +337,49 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
   end
 
   test "a failing target does not crash perform or block remaining targets", c do
+    bind_wechat!(c.workspace, c.user["id"])
     {_key, _notify_req, _} = present_and_notify!(c, "resilience-1")
     [job] = fallback_jobs()
     _reminder = append_router_reply!(c, "Please approve the staging deploy.")
 
     parent = SystemsRuntime.Proc.self()
 
-    assert :ok =
-             ProactiveUnreadFallback.deliver(job.args,
-               dispatch: fn _router, provider, _api, args ->
-                 SystemsRuntime.Proc.send(parent, {:dispatched, provider, args["params"]["text"]})
-                 {:error, "simulated failure"}
-               end
-             )
+    log =
+      SystemsRuntime.Test.capture_log(fn ->
+        assert :ok =
+                 ProactiveUnreadFallback.deliver(job.args,
+                   dispatch: fn _router, provider, _api, args ->
+                     SystemsRuntime.Proc.send(
+                       parent,
+                       {:dispatched, provider, args["params"]["text"]}
+                     )
 
+                     case provider do
+                       "wechat" ->
+                         {:error,
+                          ~s(clawbot sendmessage api error: errcode=-14 errmsg="private detail rate_limited retry_after=secret-text")}
+
+                       "telegram" ->
+                         {:error,
+                          "Bad Request: private detail rate_limited retry_after=secret-text"}
+                     end
+                   end
+                 )
+      end)
+
+    assert log =~
+             ~r/proactive_unread_fallback provider=wechat outcome=error error_class=provider_error error_code=-14$/m
+
+    assert log =~
+             ~r/proactive_unread_fallback provider=telegram outcome=error error_class=provider_error$/m
+
+    refute log =~ "private detail"
+    refute log =~ "secret-text"
+    refute log =~ "retry_after"
+    refute log =~ "http_status=429"
+    refute log =~ "Please approve"
     assert_received {:dispatched, "telegram", "Please approve the staging deploy."}
+    assert_received {:dispatched, "wechat", "Please approve the staging deploy."}
   end
 
   test "multi-handoff batch delivers combined Router reply exactly once across sibling jobs", c do
@@ -734,6 +762,29 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
              })
 
     {key, presented["generation"]}
+  end
+
+  defp bind_wechat!(workspace, owner_id) do
+    connect_id = "imc1_wx_fallback"
+
+    assert {:ok, _} =
+             SalixStore.CasRecord.create(
+               SalixStore.Keys.ctl_im_connect(workspace["default_group_id"], connect_id),
+               %{
+                 "tenant_id" => workspace["salix_tenant_id"],
+                 "group_id" => workspace["default_group_id"],
+                 "connect_id" => connect_id,
+                 "provider" => "wechat",
+                 "managed_by" => "comma_product",
+                 "owner_user_id" => owner_id,
+                 "wechat_id" => "wx_owner",
+                 "status" => "connected",
+                 "latest_context_token" => "ctx-1"
+               }
+             )
+
+    assert :ok = Comma.WeChatLinks.put(workspace, connect_id, nil)
+    connect_id
   end
 
   defp bind_telegram!(workspace, owner_id, telegram_user_id) do

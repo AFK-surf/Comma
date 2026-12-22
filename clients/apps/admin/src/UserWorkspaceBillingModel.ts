@@ -397,10 +397,11 @@ const makeWorkspaceAgentModelsModel = (userId: string, workspaceId: string) =>
 /**
  * The key of an agent's model choice, as the command's confirmation names it: `default` follows the platform model of
  * the role, `catalog:<model>` is a catalog model. Undefined for a choice this page cannot make (Comma's built-in model
- * chosen explicitly, or a runtime's model).
+ * chosen explicitly, a runtime's model, or a model the product's model policy sets).
  */
 export function agentModelKey(agent: AdminWorkspaceAgentModel): string | undefined {
   if (agent.source === "platform_default") return "default";
+  if (agent.source === "org_policy") return undefined;
   if (agent.selection?.kind === "catalog") return `catalog:${agent.selection.model}`;
   return undefined;
 }

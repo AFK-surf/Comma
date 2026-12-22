@@ -1,0 +1,73 @@
+// useAwayNews: only structural changes and focus transitions matter, never streamed tokens.
+fn home_news(frame : view::View, rows : () -> ThreadRows, flags : () -> Array[Bool]) -> signals::Signal[String] {
+  let marked = signals::signal("")
+  let known : Map[String, Bool] = Map::new()
+  let pending : Array[String] = []
+  let news : Map[String, Bool] = Map::new()
+  let draft = signals::ref_new("")
+  let opened = signals::ref_new(false)
+  frame.reacts(fn() { (rows().keys, ui::this_window_focused()) }, fn(state : (Array[String], Bool)) {
+    let list = signals::untracked(rows).rows
+    let mut current = ""
+    for row in list {
+      if row.1.id.starts_with("draft:") { current = row.1.id }
+    }
+    let landed = draft.v != "" && current != draft.v
+    for row in list {
+      let m = row.1
+      if mine(m) || known.contains(m.id) { continue }
+      known.set(m.id, true)
+      if !opened.v { continue }
+      if landed && current != m.id && news.contains(draft.v) {
+        news.set(m.id, true)
+      } else if !state.1 || (landed && current != m.id && pending.contains(draft.v)) {
+        pending.push(m.id)
+      }
+    }
+    opened.v = true
+    draft.v = current
+    if state.1 {
+      for id in pending { news.set(id, true) }
+      pending.clear()
+    }
+    // newestAgentTimestampId: stop at the latest timestamp or the reader's own turn.
+    let stamps = signals::untracked(flags)
+    let mut fresh = false
+    let mut key = ""
+    for n in 0..<list.length() {
+      let i = list.length() - n - 1
+      let m = list[i].1
+      if mine(m) { break }
+      fresh = fresh || news.contains(m.id)
+      if i < stamps.length() && stamps[i] {
+        if fresh { key = list[i].0 }
+        break
+      }
+    }
+    marked.set(key)
+  })
+  marked
+}
+
+fn conversation_stamp(st : view::View, fresh : () -> Bool, time : () -> String) -> Unit {
+  let _ = st.margin(view::Live::By(fn() {
+    let left = if fresh() { 0.0 } else { -chat_gutter(st) }
+    (left, 0.0, 0.0, comma_tokens::space_xl)
+  }))
+  st.switch_by(fresh, fn(line : view::View, is_new : Bool) -> Unit {
+    if !is_new {
+      let _ = line.lines_up(Some(view::Along::Middle))
+      let _ = words_node(line, time, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
+      return
+    }
+    let _ = line.row(true).lines_up(Some(view::Along::Middle)).gap(comma_tokens::space_lg)
+    let rule = fn(v : view::View) -> Unit {
+      let _ = v.grow(1.0).basis(0.0).height(comma_tokens::border_width_default).ground(view::Live::By(fn() { comma_ui::colors().border_brand }))
+    }
+    let _ = line.box(rule)
+    let _ = words_node(line, fn() { msg("chat_timestamp_new") }, comma_tokens::type_small, fn() {
+      if comma_ui::is_dark() { comma_ui::colors().utility_brand_700 } else { comma_ui::colors().fg_brand_primary }
+    }, weight=comma_tokens::weight_medium)
+    let _ = line.box(rule)
+  })
+}

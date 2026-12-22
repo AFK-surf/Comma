@@ -478,6 +478,13 @@ fn Core::send_after_uploads(self : Core, thread : String, text : String, files :
             }
             None => None
           }
+          // Ready Station attachments go straight to the outbox, even while another POST is pending.
+          if station_chat_of(cv) is Some((station, _)) {
+            if self.post_station_files(c, station, crid, words, file_list) {
+              self.await_reply(c, crid)
+              return
+            }
+          }
           if file_list.length() > 0 {
             self.live.held_files.set(crid, file_list.copy())
           }
@@ -694,7 +701,9 @@ pub fn Core::missing_send_attachments(self : Core, conv : String, crid : String)
           match self.live.drive.uploads.get(f.upload_key) {
             Some(GroupUpload::Uploaded(_)) | Some(GroupUpload::Uploading) => ()
             _ =>
-              if !self.has_failed_upload_source(f.upload_key, c.group_id) {
+              if comma_protocol::is_station_hosted_task_id(target) {
+                if self.station_upload_source(target, f.upload_key).is_none() { out.push((f.id, f.name)) }
+              } else if !self.has_failed_upload_source(f.upload_key, c.group_id) {
                 out.push((f.id, f.name))
               }
           }
@@ -908,7 +917,7 @@ fn Core::release_held(self : Core) -> Unit {
       }
     }
     let lane = if h.conv != "" { h.conv } else { h.thread }
-    if blocked_lanes.contains(lane) {
+    if blocked_lanes.contains(lane) && !comma_protocol::is_station_hosted_task_id(lane) {
       left.push(h)
       continue
     }
@@ -945,8 +954,12 @@ fn Core::release_held(self : Core) -> Unit {
       (_, Some(c)) =>
         if failed {
           self.set_send_status(c, h.crid, SendStatus::Failed("chat_upload_failed"))
+        } else if station_chat_of(h.conv) is Some((station, _)) {
+          // A carried document waits only for its upload, never for another message.
+          if !self.post_station_files(c, station, h.crid, h.text, h.files) {
+            self.set_send_status(c, h.crid, SendStatus::Failed("chat_upload_failed"))
+          }
         } else if self.has_earlier_pending_send(c, h.crid) {
-          // Keep queued behind a strictly earlier unfinished send in the same conversation (do not block earlier items).
           left.push(h)
         } else {
           let all = words_with_files(h.text, named)

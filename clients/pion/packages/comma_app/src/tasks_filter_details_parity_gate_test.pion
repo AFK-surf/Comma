@@ -327,8 +327,8 @@ test "Task details #22: Environment once the run is known; Activity's requests a
   debug_assert(tfd_shows_in(t, earlier) && !shows(t, "Ask 1") && shows(t, "Ask 4") && shows(t, "Ask 5"), "groups folded: \{joined(drawn_words(t))}")
   // (several Worker sessions set their models each: no single model row)
   tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), workers: [
-    comma_app_state::TaskWorkerRow::{ label: "A", model: "", runtime: "", primary: true, state: "active", status: "" },
-    comma_app_state::TaskWorkerRow::{ label: "B", model: "", runtime: "", primary: false, state: "idle", status: "" },
+    comma_app_state::TaskWorkerRow::{ participant: "p-a", slot: "a", label: "A", model: "sonnet", runtime: "", primary: true, state: "active", status: "", live: true },
+    comma_app_state::TaskWorkerRow::{ participant: "p-b", slot: "b", label: "B", model: "", runtime: "", primary: false, state: "stopped", status: "", live: false },
   ] })
   t.run_for(300.0)
   debug_assert(shows(t, msg("task_panel_run_place_comma")) && !shows(t, msg("task_panel_run_model_platform")), "the place alone")
@@ -407,5 +407,30 @@ test "Tasks Filter: one press on View from the Filter's nested Status menu close
   t.click(view::Role::Button, label=msg("tasks_board_view"))
   t.run_for(500.0)
   debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter")) is None && t.query(view::Role::Dialog, label=msg("tasks_view")) is Some(_), "view open after a single press")
+  t.dispose()
+}
+
+test "Task details: a file opens beside it in the Chat Sidebar and the popover stays for the next one; the sidebar has tabs alone" {
+  let (m, _fx, t) = tfd_task_page(1440.0)
+  let row = fn(key : String, name : String) { comma_app_state::TaskFileRow::{ key, message: "m-1", index: 0, name, mime: "text/markdown", image: false, size: 10L, at_ms: 0L } }
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), files: [row("att:m-1:0", "report.md"), row("att:m-1:1", "notes.md")] })
+  t.click(view::Role::Button, label=msg("task_panel_toggle"))
+  t.run_for(400.0)
+  let popover = fn() { t.query(view::Role::Dialog, label=msg("task_panel_toggle")) is Some(_) }
+  for name in ["report.md", "notes.md"] {
+    t.click(view::Role::Button, label=msg("task_panel_file_open", args=[("name", name)]))
+    t.run_for(400.0)
+    debug_assert(m.right_sidebar_open.get() && popover(), "\{name} opened, the details still there")
+    debug_assert(t.query(view::Role::Tab, label=name, selected=true) is Some(_), "\{name}'s tab shown")
+  }
+  let side = t.get(view::Role::Group, label=msg("settings_toggle_right_sidebar"))
+  debug_assert(t.query(view::Role::Button, label=msg("session_item_context")) is None && t.all(view::Role::Tab, within=side).length() == 2, "the two files, no Context before them")
+  t.click(view::Role::Button, label=msg("task_panel_hide"))
+  t.run_for(300.0)
+  for name in ["report.md", "notes.md"] {
+    m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyW", mods="cmd"), 0.0, false))
+    t.run_for(400.0)
+  }
+  debug_assert(!m.right_sidebar_open.get(), "the last tab closed, the sidebar with it")
   t.dispose()
 }

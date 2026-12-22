@@ -228,3 +228,26 @@ test "task feed: hidden while the session changes, reopened: only the new read's
   let v = tf_feed(h)
   debug_assert(v.loaded && v.entries.length() == 1 && v.entries[0].id == "new", "stale read replaced reopened feed")
 }
+
+test "an older review response cannot settle a newer acceptance" {
+  let h = tf_host()
+  for version in [7L, 8L] {
+    h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", "t1", version)))
+  }
+  let path = "/v1/comma/groups/g_1/conversations/t1/accept"
+  debug_assert(lv_count(h, "POST", path) == 2, "new review, new request")
+  debug_assert(h.respond("POST", path, 409, "{\"error\":\"task_review_changed\"}"), "old answer")
+  debug_assert(comma_app_status(tf_feed(h).accepts, "t1") == "sending", "new request still sending")
+}
+
+test "conversation review follows live detail and requires a positive version and an ended loop" {
+  for row in [("", true), (",\"loop\":{\"state\":\"ended\"}", true), (",\"loop\":{\"state\":\"running\"}", false), (",\"archived_at\":1720000000", false), (",\"loop\":{\"state\":\"paused\"}", false)] {
+    let h = fu_host()
+    let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + fu_task("t1", "", "slack", "macos") + "]}")
+    h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+    let req = rl_own_detail_id(h)
+    debug_assert(req >= 0, "conversation requested")
+    h.answer_id(req, 200, [], ("{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"ready_for_review\",\"title\":\"Report\",\"review_version\":7,\"messages\":[]" + row.0 + "}").to_bytes())
+    debug_assert(h.core.task_review("t1") == (if row.1 { Some(("t1", "g_1", 7L)) } else { None }), "review eligibility " + row.0)
+  }
+}

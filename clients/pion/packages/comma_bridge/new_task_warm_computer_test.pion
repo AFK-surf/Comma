@@ -348,3 +348,98 @@ test "B6 R2 a cached alternate is warmed when the preferred station goes offline
   r.b.sync()
   debug_assert(r.b.model.new_task.get() is None && warm_profiles_asked(r) == 2 && h.mesh_asks[1].1.station == "st_b", "one live overview of the cached alternate before opening")
 }
+
+fn computer_draft_run() -> Run {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  let h = r.app.host
+  hold.on = true
+  h.core.set_station_mesh(true)
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  debug_assert(warm_answer_list(r, "{\"stations\":[{\"id\":\"st_a\",\"name\":\"A\",\"online\":true},{\"id\":\"st_b\",\"name\":\"B\",\"online\":true}]}") && h.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "live roster")
+  r.b.sync()
+  r
+}
+
+fn switch_draft_computer(cloud : Bool) -> Unit {
+  let r = computer_draft_run()
+  let h = r.app.host
+  let thread = comma_app_state::new_task_thread
+  if cloud {
+    r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetCloud))
+    r.b.attach(thread, [("f", "report.pdf", "pdf".to_bytes())], true)
+    attach_answer(r, 201, "{\"name\":\"report.pdf\",\"path\":\"/uploads/cloud\",\"size\":3}")
+  } else {
+    r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_a")))
+    cold_link(h)
+    debug_assert(r.b.attachment_station(thread) == "st_a", "first target")
+    r.b.attach(thread, [("f", "report.pdf", "pdf".to_bytes())], true)
+    let a = h.mesh_asks[h.mesh_asks.length() - 1]
+    debug_assert(a.1.station == "st_a" && a.1.body == Some("pdf"), "first upload")
+    h.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], "{\"name\":\"report.pdf\",\"path\":\"/uploads/first\",\"size\":3}".to_bytes()))
+    r.b.sync()
+  }
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_b")))
+  if cloud { cold_link(h) }
+  r.b.sync()
+  for ask in h.mesh_asks {
+    if ask.1.station == "st_b" && ask.1.body == Some("pdf") {
+      h.mesh_done(ask.0, comma_core::MeshResult::MeshAnswered(200, [], "{\"name\":\"report.pdf\",\"path\":\"/uploads/second\",\"size\":3}".to_bytes()))
+      r.b.sync()
+      debug_assert(h.core.upload_station("f") == "st_b" && h.core.group_upload("f") == Some(comma_core::GroupUpload::Uploaded("f")), "ready on the second target")
+      return
+    }
+  }
+  debug_assert(false, "automatic upload to second target")
+}
+
+test "station new task: switching computers uploads the PDF to the selected computer" { switch_draft_computer(false) }
+test "station new task: switching from cloud uploads the PDF to the selected computer" { switch_draft_computer(true) }
+
+fn rejected_draft_upload(cloud : Bool, invalid : Bool) -> Unit {
+  let r = computer_draft_run()
+  let h = r.app.host
+  let thread = comma_app_state::new_task_thread
+  let computer = comma_app_state::NewTaskTarget::TargetComputer("st_a")
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(if cloud { comma_app_state::NewTaskTarget::TargetCloud } else { computer }))
+  if !cloud { cold_link(h) }
+  let files : Array[(String, String, Bytes)] = []
+  let count = if invalid { 1 } else { 9 }
+  for i in 0..<count {
+    let key = "file" + i.to_string()
+    files.push((key, if invalid { "bad\\name.pdf" } else { key + ".pdf" }, "pdf".to_bytes()))
+  }
+  r.b.attach(thread, files, false)
+  if cloud {
+    for f in files {
+      attach_answer(r, 201, "{\"name\":\"" + f.1 + "\",\"path\":\"/uploads/" + f.1 + "\",\"size\":3}")
+    }
+    r.b.act(comma_app_state::AppAction::NewTaskSetTarget(computer))
+    cold_link(h)
+  }
+  let expected = if invalid { "invalid" } else { "too_many_files" }
+  let rejected = comma_app_state::AttachmentStatus::AttachFailed(expected)
+  let items = r.b.model.pasted_for(thread).items
+  let before = r.cmds.length()
+  for _ in 0..<20 { r.b.sync() }
+  let extra = r.cmds.length() - before
+  debug_assert(items.length() == count && items[count - 1].status == rejected, "expected " + expected + ", extra commands: " + extra.to_string())
+  debug_assert(extra == 0 && r.b.model.pasted_for(thread).items[count - 1].status == rejected, "stable failure without redispatch")
+  for i in 0..<(count - 1) {
+    let key = files[i].0
+    debug_assert(h.core.upload_station(key) == "st_a", "accepted by the selected computer")
+    let mut id = -1
+    for ask in h.mesh_asks {
+      if ask.1.station == "st_a" && ask.1.path == "/uploads?name=" + files[i].1 { id = ask.0 }
+    }
+    debug_assert(id >= 0, "next upload " + key)
+    let receipt = "{\"name\":\"" + files[i].1 + "\",\"path\":\"/uploads/" + key + "\",\"size\":3}"
+    h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], receipt.to_bytes()))
+    debug_assert(h.core.group_upload(key) == Some(comma_core::GroupUpload::Uploaded(key)), "station receipt")
+  }
+}
+
+test "station draft: the ninth file fails once on a computer" { rejected_draft_upload(false, false) }
+test "station draft: cloud to computer transfers eight files and refuses the ninth once" { rejected_draft_upload(true, false) }
+test "station draft: an invalid leaf fails once without retrying" { rejected_draft_upload(false, true) }

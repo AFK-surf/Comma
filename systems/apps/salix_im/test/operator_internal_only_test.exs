@@ -601,7 +601,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       op_group_id = op_ctx.group_id
       assert_received {:cmft_handoff, ^op_group_id}
 
-      # Full-CMFT operator?: true still silences no_useful_addition from intake_gate.
+      # The intake gate can silence a full-CMFT operator batch without a durable memory check.
       :ok =
         GroupTriage.Slack.observe_slack(op_connect, %{
           "type" => "message",

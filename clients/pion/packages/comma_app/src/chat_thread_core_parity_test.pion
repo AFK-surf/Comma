@@ -489,9 +489,11 @@ test "Chat X2: a Task whose newest turn is taller than the window opens at its e
 
 test "message_actions lazy decoration keeps pre-hover semantics, activates Copy, and decorates on hover" {
   ui::set_pointing(Some(ui::Pointing::Mouse))
-  let m = ctc_task("t-lazy-act", [ctc_said("u-1", 0L, "Hello"), ctc_reply("a-1", 10L, "Lazy action check.")])
+  let m = ctc_task("t-lazy-act", [ctc_said("u-1", 0L, "Hello"), ctc_reply("a-1", 120L, "Lazy action check.")])
   let t = page(m, w=1000.0, h=700.0)
   t.run_for(300.0)
+  let clock = comma_app_state::wall_time(9, 48, false)
+  debug_assert(ctc_words(t, clock) is None, "reply time hidden before hover")
   // Pre-hover: Copy & Forward buttons exist in the semantics tree and activate directly.
   debug_assert(t.query(view::Role::Button, label=msg("chat_copy_reply")) is Some(_), "Copy reply button in semantics pre-hover")
   debug_assert(t.query(view::Role::Button, label=msg("chat_forward_collaboration")) is Some(_), "Forward button in semantics pre-hover")
@@ -505,7 +507,9 @@ test "message_actions lazy decoration keeps pre-hover semantics, activates Copy,
   let body = match ctc_words(t, "Lazy action check.") { Some(d) => d; None => { debug_assert(false, "reply drawn"); return } }
   t.move_to(body.x + body.w * 0.5, body.y + body.h * 0.5)
   t.run_for(200.0)
+  debug_assert(ctc_words(t, clock) is Some(_), "hover shows the reply time")
   let copy = t.get(view::Role::Button, label=msg("chat_copy_reply")).rect
+  for d in t.drawn() { if d.words == clock { debug_assert((d.y + d.h * 0.5 - copy.1 - copy.3 * 0.5).abs() <= 1.0, "time and icon centered") } }
   let mut has_icon = false
   for d in t.drawn() {
     if d.image is Some(_) && d.x >= copy.0 - 4.0 && d.x <= copy.0 + copy.2 + 4.0 && d.y >= copy.1 - 4.0 && d.y <= copy.1 + copy.3 + 4.0 && d.alpha > 0.5 {
@@ -1091,4 +1095,90 @@ test "Cycle 20 parity: multi-inline O(delta) MarkdownStream::feed matches full C
       debug_assert(same_block(got[i].block, fresh[i].block), "multi-inline O(delta) block[\{i}] matches full CommonMark parse for [\{s}]")
     }
   }
+}
+
+test "Hover time for a code-only reply and no time on an undated message" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let first = ctc_said("u", 0L, "Undated")
+  let undated = comma_app_state::Message::{ ..first, at_ms: 0L }
+  let reply = ctc_reply("a", 120L, "```\nexample()\n```")
+  let rows = [("u", undated), ("a", reply)]
+  let flags = thread_stamp_flags(rows)
+  let m = ctc_task("t-code-time", [undated, reply])
+  let t = page(m, w=1000.0, h=700.0)
+  t.run_for(500.0)
+  for word in ["Undated", "example()"] {
+    let d = match ctc_words(t, word) { Some(x) => x; None => { debug_assert(false, "visible message: {word}"); return } }
+    t.move_to(d.x + d.w * 0.5, d.y + d.h * 0.5)
+    t.run_for(200.0)
+    debug_assert(ctc_count_words(t, comma_app_state::wall_time(9, 48, false)) == (if word == "Undated" { 0 } else { 1 }), "only the dated reply has a time: {word}")
+    debug_assert(ctc_words(t, comma_app_state::message_stamp(0L, m.clock.get(), false)) is None, "no epoch date")
+    debug_assert(thread_stamp_flags(rows) == flags, "hover leaves separators alone")
+  }
+  t.dispose()
+  ui::set_pointing(None)
+}
+
+test "Hover timestamp stays within a narrow thread without moving the message" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let words = ctc_repeat("Waiting for the release notes. ", 4)
+  let rows = [ctc_said("user", -86400L, words), ctc_reply("reply", 120L, words)]
+  let m = comma_app_state::AppModel::new(chat=rows, tasks=[])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = thread_node(root, rows, [], model=m, thread="home")
+  }, w=380.0, h=480.0)
+  t.run_for(500.0)
+  let copy = t.get(view::Role::Button, label=msg("chat_copy_message")).rect
+  t.move_to(copy.0 + copy.2 + 32.0, copy.1 + 10.0)
+  t.run_for(200.0)
+  let stamp = comma_app_state::message_stamp(rows[0].at_ms, m.clock.get(), false)
+  let mut visible = 0
+  for d in t.drawn() {
+    if d.words == stamp && d.alpha > 0.5 {
+      debug_assert(d.x >= 0.0 && d.x + d.w <= 380.0 && d.y >= 0.0, "time within thread: \{ctc_r(d)}")
+      visible += 1
+    }
+  }
+  debug_assert(visible == 2, "separator plus hover time: \{visible} at \{copy.0} \{copy.1}")
+  debug_assert(t.get(view::Role::Button, label=msg("chat_copy_message")).rect == copy, "no reflow")
+  let reply = t.get(view::Role::Button, label=msg("chat_copy_reply")).rect
+  t.move_to(reply.0 - 32.0, reply.1 + 10.0)
+  t.run_for(200.0)
+  let clock = comma_app_state::wall_time(9, 48, false)
+  match ctc_words(t, clock) {
+    Some(d) => debug_assert(d.x + d.w <= 380.0 && (d.x >= reply.0 + reply.2 || (d.y >= reply.1 + reply.3 && d.x >= reply.0 - 8.0)), "next to or below actions, clear of both messages: \{ctc_r(d)}")
+    None => debug_assert(false, "reply time visible")
+  }
+  debug_assert(t.get(view::Role::Button, label=msg("chat_copy_reply")).rect == reply, "no reply reflow")
+  t.dispose()
+  ui::set_pointing(None)
+}
+
+test "Home marks an away draft on return and keeps New on its committed message" {
+  let m = comma_app_state::AppModel::new()
+  let rows = signals::signal([ctc_reply("first", 100L, "Already here")])
+  let t = ui::Tester::tree(fn(root) {
+    let _ = live_thread_node(root, fn() { rows.get() }, [], model=m, thread="home", follows=true)
+  }, w=640.0, h=640.0, theme=comma_ui::ui_theme)
+  let fresh = msg("chat_timestamp_new")
+  t.run_for(200.0)
+  debug_assert(!shows(t, fresh), "existing messages")
+  t.set_window_state(0, true, false)
+  rows.set([rows.get()[0], ctc_reply("draft:a", 500L, "Away")])
+  t.run_for(200.0)
+  debug_assert(!shows(t, fresh), "wait for focus")
+  t.set_window_state(0, true, true)
+  t.run_for(200.0)
+  debug_assert(shows(t, fresh), "return reveals New")
+  let rules = ctc_grounds(t, comma_ui::colors().border_brand)
+  let bubbles = ctc_grounds(t, comma_ui::colors().markdown_bg_message)
+  debug_assert(rules.length() == 2 && bubbles.length() > 0 && (rules[0].x - bubbles[0].x).abs() < 0.5, "New starts in the message column")
+  rows.set([rows.get()[0], ctc_reply("final", 500L, "Arrived")])
+  t.run_for(200.0)
+  debug_assert(shows(t, fresh), "landed draft")
+  rows.set([rows.get()[0], rows.get()[1], ctc_said("me", 600L, "Thanks")])
+  t.run_for(200.0)
+  debug_assert(!shows(t, fresh), "reader answered")
+  t.dispose()
 }

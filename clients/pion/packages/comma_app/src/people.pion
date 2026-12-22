@@ -896,9 +896,10 @@ fn request_their_comma(m : comma_app_state::AppModel, grant : String, name : Str
 }
 
 // (Profile: a column `mx-auto max-w-(--container-xl) gap-3xl px-xl pb-3xl pt-6xl`: the person centred (`items-center
-// gap-lg text-center`: their 2xl face; name `text-lg font-medium` over email `text-sm text-tertiary`, `gap-xxs`; the
-// two ways side by side at one width (`grid auto-cols-fr gap-sm`, secondary-gray sm) and their menu (tertiary-gray sm,
-// icon only) where there is something in it), then their Tasks)
+// gap-xl text-center`: who they are, `gap-lg`: their 2xl face; name `text-lg font-medium` over email `text-sm
+// text-tertiary`, `gap-xxs`, no email row where the name shown is the email; the two ways side by side at one width
+// (`grid auto-cols-fr gap-sm`, secondary-gray sm) and their menu (tertiary-gray sm, icon only) where there is
+// something in it), then their Tasks)
 fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
   let m = f.model
   let p = match person_of(m, id) { Some(x) => x; None => return }
@@ -908,16 +909,21 @@ fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
     let _ = s.box(fn(col : view::View) -> Unit {
       let _ = col.width(view::Live::Is(Some(comma_tokens::width_xl))).max_width(view::Live::Is(Some(comma_tokens::width_xl)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_3xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_6xl, comma_tokens::space_xl, comma_tokens::space_3xl)))
       let _ = col.box(fn(top : view::View) -> Unit {
-        let _ = top.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
-        people_face(top, m, p, comma_ui::AvatarSize::Avatar2xl)
-        let _ = top.box(fn(n : view::View) -> Unit {
-          let _ = n.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
-          let _ = words_node(n, fn() { name }, comma_tokens::type_large, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-          let _ = words_node(n, fn() { if p.email != "" && p.email != name { p.email } else { "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-          if p.blocked {
-            // (`text-sm text-tertiary` in the detail's `text-center`: each line of it in the middle)
-            let _ = words_node(n, fn() { msg("people_blocked_note", args=[("name", name)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true).words_centered(view::Live::Is(true))
-          }
+        let _ = top.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
+        let _ = top.box(fn(who : view::View) -> Unit {
+          let _ = who.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+          people_face(who, m, p, comma_ui::AvatarSize::Avatar2xl)
+          let _ = who.box(fn(n : view::View) -> Unit {
+            let _ = n.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = words_node(n, fn() { name }, comma_tokens::type_large, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+            if p.email != "" && p.email != name {
+              let _ = words_node(n, fn() { p.email }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+            }
+            if p.blocked {
+              // (`text-sm text-tertiary` in the detail's `text-center`: each line of it in the middle)
+              let _ = words_node(n, fn() { msg("people_blocked_note", args=[("name", name)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true).words_centered(view::Live::Is(true))
+            }
+          })
         })
         let _ = top.box(fn(acts : view::View) -> Unit {
           let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))

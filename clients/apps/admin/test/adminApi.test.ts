@@ -614,6 +614,43 @@ describe("AdminApi", () => {
     expect(models.agents.router).not.toHaveProperty("provider_config");
   });
 
+  it("reads agents whose model the product's model policy sets", async () => {
+    const api = createAdminApi({
+      baseUrl: "https://salix.example",
+      fetch: vi.fn(async () =>
+        jsonResponse({
+          workspace_id: "workspace_1",
+          agents: {
+            router: {
+              agent_id: "agent_router",
+              role: "router",
+              source: "org_policy",
+              model: "gpt-5.6-luna",
+              provider: "openai",
+              selection: { kind: "builtin" },
+            },
+            worker: {
+              agent_id: "agent_worker",
+              role: "worker",
+              source: "org_policy",
+              model: "gpt-5.6-terra",
+              provider: "openai",
+              selection: { kind: "catalog", model: "gpt-5.6-terra" },
+            },
+          },
+        })
+      ),
+      sessionTransport: sessionTransport(),
+    });
+
+    await expect(api.getUserWorkspaceAgentModels("usr_1")).resolves.toMatchObject({
+      agents: {
+        router: { source: "org_policy", model: "gpt-5.6-luna" },
+        worker: { source: "org_policy", model: "gpt-5.6-terra" },
+      },
+    });
+  });
+
   it("sends named write commands with lifecycle headers and server contract fields", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));

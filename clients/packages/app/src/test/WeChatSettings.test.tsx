@@ -4,7 +4,8 @@ import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { jsonResponse, WebSettings } from "./settingsHarness";
+import { useChannelsCategory } from "../components/channels/useChannelsCategory";
+import { SettingsCategory } from "./settingsHarness";
 
 const workspaceId = "wsp_wechat";
 const card = () =>
@@ -12,18 +13,13 @@ const card = () =>
 
 beforeEach(() => {
   installNativeBridgeMock({ platform: "web" });
-  // Settings' own reads outside the channels the core answers.
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => jsonResponse({ data: [] }))
-  );
   // jsdom has no canvas; the QR figure still renders around it.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
 });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  localStorage.clear();
 });
 
 const attempt = (extra: Partial<WeChatConnection> = {}): WeChatConnection => ({
@@ -35,6 +31,14 @@ const attempt = (extra: Partial<WeChatConnection> = {}): WeChatConnection => ({
   expires_at: 1_900_000_000,
   ...extra,
 });
+
+function ChannelsPage() {
+  return (
+    <SettingsCategory
+      category={useChannelsCategory({ active: true, personalChannels: true })}
+    />
+  );
+}
 
 /** Settings › Channels over a core whose WeChat is `wechat`; the calls it gets are noted. */
 async function channels(wechat: WeChatValue) {
@@ -62,8 +66,7 @@ async function channels(wechat: WeChatValue) {
     },
   });
   const user = userEvent.setup();
-  render(<WebSettings core={core} />);
-  await user.click(await screen.findByRole("button", { name: "Channels" }));
+  render(core.wrap(<ChannelsPage />));
   await waitFor(() => expect(card().getByText("WeChat")).toBeInTheDocument());
   const named = (name: string) => calls.filter(([n]) => n === name).map(([, p]) => p);
   return { core, user, named };

@@ -742,7 +742,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
   def batch_query(%{messages_json: messages}) do
     messages
     |> List.wrap()
-    |> Enum.flat_map(&[quoted_text(&1), text(&1["text"])])
+    |> Enum.flat_map(&[quoted_text(&1), message_query_text(&1)])
     |> Enum.reject(&(&1 == ""))
     |> Enum.uniq()
     |> Enum.join(" ")
@@ -751,9 +751,24 @@ defmodule SalixIM.GroupTriage.Knowledge do
 
   def batch_query(_batch), do: ""
 
+  defp message_query_text(%{"query_text" => query_text}) when is_binary(query_text),
+    do: valid_text(query_text)
+
+  defp message_query_text(%{"text" => raw}), do: valid_text(raw)
+  defp message_query_text(_message), do: ""
+
   # A short "same here" names its subject only through the message it quotes.
-  defp quoted_text(%{"reply_to" => %{"text" => quoted}}), do: text(quoted)
+  defp quoted_text(%{"reply_to" => %{"query_text" => quoted}}) when is_binary(quoted),
+    do: valid_text(quoted)
+
+  defp quoted_text(%{"reply_to" => %{"text" => quoted}}), do: valid_text(quoted)
   defp quoted_text(_message), do: ""
+
+  defp valid_text(value) when is_binary(value) do
+    if String.valid?(value), do: text(value), else: ""
+  end
+
+  defp valid_text(_value), do: ""
 
   defp project_entry(%{kind: kind, payload: %{} = payload} = entry) do
     subject = text(payload["subject"])

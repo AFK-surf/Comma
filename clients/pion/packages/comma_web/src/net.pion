@@ -552,6 +552,7 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
       let _ = ui::env("__google_cancel:" + id.to_string())
     }
     comma_core::Effect::GoogleDone(_, _) => ()
+    comma_core::Effect::SaveStationPart(id, _, _, _, _) => self.input(comma_core::Input::DownloadDone(id, Err("unsupported")))
     comma_core::Effect::Download(id, req, name) => self.send_download(id, req, name)
     comma_core::Effect::MediaGet(id, _, _, _) => self.inputs.push(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("unsupported")))
     comma_core::Effect::WebGet(id, url, max) => self.web_get(id, url, max)
@@ -1089,6 +1090,10 @@ pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> 
       }
       comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::StartVoice) => {
         b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(comma_app::en_zh("This app takes no microphone input yet; type the message instead.", "此应用暂不支持麦克风输入，请直接输入文字。")))))
+      }
+      comma_app_state::Effect::OpenMacAppItem(item) =>
+      if comma_bridge::mac_app_item_url(item) is Some(u) {
+        let _ = hostapi::open_url(u)
       }
       _ => ()
     }

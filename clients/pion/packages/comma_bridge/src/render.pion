@@ -3,6 +3,7 @@
 
 import "comma_app"
 import "comma_app_state"
+import "comma_core"
 import "comma_ui"
 import "hostapi"
 import "signals"
@@ -80,6 +81,9 @@ pub fn Bridge::follow_model(self : Bridge, root : view::View) -> Unit {
 pub fn render_app(root : view::View, b : Bridge) -> Unit {
   let m = b.model
   b.sync()
+  comma_app::task_intent.provide(root, view::Live::Is(Some(fn(id : String, over : Bool) {
+    (b.ports.dispatch)(comma_core::CoreCmd::AheadHover(id, over))
+  })))
   let _ = root.fill().ground(view::Live::By(fn() { if comma_ui::window_translucency_translucent_now() { 0L } else { comma_ui::colors().bg_window } }))
   comma_app::follow_device_prefs(root, m)
   // (the window's keys: Tab in a composer takes the turn's follow-up in)

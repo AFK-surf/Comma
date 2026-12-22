@@ -41,6 +41,7 @@ import "comma_tls"
 import "json"
 import "proc"
 import "signals"
+import "sqlite"
 import "ui"
 import "url"
 
@@ -215,23 +216,69 @@ pub fn compute_taken_over(active : AtomicInt, wanted : AtomicInt) -> Bool {
   a != 0 && wanted.load() == a
 }
 
-extern "C" fn comma_sqlite_try_lock(path : Ptr) -> Int64
-extern "C" fn comma_sqlite_unlock(h : Int64) -> Unit
+///|
+/// Per-thread table of held SQLite write locks (`BEGIN IMMEDIATE`, no busy wait) for Host maintenance and preparation.
+pub struct ComputeSqliteLocks {
+  locks : Map[Int64, sqlite::Db]
+  mut next_id : Int64
+}
+
+pub fn ComputeSqliteLocks::new() -> ComputeSqliteLocks {
+  ComputeSqliteLocks::{ locks: Map::new(), next_id: 1L }
+}
 
 ///|
 /// The SQLite write lock Electron's Host maintenance and preparation take on `path` (`BEGIN IMMEDIATE`, no wait):
 /// Some(handle) held, None while another process (Comma's or Electron's) holds it, Err where it does not open or is
 /// no database: a lock that can never be taken is said at once, never waited on.
-pub fn compute_sqlite_lock(path : String) -> Result[Option[Int64], String] {
-  let h = comma_sqlite_try_lock(path.as_cstr())
-  let _ = path.length()
-  if h > 0L { Ok(Some(h)) } else if h == 0L { Ok(None) } else { Err("The lock " + path + " cannot be taken.") }
+pub fn ComputeSqliteLocks::lock(self : ComputeSqliteLocks, w : World, path : String) -> Result[Option[Int64], String] {
+  if path == "" {
+    return Err("The lock " + path + " cannot be taken.")
+  }
+  let flags = sqlite::OPEN_READWRITE | sqlite::OPEN_CREATE | sqlite::OPEN_FULLMUTEX
+  let db = match sqlite::Db::open_with_flags(w, path, flags, busy_timeout_ms=0) {
+    Ok(d) => d
+    Err(e) => {
+      let base = e.code & 0xFF
+      if base == sqlite::SQLITE_BUSY || base == sqlite::SQLITE_LOCKED {
+        return Ok(None)
+      }
+      return Err("The lock " + path + " cannot be taken.")
+    }
+  }
+  match db.exec("BEGIN IMMEDIATE") {
+    Ok(_) => {
+      let h = self.next_id
+      self.next_id = h + 1L
+      self.locks.set(h, db)
+      Ok(Some(h))
+    }
+    Err(e) => {
+      let _ = db.close()
+      let base = e.code & 0xFF
+      if base == sqlite::SQLITE_BUSY || base == sqlite::SQLITE_LOCKED {
+        Ok(None)
+      } else {
+        Err("The lock " + path + " cannot be taken.")
+      }
+    }
+  }
 }
 
 ///|
-/// Lets a `compute_sqlite_lock` go.
-pub fn compute_sqlite_unlock(h : Int64) -> Unit {
-  comma_sqlite_unlock(h)
+/// Lets a `ComputeSqliteLocks::lock` go.
+pub fn ComputeSqliteLocks::unlock(self : ComputeSqliteLocks, h : Int64) -> Unit {
+  if h <= 0L {
+    return
+  }
+  match self.locks.get(h) {
+    Some(db) => {
+      self.locks.remove(h)
+      let _ = db.exec("ROLLBACK")
+      let _ = db.close()
+    }
+    None => ()
+  }
 }
 
 ///|
@@ -1388,13 +1435,14 @@ pub fn compute_node_worker_run(w : World, t : ComputeNodeThread, place : comma_h
   let mports = { ..ports, run: fn(f, a, i, ms) { compute_run(w, f, a, i, ms, cancel=t.quit, preempt=(t.active, t.preempt)) } }
   // (the Host's preparation fetches from this build's public release base; its waits end on Quit or a take-over; its
   // lock and maintenance's are Electron's SQLite ones)
+  let sql_locks = ComputeSqliteLocks::new()
   let fs = HostFs::{
     exists: fn(p) { ls_fs_exists(p) },
     list: fn(p) { ls_fs_list_dir_whole(p) },
     rename: fn(a, b) { ls_fs_rename(a, b) || ls_fs_rename_dir(a, b) == 0 },
     size: fn(p) { ls_fs_size(p) },
-    lock: fn(p) { compute_sqlite_lock(p) },
-    unlock: fn(h) { compute_sqlite_unlock(h) },
+    lock: fn(p) { sql_locks.lock(w, p) },
+    unlock: fn(h) { sql_locks.unlock(h) },
     mono: fn() { compute_mono_ms() },
     pause: fn(ms) { ls_sleep_ms(if ms > 250 { 250 } else { ms }) },
     cancelled: fn() { t.quit.load() != 0 || compute_taken_over(t.active, t.preempt) },

@@ -1143,3 +1143,334 @@ test "stations: a quote of a message the chat never held, all of it read, answer
   let ms = station_chat_messages_shown(h)
   debug_assert(ms[1].reply_to_message_id.is_none() && ms[1].thread_root_message_id == Some("station:mac-1:7:2"), "its own thread: " + ms[1].thread_root_message_id.unwrap_or(""))
 }
+
+fn hosted_file_host() -> FakeHost {
+  station_chat_with("{\"n\":1,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"bot1\",\"attachments\":[{\"name\":\"a b.png\",\"path\":\"/uploads/a b.png\",\"size\":3}]}")
+}
+
+fn hosted_src() -> comma_protocol::FileSource {
+  comma_protocol::FileSource::Attachment("g_1", "station:mac-1:7", "station:mac-1:7:1", 0)
+}
+
+test "station file: whole read goes to the author session" {
+  let h = hosted_file_host()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(hosted_src())))
+  debug_assert(h.mesh_asks.length() == 1, "missing station file request")
+  debug_assert(last_ask(h).1.path == "/sessions/bot1/files?name=a%20b.png", "leaf only")
+}
+
+test "station file: the composer sends a file without text" {
+  let h = hosted_file_host()
+  h.cmd(CoreCmd::UploadStationFile("pic", "station:mac-1:7", "mac-1", "a.png", "", 3L, imm_str("abc")))
+  h.cmd(CoreCmd::SendAfterUploads("station:mac-1:7", "", ImmArray::from_array([("a.png", "pic")])))
+  debug_assert(h.mesh_asks.length() == 1, "missing station upload")
+  debug_assert(last_ask(h).1.path == "/uploads?name=a.png", "station upload")
+}
+
+test "station file: thumbnail stays separate, credential renewal retries the same encoded request once" {
+  let h = hosted_file_host()
+  let src = hosted_src()
+  let msgs = station_chat_messages_shown(h)
+  debug_assert(msgs.length() == 1 && msgs[0].content[0] is comma_protocol::ContentPart::Attachment("image", _), "attachment at its station index")
+  h.cmd(mx(ChatMoreCmd::LoadThumbnail(src)))
+  let path = "/sessions/bot1/files?name=a%20b.png&thumb=1"
+  debug_assert(last_ask(h).1.path == path, "thumbnail query")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("credential_expired", ""))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"fresh\",\"expires_at\":9999999999}"), "renewed")
+  debug_assert(last_ask(h).1.credential == "fresh" && last_ask(h).1.path == path, "same thumbnail")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [("content-type", "image/jpeg")], "t".to_bytes()))
+  debug_assert(match h.core.media(src, thumb=true) { MediaRead::MediaReady(s) => s.is_thumbnail && s.bytes.to_string() == "t"; _ => false }, "marked as thumbnail")
+  debug_assert(h.core.media(src) is MediaRead::MediaNone, "not the original")
+  h.cmd(mx(ChatMoreCmd::LoadMedia(src)))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "abc".to_bytes()))
+  match h.core.media(src) {
+    MediaRead::MediaReady(s) => debug_assert(s.bytes.to_string() == "abc", "original")
+    _ => debug_assert(false, "missing original")
+  }
+}
+
+test "station file: exact read limit, offline and a stale preview" {
+  let h = hosted_file_host()
+  let src = hosted_src()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(src)))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], Bytes::new(10000001)))
+  debug_assert(h.core.media(src) is MediaRead::MediaFailed("too_large"), "over 10 MB")
+  h.cmd(mx(ChatMoreCmd::LoadMedia(src)))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("unreachable", ""))
+  debug_assert(h.core.media(src) is MediaRead::MediaFailed("machine_offline"), "offline")
+  h.cmd(mx(ChatMoreCmd::LoadMedia(src)))
+  let id = last_ask(h).0
+  h.cmd(mx(ChatMoreCmd::CancelStationPreview(src)))
+  h.mesh_done(id, MeshResult::MeshAnswered(200, [], "late".to_bytes()))
+  debug_assert(h.mesh_cancels.contains(id) && h.core.media(src) is MediaRead::MediaNone, "late bytes ignored")
+}
+
+test "station file: streaming save waits for disk, range reads use total and changed files abort the partial" {
+  let h = hosted_file_host()
+  let src = hosted_src()
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(src, 1L, 2L)))
+  debug_assert(last_ask(h).1.path == "/sessions/bot1/parts?name=a%20b.png&offset=1&length=2", "part")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [("stillfail-total", "3")], "bc".to_bytes()))
+  match h.core.media_span_read(src, 1L) {
+    MediaRead::MediaReady(s) => debug_assert(s.size == 3L && s.bytes.to_string() == "bc", "total")
+    _ => debug_assert(false, "part missing")
+  }
+  h.cmd(mx(ChatMoreCmd::DownloadMedia("save", src, "a.png")))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [("comma-station-total", "3")], "ab".to_bytes()))
+  debug_assert(h.mesh_asks.length() == 0 && h.station_parts.length() == 1, "backpressure")
+  h.download_progress(h.station_parts[0].0, 2L, 3L)
+  debug_assert(last_ask(h).1.path.contains("&offset=2&"), "continue after write")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [("comma-station-total", "4")], "c".to_bytes()))
+  debug_assert(h.core.media_download("save") == Some(MediaDownload::DownloadFailed("not_found")) && h.station_parts.length() == 1, "changed")
+}
+
+test "station file: only the station receipt goes with a pure attachment, including a new task" {
+  for first in [false, true] {
+    let h = hosted_file_host()
+    let conv = "station:mac-1:7"
+    h.cmd(CoreCmd::UploadStationFile("f", if first { "new-task" } else { conv }, "mac-1", "a.png", "", 3L, imm_str("abc")))
+    let (id, req) = last_ask(h)
+    debug_assert(req.body == Some("abc") && req.headers.contains(("content-type", "application/octet-stream")), "raw upload")
+    let file = "{\"name\":\"a.png\",\"path\":\"/uploads/ref\",\"size\":3}"
+    h.mesh_done(id, MeshResult::MeshAnswered(200, [], file.to_bytes()))
+    if first {
+      h.cmd(CoreCmd::StartStationWithFiles("key_computer_1", "", "mac-1", "claude", "default", "opus", ["f"].to_imm()))
+      debug_assert(last_ask(h).1.path == "/sessions", "make session")
+      h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"key\":\"sess_1\",\"thread\":{\"id\":7}}".to_bytes()))
+    } else {
+      h.cmd(CoreCmd::SendAfterUploads(conv, "", [("a.png", "f")].to_imm()))
+    }
+    let sent = last_ask(h).1
+    debug_assert(sent.path == "/threads/7/messages" && sent.body == Some("{\"text\":\"\",\"attachments\":[" + file + "]}"), "file alone")
+  }
+}
+
+test "station file: bounded disk slices resume after failure, oversized input stays off the wire" {
+  let h = hosted_file_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::UploadStationFile("huge", conv, "mac-1", "h", "/h", 1073741825L, [].to_imm()))
+  debug_assert(h.mesh_asks.length() == 0 && h.core.group_upload("huge") == Some(GroupUpload::UploadFailed("too_large")), "size")
+  let send = fn() { h.cmd(CoreCmd::UploadStationFile("big", conv, "mac-1", "a&b", "/large", 8388609L, [].to_imm())) }
+  h.cmd(CoreCmd::SetComposer(conv, "draft"))
+  send()
+  let (id, req) = last_ask(h)
+  debug_assert(req.path.starts_with("/uploads/parts?id=") && req.path.ends_with("&name=a%26b&size=8388609&offset=0"), "encoded part")
+  debug_assert(match req.file { Some(f) => f.length == 4194304; None => false }, "bounded")
+  h.mesh_done(id, MeshResult::MeshAnswered(200, [], "{\"have\":4194304}".to_bytes()))
+  let second = last_ask(h)
+  h.mesh_done(second.0, MeshResult::MeshFailed("timeout", ""))
+  debug_assert(match h.core.chat_view(conv) { Some(v) => v.composer == "draft"; None => false }, "retained")
+  send()
+  debug_assert(last_ask(h).1.path == second.1.path && (match last_ask(h).1.file { Some(f) => f.offset == 4194304L; None => false }), "resume")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"have\":8388608}".to_bytes()))
+  debug_assert(match last_ask(h).1.file { Some(f) => f.length == 1; None => false }, "last byte")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"have\":8388609,\"file\":{\"name\":\"a&b\",\"path\":\"ref\",\"size\":8388609}}".to_bytes()))
+  debug_assert(h.core.group_upload("big") is Some(GroupUpload::Uploaded(_)), "ready")
+}
+
+test "station file: workspace change and logout drop late reads and upload receipts" {
+  for logout in [true, false] {
+    let h = hosted_file_host()
+    h.cmd(mx(ChatMoreCmd::LoadMedia(hosted_src())))
+    let read = last_ask(h).0
+    h.cmd(CoreCmd::UploadStationFile("f", "station:mac-1:7", "mac-1", "x", "", 1L, imm_str("a")))
+    let upload = last_ask(h).0
+    h.cmd(if logout { CoreCmd::SignOut } else { CoreCmd::SelectWorkspace("ws_other") })
+    h.mesh_done(read, MeshResult::MeshAnswered(200, [], "abc".to_bytes()))
+    h.mesh_done(upload, MeshResult::MeshAnswered(200, [], "{\"name\":\"x\",\"size\":1,\"path\":\"ref\"}".to_bytes()))
+    debug_assert(!(h.core.group_upload("f") is Some(GroupUpload::Uploaded(_))) && !(h.core.media(hosted_src()) is MediaRead::MediaReady(_)), "old account")
+  }
+}
+
+test "station file: edited leaves, path traversal, cross-group reads and a closed conversation" {
+  let h = station_chat_with("{\"n\":1,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"bot 1\",\"attachments\":[]},{\"n\":2,\"kind\":\"edit\",\"target\":1,\"attachments\":[{\"name\":\"a\",\"path\":\"/uploads/a&b#c\"},{\"name\":\"b\",\"path\":\"/uploads/..\"}]}")
+  let conv = "station:mac-1:7"
+  let m = conv + ":1"
+  h.cmd(mx(ChatMoreCmd::LoadMedia(comma_protocol::FileSource::Attachment("g_1", conv, m, 1))))
+  h.cmd(mx(ChatMoreCmd::LoadMedia(comma_protocol::FileSource::Attachment("other", conv, m, 0))))
+  debug_assert(h.mesh_asks.length() == 0, "bad leaf and foreign group refused")
+  h.cmd(mx(ChatMoreCmd::LoadMedia(hosted_src())))
+  let (id, req) = last_ask(h)
+  debug_assert(req.path == "/sessions/bot%201/files?name=a%26b%23c", "encoded components")
+  h.cmd(CoreCmd::UploadStationFile("f", conv, "mac-1", "x", "", 1L, imm_str("x")))
+  let upload = last_ask(h).0
+  h.cmd(CoreCmd::CloseChat(conv))
+  debug_assert(h.mesh_cancels.contains(id) && !h.mesh_cancels.contains(upload), "only the read cancelled")
+}
+
+test "station file: a second refusal never requests a third credential" {
+  let h = hosted_file_host()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(hosted_src())))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshRefused("unauthorized", "expired"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"fresh\",\"expires_at\":9999999999}"), "renewed")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshRefused("unauthorized", "rejected"))
+  debug_assert(credential_asks(h) == 2 && h.core.media(hosted_src()) is MediaRead::MediaFailed("unauthorized"), "only one renewal")
+}
+
+test "station drafts: nine successive messages each get a fresh attachment slot" {
+  let h = hosted_file_host()
+  let conv = "station:mac-1:7"
+  for i in 1..<10 {
+    let key = "file-" + i.to_string()
+    let file = "{\"name\":\"a.png\",\"path\":\"/uploads/" + key + "\",\"size\":3}"
+    h.cmd(CoreCmd::UploadStationFile(key, conv, "mac-1", "a.png", "", 3L, imm_str("abc")))
+    debug_assert(h.core.group_upload(key) is Some(GroupUpload::Uploading) && last_ask(h).1.body == Some("abc"), "upload " + key)
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], file.to_bytes()))
+    h.cmd(CoreCmd::SendAfterUploads(conv, "", [("a.png", key)].to_imm()))
+    let sent = last_ask(h).1
+    debug_assert(sent.path == "/threads/7/messages" && sent.body == Some("{\"text\":\"\",\"attachments\":[" + file + "]}"), "sent " + key)
+    let n = (i + 1).to_string()
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"n\":" + n + "}").to_bytes()))
+    let entry = "{\"n\":" + n + ",\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"attachments\":[" + file + "]}"
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"entries\":[" + entry + "]}").to_bytes()))
+  }
+}
+
+test "station drafts: nine new tasks reuse slots and a failed creation keeps its receipt for retry" {
+  let h = hosted_file_host()
+  for i in 1..<10 {
+    let key = "file-" + i.to_string()
+    let task = "task-key-" + i.to_string()
+    let thread = (100 + i).to_string()
+    let file = "{\"name\":\"a.png\",\"path\":\"/uploads/" + key + "\",\"size\":3}"
+    h.cmd(CoreCmd::UploadStationFile(key, "new-task", "mac-1", "a.png", "", 3L, imm_str("abc")))
+    debug_assert(h.core.group_upload(key) is Some(GroupUpload::Uploading) && last_ask(h).1.body == Some("abc"), "upload " + key)
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], file.to_bytes()))
+    let start = CoreCmd::StartStationWithFiles(task, "", "mac-1", "claude", "default", "opus", [key].to_imm())
+    h.cmd(start)
+    if i == 4 {
+      let failed = last_ask(h).0
+      h.mesh_done(failed, MeshResult::MeshAnswered(200, [], "{}".to_bytes()))
+      debug_assert(h.core.started_task(task) is Some(StartState::StartFailed("bad_response", _)), "creation failed")
+      h.cmd(start)
+      debug_assert(last_ask(h).0 != failed, "retry without re-upload")
+    }
+    debug_assert(last_ask(h).1.path == "/sessions", "create " + task)
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"key\":\"sess_" + thread + "\",\"thread\":{\"id\":" + thread + "}}").to_bytes()))
+    let sent = last_ask(h).1
+    debug_assert(sent.path == "/threads/" + thread + "/messages" && sent.body == Some("{\"text\":\"\",\"attachments\":[" + file + "]}"), "sent " + key)
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"n\":1}".to_bytes()))
+    debug_assert(h.core.started_task(task) is Some(StartState::Started(_, _)), "started " + task)
+  }
+}
+
+fn draft_pdf(h : FakeHost, key : String) -> Int {
+  h.cmd(CoreCmd::UploadStationFile(key, "station:mac-1:7", "mac-1", "report.pdf", "", 3L, imm_str("pdf")))
+  last_ask(h).0
+}
+
+fn finish_pdf(h : FakeHost, id : Int) -> Unit {
+  h.mesh_done(id, MeshResult::MeshAnswered(200, [], "{\"name\":\"report.pdf\",\"path\":\"/uploads/pdf\",\"size\":3}".to_bytes()))
+}
+
+fn send_station_pair(first_file : Bool) -> Unit {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  if first_file {
+    finish_pdf(h, draft_pdf(h, "a"))
+    h.cmd(CoreCmd::SendAfterUploads(conv, "one", [("report.pdf", "a")].to_imm()))
+  } else {
+    h.cmd(CoreCmd::SetComposer(conv, "one"))
+    h.cmd(CoreCmd::Send(conv))
+  }
+  let first = last_ask(h)
+  debug_assert(first.1.path == "/threads/7/messages" && first.1.body.unwrap_or("").contains("attachments") == first_file, "first post")
+  finish_pdf(h, draft_pdf(h, "b"))
+  h.cmd(CoreCmd::SendAfterUploads(conv, "two", [("report.pdf", "b")].to_imm()))
+  let second = last_ask(h)
+  debug_assert(second.0 != first.0 && second.1.path == "/threads/7/messages" && second.1.body.unwrap_or("").contains("/uploads/pdf"), "second post before first acknowledgement")
+  debug_assert(station_chat_rows(h).contains("o:one|o:two"), "both visible")
+  h.mesh_done(first.0, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  debug_assert(station_chat_rows(h).contains("o:two"), "second still visible")
+}
+
+test "station send: a pending text does not block an attachment" { send_station_pair(false) }
+test "station send: a pending attachment does not block another attachment" { send_station_pair(true) }
+
+test "station draft: completed PDF survives closing and reopening its chat" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  finish_pdf(h, draft_pdf(h, "a"))
+  h.cmd(CoreCmd::CloseChat(conv))
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  debug_assert(h.core.group_upload("a") == Some(GroupUpload::Uploaded("a")), "receipt retained")
+  h.cmd(CoreCmd::SendAfterUploads(conv, "report", [("report.pdf", "a")].to_imm()))
+  debug_assert(last_ask(h).1.body.unwrap_or("").contains("/uploads/pdf"), "sends without the original bytes")
+}
+
+test "station draft: active and queued uploads continue with their chat closed" {
+  let h = review_chat_host()
+  let a = draft_pdf(h, "a")
+  let _ = draft_pdf(h, "b")
+  h.cmd(CoreCmd::CloseChat("station:mac-1:7"))
+  debug_assert(!h.mesh_cancels.contains(a), "keep upload")
+  finish_pdf(h, a)
+  finish_pdf(h, last_ask(h).0)
+  h.cmd(CoreCmd::OpenChat("g_1", "station:mac-1:7"))
+  for key in ["a", "b"] { debug_assert(h.core.group_upload(key) == Some(GroupUpload::Uploaded(key)), "ready on return") }
+}
+
+test "station file: originals and parts get ten minutes" {
+  let h = hosted_file_host()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(hosted_src())))
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(hosted_src(), 1L, 2L)))
+  debug_assert(h.mesh_asks.length() == 2, "whole and range")
+  for a in h.mesh_asks { debug_assert(h.mesh_timeouts.get(a.0) == Some(600000), "file read timeout") }
+}
+
+test "station uploads: each request gets thirty seconds" {
+  for size in [3L, 6291456L, 9437184L] {
+    let h = hosted_file_host()
+    h.cmd(CoreCmd::UploadStationFile("u", "station:mac-1:7", "mac-1", "large.pdf", "/large.pdf", size, [].to_imm()))
+    debug_assert(h.mesh_timeouts.get(last_ask(h).0) == Some(30000), "upload deadline")
+  }
+}
+
+test "station uploads: a six MiB file goes in four and two MiB parts" {
+  let h = hosted_file_host()
+  h.cmd(CoreCmd::UploadStationFile("u", "station:mac-1:7", "mac-1", "large.pdf", "/large.pdf", 6291456L, [].to_imm()))
+  let first = last_ask(h)
+  debug_assert(first.1.path.starts_with("/uploads/parts?") && (match first.1.file { Some(f) => f.offset == 0L && f.length == 4194304; None => false }), "first four MiB")
+  h.mesh_done(first.0, MeshResult::MeshAnswered(200, [], "{\"have\":4194304}".to_bytes()))
+  let second = last_ask(h)
+  debug_assert(h.mesh_timeouts.get(second.0) == Some(30000) && (match second.1.file { Some(f) => f.offset == 4194304L && f.length == 2097152; None => false }), "remaining two MiB")
+  h.mesh_done(second.0, MeshResult::MeshAnswered(200, [], "{\"have\":6291456,\"file\":{\"name\":\"large.pdf\",\"path\":\"ref\",\"size\":6291456}}".to_bytes()))
+  debug_assert(h.core.group_upload("u") == Some(GroupUpload::Uploaded("u")), "receipt ready")
+}
+
+test "station send: a ready attachment starts the local reply wait" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  finish_pdf(h, draft_pdf(h, "a"))
+  h.cmd(CoreCmd::SendAfterUploads(conv, "report", [("report.pdf", "a")].to_imm()))
+  debug_assert(match h.core.chat_view(conv) { Some(v) => v.reply_wait == ReplyWait::AwaitedHere; None => false }, "await local reply")
+}
+
+test "station edit: a failed upload retries from the original bytes or is discarded" {
+  let conv = "station:mac-1:7"
+  for retry in [true, false] {
+    let h = review_chat_host()
+    h.cmd(CoreCmd::UploadStationFile("doc", conv, "mac-1", "plan.md", "", 4L, imm_str("edit")))
+    let up = last_ask(h).0
+    h.cmd(CoreCmd::SendAfterUploads(conv, "hello", [("plan.md", "doc")].to_imm()))
+    h.cmd(CoreCmd::SetComposer(conv, "another"))
+    h.cmd(CoreCmd::Send(conv))
+    debug_assert(station_chat_rows(h).contains("o:hello"), "pending edit survives outbox refresh")
+    h.mesh_done(up, MeshResult::MeshFailed("timeout", ""))
+    let c = match h.core.chats.get(conv) { Some(c) => c; None => panic("chat") }
+    let mut id = ""
+    for s in c.sends { if s.text == "hello" && s.status is SendStatus::Failed(_) { id = s.client_request_id } }
+    debug_assert(id != "", "visible failure")
+    debug_assert(h.core.missing_send_attachments(conv, id).length() == 0, "the saved Markdown needs Retry only")
+    if retry {
+      h.cmd(CoreCmd::RetrySend(conv, id))
+      let ask = last_ask(h)
+      debug_assert(ask.1.body == Some("edit"), "retry bytes")
+      h.mesh_done(ask.0, MeshResult::MeshAnswered(200, [], "{\"name\":\"plan.md\",\"path\":\"/uploads/doc\",\"size\":4}".to_bytes()))
+      debug_assert(last_ask(h).1.body.unwrap_or("").contains("/uploads/doc"), "retry sends the receipt")
+    } else {
+      h.cmd(CoreCmd::DiscardSend(conv, id))
+      debug_assert(!station_chat_rows(h).contains("o:hello") && h.core.group_upload("doc") is None, "discard releases failed edit")
+    }
+  }
+}

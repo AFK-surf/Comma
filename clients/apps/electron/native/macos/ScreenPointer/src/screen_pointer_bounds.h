@@ -168,11 +168,13 @@ inline bool RefocusedSelectionSafe(bool hadSelection,
                                    bool hasActualRange,
                                    long long actualLocation,
                                    long long actualLength) {
-  if (!hasActualRange) return false;
   if (!hadSelection) {
-    return actualLength == 0;
+    // Insert mode: controls that expose neither pick-time nor paste-time selection range (AXValue-only)
+    // remain safe to insert; if a range was readable at pick time, require it to remain collapsed.
+    if (!hasExpectedRange && !hasActualRange) return true;
+    return hasActualRange && actualLength == 0;
   }
-  if (!hasExpectedRange) return false;
+  if (!hasActualRange || !hasExpectedRange) return false;
   return actualLocation == expectedLocation && actualLength == expectedLength;
 }
 
@@ -287,5 +289,75 @@ inline bool ShouldRetryAxHitInWindow(bool isSelfPid,
   if (!isSelfPid) return false;
   if (!hasLeaf) return true;
   return hasAxWindow && leafWid != targetWid && leafIsNonNormalSelf;
+}
+
+enum class AxWindowAttrState {
+  Resolved,
+  Absent,
+  Unresolvable,
+};
+
+inline AxWindowAttrState ClassifyAxWindowAttr(int32_t attrErr,
+                                              bool hasElement,
+                                              bool hasGetWindowSymbol,
+                                              int32_t getWindowErr) {
+  if (attrErr == 0) {
+    return (hasElement && hasGetWindowSymbol && getWindowErr == 0)
+               ? AxWindowAttrState::Resolved
+               : AxWindowAttrState::Unresolvable;
+  }
+  return IsBenignAbsentAxError(attrErr) ? AxWindowAttrState::Absent
+                                        : AxWindowAttrState::Unresolvable;
+}
+
+enum class FocusedWindowCheck {
+  FocusedMatches,
+  MainMatchesNeedsKey,
+  Pending,
+  Unresolvable,
+  Mismatch,
+};
+
+inline FocusedWindowCheck ClassifyFocusedWindow(AxWindowAttrState focusedState,
+                                                uint32_t focusedWid,
+                                                AxWindowAttrState mainState,
+                                                uint32_t mainWid,
+                                                uint32_t expectedWid) {
+  if (expectedWid == 0) return FocusedWindowCheck::Mismatch;
+  if (focusedState == AxWindowAttrState::Resolved) {
+    return focusedWid == expectedWid ? FocusedWindowCheck::FocusedMatches
+                                     : FocusedWindowCheck::Mismatch;
+  }
+  if (focusedState == AxWindowAttrState::Unresolvable) {
+    // Never fall back to kAXMainWindow when kAXFocusedWindow fails to resolve;
+    // transient-retryable during convergence, never paste-ready.
+    return FocusedWindowCheck::Unresolvable;
+  }
+  if (mainState == AxWindowAttrState::Resolved) {
+    return mainWid == expectedWid ? FocusedWindowCheck::MainMatchesNeedsKey
+                                  : FocusedWindowCheck::Mismatch;
+  }
+  if (mainState == AxWindowAttrState::Absent) {
+    return FocusedWindowCheck::Pending;
+  }
+  return FocusedWindowCheck::Unresolvable;
+}
+
+// MainMatchesNeedsKey is only accepted alongside independent _AXUIElementGetWindow(focusedUIElement) == expectedWid
+// verification (performed right before posting Cmd+V).
+inline bool IsFocusedWindowReadyForPaste(FocusedWindowCheck check) {
+  return check == FocusedWindowCheck::FocusedMatches ||
+         check == FocusedWindowCheck::MainMatchesNeedsKey;
+}
+
+inline bool IsFocusedWindowTransient(FocusedWindowCheck check) {
+  return check == FocusedWindowCheck::Pending ||
+         check == FocusedWindowCheck::Unresolvable;
+}
+
+inline bool ShouldYieldSelfKeyWindowForExternalFill(bool isVisible,
+                                                    bool isKeyWindow,
+                                                    bool isNonActivatingPanel) {
+  return isVisible && isKeyWindow && isNonActivatingPanel;
 }
 }  // namespace screen_pointer

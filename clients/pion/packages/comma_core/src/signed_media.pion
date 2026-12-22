@@ -237,7 +237,7 @@ fn Core::on_part(self : Core, q : FileRead, url : String, r : HttpResult, timed_
       for chunk in q.chunks {
         bytes.write_string(chunk.to_string())
       }
-      self.finish_file(q, Ok(comma_protocol::FileSpan::{ bytes: bytes.to_string().to_bytes(), media_type: mime, size: part.size }))
+      self.finish_file(q, Ok(comma_protocol::FileSpan::{ is_thumbnail: false, bytes: bytes.to_string().to_bytes(), media_type: mime, size: part.size }))
     }
   }
 }

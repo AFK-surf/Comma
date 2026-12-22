@@ -3,7 +3,9 @@
 // and ScreenPhones.tsx.
 
 import "comma_app_state"
+import "comma_i18n"
 import "signals"
+import "ui"
 import "view"
 
 // What was asked of the computer's station, and where each answer goes; how many were given up.
@@ -351,4 +353,49 @@ test "screen phones: one connected over Wi-Fi by its address, the field cleared;
   debug_assert(t.find(msg("remote_screen_phones_body")).is_none(), "a late answer reopens nothing")
   t.dispose()
   set_screen_view(None)
+}
+
+test "Model chooser opens a simulator even when it leaves the startable list while booting" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  m.ui.workspace_id.set("ws_1")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_1", "models")))
+  set_locale(comma_i18n::Locale::En)
+  set_screen_view(Some(sc.port()))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_device_prefs(root, m)
+    let layer = own_layer(root, None)
+    side_screen_place(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "models", apps: [] })
+  }, w=480.0, h=720.0)
+  t.run_for(300.0)
+  let l = sm_listing([])
+  (asks.lists[0])(Ok(l))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="iPhone Air")
+  t.run_for(200.0)
+  debug_assert(asks.starts.length() == 1, "start asked")
+  // booting: no longer among those to start, not up yet
+  t.run_for(5000.0)
+  debug_assert(asks.lists.length() == 2, "refreshed")
+  (asks.lists[1])(Ok({ ..l, simulators: [("E", "iPhone SE · iOS 17.0", "")] }))
+  t.run_for(300.0)
+  let cancelled = asks.gave_up
+  (asks.starts[0].1)(Ok("simulator:D"))
+  t.run_for(300.0)
+  set_screen_view(None)
+  debug_assert(cancelled == 0 && asks.lists.length() == 3, "refresh must leave the start running and check its result")
+  (asks.lists[2])(Ok(sm_listing([sm_device("simulator:D", "x", "iPhone Air · iOS 27.1")])))
+  t.run_for(300.0)
+  let mut opened = false
+  for tab in m.sidebar.tabs.get() {
+    match tab {
+      comma_app_state::SideTab::Screen(k) => opened = k.device == "dev_1" && k.screen == "simulator:D"
+      _ => ()
+    }
+  }
+  debug_assert(opened, "the simulator opened in the sidebar")
+  t.dispose()
 }

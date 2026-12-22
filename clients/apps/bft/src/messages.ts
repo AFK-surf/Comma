@@ -3154,8 +3154,9 @@ const en = {
     channelNotice: "Post the preparation notice in the team channel",
     channelNoticeHint:
       "When off, the channel gets no preparation notice. The bot still joins, records, and posts minutes. No channel is needed when join notices and minutes go to the organizer in a DM, or when the bot does not join and only sends attendee reminders.",
-    attendeeDms: "Send private reminders to all attendees",
-    scopesReady: "This bot has the Slack permissions needed for attendee DMs.",
+    attendeeDms: "Send private reminders to attendees",
+    scopesReady:
+      "This bot has the Slack permissions needed for attendee DMs. When the channel notice is on, only attendees with personal advice get a DM; when it is off, everyone gets at least a basic reminder.",
     scopesMissing: (scopes: string) =>
       `Reconnect this bot with the missing Slack permissions: ${scopes}.`,
     scopesUnknown:
@@ -3199,7 +3200,7 @@ const en = {
     larkMembersPreparationHint:
       "Research runs once per meeting. Each member whose Google calendar holds it gets it in their private chat with the bot, found by email. A Feishu/Lark meeting goes to its attendees in the organization.",
     larkGoogleAttendeeDmsHint:
-      "Attendees are found in Feishu/Lark by their email; the reminder goes to their private chat with the bot. This needs the app permission contact:user.id:readonly.",
+      "Attendees are found in Feishu/Lark by their email; the reminder goes to their private chat with the bot. This needs the app permission contact:user.id:readonly. When the shared preparation is on, only attendees with personal advice get a reminder; when it is off, everyone gets at least a basic one.",
     providerNames: { slack: "Slack", feishu: "Feishu", lark: "Lark" } as Record<
       string,
       string
@@ -3236,9 +3237,9 @@ const en = {
     larkChannelNotice: "Post the shared preparation in the notice chat",
     larkChannelNoticeHint:
       "When off, no chat is needed: each attendee gets only their private reminder.",
-    larkAttendeeDms: "Send each attendee a private reminder from the bot",
+    larkAttendeeDms: "Send attendees private reminders from the bot",
     larkAttendeeDmsHint:
-      "Attendees are the meeting's people in its calendar; the reminder goes to their private chat with the bot.",
+      "Attendees are the meeting's people in its calendar; the reminder goes to their private chat with the bot. When the shared preparation is on, only attendees with personal advice get a reminder; when it is off, everyone gets at least a basic one.",
     needChat: "Select a notice chat, or turn off the shared preparation.",
     needChatMembers:
       "Select a notice chat, or send join notices and minutes to the organizer in a DM.",
@@ -7368,8 +7369,9 @@ const zhHans: Messages = {
     channelNotice: "在团队频道发送会前准备通知",
     channelNoticeHint:
       "关闭后，频道不再收到会前准备通知。机器人仍会自动入会、录制并发会议纪要。入会通知和纪要私信发给组织者，或不自动入会、只发参会人私信时，可以不选频道。",
-    attendeeDms: "向所有参会人发送私信提醒",
-    scopesReady: "当前机器人已具备向参会人发送私信所需的 Slack 权限。",
+    attendeeDms: "向参会人发送私信提醒",
+    scopesReady:
+      "当前机器人已具备向参会人发送私信所需的 Slack 权限。开启频道通知时，仅向有个人建议的参会人发送私信；关闭频道通知时，也会发送基础提醒。",
     scopesMissing: (scopes: string) =>
       `请重新连接此机器人，并授予缺少的 Slack 权限：${scopes}。`,
     scopesUnknown: "无法确认当前机器人的 Slack 权限。请重新连接后再开启参会人私信。",
@@ -7385,8 +7387,7 @@ const zhHans: Messages = {
     needChannelMembers: "请选择团队频道，或开启“入会通知和纪要私信发给组织者”。",
     needChannelJoin:
       "请选择团队频道，或关闭频道通知并开启“入会通知和纪要私信发给组织者”。",
-    needChannelPrepare:
-      "请选择团队频道，或关闭频道通知并开启“向所有参会人发送私信提醒”。",
+    needChannelPrepare: "请选择团队频道，或关闭频道通知并开启“向参会人发送私信提醒”。",
     needSeries: "请选择一个会议或系列。",
     needCalendarFirst: "请先选择一个日历。",
     googleCalendar: (account: string) => `Google 日历 · ${account}`,
@@ -7410,7 +7411,7 @@ const zhHans: Messages = {
     larkMembersPreparationHint:
       "每场会只研究一次。Google 日历上有这场会的每位成员，按邮箱找到后发到他和机器人的单聊；飞书/Lark 会议发给组织内的参会人。",
     larkGoogleAttendeeDmsHint:
-      "按邮箱在飞书/Lark 里找到参会人，提醒发到他们和机器人的单聊。需要应用权限 contact:user.id:readonly。",
+      "按邮箱在飞书/Lark 里找到参会人，提醒发到他们和机器人的单聊。需要应用权限 contact:user.id:readonly。开启共享的会前准备时，仅向有个人建议的参会人发送私信；关闭时，也会发送基础提醒。",
     providerNames: { slack: "Slack", feishu: "飞书", lark: "Lark" } as Record<
       string,
       string
@@ -7444,8 +7445,9 @@ const zhHans: Messages = {
     larkDeliveryHint: "只列出机器人所在的群。研究会在所选发送时间前 20 分钟开始。",
     larkChannelNotice: "在通知群发共享的会前准备",
     larkChannelNoticeHint: "关闭后不需要选群，参会人只收到各自的私信提醒。",
-    larkAttendeeDms: "由机器人给每位参会人发私信提醒",
-    larkAttendeeDmsHint: "参会人取自日程里的参与人，提醒发到他们和机器人的单聊。",
+    larkAttendeeDms: "由机器人给参会人发私信提醒",
+    larkAttendeeDmsHint:
+      "参会人取自日程里的参与人，提醒发到他们和机器人的单聊。开启共享的会前准备时，仅向有个人建议的参会人发送私信；关闭时，也会发送基础提醒。",
     needChat: "请选择通知群，或关闭共享的会前准备。",
     needChatMembers: "请选择通知群，或开启“入会通知和纪要私信发给组织者”。",
     needChatJoin:

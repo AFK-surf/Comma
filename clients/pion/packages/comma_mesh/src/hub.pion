@@ -524,7 +524,7 @@ fn MeshHub::send(self : MeshHub, id : Int, l : Link) -> Unit {
     None => return
   }
   let a = st.ask
-  let x = Exchange::new(l.conn, MeshRequest::{ method: a.method, path: a.path, headers: a.headers }, a.body, stream=st.streaming, duplex=st.duplex)
+  let x = Exchange::new(l.conn, MeshRequest::{ method: a.method, path: a.path, headers: a.headers }, a.body, max_bytes=if a.method == "GET" && a.path.starts_with("/sessions/") && (a.path.contains("/files?") || a.path.contains("/parts?")) { 10000000 } else { 4194304 }, stream=st.streaming, duplex=st.duplex)
   st.x = Some(x)
   x.pace(st.window)
   // (what was written before: held by the exchange until its stream opens)

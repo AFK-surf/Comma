@@ -541,8 +541,8 @@ pub fn close_button_node(parent : view::View, label : () -> String, press : () -
 /// A plain interactive button in `parent` read out as a button named `label`, drawing what `body` makes; `press` as it
 /// is pressed. Provides a restrained hover background (`bg-secondary-hover` over `css_button_state_duration`) by default
 /// when `hover_ground` is true; callers that set `b.ground(...)` or `face(b, ...)` inside `body` override it cleanly.
-/// `radius`: its corner (`radius-sm` unless said), its hover ground's and its focus ring's; `ring_ink`: its focus ring's
-/// colour (the grey one unless said), drawn inside its bounds when `inset_ring`; `hover_fill`: the hover ground's colour
+/// `radius`: its corner (`radius-sm` unless said), its hover ground's and its focus ring's, drawn inside its bounds when
+/// `inset_ring`; not `rings`: it draws its own ring, on what it shows of itself; `hover_fill`: the hover ground's colour
 /// (`bg-secondary-hover` unless said). Unavailable, it shows the not-allowed cursor over all it holds.
 pub fn plain_button_node(
   parent : view::View,
@@ -553,7 +553,7 @@ pub fn plain_button_node(
   cursor~ : () -> Option[view::Cursor] = fn() { interactive_cursor() },
   hover_ground~ : Bool = true,
   radius? : () -> Double,
-  ring_ink? : Int64,
+  rings~ : Bool = true,
   inset_ring~ : Bool = false,
   hover_fill? : () -> Int64,
 ) -> view::View {
@@ -610,7 +610,11 @@ pub fn plain_button_node(
     }
     body(b)
     plain_button_face_host.v = prev_host
-    ring_node(b, ink=ring_ink.unwrap_or(focus_ink_gray()))
+    if rings {
+      ring_node(b, ink=focus_ink_gray())
+    } else {
+      let _ = b.focus_ring(view::Live::Is(None))
+    }
     if inset_ring {
       let _ = b.ring_inset(view::Live::Is(true))
     }

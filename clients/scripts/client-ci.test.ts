@@ -551,4 +551,124 @@ describe("client CI CLI", () => {
       "Client change detection did not succeed.",
     ]);
   });
+
+  it("allows allowlisted skips only after queue-reuse succeeds", () => {
+    const jobs = {
+      changes: {
+        result: "success",
+        outputs: { client: "true", workflows: "true", android: "true" },
+      },
+      "queue-reuse": { result: "success" },
+      "workflow-checks": { result: "skipped" },
+      "typecheck-lint-format": { result: "skipped" },
+      "unit-test": { result: "skipped" },
+      "unit-node-linux": { result: "skipped" },
+      "unit-jsdom": { result: "skipped" },
+      "browser-component-test": { result: "skipped" },
+      "android-checks": { result: "success" },
+      "e2e-browser": { result: "success" },
+    };
+    const reused = [
+      "workflow-checks",
+      "typecheck-lint-format",
+      "unit-test",
+      "unit-node-linux",
+      "unit-jsdom",
+      "browser-component-test",
+    ];
+    expect(validateClientGate(jobs, { reusedJobs: reused })).toEqual([]);
+    // Release, mobile, and E2E jobs may never be skipped through reusedJobs.
+    expect(
+      validateClientGate(
+        {
+          changes: { result: "success", outputs: { client: "true", android: "true" } },
+          "queue-reuse": { result: "success" },
+          "android-checks": { result: "skipped" },
+          "e2e-browser": { result: "skipped" },
+        },
+        { reusedJobs: ["android-checks", "e2e-browser"] }
+      )
+    ).toEqual([
+      "Client job android-checks was skipped; expected success.",
+      "Client job e2e-browser was skipped; expected success.",
+    ]);
+    // If queue-reuse did not succeed, skipped jobs fail the gate.
+    expect(
+      validateClientGate(
+        { ...jobs, "queue-reuse": { result: "failure" } },
+        { reusedJobs: reused }
+      )
+    ).toEqual([
+      "Client job workflow-checks was skipped; expected success.",
+      "Client job typecheck-lint-format was skipped; expected success.",
+      "Client job unit-test was skipped; expected success.",
+      "Client job unit-node-linux was skipped; expected success.",
+      "Client job unit-jsdom was skipped; expected success.",
+      "Client job browser-component-test was skipped; expected success.",
+    ]);
+    // A partial browser-component-test matrix run must still succeed.
+    expect(
+      validateClientGate(
+        {
+          changes: { result: "success", outputs: { client: "true" } },
+          "queue-reuse": { result: "success" },
+          "browser-component-test": { result: "success" },
+        },
+        { reusedJobs: ["unit-test"] }
+      )
+    ).toEqual([]);
+  });
+
+  it("allows skipping build-web only with an authorized reuseJob", () => {
+    const buildJobs = {
+      changes: {
+        result: "success",
+        outputs: { client: "true", electron: "true", website: "true" },
+      },
+      "build-web": { result: "skipped" },
+      "build-website": { result: "success" },
+      "build-electron": { result: "success" },
+    };
+    expect(
+      validateClientGate(buildJobs, {
+        reusedJobs: ["build-web"],
+        reuseJob: "changes",
+      })
+    ).toEqual([]);
+    // Default reuseJob ("queue-reuse") rejects build-web skips when queue-reuse is absent.
+    expect(validateClientGate(buildJobs, { reusedJobs: ["build-web"] })).toEqual([
+      "Client job build-web was skipped; expected success.",
+    ]);
+    // Unknown reuseJob values never authorize skips even if that job succeeded.
+    expect(
+      validateClientGate(
+        { ...buildJobs, custom: { result: "success" } },
+        {
+          reusedJobs: ["build-web"],
+          reuseJob: "custom" as "queue-reuse",
+        }
+      )
+    ).toEqual(["Client job build-web was skipped; expected success."]);
+    // build-website and build-electron can never be skipped through reusedJobs.
+    expect(
+      validateClientGate(
+        {
+          changes: {
+            result: "success",
+            outputs: { client: "true", electron: "true", website: "true" },
+          },
+          "build-web": { result: "skipped" },
+          "build-website": { result: "skipped" },
+          "build-electron": { result: "skipped" },
+        },
+        {
+          reusedJobs: ["build-web", "build-website", "build-electron"],
+          reuseJob: "changes",
+        }
+      )
+    ).toEqual([
+      "Client job build-website was skipped; expected success.",
+      "Client job build-electron was skipped; expected success.",
+    ]);
+  });
 });

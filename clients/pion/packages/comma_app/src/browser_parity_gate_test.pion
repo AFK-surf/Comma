@@ -124,6 +124,7 @@ fn bg_host(clears~ : Bool = true, native~ : Bool = false) -> ScriptedBrowser {
       h.keep(SiteNow::{ origin: bg_origin(url), microphone: "ask", camera: "ask" })
     },
     site_enforced: false,
+    clear_workspace_logins: fn(_ws : String, _team : Bool) { h.clears.push(clears); clears },
     clear_logins: fn() -> Bool {
       h.clears.push(clears)
       clears
@@ -402,6 +403,12 @@ test "browser P2-277, #7904: a page an Agent works in shows who drives it in a 4
 test "browser P1-193, P1-194: Settings clears the saved sign-ins only once confirmed and says so only once the host did; no import it cannot do" {
   let host = bg_host()
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Browser)
+  m.ui.workspace_id.set("ws_cloud")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_clear_shared_label")) is None, "one shared logins action")
+  let answer = fn(model : comma_app_state::AppModel, outcome : String) {
+    model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, browser_clear: Some(("ws_cloud", outcome)) })))
+  }
   debug_assert(shows(t, msg("settings_browser_storage_description")) && !shows(t, msg("settings_browser_storage_success")), "nothing cleared yet")
   debug_assert(t.query(view::Role::Button, label=msg("settings_browser_import_button")) is None && !shows(t, msg("settings_browser_import_title")), "no import offered by a host that has none")
   t.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
@@ -414,7 +421,17 @@ test "browser P1-193, P1-194: Settings clears the saved sign-ins only once confi
   t.run_for(300.0)
   t.click(view::Role::Button, label=msg("settings_browser_storage_confirm"))
   t.run_for(300.0)
-  debug_assert(host.clears == [true] && shows(t, msg("settings_browser_storage_success")), "cleared by the host, then said")
+  debug_assert(host.clears.length() == 0 && sent(fx, comma_app_state::SettingsCmd::ClearBrowserStorage("ws_cloud")), "wait for workspace")
+  for outcome in ["busy", "failed"] {
+    answer(m, outcome)
+    t.run_for(300.0)
+    debug_assert(host.clears.length() == 0, "cloud refusal leaves local cookies alone")
+    t.click(view::Role::Button, label=msg("settings_browser_storage_confirm"))
+    t.run_for(300.0)
+  }
+  answer(m, "cleared")
+  t.run_for(300.0)
+  debug_assert(host.clears.length() == 0 && shows(t, msg("settings_browser_storage_success")), "the page reports the bridge result without clearing twice")
   debug_assert(!m.pref_on("browserStorageCleared", false), "no flag of the page's own stands for it")
   // (P1-195: off until turned on; the browser's partitions follow it)
   let toggle = t.get(view::Role::Switch, label="Separate sign-ins per Task")
@@ -425,17 +442,26 @@ test "browser P1-193, P1-194: Settings clears the saved sign-ins only once confi
   t.dispose()
   // (a host whose clear fails says so, never "cleared")
   let failing = bg_host(clears=false)
-  let (_m2, t2, _fx2) = opened(comma_app_state::SettingsTab::Browser)
+  let (m2, t2, _fx2) = opened(comma_app_state::SettingsTab::Browser)
+  m2.ui.workspace_id.set("ws_cloud")
+  t2.run_for(300.0)
   t2.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
   t2.run_for(300.0)
   t2.click(view::Role::Button, label=msg("settings_browser_storage_confirm"))
   t2.run_for(300.0)
-  debug_assert(failing.clears == [false] && shows(t2, msg("settings_browser_storage_failed")) && !shows(t2, msg("settings_browser_storage_success")), "said failed")
+  answer(m2, "failed")
+  t2.run_for(300.0)
+  debug_assert(failing.clears.length() == 0 && shows(t2, msg("settings_browser_storage_failed")) && !shows(t2, msg("settings_browser_storage_success")), "said failed")
+  t2.click(view::Role::Button, label=msg("chat_browser_clear_cancel"))
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
+  t2.run_for(300.0)
+  debug_assert(shows(t2, msg("settings_browser_storage_warning")), "a fresh confirmation always explains what will be cleared")
   t2.dispose()
-  // (no browser of the host's: nothing to clear)
+  // (no workspace: nothing to clear)
   set_browser_view(None)
   let (_m3, t3, _fx3) = opened(comma_app_state::SettingsTab::Browser)
-  debug_assert(bg_button(t3, msg("settings_browser_storage_clear")).disabled, "not offered where the host has no browser")
+  debug_assert(bg_button(t3, msg("settings_browser_storage_clear")).disabled, "disabled without a workspace")
   t3.dispose()
 }
 

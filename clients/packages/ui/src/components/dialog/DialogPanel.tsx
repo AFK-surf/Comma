@@ -66,18 +66,25 @@ export const DialogPanel = ({
               indicatorRef={composerIndicatorRef}
             />
           ) : null}
-          <h2
-            id={resolvedTitleId}
-            className={cx(dialogComposerTitle, typeof title === "string" && "truncate")}
-          >
-            {title}
-          </h2>
+          {title ? (
+            <h2
+              id={resolvedTitleId}
+              className={cx(
+                dialogComposerTitle,
+                typeof title === "string" && "truncate"
+              )}
+            >
+              {title}
+            </h2>
+          ) : null}
           {titleLeading ? (
             <>
-              <span
-                aria-hidden="true"
-                className="relative z-[1] mx-xxs h-3.5 w-px shrink-0 bg-border-primary"
-              />
+              {title ? (
+                <span
+                  aria-hidden="true"
+                  className="relative z-[1] mx-xxs h-3.5 w-px shrink-0 bg-border-primary"
+                />
+              ) : null}
               <div className="flex min-w-0 shrink items-center gap-xs">
                 {titleLeading}
               </div>

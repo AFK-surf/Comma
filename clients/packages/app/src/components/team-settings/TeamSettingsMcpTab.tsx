@@ -180,6 +180,7 @@ export function useTeamSettingsMcpTab(
       icon: cubeIcon,
       ...(server.url ? { description: hostOf(server.url) } : {}),
       density: "dense",
+      statusPlacement: "title",
       status: busy
         ? busyStatus(busy)
         : server.bound
@@ -265,6 +266,7 @@ export function useTeamSettingsMcpTab(
       ...(server.status === "connected"
         ? { description: m.team_settings_mcp_tools({ count: count(server.tools) }) }
         : {}),
+      statusPlacement: "title",
       status: busy ? busyStatus(busy) : serverStatus(m, server.status),
       ...rowError(id),
       ...(server.status === "connected"

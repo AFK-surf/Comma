@@ -139,14 +139,14 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
                 |> Enum.take(@chats)
 
               {records, chat_name_failure} =
-                case chat_names(provider, me, request, Enum.map(matches, & &1["chat_id"])) do
-                  {:ok, names} ->
+                case chat_meta(provider, me, request, Enum.map(matches, & &1["chat_id"])) do
+                  {:ok, metas} ->
                     {Enum.flat_map(matches, fn message ->
                        message_record(
                          provider,
                          message,
                          Map.get(relation, message["message_id"], "mentioned_you"),
-                         names[message["chat_id"]]
+                         metas[message["chat_id"]]
                        )
                      end), nil}
 
@@ -314,16 +314,32 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
   # Names are context only when permanently unavailable (e.g. missing scope),
   # which stays constant across polls. A transient failure returns an error so
   # messages are not re-emitted without chat names and re-judged twice.
-  defp chat_names(_provider, _me, _request, []), do: {:ok, %{}}
-
   defp chat_names(provider, me, request, chat_ids) do
+    case chat_meta(provider, me, request, chat_ids) do
+      {:ok, metas} ->
+        names =
+          for {id, {name, _mode}} <- metas,
+              is_binary(name) and name != "",
+              into: %{},
+              do: {id, name}
+
+        {:ok, names}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp chat_meta(_provider, _me, _request, []), do: {:ok, %{}}
+
+  defp chat_meta(provider, me, request, chat_ids) do
     unique_ids = chat_ids |> Enum.filter(&(is_binary(&1) and &1 != "")) |> Enum.uniq()
 
     {cached, misses} =
       Enum.reduce(unique_ids, {%{}, []}, fn id, {hits, missing} ->
-        case cache_get({:chat_name, provider, me, id}) do
+        case cache_get({:chat_meta, provider, me, id}) do
           {:ok, :not_found} -> {hits, missing}
-          {:ok, name} -> {Map.put(hits, id, name), missing}
+          {:ok, meta} -> {Map.put(hits, id, meta), missing}
           :miss -> {hits, [id | missing]}
         end
       end)
@@ -340,17 +356,19 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
           {:ok, data} ->
             fetched =
               for %{"chat_id" => id} = chat <- list(data["items"]),
-                  is_binary(id) and is_binary(chat["name"]) and String.trim(chat["name"]) != "",
+                  is_binary(id),
+                  meta = {trimmed_or_nil(chat["name"]), trimmed_or_nil(chat["chat_mode"])},
+                  meta != {nil, nil},
                   into: %{},
-                  do: {id, String.trim(chat["name"])}
+                  do: {id, meta}
 
             Enum.each(uncached, fn id ->
               case Map.fetch(fetched, id) do
-                {:ok, name} ->
-                  cache_put({:chat_name, provider, me, id}, name, @chat_name_ttl_ms)
+                {:ok, meta} ->
+                  cache_put({:chat_meta, provider, me, id}, meta, @chat_name_ttl_ms)
 
                 :error ->
-                  cache_put({:chat_name, provider, me, id}, :not_found, @chat_miss_ttl_ms)
+                  cache_put({:chat_meta, provider, me, id}, :not_found, @chat_miss_ttl_ms)
               end
             end)
 
@@ -364,8 +382,33 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
     end
   end
 
-  defp message_record(provider, %{"chat_id" => chat} = message, relation, chat_name)
+  defp trimmed_or_nil(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp trimmed_or_nil(_value), do: nil
+
+  defp message_record(provider, %{"chat_id" => chat} = message, relation, chat_meta)
        when is_binary(chat) do
+    {chat_name, chat_mode} =
+      case chat_meta do
+        {name, mode} -> {name, mode}
+        name when is_binary(name) -> {name, nil}
+        _ -> {nil, nil}
+      end
+
+    raw_chat_type = chat_mode || trimmed_or_nil(message["chat_type"])
+
+    chat_type =
+      cond do
+        relation == "direct_message_to_you" or raw_chat_type == "p2p" -> "p2p"
+        raw_chat_type in ~w(group topic) -> "group"
+        true -> nil
+      end
+
     text = text(message)
     sender = get_in(message, ["sender", "sender_name"]) || get_in(message, ["sender", "id"])
 
@@ -386,13 +429,36 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
             do: Map.put(map, "channelName", chat_name),
             else: map
         end)
+        |> then(fn map ->
+          if is_binary(chat_type),
+            do: Map.put(map, "chatType", chat_type),
+            else: map
+        end)
+        |> then(fn map ->
+          msg_id = message["message_id"]
+          thread_id = message["thread_id"]
+
+          map
+          |> then(
+            &if(is_binary(msg_id) and String.starts_with?(msg_id, "om_"),
+              do: Map.put(&1, "messageId", msg_id),
+              else: &1
+            )
+          )
+          |> then(
+            &if(is_binary(thread_id) and String.starts_with?(thread_id, "omt_"),
+              do: Map.put(&1, "threadId", thread_id),
+              else: &1
+            )
+          )
+        end)
         |> RecommendationSourceContext.attach(~w(sender chat text), "message")
         |> RecommendationSourceQuote.put(title: chat_name, author: sender, body: {:plain, text})
       ]
     end
   end
 
-  defp message_record(_provider, _message, _relation, _chat_name), do: []
+  defp message_record(_provider, _message, _relation, _chat_meta), do: []
 
   defp event_record(%{"summary" => summary, "app_link" => link} = event)
        when is_binary(summary) and summary != "" and is_binary(link) do

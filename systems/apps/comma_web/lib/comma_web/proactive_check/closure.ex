@@ -76,59 +76,89 @@ defmodule CommaWeb.ProactiveCheck.Closure do
         veto = assessment["veto"]
         if is_binary(veto), do: Logger.info("proactive_attention_veto reason=#{veto}")
 
-        outcome =
-          if decision == "resolved", do: "resolved", else: QuietHours.outcome(assessment["role"])
-
-        if decision == "resolved" do
-          settle(
+        if tag == :settle_local and decision == "resolved" and
+             assessment["pregate_local_resolved"] == true do
+          settle_if_pending(
             [matter],
-            outcome,
-            QuietHours.urgency(decision),
+            "quiet",
+            "normal",
             Map.delete(assessment, "reason"),
-            decision: decision,
+            decision: "resolved",
             reason: assessment["reason"],
-            due_at: QuietHours.due_wake_for(matter, assessment, now, Map.get(profile, :timezone))
+            due_at: nil
           )
+        else
+          outcome =
+            if decision == "resolved",
+              do: "resolved",
+              else: QuietHours.outcome(assessment["role"])
 
-          if not QuietHours.synthetic?(matter) do
-            reconcile_resolved_interaction(
-              ctx,
-              home,
-              profile,
-              conversation,
-              matter,
-              assessment,
-              now
+          if decision == "resolved" do
+            settle(
+              [matter],
+              outcome,
+              QuietHours.urgency(decision),
+              Map.delete(assessment, "reason"),
+              decision: decision,
+              reason: assessment["reason"],
+              due_at:
+                QuietHours.due_wake_for(matter, assessment, now, Map.get(profile, :timezone))
             )
 
-            resolve_opts =
-              if is_binary(matter["sourceId"]) and matter["sourceId"] != "",
-                do: [
-                  now: DateTime.from_unix!(now * 1_000, :microsecond),
-                  source_id: matter["sourceId"]
-                ],
-                else: [now: DateTime.from_unix!(now * 1_000, :microsecond)]
-
-            _ = Comma.OpenThreads.resolve_by_url(profile.id, matter["url"], resolve_opts)
-          end
-        else
-          if assessment["scope_rule_mixed"] == true do
-            settle_mixed_scope_matter(conversation, profile, matter, decision, assessment, now)
-          else
-            {_updated, settled_ids} =
-              settle_if_pending_with_ids(
-                [matter],
-                outcome,
-                QuietHours.urgency(decision),
-                Map.delete(assessment, "reason"),
-                decision: decision,
-                reason: assessment["reason"],
-                due_at:
-                  QuietHours.due_wake_for(matter, assessment, now, Map.get(profile, :timezone))
+            if not QuietHours.synthetic?(matter) do
+              reconcile_resolved_interaction(
+                ctx,
+                home,
+                profile,
+                conversation,
+                matter,
+                assessment,
+                now
               )
 
-            if primary_record_settled?(matter, settled_ids) do
-              maybe_record_assigned_obligation(profile, matter, assessment, now)
+              resolve_opts =
+                if is_binary(matter["sourceId"]) and matter["sourceId"] != "",
+                  do: [
+                    now: DateTime.from_unix!(now * 1_000, :microsecond),
+                    source_id: matter["sourceId"]
+                  ],
+                  else: [now: DateTime.from_unix!(now * 1_000, :microsecond)]
+
+              _ = Comma.OpenThreads.resolve_by_url(profile.id, matter["url"], resolve_opts)
+            end
+          else
+            if assessment["scope_rule_mixed"] == true do
+              settle_mixed_scope_matter(conversation, profile, matter, decision, assessment, now)
+            else
+              due_at =
+                QuietHours.due_wake_for(matter, assessment, now, Map.get(profile, :timezone))
+
+              settle_opts =
+                [
+                  decision: decision,
+                  reason: assessment["reason"],
+                  due_at: due_at
+                ] ++
+                  waiting_schedule_opts(
+                    matter,
+                    outcome,
+                    due_at,
+                    now,
+                    Map.get(profile, :timezone)
+                  )
+
+              {_updated, settled_ids} =
+                settle_if_pending_with_ids(
+                  [matter],
+                  outcome,
+                  QuietHours.urgency(decision),
+                  Map.delete(assessment, "reason"),
+                  settle_opts
+                )
+
+              if primary_record_settled?(matter, settled_ids) do
+                maybe_record_assigned_obligation(profile, matter, assessment, now)
+              end
             end
           end
         end
@@ -145,7 +175,7 @@ defmodule CommaWeb.ProactiveCheck.Closure do
         # An unusable answer decides nothing: the items keep waiting and are
         # screened again, a bounded number of times, instead of discarding other
         # matters in the batch.
-        retry([matter])
+        retry([matter], reason)
         []
 
       {:error, :dependency_saturated} ->
@@ -352,20 +382,23 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                            "resolution" => Map.put(resolution, "advice_closed", true)
                          }) do
                       {:ok, _} ->
-                        payload = %{
-                          "workspace_id" => profile.workspace_id,
-                          "group_id" => group_id,
-                          "home_id" => home,
-                          "owner_id" => owner,
-                          "router_agent_id" => agent_id,
-                          "key" => key,
-                          "obs" => obs,
-                          "subject" => entry["subject"] || matter["title"] || "",
-                          "url" => matter["url"] || entry["source_url"],
-                          "closure_text" => closure_text,
-                          "prior_advice" => clip_resolution_text(prior_advice, 400),
-                          "resolution" => resolution
-                        }
+                        payload =
+                          %{
+                            "workspace_id" => profile.workspace_id,
+                            "group_id" => group_id,
+                            "home_id" => home,
+                            "owner_id" => owner,
+                            "router_agent_id" => agent_id,
+                            "key" => key,
+                            "obs" => obs,
+                            "subject" => entry["subject"] || matter["title"] || "",
+                            "url" => matter["url"] || entry["source_url"],
+                            "closure_text" => closure_text,
+                            "prior_advice" => clip_resolution_text(prior_advice, 400),
+                            "resolution" => resolution
+                          }
+                          |> Enum.reject(fn {k, v} -> k == "prior_advice" and v in [nil, ""] end)
+                          |> Map.new()
 
                         case CommaWeb.ProactiveDeferredDelivery.enqueue_close_advice(
                                payload,
@@ -386,15 +419,18 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                         :ok
                     end
                   else
-                    close_cmd = %{
-                      "action" => "close_advice",
-                      "key" => key,
-                      "generation" => generation,
-                      "request_id" => "close_advice:" <> obs,
-                      "text" => closure_text,
-                      "prior_advice" => clip_resolution_text(prior_advice, 400),
-                      "resolution" => resolution
-                    }
+                    close_cmd =
+                      %{
+                        "action" => "close_advice",
+                        "key" => key,
+                        "generation" => generation,
+                        "request_id" => "close_advice:" <> obs,
+                        "text" => closure_text,
+                        "prior_advice" => clip_resolution_text(prior_advice, 400),
+                        "resolution" => resolution
+                      }
+                      |> Enum.reject(fn {k, v} -> k == "prior_advice" and v in [nil, ""] end)
+                      |> Map.new()
 
                     case ConversationServer.mail_interaction(
                            group_id,
@@ -457,33 +493,164 @@ defmodule CommaWeb.ProactiveCheck.Closure do
        ),
        do: :ok
 
-  defp advised_owner_text(group_id, home, agent_id, key, entry) do
+  @doc false
+  def reconcile_withdrawn_prior(
+        %{group_id: group_id, agent_id: agent_id},
+        home,
+        %RecommendationProfile{user_id: owner},
+        %{key: key, generation: generation},
+        item,
+        reason
+      )
+      when is_binary(group_id) and is_binary(agent_id) and is_binary(home) and is_binary(owner) and
+             is_binary(key) and is_integer(generation) and is_map(item) and is_binary(reason) do
+    resolution =
+      %{
+        "kind" => "resolved",
+        "title" => clip_resolution_text(item["title"], 160),
+        "url" => item["url"],
+        "summary" => clip_resolution_text(reason, 300)
+      }
+      |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+      |> Map.new()
+
+    obs =
+      :crypto.hash(
+        :sha256,
+        "#{key}:#{generation}:#{item["sourceVersion"] || item["id"]}:briefing_withdrawn"
+      )
+      |> Base.encode16(case: :lower)
+      |> binary_part(0, 24)
+
+    case ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+           "action" => "handled",
+           "key" => key,
+           "generation" => generation,
+           "request_id" => "briefing_withdrawn:" <> obs,
+           "require_unlinked" => true,
+           "resolution" => resolution
+         }) do
+      {:ok, _} ->
+        :ok
+
+      {:error, stale}
+      when stale in [
+             :mail_source_changed,
+             :mail_source_handled,
+             :mail_close_advice_not_eligible,
+             :mail_source_not_found
+           ] ->
+        Logger.info(
+          "proactive_check briefing_withdrawn_prior_stale key=#{key} generation=#{generation} reason=#{stale}"
+        )
+
+        :ok
+
+      {:error, :mail_operation_pending} = pending ->
+        pending
+
+      {:error, err} ->
+        Logger.warning(
+          "proactive_check briefing_withdrawn_prior_failed key=#{key} generation=#{generation} reason=#{inspect(err)}"
+        )
+
+        {:error, {:briefing_withdrawn_prior_failed, err}}
+    end
+  end
+
+  def reconcile_withdrawn_prior(
+        _ctx,
+        _home,
+        _profile,
+        _prior_target,
+        _item,
+        _reason
+      ),
+      do: :ok
+
+  @doc false
+  def delivered_advice_text(group_id, home, agent_id, key, entry) do
     if get_in(entry, ["decision", "decision"]) == "notify" do
       cond do
         is_binary(entry["home_message_id"]) and entry["home_message_id"] != "" ->
-          {:ok,
-           lookup_home_message_text(group_id, home, entry["home_message_id"]) ||
-             entry["subject"] || ""}
+          case lookup_home_message_text(group_id, home, entry["home_message_id"]) do
+            text when is_binary(text) and text != "" -> {:ok, text}
+            _ -> stored_advised_text(entry)
+          end
 
         is_integer(entry["presented_seq"]) and entry["presented_seq"] > 0 ->
-          case Conversations.list_group_conversation_message_page(group_id, home,
-                 after: entry["presented_seq"],
-                 limit: 30
+          case lookup_presented_reminder_text(
+                 group_id,
+                 home,
+                 agent_id,
+                 key,
+                 entry["presented_seq"]
                ) do
-            {:ok, %{"messages" => messages}} when is_list(messages) ->
-              after_presented =
-                Enum.filter(
-                  messages,
-                  &(is_integer(&1["seq"]) and &1["seq"] > entry["presented_seq"])
-                )
+            {:ok, text} when is_binary(text) and text != "" -> {:ok, text}
+            _ -> stored_advised_text(entry)
+          end
 
-              case ProactiveUnreadFallback.find_reminder_message(after_presented, agent_id, key) do
-                {:ok, _seq, text} -> {:ok, text}
-                :not_found -> :not_advised
-              end
+        true ->
+          stored_advised_text(entry)
+      end
+    else
+      :not_advised
+    end
+  end
 
-            _ ->
-              :not_advised
+  defp stored_advised_text(%{"advised_text" => text}) when is_binary(text) do
+    trimmed = String.trim(text)
+    if trimmed != "", do: {:ok, trimmed}, else: :not_advised
+  end
+
+  defp stored_advised_text(_entry), do: :not_advised
+
+  defp lookup_presented_reminder_text(group_id, home, agent_id, key, presented_seq) do
+    case Conversations.list_group_conversation_message_page(group_id, home,
+           after: presented_seq,
+           limit: 30
+         ) do
+      {:ok, %{"messages" => messages}} when is_list(messages) ->
+        after_presented =
+          Enum.filter(
+            messages,
+            &(is_integer(&1["seq"]) and &1["seq"] > presented_seq)
+          )
+
+        case ProactiveUnreadFallback.find_reminder_message(after_presented, agent_id, key) do
+          {:ok, _seq, text} when is_binary(text) ->
+            trimmed = String.trim(text)
+            if trimmed != "", do: {:ok, trimmed}, else: :not_found
+
+          _ ->
+            :not_found
+        end
+
+      _ ->
+        :not_found
+    end
+  end
+
+  @doc false
+  def advised_owner_text(group_id, home, agent_id, key, entry) do
+    if get_in(entry, ["decision", "decision"]) == "notify" do
+      cond do
+        is_binary(entry["home_message_id"]) and entry["home_message_id"] != "" ->
+          case delivered_advice_text(group_id, home, agent_id, key, entry) do
+            {:ok, text} -> {:ok, text}
+            :not_advised -> {:ok, nil}
+          end
+
+        is_integer(entry["presented_seq"]) and entry["presented_seq"] > 0 ->
+          case lookup_presented_reminder_text(
+                 group_id,
+                 home,
+                 agent_id,
+                 key,
+                 entry["presented_seq"]
+               ) do
+            {:ok, text} -> {:ok, text}
+            :not_found -> :not_advised
           end
 
         true ->
@@ -703,6 +870,62 @@ defmodule CommaWeb.ProactiveCheck.Closure do
   end
 
   @doc false
+  def waiting_schedule_opts(item, "waiting", due_at, now_ms, timezone)
+      when is_map(item) and is_integer(now_ms) do
+    if QuietHours.synthetic?(item) or QuietHours.junk_matter?(item) do
+      []
+    else
+      prev_att =
+        case item["record"] do
+          %MemberSourceItem{attention: %{} = att} -> att
+          _ -> %{}
+        end
+
+      prev_checks =
+        if is_integer(prev_att["waiting_checks"]) and prev_att["waiting_checks"] >= 0,
+          do: prev_att["waiting_checks"],
+          else: 0
+
+      was_waiting_recheck? =
+        get_in(item, ["priorAttention", "wakeReason"]) == "waiting_recheck" or
+          (prev_att["outcome"] == "waiting" and is_integer(prev_att["next_at"]) and
+             prev_att["next_at"] <= now_ms) or
+          (prev_att["outcome"] == "retry" and is_integer(prev_att["waiting_anchor"]) and
+             prev_att["waiting_anchor"] <= now_ms)
+
+      next_checks =
+        cond do
+          was_waiting_recheck? -> prev_checks + 1
+          prev_att["outcome"] == "waiting" -> prev_checks
+          prev_att["outcome"] == "retry" and is_integer(prev_att["waiting_checks"]) -> prev_checks
+          true -> 0
+        end
+
+      waiting_since =
+        cond do
+          is_integer(prev_att["waiting_since"]) -> prev_att["waiting_since"]
+          prev_att["outcome"] == "waiting" and is_integer(prev_att["at"]) -> prev_att["at"]
+          true -> now_ms
+        end
+
+      withdrawn? =
+        prev_att["quiet_hold_until"] == 0 or
+          MemberSourceItems.quiet_withdrawn_item?(item["record"])
+
+      next_at =
+        if withdrawn? do
+          nil
+        else
+          QuietHours.waiting_next_at(next_checks, due_at, now_ms, timezone)
+        end
+
+      [waiting_checks: next_checks, waiting_since: waiting_since, next_at: next_at]
+    end
+  end
+
+  def waiting_schedule_opts(_item, _outcome, _due_at, _now_ms, _timezone), do: []
+
+  @doc false
   def settle(items, outcome, urgency \\ nil, assessment \\ nil, opts \\ []) do
     {updated, _ids} =
       do_settle(items, outcome, urgency, assessment, opts, &MemberSourceItems.settle/2)
@@ -797,15 +1020,21 @@ defmodule CommaWeb.ProactiveCheck.Closure do
           ],
           {0, MapSet.new()},
           fn {matters, att}, {count_acc, id_acc} ->
-            case writer.(Enum.map(ProactiveMatters.items(matters), & &1["record"]), att) do
-              ids when is_list(ids) ->
-                {count_acc + length(ids), MapSet.union(id_acc, MapSet.new(ids))}
+            records = Enum.map(ProactiveMatters.items(matters), & &1["record"])
 
-              count when is_integer(count) ->
-                {count_acc + count, id_acc}
+            if records == [] do
+              {count_acc, id_acc}
+            else
+              case writer.(records, att) do
+                ids when is_list(ids) ->
+                  {count_acc + length(ids), MapSet.union(id_acc, MapSet.new(ids))}
 
-              _ ->
-                {count_acc, id_acc}
+                count when is_integer(count) ->
+                  {count_acc + count, id_acc}
+
+                _ ->
+                  {count_acc, id_acc}
+              end
             end
           end
         )
@@ -823,7 +1052,7 @@ defmodule CommaWeb.ProactiveCheck.Closure do
   def prep_window_cutoff(_item), do: nil
 
   @doc false
-  def retry(items) do
+  def retry(items, reason \\ :unclear) do
     now = SystemsClock.system_time(:millisecond)
 
     {synth, records} =
@@ -836,13 +1065,15 @@ defmodule CommaWeb.ProactiveCheck.Closure do
     Enum.each(records, fn item ->
       next_att = Cooldowns.next_retry_attention(item["record"].attention, now)
 
-      if next_att["outcome"] == "invalid" do
+      updated = MemberSourceItems.settle_if_pending([item["record"]], next_att)
+
+      if updated > 0 and next_att["outcome"] == "invalid" do
         Logger.warning(
-          "proactive_check settled_invalid item_id=#{item["record"].id} toolkit=#{item["toolkit"]}"
+          "proactive_check settled_invalid item_id=#{item["record"].id} toolkit=#{item["toolkit"]} " <>
+            "attempts=#{((item["record"].attention || %{})["attempts"] || 0) + 1} " <>
+            "failures=#{next_att["failures"] || 0} reason=#{reason}"
         )
       end
-
-      MemberSourceItems.settle_if_pending([item["record"]], next_att)
     end)
   end
 end

@@ -4,7 +4,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { format, resolveConfig } from "prettier";
 import {
   collectNativeCapabilityEntries,
   createRelativeImportSpecifierResolver,
@@ -27,9 +26,6 @@ export const nativeCapabilityArtifactFiles = {
     "apps/electron/src/main/generated/native-capability-main-artifacts.ts"
   ),
 };
-
-const formatted = async (file, source) =>
-  format(source, { ...(await resolveConfig(file)), parser: "typescript" });
 
 const read = (file) => {
   try {
@@ -58,18 +54,15 @@ async function writeArtifacts() {
   );
   const { bridge, main } = nativeCapabilityArtifactFiles;
   const made = [
-    [bridge, await formatted(bridge, renderNativeCapabilityArtifacts(entries))],
+    [bridge, renderNativeCapabilityArtifacts(entries)],
     [
       main,
-      await formatted(
-        main,
-        renderNativeCapabilityMainArtifacts(entries, {
-          handlerModuleSpecifier: createRelativeImportSpecifierResolver({
-            outputFile: main,
-            sourceFile,
-          }),
-        })
-      ),
+      renderNativeCapabilityMainArtifacts(entries, {
+        handlerModuleSpecifier: createRelativeImportSpecifierResolver({
+          outputFile: main,
+          sourceFile,
+        }),
+      }),
     ],
   ];
   const wrote = [];

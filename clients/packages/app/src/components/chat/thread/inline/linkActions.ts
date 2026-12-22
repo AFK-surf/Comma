@@ -52,3 +52,17 @@ export function resolveHttpLinkFromEventTarget(
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   return url.toString();
 }
+
+/** Whether `url` is an http(s) address outside this app's own pages. */
+export function isExternalUrl(url: string | null): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.origin !== window.location.origin
+    );
+  } catch {
+    return false;
+  }
+}

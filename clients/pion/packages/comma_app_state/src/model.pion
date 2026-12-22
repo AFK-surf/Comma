@@ -3,6 +3,7 @@
 // (`SignedIn`, `TasksLoaded`, `ChatLoaded`, `Resized` …), and it says nothing back except through its signals and the
 // effects `dispatch` returns for the host to carry out (open the search, start Google sign-in, send a message).
 
+import "comma_protocol"
 import "comma_tokens"
 import "signals"
 
@@ -152,6 +153,7 @@ pub enum SessionGate {
 /// What the host does for the model (it does no IO itself).
 #derive(Eq)
 pub enum Effect {
+  Asc(String, String, String)
   // A code for the address: from the address step a new one (or the one under way for it), from the code step another.
   RequestCode(String)
   VerifyCode(String, String)
@@ -663,8 +665,7 @@ pub struct NewTaskDraft {
   key : String
   stage : NewTaskStage
   collaborator_workspace : String
-  collaborator_id : String
-  collaborator_name : String
+  collaborators : Array[(String, String)]
   // Where the Task runs (followups.pion).
   target : NewTaskTarget
   // A request to another person's workspace (the title's Request): the grant it goes through and their name ("" none
@@ -761,6 +762,7 @@ pub struct AppModel {
   known_people : Array[Person]
   files : signals::Signal[Array[DriveFile]]
   drive : signals::Signal[DriveAt]
+  asc : signals::Signal[comma_protocol::AscSnapshot]
   plugins : signals::Signal[Array[Plugin]]
   plugins_feed : signals::Signal[PluginsFeed]
   plugin_query : signals::Signal[String]
@@ -1041,7 +1043,7 @@ pub fn AppModel::new(
     joined_grant_times: signals::signal([]),
     palette: signals::signal(None),
     sidebar_width: signals::signal(chat_sidebar_default_width),
-    sidebar_tab: signals::signal(SidebarTab::Context),
+    sidebar_tab: signals::signal(SidebarTab::Browser),
     sidebar: SidebarBook::new(sidebar_host(route)),
     cards: signals::signal([]),
     asks: signals::signal([]),
@@ -1055,6 +1057,7 @@ pub fn AppModel::new(
     known_people: people.copy(),
     files: signals::signal(files),
     drive: signals::signal(DriveAt::{ space: "s-smoke", path: [], view: DriveView::DriveList, preview: None }),
+    asc: signals::signal(comma_protocol::asc_empty("")),
     plugins: signals::signal(plugins),
     // (none given: a host's, which lists them)
     plugins_feed: signals::signal(PluginsFeed::{ load: if plugins.length() == 0 { PluginsLoad::PluginsLoading } else { PluginsLoad::PluginsReady }, acting: [] }),
@@ -1310,18 +1313,19 @@ fn AppModel::refold(self : AppModel) -> Unit {
   let thread_open = self.rt.open.untracked() != None
   let greet_width = signals::untracked(fn() { self.home_greet_width() })
   let greet_collapsed = signals::untracked(fn() { self.pref_on(home_greet_collapsed_pref, false) })
-  // (without threads Home folds as before them, its thresholds untouched)
+  // (HomeFirstPrinciples: the Decision Deck lives in a separate window)
   let next = if threads {
     resolve_thread_rail_folds(prev, w, greet_width~, greet_collapsed~, tasks_collapsed=!thread_open, tasks_first=true, tasks_min_width=home_thread_sidebar_width)
   } else {
-    resolve_rail_folds(
+    let auto = resolve_rail_folds(
       prev,
       w,
       greet_width~,
       greet_collapsed~,
-      tasks_collapsed=signals::untracked(fn() { self.pref_on(home_desk_collapsed_pref, false) }),
+      tasks_collapsed=true,
       tasks_first=signals::untracked(fn() { self.right_sidebar_open.get() }),
     )
+    RailFolds::{ greet: auto.greet, tasks: true }
   }
   if next != prev {
     self.folds.set(next)
@@ -1835,11 +1839,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::ToggleRightSidebar => {
       let opening = !signals::untracked(fn() { self.right_sidebar_open.get() })
-      // (ChatSidebarContext.tsx `toggleActive`: a host with no sidebar session yet opens on a blank browser page, its New
-      // tab with the address bar (a Task's too: not its Context report, which is no session of its own), and so does one
-      // with nothing open)
-      let now = self.sidebar_now()
-      let fx = if opening && (now.panel == SidebarPanel::PanelEmpty || (now.items.length() == 0 && !self.sidebar_has_session())) {
+      // (ChatSidebarContext.tsx `toggleActive`: with nothing open it opens on a blank browser page, its New tab with the
+      // address bar; the same beside a Task, a chat and Home)
+      let fx = if opening && self.sidebar_now().items.length() == 0 {
         self.surface(SurfaceAct::OpenBrowserTab(""))
       } else {
         []
@@ -2262,6 +2264,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.drive_spaces.set([])
       self.files.set([])
       self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: "", path: [], preview: None })
+      self.asc.set(comma_protocol::asc_empty(""))
       self.plugins.set([])
       self.plugins_feed.set(PluginsFeed::{ load: PluginsLoad::PluginsLoading, acting: [] })
       self.plugin_open.set(None)
@@ -2344,6 +2347,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.drive_spaces.set([])
       self.files.set([])
       self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: "", path: [], preview: None })
+      self.asc.set(comma_protocol::asc_empty(""))
       self.plugins.set([])
       self.plugins_feed.set(PluginsFeed::{ load: PluginsLoad::PluginsLoading, acting: [] })
       self.plugin_open.set(None)
@@ -2462,6 +2466,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         }
       }
       next.push((id, msgs))
+      // Home has its own signal. The other transcripts are disposable projections of Core.
+      if next.length() > 17 { let _ = next.remove(if next[0].0 == "home" { 1 } else { 0 }) }
       self.threads.set(next)
       if id == "home" {
         self.chat.set(msgs)
@@ -2650,10 +2656,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             Some(f) => self.note_preview_name(key, f.name)
             None => ()
           }
-          for x in self.dispatch(AppAction::SetSidebarTab(SidebarTab::Files)) {
+          for x in self.apply_more(MoreAct::PreviewOpen(key)) {
             more.push(x)
           }
-          for x in self.apply_more(MoreAct::PreviewOpen(key)) {
+          for x in self.dispatch(AppAction::SetSidebarTab(SidebarTab::Files)) {
             more.push(x)
           }
           more
@@ -3159,8 +3165,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         key,
         stage: NewTaskStage::NewTaskEditing,
         collaborator_workspace: "",
-        collaborator_id: "",
-        collaborator_name: "",
+        collaborators: [],
         target: NewTaskTarget::TargetCloud,
         asking: false,
         recipient: "",
@@ -3186,8 +3191,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         key,
         stage: NewTaskStage::NewTaskEditing,
         collaborator_workspace: workspace,
-        collaborator_id: person_id,
-        collaborator_name: person_name,
+        collaborators: if person_id == "" { [] } else { [(person_id, person_name)] },
         target: NewTaskTarget::TargetCloud,
         asking: false,
         recipient: "",

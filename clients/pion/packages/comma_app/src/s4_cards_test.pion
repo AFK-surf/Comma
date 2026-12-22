@@ -1,3 +1,5 @@
+import "comma_app_state"
+import "comma_tokens"
 import "comma_ui"
 import "signals"
 import "ui"
@@ -11,7 +13,7 @@ test "S4 agent content height morphs to receipt size" {
     let _ = root.fill()
     let _ = root.box(fn(slot : view::View) {
       read.v = fn() { slot.laid_size().1 }
-      let body = agent_morph(slot, fn() { open.get() })
+      let body = agent_morph(slot, fn() { open.get() }).body
       let _ = body.height(view::Live::By(fn() { Some(if open.get() { 200.0 } else { receipt.get() }) }))
     })
   }, w=400.0, h=400.0)
@@ -36,7 +38,7 @@ test "S4 normal resizing is immediate and reversal cancels the first completion"
     let _ = root.fill()
     let _ = root.box(fn(slot : view::View) {
       read.v = fn() { slot.laid_size().1 }
-      let body = agent_morph(slot, fn() { open.get() })
+      let body = agent_morph(slot, fn() { open.get() }).body
       let _ = body.height(view::Live::By(fn() { Some(if open.get() { tall.get() } else { 50.0 }) }))
     })
   }, w=400.0, h=400.0)
@@ -55,4 +57,55 @@ test "S4 normal resizing is immediate and reversal cancels the first completion"
   t.run_for(32.0)
   debug_assert((read.v)() == 180.0, "new completion releases height")
   t.dispose()
+}
+
+test "Question Send folds one surface, keeps its choices through the delay and settles without frames" {
+  for reduced in [false, true] {
+    ui::set_reduced_motion(Some(reduced))
+    let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+    let read = signals::ref_new(fn() { 0.0 })
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      let card = question_card(root, m, screenshots_question(true))
+      read.v = fn() { card.laid_size().1 }
+    }, w=500.0, h=500.0)
+    t.run_for(500.0)
+    let start = (read.v)()
+    t.click(view::Role::Button, label="Send")
+    let mut previous = start
+    let mut elapsed = 0.0
+    let mut icon_width = 0.0
+    let mut title_y = 0.0
+    for ms in [0.0, 16.0, 35.0, 64.0, 130.0, 240.0, 300.0] {
+      if ms > elapsed { t.run_for(ms - elapsed) }
+      elapsed = ms
+      let h = (read.v)()
+      debug_assert(h > 0.0 && h <= previous + 0.5, "one continuous fold at {ms}: {previous} to {h}")
+      if !reduced && ms <= 35.0 {
+        debug_assert(shows(t, "Recommended") && h > start * 0.4, "choices remain inside the surface through {ms}")
+      }
+      if reduced || ms >= 130.0 {
+        debug_assert(!shows(t, "Recommended"), "old choices retired at {ms}")
+      }
+      let mut surface = false
+      for d in t.drawn() {
+        if d.ground == comma_ui::colors().bg_secondary && d.radius == comma_tokens::radius_xl && (d.h - h).abs() < 0.5 {
+          surface = true
+        }
+        if !reduced && ms == 64.0 {
+          if d.ground == comma_ui::colors().bg_brand_solid && d.w <= comma_tokens::space_2xl { icon_width = d.w }
+          if d.words == "Want me to pull up the screenshots?" { title_y = d.y }
+        }
+        if !reduced && ms == 300.0 && d.words == "Want me to pull up the screenshots?" {
+          debug_assert(title_y > d.y, "receipt text rises into place")
+        }
+      }
+      if reduced || ms >= 240.0 { debug_assert(surface && h < start, "receipt surface at {ms}, h={h}") }
+      previous = h
+    }
+    if !reduced { debug_assert(icon_width > 0.0 && icon_width < comma_tokens::space_2xl, "receipt icon grows: {icon_width}") }
+    debug_assert(!t.wanted_after().is_finite(), "fold has settled: {t.wanted_why()}")
+    t.dispose()
+    ui::set_reduced_motion(None)
+  }
 }

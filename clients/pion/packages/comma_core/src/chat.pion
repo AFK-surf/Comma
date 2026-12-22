@@ -51,6 +51,7 @@ fn new_chat(group : String, conv : String) -> ChatState {
     detail_req: -1,
     wait_timer: -1,
     detail_round: 0,
+    saved_run: None,
     etag: "",
     list_version: "",
     refresh_needed: true,
@@ -64,6 +65,7 @@ fn new_chat(group : String, conv : String) -> ChatState {
     shown: task_shown_none,
     instance: 0,
     release_timer: -1,
+    review_version: 0L,
     conv_updated: 0.0,
     conv_status: "",
     activity_status: "",
@@ -372,7 +374,11 @@ fn Core::desired_home_thread_scope(self : Core) -> Option[comma_protocol::Thread
 }
 
 fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
-  match self.kept_json("chat:" + c.conversation_id) {
+  let snap = self.snapshot(self.task_key(c.group_id, c.conversation_id))
+  let field = fn(k : String, legacy : String) {
+    match snap { Some(v) => v.get(k); None => self.kept_json(legacy + c.conversation_id) }
+  }
+  match field("messages", "chat:") {
     Some(json::Json::Array(rows)) => {
       let ms : Array[comma_protocol::SalixMessage] = []
       for r in rows {
@@ -427,7 +433,7 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
       c.history_known = ms.length() > 0
       c.canonical = ms.length() > 0
       // (the ranges read, as kept with it; none kept (an earlier core's), none known: persist.ts `keptHistory`)
-      match self.kept_json("chat_ranges:" + c.conversation_id) {
+      match field("ranges", "chat_ranges:") {
         Some(json::Json::Array(rs)) => {
           let ranges : Array[(Int64, Int64)] = []
           for r in rs {
@@ -446,6 +452,7 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
         }
         _ => ()
       }
+      if snap is Some(v) && ms.length() == rows.length() { self.restore_task_metadata(c, v) }
       match kept_qd {
         Some(json::Json::Array(qrows)) if ms.length() > 0 => {
           let ds : Array[comma_protocol::SalixMessage] = []
@@ -748,7 +755,11 @@ pub fn Core::peek_kept(self : Core, targets : Array[(String, String)]) -> Array[
       Some(c) => c.messages
       None => {
         let ms : Array[comma_protocol::SalixMessage] = []
-        match self.kept_json("chat:" + conv) {
+        let cached = match self.snapshot(self.task_key(t.0, conv), touch=false) {
+          Some(v) => v.get("messages")
+          None => self.kept_json("chat:" + conv)
+        }
+        match cached {
           Some(json::Json::Array(rows)) => {
             for r in rows {
               match comma_protocol::decode_message(r, "$") {
@@ -785,7 +796,6 @@ fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
     rows.push(c.messages[i].raw)
     i = i + 1
   }
-  self.put_kept("chat:" + c.conversation_id, json::Json::Array(rows))
   // (the ranges read among what is kept: one reaching before the oldest kept starts at it, one wholly before it goes;
   // none where the oldest kept has no seq: persist.ts `keptHistory`)
   let kept_ranges : Array[json::Json] = []
@@ -799,6 +809,11 @@ fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
       None => ()
     }
   }
+  if c.kind == "agent_task" {
+    self.keep_task_snapshot(c, rows, kept_ranges)
+    return
+  }
+  self.put_kept("chat:" + c.conversation_id, json::Json::Array(rows))
   self.put_kept("chat_ranges:" + c.conversation_id, json::Json::Array(kept_ranges))
   // (the scope it was read in, and `scope=main`'s deciders of the questions kept, those confirmed told apart: a
   // `main` chat writes its deciders even when none, so one kept before deciders were is known by their absence:
@@ -895,6 +910,7 @@ fn Core::open_chat(self : Core, group : String, conv : String) -> Unit {
 }
 
 fn Core::open_chat_now(self : Core, group : String, conv : String) -> Unit {
+  self.stop_ahead(keep=conv)
   let c = self.chat(group, conv)
   // (held still, its release not yet due: the same conversation, its read going on (SurfaceLeases.ts `retain`); else
   // made anew: what it shows of its Task starts from none, its run the one remembered for it)
@@ -959,8 +975,14 @@ fn Core::close_chat(self : Core, conv : String) -> Unit {
       // (SurfaceLeases.ts `release`, `releaseDelayMs`). A station's conversation is its station's: let go now.)
       if comma_protocol::is_station_hosted_task_id(conv) {
         self.read_close(c)
+      } else if c.phase == ReadPhase::Reading && !c.history_known && self.read_mode(c) == "task" && c.sends.length() == 0 {
+        // No live history to retain. Abort a cold selection overtaken by the next one.
+        self.read_close(c)
       } else if was_open && c.release_timer < 0 {
         c.release_timer = self.set_timer(Timer::ChatRelease(conv, c.instance), CHAT_RELEASE_MS)
+      }
+      if was_open && self.read_mode(c) == "task" && !comma_protocol::is_station_hosted_task_id(conv) {
+        self.recent_tasks = kept_keys(self.recent_tasks, conv, snapshot_limit, fn(old) { self.drop_idle_task(old) })
       }
       // (the messages around a message were the thread's, read for it alone: gone with it (useReplyHistory.ts))
       c.context = []
@@ -1585,6 +1607,7 @@ fn Core::merge_canonical(
     }
   }
   let notices : Array[ChatNotice] = []
+  let mut router_reply = false
   // (a folded thread's replies are notified too, though the transcript does not hold them: as they came)
   for m in (if all_seq && !fold_replies { c.messages } else { incoming }) {
     if arrived.contains(m.message_id) {
@@ -1595,6 +1618,7 @@ fn Core::merge_canonical(
         }
         note_folded_seen(c, m.message_id)
       }
+      if m.actor_type == "agent" && !m.from_platform() { router_reply = true }
       match self.notice_of(c, m) { Some(n) => notices.push(n); None => () }
       if is_home_kind && active_call_id is Some(cid) {
         if call_file_delivery_of(c, m, cid) is Some(d) {
@@ -1604,6 +1628,7 @@ fn Core::merge_canonical(
       }
     }
   }
+  if router_reply { self.router_reply_arrived(c) }
   self.push_chat_notices(notices)
 }
 
@@ -1953,13 +1978,23 @@ fn Core::set_composer(self : Core, conv : String, text : String) -> Unit {
 // The unsent words typed since the last write, written (those let go since, or of an account signed out, are not).
 fn Core::flush_drafts(self : Core) -> Unit {
   self.drafts_timer = None
+  let ops = self.take_draft_writes()
+  if ops.length() > 0 { self.emit(Effect::StoreBatch(ops.to_imm())) }
+}
+
+/// Drain the same edits on timer expiry or when the native host is about to exit.
+pub fn Core::take_draft_writes(self : Core) -> Array[StoreOp] {
+  let ops : Array[StoreOp] = []
+  // An early host flush leaves the pending timer armed. Repeated edits
+  // during an update must not enqueue a new timer for each keystroke.
   for k in self.drafts_unsaved.keys() {
     match (self.drafts_unsaved.get(k), self.kept.get(k)) {
-      (Some(v), Some(now)) if v == now => self.emit(Effect::StorePut(k, v))
+      (Some(v), Some(now)) if v == now => ops.push(StoreOp::Put(k, v))
       _ => ()
     }
   }
   self.drafts_unsaved.clear()
+  ops
 }
 
 ///|
@@ -2227,6 +2262,7 @@ fn Core::direct_signed_out(self : Core) -> Unit {
 }
 
 fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> Unit {
+  self.stop_ahead()
   // A legacy disk row has no screen context. Never retry it as text.
   if is_point_request(crid) {
     self.set_send_status(c, crid, SendStatus::Failed("context_lost"))
@@ -2317,10 +2353,11 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
       for s in c.sends {
         if s.client_request_id == crid {
           match s.status {
-            SendStatus::Failed(_) if comma_protocol::is_station_hosted_task_id(target) => self.station_chat_retry(c, crid)
+            SendStatus::Failed(_) if comma_protocol::is_station_hosted_task_id(target) && self.live.held_files.get(crid).is_none() => self.station_chat_retry(c, crid)
             SendStatus::Failed(_) =>
               match self.live.held_files.get(crid) {
                 Some(files) => {
+                  let station_retries : Array[StationUpload] = []
                   let to_retry : Array[String] = []
                   let mut missing_source = false
                   for f in files {
@@ -2334,7 +2371,12 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
                     match self.live.drive.uploads.get(f.upload_key) {
                       Some(GroupUpload::Uploaded(_)) | Some(GroupUpload::Uploading) => ()
                       _ =>
-                        if self.has_failed_upload_source(f.upload_key, c.group_id) {
+                        if comma_protocol::is_station_hosted_task_id(target) {
+                          match self.station_upload_source(target, f.upload_key) {
+                            Some(u) => station_retries.push(u)
+                            _ => missing_source = true
+                          }
+                        } else if self.has_failed_upload_source(f.upload_key, c.group_id) {
                           if !to_retry.contains(f.upload_key) {
                             to_retry.push(f.upload_key)
                           }
@@ -2350,6 +2392,9 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
                   self.set_send_status(c, crid, SendStatus::Sending)
                   self.await_reply(c, crid)
                   self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: s.text, files: files.copy(), reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "" })
+                  for u in station_retries {
+                    self.station_upload(u.key, target, u.station, u.name, u.path, u.size, u.data)
+                  }
                   for k in to_retry {
                     let _ = self.retry_failed_group_upload(k, c.group_id)
                   }
@@ -2510,6 +2555,14 @@ fn Core::discard_send(self : Core, conv : String, crid : String) -> Unit {
           }
         }
         if comma_protocol::is_station_hosted_task_id(target) {
+          if self.live.held_files.get(crid) is Some(files) {
+            self.live.held_files.remove(crid)
+            for f in files {
+              if self.stations.uploads.get(f.upload_key) is Some(u) {
+                if u.owner == target && Some(u.ws) == self.current_workspace { self.cancel_group_upload(f.upload_key) }
+              }
+            }
+          }
           self.station_chat_discard(c, crid)
           return
         }
@@ -3105,6 +3158,9 @@ fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protoco
   if (match (prev_tail, m.seq) { (Some(pt), Some(s)) => fold_replies || s <= pt + 1L; _ => true }) { c.suppress_next_invalidation = true }
   match ev.thread_summary { Some(sum) => note_thread_muted(c, sum.root_message_id, sum.muted); None => () }
   note_read_mutes(c, [m])
+  if !was_known && newer && m.actor_type == "agent" && !m.is_runtime_hidden() && !m.from_platform() {
+    self.router_reply_arrived(c)
+  }
   // (only where the Router chat has threads (a scope asked: the Debug setting on): without them a chat's notices are
   // its reads' alone, as before threads)
   if c.message_scope is Some(_) && !was_known && newer && !m.is_runtime_hidden() {

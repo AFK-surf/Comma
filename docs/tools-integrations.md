@@ -79,6 +79,15 @@ Every person's reply target, and a pending Slack Task card, fences the ACK until
 `slack.leave_thread` blocks Router continuation and message sends for 30 days, including `end_turn.reply`.
 Only a human @-mention restores participation before delivery. App replies, history, and outbound sends cannot cancel the leave.
 
+A person can hand a Slack thread that the Router continues to another app. Their message that addresses only that app's user records a pending handoff.
+That app's next post in the thread that does not @-mention the Router confirms it, whatever the post contains and whomever it addresses.
+From that post on, for the rest of the Router's participation period (at most 30 days), unmentioned replies do not continue the Router and do not enter group triage. The Router can still send.
+A person's own reply never confirms a handoff. A human @-mention of the Router, or a later reply by the Router, ends a pending handoff.
+After the confirmation, only a later human @-mention restores participation. Another app's @-mention still reaches the Router and restores nothing.
+Slack message times strictly order the pending address, the Router's replies, the confirmation, and the restoring @-mention. A late or repeated callback cannot undo a newer transition.
+`slack.leave_thread` ends a pending handoff and keeps the newest Slack time recorded before it, such as the time of the goodbye reply. It sets no time of its own: a leave with no timed message before it has no such bound.
+If the participation record cannot be read, a Router callback fails and Slack retries it. Group triage observation is best effort and stores nothing for that thread.
+
 - `im_api.slack.reply_message` requires `channel`, `text`, and `thread_ts`. Use the source root (the message timestamp for a new channel message), never an unrelated thread.
 - `im_api.slack.post_channel_message` starts an explicitly requested topic and rejects `thread_ts`. It cannot replace an unresolved reply destination.
 

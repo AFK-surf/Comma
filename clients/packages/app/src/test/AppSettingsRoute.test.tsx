@@ -45,11 +45,14 @@ import {
   commaClientSettingsStorageKey,
 } from "../components/commaClientSettings";
 import { RouterIdentityProvider } from "../components/router-identity/RouterIdentityProvider";
+import { CommaSettingsOverlayContext } from "../components/settingsOverlay";
 import { CommaAppShortcutsProvider } from "../components/shortcuts/commaAppShortcuts";
 import type { AppShortcutPlatform } from "../components/shortcuts/appShortcutRegistry";
 
 const telegramSettings = () => within(screen.getByRole("region", { name: "Telegram" }));
 const instructionsDialog = () => screen.getByRole("dialog", { name: "System prompt" });
+const unrestrictedDialog = () =>
+  screen.queryByRole("dialog", { name: "Turn on unrestricted control?" });
 // Closed once the dialog is gone and the page behind it answers again.
 const instructionsClosed = () =>
   waitFor(() => {
@@ -155,7 +158,8 @@ const WindowShell = () => {
 const renderSettings = (
   auth = defaultAuth(),
   appShortcutPlatform?: AppShortcutPlatform,
-  core: Scripted = createScriptedCore()
+  core: Scripted = createScriptedCore(),
+  overlayCategory?: string
 ) =>
   render(
     core.wrap(
@@ -168,7 +172,20 @@ const renderSettings = (
                 <CommaAppShortcutsProvider
                   {...(appShortcutPlatform ? { platform: appShortcutPlatform } : {})}
                 >
-                  <AppSettingsRoute />
+                  {overlayCategory ? (
+                    <CommaSettingsOverlayContext.Provider
+                      value={{
+                        open: false,
+                        category: overlayCategory,
+                        openSettings: () => {},
+                        closeSettings: () => {},
+                      }}
+                    >
+                      <AppSettingsRoute />
+                    </CommaSettingsOverlayContext.Provider>
+                  ) : (
+                    <AppSettingsRoute />
+                  )}
                 </CommaAppShortcutsProvider>
               </CommaAppearanceProvider>
             </RouterIdentityProvider>
@@ -214,7 +231,7 @@ const setting = (id: string) =>
 const dropdownOptions = () =>
   within(document.querySelector<HTMLElement>('[data-slot="dropdown-popover"]')!);
 
-// The category the Settings modal was raised on (`openSettings(category)`), where a test sets one.
+// The category the Settings modal was raised on (`openSettings(category)`) is passed to `renderSettings`.
 /** Lane F's state as Main reports it, with today's count of suggestions shown. */
 function suggestionState(shownCount: number) {
   return {
@@ -225,18 +242,6 @@ function suggestionState(shownCount: number) {
     authEpoch: 1,
   };
 }
-
-const raisedOn = vi.hoisted(() => ({ category: undefined as string | undefined }));
-vi.mock("../components/settingsOverlay", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../components/settingsOverlay")>();
-  return {
-    ...actual,
-    useCommaSettingsOverlay: () => ({
-      ...actual.useCommaSettingsOverlay(),
-      ...(raisedOn.category ? { category: raisedOn.category } : {}),
-    }),
-  };
-});
 
 describe("AppSettingsRoute", () => {
   // Every test runs on the fake clock: a step that waits on time (a recorded key
@@ -576,6 +581,57 @@ describe("AppSettingsRoute", () => {
       });
     });
 
+    it("turns unrestricted control on only from the red button and off at once", async () => {
+      const { update } = installQuickControl({
+        os: "macos",
+        engine: "skydive",
+        auth: { revision: 1, status: "signed_out" },
+      });
+      renderElectronSettings();
+      await user.click(screen.getByRole("button", { name: "Debug" }));
+      await flush();
+      const row = () => setting("debug.quick-control-computer.unrestricted");
+      const closed = () => waitFor(() => expect(unrestrictedDialog()).toBeNull());
+      expect(row().getByRole("switch")).not.toBeChecked();
+      expect(row().queryByRole("alert")).toBeNull();
+
+      await user.click(row().getByRole("switch"));
+      const dialog = within(unrestrictedDialog()!);
+      expect(dialog.getAllByRole("listitem")).toHaveLength(2);
+      await user.keyboard("{Enter}");
+      expect(unrestrictedDialog()).toBeVisible();
+      await user.click(dialog.getByRole("button", { name: /^Cancel/ }));
+      await closed();
+      await user.click(row().getByRole("switch"));
+      await user.keyboard("{Escape}");
+      await closed();
+      expect(update).not.toHaveBeenCalled();
+      expect(row().getByRole("switch")).not.toBeChecked();
+
+      await user.click(row().getByRole("switch"));
+      await user.click(
+        within(unrestrictedDialog()!).getByRole("button", { name: /I accept the risk/ })
+      );
+      await closed();
+      expect(update).toHaveBeenLastCalledWith({
+        clientSettings: expect.objectContaining({
+          quickControlComputerUnrestricted: true,
+        }),
+      });
+      await waitFor(() => expect(row().getByRole("switch")).toBeChecked());
+      expect(row().getByRole("alert")).toBeVisible();
+
+      await user.click(row().getByRole("switch"));
+      await flush();
+      expect(unrestrictedDialog()).toBeNull();
+      expect(update).toHaveBeenLastCalledWith({
+        clientSettings: expect.objectContaining({
+          quickControlComputerUnrestricted: false,
+        }),
+      });
+      await waitFor(() => expect(row().getByRole("switch")).not.toBeChecked());
+    });
+
     it("starts at medium and saves the reasoning level only for Skydive", async () => {
       const { update } = installQuickControl({
         os: "windows",
@@ -617,6 +673,11 @@ describe("AppSettingsRoute", () => {
       expect(
         document.querySelector(
           '[data-setting-id="debug.quick-control-computer.reasoning"]'
+        )
+      ).toBeNull();
+      expect(
+        document.querySelector(
+          '[data-setting-id="debug.quick-control-computer.unrestricted"]'
         )
       ).toBeNull();
       expect(skydive.authState.subscribe).not.toHaveBeenCalled();
@@ -683,17 +744,12 @@ describe("AppSettingsRoute", () => {
   });
 
   it("opens the category the modal was raised on", async () => {
-    raisedOn.category = "recommendations";
-    try {
-      renderSettings();
-      await flush();
-      // The account menu raises Settings on a team's Members without leaving the page.
-      expect(
-        screen.getByRole("heading", { level: 2, name: "Daily briefing" })
-      ).toBeInTheDocument();
-    } finally {
-      raisedOn.category = undefined;
-    }
+    renderSettings(undefined, undefined, undefined, "recommendations");
+    await flush();
+    // The account menu raises Settings on a team's Members without leaving the page.
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Daily briefing" })
+    ).toBeInTheDocument();
   });
 
   it("loads and saves recommendations against the workspace the app works in", async () => {
@@ -1813,54 +1869,49 @@ describe("AppSettingsRoute", () => {
       },
     });
     const name = "Proactive suggestions";
-    raisedOn.category = "proactivity";
-    try {
-      renderSettings(defaultAuth(), undefined, core);
-      await flush();
-      expect(
-        screen.getByRole("button", { name: "General", current: "page" })
-      ).toBeVisible();
-      expect(screen.queryByRole("button", { name })).toBeNull();
-      const briefing = screen.getByRole("button", { name: "Briefing" });
-      await user.click(briefing);
-      await flush();
-      expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
-      offered = true;
-      act(() => core.changed("workspaces"));
-      await flush();
-      const sidebar = screen.getByRole("navigation", { name: "Settings sections" });
-      const buttons = within(sidebar).getAllByRole("button");
-      const suggestions = within(sidebar).getByRole("button", { name });
-      expect(buttons[buttons.indexOf(briefing) + 1]).toBe(suggestions);
-      expect(screen.getByRole("heading", { name: "Daily briefing" })).toBeVisible();
-      expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
-      expect(state.subscribe).not.toHaveBeenCalled();
-      expect(listDrafts).not.toHaveBeenCalled();
+    renderSettings(defaultAuth(), undefined, core, "proactivity");
+    await flush();
+    expect(
+      screen.getByRole("button", { name: "General", current: "page" })
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name })).toBeNull();
+    const briefing = screen.getByRole("button", { name: "Briefing" });
+    await user.click(briefing);
+    await flush();
+    expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
+    offered = true;
+    act(() => core.changed("workspaces"));
+    await flush();
+    const sidebar = screen.getByRole("navigation", { name: "Settings sections" });
+    const buttons = within(sidebar).getAllByRole("button");
+    const suggestions = within(sidebar).getByRole("button", { name });
+    expect(buttons[buttons.indexOf(briefing) + 1]).toBe(suggestions);
+    expect(screen.getByRole("heading", { name: "Daily briefing" })).toBeVisible();
+    expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
+    expect(state.subscribe).not.toHaveBeenCalled();
+    expect(listDrafts).not.toHaveBeenCalled();
 
-      await user.click(suggestions);
-      await flush();
-      expect(state.subscribe).toHaveBeenCalledOnce();
-      expect(listDrafts).toHaveBeenCalledWith({ workspaceId: "ws_own" });
-      expect(setting("proactivity.files.sensor").getByRole("switch")).toBeVisible();
-      await user.click(screen.getByRole("button", { name: "Add folder" }));
-      await flush();
-      expect(pickAuthorizedDocFolder).toHaveBeenCalledExactlyOnceWith({});
-      expect(screen.getByText("~/Notes")).toBeInTheDocument();
-      await user.click(screen.getByRole("button", { name: "Remove ~/Notes" }));
-      await flush();
-      expect(screen.queryByText("~/Notes")).not.toBeInTheDocument();
+    await user.click(suggestions);
+    await flush();
+    expect(state.subscribe).toHaveBeenCalledOnce();
+    expect(listDrafts).toHaveBeenCalledWith({ workspaceId: "ws_own" });
+    expect(setting("proactivity.files.sensor").getByRole("switch")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Add folder" }));
+    await flush();
+    expect(pickAuthorizedDocFolder).toHaveBeenCalledExactlyOnceWith({});
+    expect(screen.getByText("~/Notes")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove ~/Notes" }));
+    await flush();
+    expect(screen.queryByText("~/Notes")).not.toBeInTheDocument();
 
-      offered = false;
-      act(() => core.changed("workspaces"));
-      await flush();
-      expect(
-        screen.getByRole("button", { name: "General", current: "page" })
-      ).toBeVisible();
-      expect(screen.queryByRole("button", { name })).toBeNull();
-      expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
-    } finally {
-      raisedOn.category = undefined;
-    }
+    offered = false;
+    act(() => core.changed("workspaces"));
+    await flush();
+    expect(
+      screen.getByRole("button", { name: "General", current: "page" })
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name })).toBeNull();
+    expect(document.querySelector('[data-setting-id^="proactivity."]')).toBeNull();
   });
 
   it("shows no Permissions where the app has nothing to grant (outside macOS)", async () => {
@@ -2132,76 +2183,71 @@ describe("AppSettingsRoute", () => {
     });
     // On a Mac, where the page works (jsdom's own user agent names the host's system).
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
-    raisedOn.category = "proactivity";
-    try {
-      renderSettings(undefined, undefined, core);
-      await flush();
+    renderSettings(undefined, undefined, core, "proactivity");
+    await flush();
 
+    expect(
+      screen.getByRole("button", { name: "Proactive suggestions", current: "page" })
+    ).toBeVisible();
+    expect(proactivity.listDrafts).toHaveBeenCalledWith({ workspaceId: "ws-2" });
+    // Opening the page has Main read this Mac's again, for the scope it is in.
+    const scope = {
+      workspaceId: "ws-2",
+      deviceId: "dev-mac",
+      userId: "ada@example.com",
+      scopeEpoch: 1,
+    };
+    expect(proactivity.refreshLocalRun).toHaveBeenCalledWith(scope);
+    // Tool switches moved to Devices → This Mac; Proactive suggestions keeps the default tool and folder.
+    expect(
+      document.querySelector('[data-setting-id="proactivity.local-cli.codex"]')
+    ).toBeNull();
+    const choice = setting("proactivity.local-cli.choice");
+    expect(choice.getByRole("button", { name: /Default tool/i })).toHaveTextContent(
+      "DeepSeek"
+    );
+    const folder = setting("proactivity.local-cli.folder");
+    expect(folder.getByText("~/code/acme")).toBeInTheDocument();
+    await user.click(folder.getByRole("button", { name: "Change folder" }));
+    const dialog = screen.getByRole("dialog", { name: "Run on Ada’s MacBook Air" });
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => {
       expect(
-        screen.getByRole("button", { name: "Proactive suggestions", current: "page" })
-      ).toBeVisible();
-      expect(proactivity.listDrafts).toHaveBeenCalledWith({ workspaceId: "ws-2" });
-      // Opening the page has Main read this Mac's again, for the scope it is in.
-      const scope = {
-        workspaceId: "ws-2",
-        deviceId: "dev-mac",
-        userId: "ada@example.com",
-        scopeEpoch: 1,
-      };
-      expect(proactivity.refreshLocalRun).toHaveBeenCalledWith(scope);
-      // Tool switches moved to Devices → This Mac; Proactive suggestions keeps the default tool and folder.
-      expect(
-        document.querySelector('[data-setting-id="proactivity.local-cli.codex"]')
+        screen.queryByRole("dialog", { name: "Run on Ada’s MacBook Air" })
       ).toBeNull();
-      const choice = setting("proactivity.local-cli.choice");
-      expect(choice.getByRole("button", { name: /Default tool/i })).toHaveTextContent(
-        "DeepSeek"
-      );
-      const folder = setting("proactivity.local-cli.folder");
-      expect(folder.getByText("~/code/acme")).toBeInTheDocument();
-      await user.click(folder.getByRole("button", { name: "Change folder" }));
-      const dialog = screen.getByRole("dialog", { name: "Run on Ada’s MacBook Air" });
-      await user.click(within(dialog).getByRole("button", { name: "Save" }));
-      await vi.waitFor(() => {
-        expect(
-          screen.queryByRole("dialog", { name: "Run on Ada’s MacBook Air" })
-        ).toBeNull();
-      });
-      expect(proactivity.saveLocalCliChoice).toHaveBeenCalledWith({
-        ...scope,
-        runtime: "dsh",
-        targetDir: "/Users/ada/code/acme",
-        revision: 3,
-      });
+    });
+    expect(proactivity.saveLocalCliChoice).toHaveBeenCalledWith({
+      ...scope,
+      runtime: "dsh",
+      targetDir: "/Users/ada/code/acme",
+      revision: 3,
+    });
 
-      // The draft whose row left opens in its preview from here.
-      await user.click(
-        setting("proactivity.ready-drafts.draft_q4").getByRole("button", {
-          name: "View Q4 Review PRD",
-        })
-      );
-      expect(proactivity.previewDraft).toHaveBeenCalledWith({
-        workspaceId: "ws-2",
-        draftId: "draft_q4",
-        draftRev: 2,
-      });
+    // The draft whose row left opens in its preview from here.
+    await user.click(
+      setting("proactivity.ready-drafts.draft_q4").getByRole("button", {
+        name: "View Q4 Review PRD",
+      })
+    );
+    expect(proactivity.previewDraft).toHaveBeenCalledWith({
+      workspaceId: "ws-2",
+      draftId: "draft_q4",
+      draftRev: 2,
+    });
 
-      // Jump to Devices → This Mac to toggle local coding tools.
-      await user.click(screen.getByRole("button", { name: "Open Devices" }));
-      await flush();
-      await user.click(screen.getByRole("button", { name: /Ada’s MacBook Air/ }));
-      await flush();
-      expect(setting("proactivity.local-cli.dsh").getByRole("switch")).toBeChecked();
-      await user.click(setting("proactivity.local-cli.codex").getByRole("switch"));
-      expect(proactivity.setLocalCliPreference).toHaveBeenCalledWith({
-        ...scope,
-        runtime: "codex",
-        enabled: true,
-        revision: 3,
-      });
-    } finally {
-      raisedOn.category = undefined;
-    }
+    // Jump to Devices → This Mac to toggle local coding tools.
+    await user.click(screen.getByRole("button", { name: "Open Devices" }));
+    await flush();
+    await user.click(screen.getByRole("button", { name: /Ada’s MacBook Air/ }));
+    await flush();
+    expect(setting("proactivity.local-cli.dsh").getByRole("switch")).toBeChecked();
+    await user.click(setting("proactivity.local-cli.codex").getByRole("switch"));
+    expect(proactivity.setLocalCliPreference).toHaveBeenCalledWith({
+      ...scope,
+      runtime: "codex",
+      enabled: true,
+      revision: 3,
+    });
   });
 
   it("keeps the newest suggestion state when an older answer about it lands later", async () => {
@@ -2244,23 +2290,18 @@ describe("AppSettingsRoute", () => {
             : undefined,
     });
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
-    raisedOn.category = "proactivity";
-    try {
-      renderSettings(undefined, undefined, core);
-      await flush();
-      act(() => live?.({ ...suggestionState(3), accessibilityGranted: true }));
-      await act(async () =>
-        answer?.({ ...suggestionState(1), accessibilityGranted: false })
-      );
-      await flush();
-      expect(
-        document.querySelector(
-          '[data-setting-id="proactivity.permissions.accessibility"]'
-        )
-      ).toBeNull();
-    } finally {
-      raisedOn.category = undefined;
-    }
+    renderSettings(undefined, undefined, core, "proactivity");
+    await flush();
+    act(() => live?.({ ...suggestionState(3), accessibilityGranted: true }));
+    await act(async () =>
+      answer?.({ ...suggestionState(1), accessibilityGranted: false })
+    );
+    await flush();
+    expect(
+      document.querySelector(
+        '[data-setting-id="proactivity.permissions.accessibility"]'
+      )
+    ).toBeNull();
   });
 
   it("loads and updates the native application preferences on macOS", async () => {

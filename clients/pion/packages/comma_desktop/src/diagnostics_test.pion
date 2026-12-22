@@ -1,0 +1,262 @@
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "comma_store"
+import "json"
+import "ui"
+
+test "diagnostics reject free text even in common analytics fields" {
+  debug_assert(analytics_build_of("{\"posthogKey\":\"phc_x\",\"posthogHost\":\"https://bad host\"}") is None, "invalid host")
+  let ev = crash_summary("version=/home/lin\ncommit=lin@example.com\nchannel=https://example.com\nexception=0xc0000005\nmodule=secret\nbreadcrumbs:\nboot\nroute:chat/secret\n")
+  let clean = match ev {
+    Some(e) => e
+    None => abort("missing exception")
+  }
+  clean.props.push(("route", json::Json::Str("secret")))
+  clean.props.push(("app_version", json::Json::Str("/home/lin")))
+  clean.props.push(("last_breadcrumb", json::Json::Str("route:secret")))
+  let body = comma_protocol::encode(json::Json::obj(comma_app_state::analytics_sanitize(clean).unwrap_or(clean).props))
+  debug_assert(body == "{\"crash_kind\":\"exception:0xc0000005\"}", body)
+  debug_assert(crash_summary("signal=11/path\n") is None, "invalid code")
+  debug_assert(analytics_build_of("{\"posthogKey\":\"phc_x\",\"posthogHost\":\"https://example.test/path\"}") is None, "invalid origin")
+}
+
+test "diagnostics count strict thresholds and flush only noisy windows" {
+  let f = FrameWindow::new(0L)
+  f.sample(50.0, false, 0)
+  debug_assert(f.flush(600000L, false) is None, "normal")
+  f.sample(100.0, false, 1)
+  f.sample(101.0, true, 1)
+  f.sample(5.0, false, 0)
+  debug_assert(f.flush(1199999L, false) is None, "early")
+  let e = match f.flush(1200000L, false) { Some(e) => e; None => abort("missing") }
+  let v = json::Json::obj(e.props)
+  debug_assert(v.get_str("route") == Some("chat") && v.get_i64("long_frames_50ms") == Some(2L) && v.get_i64("long_frames_100ms") == Some(1L), "counts and dominant route")
+  debug_assert(v.get_i64("max_frame_ms") == Some(101L) && v.get_i64("idle_redraw_count") == Some(1L), "peak and idle")
+  debug_assert(f.flush(1200001L, true) is None, "no duplicate at quit")
+  for _ in 0..<60 { f.sample(1.0, true, 0) }
+  debug_assert(f.flush(1200002L, true) is Some(_), "idle redraw burst at quit")
+}
+
+test "diagnostics only enqueue with consent and claim each recent text once" (w : World) {
+  let dir = join_path(comma_store::temp_dir(), "comma-summary-" + comma_proc_pid().to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "private directory")
+  let report = "version=1.2.3\ncommit=abcdef0123456789abcdef0123456789abcdef01\nchannel=prod\nsignal=11\nbreadcrumbs:\nboot\nroute:chat\n"
+  for name in ["crash-1-1.txt", "crash-700000-1.dmp", "crash-700000-2.txt", "crash-bad-3.txt", "crash-700001-1.txt"] {
+    let _ = fs_write_atomic(dir + "/" + name, report)
+  }
+  for pref in ["false", "bad", "true", "true"] {
+    let sent : Array[String] = []
+    let captures : Array[Int] = []
+    let b = diagnostic_bridge(pref, sent, captures)
+    debug_assert(b.analytics_ready() == (pref == "true"), "only on starts sampling")
+    let marker = dir + "/crash-700000-2.txt.sent"
+    let fresh = !ls_fs_exists(marker)
+    let reads : Array[String] = []
+    if b.analytics_ready() {
+      scan_crashes(dir, 700000L, fn(path) { reads.push(path); ls_fs_read_text(path) }, fn(path, text) {
+        scan_crashes(dir, 700000L, ls_fs_read_text, fn(_p, _t) { abort("duplicate while pending") })
+        desk_step(w, DeskCmd::FinishCrash(path, report_crash(b, text)), fn(_ev) { () })
+      })
+    }
+    debug_assert(reads.length() == (if fresh && pref == "true" { 1 } else { 0 }) && !reads.contains(dir + "/crash-700000-1.dmp"), "only eligible text")
+    let f = FrameWindow::new(0L)
+    f.sample(110.0, false, 0)
+    match f.flush(1L, true) { Some(e) => { let _ = b.analytics_summary(e) }; None => () }
+    if pref == "true" {
+      debug_assert(sent.length() == (if fresh { 2 } else { 1 }) && ls_fs_exists(marker), "one per crash")
+      debug_assert(sent[sent.length() - 1].contains("long_frames_50ms"), "frame counters in envelope")
+      if fresh { debug_assert(sent[0].contains("sigsegv") && sent[0].contains("route:chat") && sent[0].contains("1.2.3"), sent[0]) }
+    } else {
+      debug_assert(captures.length() == 0 && !ls_fs_exists(marker), "off or silent")
+    }
+  }
+  let _ = remove_tree(w, dir, [])
+}
+
+test "diagnostics never use the signed-in identity or raw routes" {
+  let record = comma_app_state::AnalyticsRecord::{
+    who: comma_app_state::AnalyticsWho::Identified("lin@example.com"),
+    anon: 7, generation: 1,
+    event: comma_app_state::AnalyticsEvent::{ name: "comma_frame_summary", props: [
+      ("route", json::Json::Str("chat:secret")),
+      ("max_frame_ms", json::Json::Str("/home/lin")),
+      ("idle_redraw_count", json::Json::Int(-1L)),
+      ("long_frames_50ms", json::Json::Int(3L)),
+    ] },
+  }
+  let body = analytics_envelope(record, "phc_x", fn(n) { n.to_string() }, "id", "time").unwrap_or("")
+  debug_assert(body.contains("long_frames_50ms") && !body.contains("lin") && !body.contains("secret") && !body.contains("idle_redraw_count"), body)
+  debug_assert(comma_app_state::summary_place(comma_app_state::summary_slot(comma_app_state::Route::Chat("secret"), false)) == "chat", "enum only")
+}
+
+test "diagnostics preserve Windows build versions and reject malformed suffixes" {
+  let allowed = ["2.0.0", "2.0.0-pion.3", "2.0.0-pion.613", "1.2.3-rc-test.1", "1.2.3-abcdefghijklmnopqrstuvwxyz"]
+  for version in [
+    "2.0.0", "2.0.0-pion.3", "2.0.0-pion.613", "1.2.3-rc-test.1", "1.2.3-abcdefghijklmnopqrstuvwxyz",
+    "/home/lin", "1.2.3-user@example.com", "1.2.3-a:b", "1.2.3-a/b", "1.2.3-a b", "1.2.3-", "1.2.3-a..b",
+    "1.2.3-abcdefghijklmnopqrstuvwxyz1", "01.2.3", "1.2.3-rc.01", "1.2.3-A", "1.2.3-rc.",
+  ] {
+    let valid = allowed.contains(version)
+    let event = match crash_summary("version=" + version + "\nsignal=11\n") {
+      Some(e) => e
+      None => abort("missing signal")
+    }
+    event.props.push(("app_version", json::Json::Str(version)))
+    let clean = match comma_app_state::analytics_sanitize(event) {
+      Some(e) => json::Json::obj(e.props)
+      None => abort("missing summary")
+    }
+    let expected = if valid { Some(version) } else { None }
+    debug_assert(clean.get_str("app_version") == expected && clean.get_str("crash_version") == expected, version)
+  }
+}
+
+test "diagnostics accept native unpadded Windows exception codes" {
+  for code in ["0", "1", "abc", "fffffff", "c0000005"] {
+    let event = match crash_summary("exception=0x" + code + "\n") {
+      Some(e) => e
+      None => abort("lost exception " + code)
+    }
+    debug_assert(json::Json::obj(event.props).get_str("crash_kind") == Some("exception:0x" + code), code)
+  }
+  for code in ["", "123456789", "A", "abc/", "xyz"] {
+    debug_assert(crash_summary("exception=0x" + code + "\n") is None, code)
+  }
+}
+
+test "diagnostics allow only unknown or a full lowercase build sha" {
+  for sha in ["unknown", "abcdef0123456789abcdef0123456789abcdef01", "ABCDEF0123456789abcdef0123456789abcdef01", "abc", "unknown/lin"] {
+    let e = comma_app_state::AnalyticsEvent::{ name: "comma_frame_summary", props: [("build_sha", json::Json::Str(sha))] }
+    let clean = match comma_app_state::analytics_sanitize(e) {
+      Some(s) => json::Json::obj(s.props)
+      None => abort("missing summary")
+    }
+    let expected = if sha == "unknown" || sha == "abcdef0123456789abcdef0123456789abcdef01" { Some(sha) } else { None }
+    debug_assert(clean.get_str("build_sha") == expected, sha)
+  }
+}
+
+fn diagnostic_bridge(pref : String, sent : Array[String], captures : Array[Int]) -> comma_bridge::Bridge {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s : comma_core::Settings) { () })
+  app.host.store.set(comma_core::PREFS_KEY, "[[\"usageAnalyticsEnabled\",\"" + pref + "\"]]")
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  b.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "prod", app_version: "1.0.0", build_sha: "unknown" }, fn() { 1L }, fn(r) {
+    captures.push(1)
+    if r.event.name == "comma_crash_summary" || r.event.name == "comma_frame_summary" {
+      sent.push(analytics_envelope(r, "phc_x", fn(_n) { "anon" }, "id", "time").unwrap_or(""))
+    }
+  }, fn(_g) { () })
+  b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
+  app.start()
+  b.sync()
+  b
+}
+
+fn diagnostic_start(w : World, dir : String, pref : String, toggle : Bool) -> Int {
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge(pref, sent, [])
+  let mut commands = 0
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    commands = commands + 1
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let _ = DeskHost::new(b, worker, "", script_book([], []))
+  let finish = install_diagnostics(b, dir, worker)
+  if toggle {
+    if pref == "true" {
+      b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+    } else {
+      t.frame()
+    }
+    debug_assert(!b.analytics_ready() && commands == 0 && sent.length() == 0, "no work before consent")
+    debug_assert(ls_fs_list_dir_whole(dir).unwrap_or([]).length() == 1, "no disk markers before consent")
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  }
+  t.frame()
+  t.frame()
+  let _ = finish()
+  worker.close()
+  let mut crashes = 0
+  for body in sent {
+    if body.contains("comma_crash_summary") { crashes = crashes + 1 }
+  }
+  crashes
+}
+
+fn diagnostic_opt_in(w : World, pref : String) -> Unit {
+  let dir = join_path(comma_store::temp_dir(), "comma-consent-" + pref + comma_proc_pid().to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own directory")
+  let stem = dir + "/crash-700000"
+  let _ = fs_write_atomic(stem + "-1.txt", "signal=11\n")
+  let old = diagnostic_start(w, dir, pref, true)
+  let suppressed = ls_fs_exists(stem + "-1.txt.sent")
+  let _ = fs_write_atomic(stem + "-2.txt", "signal=6\n")
+  let fresh = diagnostic_start(w, dir, "true", false)
+  let again = diagnostic_start(w, dir, "true", false)
+  let _ = remove_tree(w, dir, [])
+  debug_assert(old == 0 && suppressed, "opt-in replayed " + old.to_string() + " old crashes")
+  debug_assert(fresh == 1 && again == 0, "one later crash, only once")
+}
+
+test "diagnostic startup excludes crashes before opt-in from off" (w : World) { diagnostic_opt_in(w, "false") }
+test "diagnostic startup excludes crashes before opt-in from silent" (w : World) { diagnostic_opt_in(w, "bad") }
+test "diagnostic startup observes same-frame off and on" (w : World) { diagnostic_opt_in(w, "true") }
+
+// Exercise the actual frame observer with deterministic work and OS readings.
+fn diagnostic_redraw(w : World, seconds : Double, painted : Bool, looks : Bool, laid : Int, noise : Double, expected : Int) -> Unit {
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge("true", sent, [])
+  let mut polls = 0
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { polls = polls + 1; seconds })
+  })
+  let mut now = 0L
+  let finish = install_diagnostics(b, "", worker, now_ms=fn() { now }, observe=fn(cb) {
+    ui::on_frame_stats(fn(stats) {
+      let perf = ui::FramePerf::{ ..stats.perf, painted: now > 0L && painted, looks: now > 0L && looks, tree_laid: laid, laid: 0, input_ms: noise }
+      cb(ui::FrameStats::{ ..stats, perf, total_ms: if now == 0L { 60.0 } else { 1.0 } })
+    })
+  })
+  t.frame()
+  now = 30000L
+  for _ in 0..<120 { t.frame() }
+  let _ = finish()
+  worker.close()
+  debug_assert(sent.length() == 1, "one summary")
+  let props = match json::parse(sent[0]) {
+    Ok(v) => v.get("properties").unwrap_or(json::Json::Null)
+    Err(_) => abort("invalid envelope")
+  }
+  debug_assert(props.get_i64("idle_redraw_count") == Some(expected.to_int64()), sent[0])
+  debug_assert(polls == 2, "one poll per burst")
+}
+
+test "diagnostic idle paint ignores script timing noise" (w : World) { diagnostic_redraw(w, 30.0, true, false, 0, 0.001, 120) }
+test "diagnostic idle looks without paint" (w : World) { diagnostic_redraw(w, 45.0, false, true, 0, 0.0, 120) }
+test "diagnostic idle excludes active pointer" (w : World) { diagnostic_redraw(w, 0.0, true, false, 0, 0.0, 0) }
+test "diagnostic idle excludes tree layout" (w : World) { diagnostic_redraw(w, 45.0, true, false, 1, 0.0, 0) }
+test "diagnostic idle excludes unavailable readings" (w : World) { diagnostic_redraw(w, -1.0, true, false, 0, 0.0, 0) }
+
+test "diagnostic idle bounds outstanding work and expires the previous answer" {
+  let polls : Array[AtomicInt] = []
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, _emit) {
+    match cmd {
+      DeskCmd::PollIdle(result) => polls.push(result)
+      _ => abort("unexpected command")
+    }
+  })
+  let p = IdlePoll::new()
+  debug_assert(!p.idle(0L, worker) && polls.length() == 1, "first request")
+  polls[0].store(1)
+  debug_assert(p.idle(499L, worker) && polls.length() == 1, "throttled")
+  debug_assert(p.idle(500L, worker) && polls.length() == 2, "refresh")
+  debug_assert(p.idle(2000L, worker) && !p.idle(2001L, worker) && polls.length() == 2, "expires while pending")
+  polls[1].store(0)
+  debug_assert(!p.idle(2100L, worker), "activity clears idle")
+  worker.close()
+}

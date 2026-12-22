@@ -46,6 +46,8 @@ import {
   type ReactNode,
 } from "react";
 import { Button as AriaButton } from "react-aria-components";
+import { ProactiveReceiptContext } from "../chat/thread/inline/proactiveReceipts";
+import { useProactiveReceipts } from "../chat/thread/inline/useProactiveReceipts";
 import { MessageForwarding } from "../chat/forward/MessageForwarding";
 import { messageRelationships } from "../chat/thread/replies/messageRelationships";
 import { AssistantResponseRow } from "../chat/thread/rows/assistant/AssistantResponseRow";
@@ -206,6 +208,13 @@ export function RouterThreadPane({
     for (const item of pending ?? []) rows.push(pendingMessage(item));
     return rows;
   }, [pending, replies, root]);
+  // The pane shows outside the chat's own element, and with messages the chat may not hold.
+  const { record: recordProactiveInteraction, recordLinkClick } = useProactiveReceipts({
+    conversationId: target.conversationId,
+    groupId: target.groupId,
+    live: true,
+    messages: thread,
+  });
   // The "N replies" hairline breaks the run: the root is a group of its own (its bubble keeps its tail), and the
   // replies group among themselves.
   const place = useMemo(() => {
@@ -480,12 +489,16 @@ export function RouterThreadPane({
       ...rowProps,
     };
     return messageRowRole(message) === "assistant" ? (
-      <AssistantResponseRow
-        {...common}
+      <ProactiveReceiptContext.Provider
         key={message.messageId}
-        message={message}
-        streamId={message.messageId}
-      />
+        value={recordProactiveInteraction}
+      >
+        <AssistantResponseRow
+          {...common}
+          message={message}
+          streamId={message.messageId}
+        />
+      </ProactiveReceiptContext.Provider>
     ) : (
       <MessageRow
         {...common}
@@ -510,6 +523,7 @@ export function RouterThreadPane({
       data-root-message-id={rootMessageId}
       data-status={status}
       data-testid={testId}
+      onClickCapture={recordLinkClick}
       ref={paneRef}
       tabIndex={-1}
     >

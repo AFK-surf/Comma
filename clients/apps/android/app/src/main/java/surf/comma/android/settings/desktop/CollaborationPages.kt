@@ -422,7 +422,7 @@ internal class LinkChatAccountPage(ctx: SettingsContext, private val model: Task
 private const val MAX_DECLINE_REASON_BYTES = 1_000
 
 /**
- * One request. A waiting incoming request shows its sender, timestamp, and a labeled editable request card with a
+ * One request. A waiting incoming request shows its sender, timestamp, and a labeled read-only request card with a
  * pinned Decline / Create task footer; sent and decided requests match the mobile Task chat: a two-line title and
  * status bar over an airy thread of real curved Comma chat bubbles.
  */
@@ -437,19 +437,17 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
         } else {
             model.rows("sent").firstOrNull { it.string("id") == id }
         }) ?: request
-    private var title = request.optString("title")
-    private var content = request.optString("content")
-    private val titleField = activity.fieldRow(activity.getString(R.string.ds_title)) { title = it }.apply {
-        typeface = uiSansAt(DesignFonts.semibold)
+    private val titleView = activity.text(Level.REGULAR, R.color.token_text_secondary, DesignFonts.semibold).apply {
         gravity = Gravity.TOP or Gravity.START
         includeFontPadding = false
-        minHeight = 0
-        minimumHeight = 0
+        setTextIsSelectable(true)
         setPadding(0, activity.dp(6), 0, 0)
     }
-    private val contentField = activity.fieldRow(activity.getString(R.string.ds_requests_content), lines = 4) { content = it; render() }.apply {
+    private val contentView = activity.text(Level.REGULAR, R.color.token_text_secondary).apply {
+        gravity = Gravity.TOP or Gravity.START
+        setTextIsSelectable(true)
         setPadding(0, activity.dp(4), 0, 0)
-        minimumHeight = activity.dp(104)
+        minimumHeight = activity.dp(80)
     }
     private val reviewHeader = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
@@ -488,7 +486,7 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
         pill = true,
     ).apply {
         setOnClickListener {
-            model.scope.launch("taskRequests.accept", json("request" to id, "title" to title, "content" to content)) { answer ->
+            model.scope.launch("taskRequests.accept", json("request" to id)) { answer ->
                 ctx.back()
                 val task = answer.json?.optJSONObject("task")?.string("id")
                 if (task != null) ctx.openTask(task)
@@ -525,7 +523,7 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
                 addView(activity.text(Level.MINI, R.color.token_text_tertiary, DesignFonts.medium).apply {
                     text = activity.getString(R.string.ds_title)
                 }, LinearLayout.LayoutParams(-2, -2))
-                addView(titleField, LinearLayout.LayoutParams(-1, -2))
+                addView(titleView, LinearLayout.LayoutParams(-1, -2))
             }
             addView(titleGroup, LinearLayout.LayoutParams(-1, -2))
             addView(View(activity).apply { setBackgroundColor(activity.color(R.color.token_bg_primary)) },
@@ -538,7 +536,7 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
                 addView(activity.text(Level.MINI, R.color.token_text_tertiary, DesignFonts.medium).apply {
                     text = activity.getString(R.string.ds_requests_content)
                 }, LinearLayout.LayoutParams(-2, -2))
-                addView(contentField, LinearLayout.LayoutParams(-1, -2))
+                addView(contentView, LinearLayout.LayoutParams(-1, -2))
             }
             addView(contentGroup, LinearLayout.LayoutParams(-1, -2))
         }
@@ -591,8 +589,8 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
     private var started = false
 
     init {
-        titleField.setText(title)
-        contentField.setText(content)
+        titleView.text = request.optString("title")
+        contentView.text = request.optString("content")
         started = true
         layout.bar.addView(barHeader, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER).apply {
             marginStart = activity.dp(56)
@@ -665,7 +663,11 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
                     LinearLayout.LayoutParams(-2, -2).apply { if (senderName.isNotEmpty()) topMargin = activity.dp(6) },
                 )
             }
-            val ready = content.isNotBlank()
+            val requestTitle = current.optString("title")
+            val requestContent = current.optString("content")
+            titleView.text = requestTitle
+            contentView.text = requestContent
+            val ready = requestContent.isNotBlank()
             reviewAccept.isEnabled = ready
             reviewAccept.alpha = if (ready) 1f else 0.4f
         } else {

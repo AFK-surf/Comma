@@ -1126,6 +1126,57 @@ describe("InboxView", () => {
     ]);
     expect(router.state.location.pathname).toBe("/inbox");
   });
+
+  it("keeps Unread only and Filters in the single-row header when Router threads are off", async () => {
+    renderInbox({
+      source: "live-sync",
+      items: [
+        item({
+          id: "w1:c1",
+          conversationId: "c1",
+          kind: "agent_task",
+          status: "needs_review",
+          title: "Draft the launch note",
+          updatedAt: 2_000,
+        }),
+        item({
+          id: "w1:c2",
+          conversationId: "c2",
+          kind: "agent_task",
+          status: "completed",
+          title: "Q4 revenue",
+          updatedAt: 1_000,
+        }),
+      ],
+    });
+    await flush();
+
+    const rail = screen.getByTestId("inbox-conversation-rail");
+    const header = within(rail).getByRole("banner");
+    const actions = within(header).getByTestId("inbox-actions-trigger");
+    const unread = within(header).getByTestId("inbox-unread-toggle");
+    const filter = within(header).getByTestId("inbox-filter-trigger");
+
+    expect(
+      actions.compareDocumentPosition(unread) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      unread.compareDocumentPosition(filter) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(within(rail).queryByRole("tablist")).toBeNull();
+    expect(screen.getByText("Draft the launch note")).toBeInTheDocument();
+    expect(screen.getByText("Q4 revenue")).toBeInTheDocument();
+
+    await click(unread);
+    expect(unread).toHaveAttribute("aria-pressed", "true");
+    expect(filter).toHaveAttribute("data-filtered", "false");
+    expect(screen.getByText("Draft the launch note")).toBeInTheDocument();
+    expect(screen.queryByText("Q4 revenue")).toBeNull();
+
+    await click(unread);
+    expect(unread).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Q4 revenue")).toBeInTheDocument();
+  });
 });
 
 async function openInboxItemMenu(row: HTMLElement) {

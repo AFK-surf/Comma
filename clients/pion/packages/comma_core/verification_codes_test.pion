@@ -1,0 +1,73 @@
+// The receipts of a proactive message's use through the core (`FakeHost`: scripted answers).
+
+// (a mail's code in an Agent's message)
+fn vc_code(id : String, seq : Int) -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"agent\",\"seq\":" + seq.to_string() + ",\"content\":[{\"type\":\"text\",\"text\":\"Acme 验证码 482 910 [原邮件](https://mail.example.com/a)\",\"verification_code\":{\"code\":\"482910\",\"service\":\"Acme Cloud\"}}],\"metadata\":{\"proactive_pool\":\"code\",\"proactive_owner\":\"u_1\",\"mail_source\":\"gmail\"}}"
+}
+
+fn vc_receipts(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for s in h.sent {
+    if s.req.path.ends_with("/interactions") {
+      out.push(s.req.method + " " + s.req.path + " " + s.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+fn vc_used(h : FakeHost, id : String, action : String) -> Unit {
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ProactiveUsed(id, action)))
+}
+
+test "receipts: sent once for Home's proactive messages alone, a failure told to no one" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  let plain = nt_msg("a3", 3, "agent", "Your day", more=",\"metadata\":{\"proactive_owner\":\"u_1\",\"proactive_morning_brief\":true}")
+  nt_snapshot(h, [vc_code("a2", 2), plain])
+  vc_used(h, "a1", "link_opened")
+  vc_used(h, "gone", "copied")
+  debug_assert(vc_receipts(h).length() == 0, "none of these takes one")
+  vc_used(h, "a2", "copied")
+  vc_used(h, "a3", "link_opened")
+  let base = "/v1/comma/groups/g_1/conversations/r_1/messages/"
+  debug_assert(vc_receipts(h) == ["POST " + base + "a2/interactions {\"action\":\"copied\"}", "POST " + base + "a3/interactions {\"action\":\"link_opened\"}"], "each its own")
+  let seen = h.core.version_chats()
+  debug_assert(h.respond("POST", base + "a2/interactions", 500, "{}"), "refused")
+  h.advance(120000L)
+  debug_assert(vc_receipts(h).length() == 2 && h.core.version_chats() == seen, "not again, and nothing says so")
+}
+
+test "receipts: a thread's root the chat does not hold, one it does, and a reply: each once" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  let open = fn(root : String) {
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(RouterThreadTarget::{ workspace: "ws_1", group: "g_1", conversation: "r_1", root_message_id: root })))
+  }
+  let answer = fn(root : String, json_root : String, replies : String) {
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/r_1/threads/" + root + "/messages", 200, "{\"root\":" + json_root + ",\"data\":[" + replies + "],\"has_older\":false,\"has_newer\":false}"), "thread " + root)
+  }
+  // (an old root: only its thread has it)
+  open("old")
+  answer("old", vc_code("old", 1), vc_code("reply", 8))
+  let base = "/v1/comma/groups/g_1/conversations/r_1/messages/"
+  let said = fn(id : String, action : String) { "POST " + base + id + "/interactions {\"action\":\"" + action + "\"}" }
+  vc_used(h, "old", "copied")
+  vc_used(h, "old", "link_opened")
+  debug_assert(vc_receipts(h) == [said("old", "copied"), said("old", "link_opened")], "the root in its thread alone")
+  vc_used(h, "reply", "copied")
+  vc_used(h, "reply", "link_opened")
+  debug_assert(vc_receipts(h).length() == 4 && vc_receipts(h)[3] == said("reply", "link_opened"), "a reply")
+  // (a root both hold)
+  nt_snapshot(h, [vc_code("a2", 2)])
+  open("a2")
+  answer("a2", vc_code("a2", 2), "")
+  vc_used(h, "a2", "copied")
+  vc_used(h, "a2", "link_opened")
+  debug_assert(vc_receipts(h).length() == 6 && vc_receipts(h)[4] == said("a2", "copied"), "once though held twice")
+}
+
+test "receipts: another conversation's thread takes none" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(RouterThreadTarget::{ workspace: "ws_1", group: "g_1", conversation: "r_other", root_message_id: "x" })))
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/r_other/threads/x/messages", 200, "{\"root\":" + vc_code("x", 1) + ",\"data\":[],\"has_older\":false,\"has_newer\":false}")
+  vc_used(h, "x", "copied")
+  debug_assert(vc_receipts(h).length() == 0, "not Home's")
+}

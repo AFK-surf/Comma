@@ -73,6 +73,8 @@ defmodule CommaWeb.ProactiveNotebook do
           locale: Comma.Accounts.locale(owner),
           timezone: (profile && profile.timezone) || "Etc/UTC",
           automatic: MailInteraction.enabled?(conversation, owner),
+          proactive_health:
+            profile && CommaWeb.ProactiveCheck.Cooldowns.proactive_health(workspace, profile.id),
           quiet_window: MailInteraction.upcoming_or_active_quiet_window(conversation, owner, now),
           matters: matters(conversation, owner),
           monitors: monitors,
@@ -101,15 +103,19 @@ defmodule CommaWeb.ProactiveNotebook do
 
   @doc """
   The notebook as the proactive screening reads it: rendered on demand without
-  what Comma did not interrupt the owner about and what is done, cut at a line
-  end within #{@context_bytes} bytes. `nil` while the owner is not the
-  Workspace's only member.
+  what Comma did not interrupt the owner about, what is done and the portrait
+  (the screening input carries it as `member`), cut at a line end within
+  #{@context_bytes} bytes. `nil` while the owner is not the Workspace's only
+  member.
   """
   def context(workspace, owner, _agent_id, preloaded \\ %{}) do
     case render_for(workspace, owner, preloaded) do
       {:ok, body} when body != "" ->
         skipped =
-          for locale <- ["zh-CN", "en"], t = text(locale), h <- [t.quiet, t.done], do: "## " <> h
+          for locale <- ["zh-CN", "en"],
+              t = text(locale),
+              h <- [t.quiet, t.done, t.portrait],
+              do: "## " <> h
 
         body
         |> String.split(~r/\n(?=## )/)
@@ -124,26 +130,40 @@ defmodule CommaWeb.ProactiveNotebook do
   end
 
   @doc """
-  Removes the `open_threads` section from a rendered notebook string so
-  triggers that cannot verify unconfirmed open-thread state (such as
-  `meeting_prep`) do not assert stale promises from it.
+  Removes the `open_threads` section from a rendered notebook string (used when
+  checking whether visible open-thread lines are present or building a view
+  without open threads).
   """
   def strip_open_threads(notebook) when is_binary(notebook) and notebook != "" do
-    prefixes =
-      for locale <- ["zh-CN", "en"], do: "## " <> text(locale).open_threads
-
-    short_prefixes = ["## What you may have left open", "## 你可能还没结的事"]
-
     notebook
     |> String.split(~r/\n(?=## )/)
-    |> Enum.reject(fn section ->
-      heading = hd(String.split(section, "\n", parts: 2))
-      heading in prefixes or String.starts_with?(heading, short_prefixes)
-    end)
+    |> Enum.reject(&open_threads_section_heading?/1)
     |> Enum.join("\n")
   end
 
   def strip_open_threads(other), do: other
+
+  @doc """
+  Extracts only the `open_threads` section from a rendered notebook string,
+  returning `""` when absent.
+  """
+  def open_threads_section(notebook) when is_binary(notebook) and notebook != "" do
+    notebook
+    |> String.split(~r/\n(?=## )/)
+    |> Enum.filter(&open_threads_section_heading?/1)
+    |> Enum.join("\n")
+  end
+
+  def open_threads_section(_other), do: ""
+
+  defp open_threads_section_heading?(section) do
+    prefixes =
+      for locale <- ["zh-CN", "en"], do: "## " <> text(locale).open_threads
+
+    short_prefixes = ["## What you may have left open", "## 你可能还没结的事"]
+    heading = hd(String.split(section, "\n", parts: 2))
+    heading in prefixes or String.starts_with?(heading, short_prefixes)
+  end
 
   @doc """
   Removes the `Latest briefing` / `最新简报` Routine snapshot section from a
@@ -208,11 +228,12 @@ defmodule CommaWeb.ProactiveNotebook do
   in their own messages, every open one, with the ID `proactive.thread`
   takes (`open_thread_rows/1`).
   """
-  def pool_lists(workspace, owner, _opts \\ []) do
+  def pool_lists(workspace, owner, opts \\ []) do
     # Like the notebook, private source titles only while the owner is the
     # Workspace's only member.
     {judged, obligations, threads, states} =
-      case private?(workspace, owner) && profile(workspace, owner) do
+      case private?(workspace, owner) &&
+             Keyword.get_lazy(opts, :profile, fn -> profile(workspace, owner) end) do
         %{id: id} ->
           {
             Comma.MemberSourceItems.judged(id, @judged_limit),
@@ -246,9 +267,186 @@ defmodule CommaWeb.ProactiveNotebook do
         |> Enum.take(@section_limit)
         |> Enum.map(row),
       "open_threads" => open_thread_rows(threads),
-      "source_health" => source_health(states)
+      "source_health" => source_health(states),
+      "routine_sources" => routine_sources(workspace, owner, states)
     }
   end
+
+  @doc """
+  Deterministic per-provider Routine source readiness for `proactive.state`,
+  covering every provider in `RecommendationPreviewCatalog.member_toolkits/0`
+  even when disconnected or bound under a non-canonical alias.
+  """
+  def routine_sources(workspace, owner, states \\ nil)
+
+  def routine_sources(%{"default_group_id" => group_id} = workspace, owner, states)
+      when is_binary(group_id) and group_id != "" and is_binary(owner) and owner != "" do
+    bindings = Salix.Control.OAuthBindings.list(group_id)
+    owner_principal = SalixAgent.Principal.encode!({:comma_user, owner})
+    org_policy = SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(group_id)
+
+    health_by_toolkit =
+      states
+      |> resolve_source_states(workspace, owner)
+      |> source_health()
+      |> Enum.group_by(& &1["toolkit"])
+      |> Map.new(fn {toolkit, rows} ->
+        {toolkit, Enum.min_by(rows, &health_rank(&1["status"]))}
+      end)
+
+    Enum.map(CommaWeb.RecommendationPreviewCatalog.member_toolkits(), fn provider ->
+      expected_alias = CommaWeb.RecommendationPreviewCatalog.binding_alias(provider)
+      member_only? = CommaWeb.RecommendationPreviewCatalog.member_only?(provider)
+
+      visible =
+        Enum.filter(bindings, fn b ->
+          b["provider"] == provider and
+            if(member_only?,
+              do: b["owner"] == owner_principal,
+              else: b["owner"] in [nil, "", owner_principal]
+            )
+        end)
+
+      canonical = Enum.find(visible, &(&1["alias"] == expected_alias))
+
+      non_canonical_aliases =
+        visible
+        |> Enum.filter(&(&1["alias"] != expected_alias and &1["owner"] == owner_principal))
+        |> Enum.map(&to_string(&1["alias"] || ""))
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.uniq()
+        |> Enum.sort()
+
+      health = Map.get(health_by_toolkit, provider)
+
+      base = %{
+        "provider" => provider,
+        "expected_alias" => expected_alias
+      }
+
+      base
+      |> put_routine_source_status(
+        provider,
+        canonical,
+        non_canonical_aliases,
+        health,
+        org_policy
+      )
+      |> maybe_put_health_fields(health)
+    end)
+  end
+
+  def routine_sources(_workspace, _owner, _states), do: []
+
+  defp resolve_source_states(states, _workspace, _owner) when is_list(states), do: states
+
+  defp resolve_source_states(_states, workspace, owner) do
+    case private?(workspace, owner) && profile(workspace, owner) do
+      %{id: id} -> Comma.MemberSourceItems.states(id)
+      _ -> []
+    end
+  end
+
+  defp health_rank("reconnect"), do: 0
+  defp health_rank("failed"), do: 1
+  defp health_rank("partial"), do: 2
+  defp health_rank("ok"), do: 3
+  defp health_rank(_), do: 4
+
+  defp put_routine_source_status(base, provider, canonical, non_canonical_aliases, health, policy) do
+    alias SalixStore.OAuth.LarkSuite.OrgPolicy
+
+    policy_state =
+      if provider in ~w(feishu lark) do
+        case policy do
+          {:ok, {:team, p}} ->
+            cond do
+              OrgPolicy.capability_disabled?(p, "routine") ->
+                {:disabled, "org_policy", false}
+
+              OrgPolicy.capability_disabled?(p, "im_read") and
+                  OrgPolicy.capability_disabled?(p, "calendar") ->
+                {:disabled, "org_policy", false}
+
+              OrgPolicy.capability_disabled?(p, "im_read") ->
+                {:ok, nil, true}
+
+              true ->
+                {:ok, nil, false}
+            end
+
+          {:error, :org_policy_unavailable} ->
+            {:disabled, "org_policy_unavailable", false}
+
+          _ ->
+            {:ok, nil, false}
+        end
+      else
+        {:ok, nil, false}
+      end
+
+    case policy_state do
+      {:disabled, reason, _} ->
+        base
+        |> Map.put("status", "disabled")
+        |> Map.put("reason", reason)
+
+      {:ok, nil, im_read_disabled?} ->
+        base
+        |> classify_routine_binding(canonical, non_canonical_aliases, health)
+        |> then(fn map ->
+          if im_read_disabled?, do: Map.put(map, "im_read_disabled", true), else: map
+        end)
+    end
+  end
+
+  defp classify_routine_binding(base, %{} = canonical, _non_canonical, health) do
+    cond do
+      canonical["enabled"] == false ->
+        base |> Map.put("status", "disabled") |> Map.put("reason", "binding_disabled")
+
+      canonical["status"] in ~w(reauthorization_required revoked) ->
+        base |> Map.put("status", "reconnect") |> Map.put("reason", canonical["status"])
+
+      is_map(health) and health["status"] == "reconnect" ->
+        base
+        |> Map.put("status", "reconnect")
+        |> Map.put("reason", health["failure_class"] || "reconnect")
+
+      canonical["status"] == "active" ->
+        Map.put(base, "status", "connected")
+
+      true ->
+        base
+        |> Map.put("status", "reconnect")
+        |> Map.put("reason", canonical["status"] || "unavailable")
+    end
+  end
+
+  defp classify_routine_binding(base, nil, [_ | _] = found_aliases, _health) do
+    base
+    |> Map.put("status", "alias_mismatch")
+    |> Map.put("found_aliases", found_aliases)
+  end
+
+  defp classify_routine_binding(base, nil, [], _health),
+    do: Map.put(base, "status", "missing")
+
+  defp maybe_put_health_fields(map, %{} = health) do
+    map
+    |> then(fn acc ->
+      if is_binary(health["status"]),
+        do: Map.put(acc, "source_status", health["status"]),
+        else: acc
+    end)
+    |> then(fn acc ->
+      if is_binary(health["collected_at"]),
+        do: Map.put(acc, "collected_at", health["collected_at"]),
+        else: acc
+    end)
+  end
+
+  defp maybe_put_health_fields(map, _health), do: map
 
   @doc """
   Per-source collection health summary for `proactive.state`, distinguishing
@@ -469,11 +667,31 @@ defmodule CommaWeb.ProactiveNotebook do
   defp status_line(facts, t) do
     base = if facts.automatic, do: t.automatic_on, else: t.automatic_off
 
-    case quiet_window_line(facts, t) do
-      nil -> base
-      line -> [base, line]
-    end
+    notice =
+      with true <- facts.automatic,
+           %{"status" => "stalled", "kind" => kind, "since_at" => iso} <- facts[:proactive_health],
+           {:ok, since, _} <- DateTime.from_iso8601(iso) do
+        start = Calendar.strftime(local(since, facts), "%m-%d %H:%M")
+        "**#{t.paused_since.(start)}** " <> stall_message(kind, facts.locale)
+      else
+        _ -> nil
+      end
+
+    Enum.reject([base, notice, quiet_window_line(facts, t)], &is_nil/1)
   end
+
+  @doc false
+  def stall_message("billing", "zh-CN"), do: "额度不足，自动提醒已暂停。充值后会自动恢复。"
+
+  def stall_message("billing", _),
+    do:
+      "Automatic reminders are paused because you’re out of credits. They’ll resume automatically when you add credits."
+
+  def stall_message("provider", "zh-CN"), do: "当前模型服务暂时不可用，自动提醒已暂停。切换到可用模型或等服务恢复后，提醒会自动恢复。"
+
+  def stall_message("provider", _),
+    do:
+      "Automatic reminders are paused because the current model is unavailable. They’ll resume when you switch to an available model or the service recovers."
 
   defp quiet_window_line(facts, t) do
     case Map.get(facts, :quiet_window) do
@@ -538,7 +756,7 @@ defmodule CommaWeb.ProactiveNotebook do
         matter["urgency"] in ~w(critical high ask) && t.urgency.(matter["urgency"]),
         name == "later" && is_integer(matter["run_at"]) &&
           t.recheck.(time(matter["run_at"], facts)),
-        name == "later" && clean(matter["followup_reason"]),
+        name == "later" && clean(MailInteraction.followup_reason(matter)),
         name == "waiting" && is_binary(matter["task_id"]) && t.in_task,
         name == "waiting" && matter["state"] == "failed" && t.failed,
         name == "done" && MailInteraction.dismissed_resolution?(matter["resolution"]) &&
@@ -660,10 +878,35 @@ defmodule CommaWeb.ProactiveNotebook do
     end
   end
 
+  defp scope_rule_label("feishu_chat:" <> chat_id = key, rule, t),
+    do: lark_chat_scope_label(key, chat_id, rule, t.scope_feishu_chat)
+
+  defp scope_rule_label("lark_chat:" <> chat_id = key, rule, t),
+    do: lark_chat_scope_label(key, chat_id, rule, t.scope_lark_chat)
+
   defp scope_rule_label(key, rule, _t) do
     case clean(rule["label"]) do
       val when is_binary(val) and val != "" -> val
       _ -> clean(key) || ""
+    end
+  end
+
+  defp lark_chat_scope_label(key, chat_id, rule, fallback) do
+    case clean(rule["label"]) do
+      val when is_binary(val) and val != "" and val != key ->
+        trimmed = String.trim(val)
+
+        if trimmed == "" or trimmed == key or
+             String.contains?(String.downcase(trimmed), String.downcase(chat_id)) or
+             Regex.match?(
+               ~r/(?:^|[^A-Za-z0-9])(?:(?:feishu|lark)_chat:|(?:oc|ou|om|omt)_[A-Za-z0-9]+)/iu,
+               trimmed
+             ),
+           do: fallback,
+           else: trimmed
+
+      _ ->
+        fallback
     end
   end
 
@@ -875,6 +1118,7 @@ defmodule CommaWeb.ProactiveNotebook do
     %{
       title: "Comma 记事本",
       intro: "Comma 会自动更新这页：它在跟进什么、做了什么决定、为什么没打扰你。这里的修改会被覆盖；想调整请直接在聊天里告诉 Comma。",
+      paused_since: fn start -> "自 #{start} 起" end,
       automatic_on: "自动提醒已开启。",
       automatic_off: "自动提醒已关闭。Comma 不会检查新到的消息，你让它盯着的事情照常跟进。",
       quiet_window_active: fn until_str, reason ->
@@ -926,6 +1170,8 @@ defmodule CommaWeb.ProactiveNotebook do
       scope_rule_brief_only: "仅放每日晨报",
       scope_rules_more: &"另有 #{&1} 条规则未展开",
       scope_slack_channel: "Slack 频道",
+      scope_feishu_chat: "飞书群聊",
+      scope_lark_chat: "Lark 群聊",
       untitled: "未命名",
       source: "来源",
       source_read: &"上次读取约 #{&1}",
@@ -945,7 +1191,7 @@ defmodule CommaWeb.ProactiveNotebook do
       briefing_handled: "已处理",
       dismissed: "已忽略",
       briefing_notified: "已提醒你",
-      judged_invalid: "这次没能判断，稍后再看",
+      judged_invalid: "模型未能完成判断，已跳过",
       judged_duplicate: "和已跟进的事项相同，没有新进展",
       judged_isolated: "模型暂时判断不了这一条，稍后会再试",
       judged_reference: "只是信息或别人的事，不需要你处理",
@@ -957,7 +1203,7 @@ defmodule CommaWeb.ProactiveNotebook do
             "handoff_budget" => "等待复查",
             "budgets" => "等待复查",
             "in_meeting" => "正在开会",
-            "quiet_hours" => "夜间免打扰",
+            "quiet_hours" => "免打扰",
             "prep_budget" => "等待复查",
             "screen_cap" => "等待复查"
           }[&1] || "暂缓"),
@@ -971,6 +1217,7 @@ defmodule CommaWeb.ProactiveNotebook do
       title: "Comma notebook",
       intro:
         "Comma keeps this page up to date: what it follows for you, what it decided, and why it did not interrupt you. Edits here are replaced; tell Comma in chat instead.",
+      paused_since: fn start -> "Paused since #{start}" end,
       automatic_on: "Automatic messages are on.",
       automatic_off:
         "Automatic messages are off. Comma does not check new arrivals; matters you asked it to follow continue.",
@@ -1026,6 +1273,8 @@ defmodule CommaWeb.ProactiveNotebook do
       scope_rule_brief_only: "daily brief only",
       scope_rules_more: &"#{&1} more scope rules not shown",
       scope_slack_channel: "Slack channel",
+      scope_feishu_chat: "Feishu chat",
+      scope_lark_chat: "Lark chat",
       untitled: "untitled",
       source: "Source",
       source_read: &"last read around #{&1}",
@@ -1044,7 +1293,7 @@ defmodule CommaWeb.ProactiveNotebook do
       briefing_handled: "handled",
       dismissed: "dismissed",
       briefing_notified: "told you",
-      judged_invalid: "could not be judged this time, will retry",
+      judged_invalid: "could not be judged this time; skipped",
       judged_duplicate: "same as a matter Comma already follows, nothing new",
       judged_isolated: "the model could not judge this one yet; Comma tries again later",
       judged_reference: "information or someone else's work, nothing for you to do",

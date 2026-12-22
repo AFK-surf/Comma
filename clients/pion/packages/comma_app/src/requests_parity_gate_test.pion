@@ -443,6 +443,45 @@ test "Inbox: a request the person sent opens as what came of it: its words, whom
   t2.dispose()
 }
 
+// (where the open request's pane, its thread and its properties are)
+fn rp_layout(t : ui::Tester, title : String) -> ((Double, Double, Double, Double), (Double, Double, Double, Double), (Double, Double, Double, Double)) {
+  (t.get(view::Role::Region, label=title).rect, t.get(view::Role::ScrollArea, label=title).rect, t.get(view::Role::Region, label=msg("task_panel_region")).rect)
+}
+
+test "Inbox: a request's thread and properties are one centered group in a wide window; a received one's properties go under its thread in a narrow one, its draft kept" {
+  let (_m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  t.click(view::Role::Button, label="Refund question")
+  t.run_for(400.0)
+  t.resize(1900.0, 900.0)
+  t.run_for(400.0)
+  let (pane, thread, side) = rp_layout(t, "Refund question")
+  debug_assert((thread.2 - 792.0).abs() <= 0.5 && (side.2 - 332.0).abs() <= 0.5, "the column at its widest, the properties beside it: \{thread.2} \{side.2}")
+  debug_assert((side.0 - (thread.0 + thread.2) - 20.0).abs() <= 0.5, "20 between them")
+  debug_assert((thread.0 - pane.0 - (pane.0 + pane.2 - side.0 - side.2)).abs() <= 1.0, "as much room before the group as after it")
+  t.click(view::Role::TextField, label=msg("cft_review_draft"))
+  t.type_text(" Sorry for the wait.")
+  t.run_for(150.0)
+  t.resize(960.0, 900.0)
+  t.run_for(400.0)
+  let (pane2, thread2, side2) = rp_layout(t, "Refund question")
+  debug_assert(pane2.2 <= 672.0 && (thread2.2 - pane2.2).abs() <= 1.0, "the thread across the narrow pane: \{thread2.2} of \{pane2.2}")
+  let publish = t.get(view::Role::Button, label=msg("cft_review_publish")).rect
+  debug_assert(side2.1 >= publish.1 + publish.3 && (side2.2 - pane2.2).abs() <= 1.0, "the properties under it, as wide")
+  t.click(view::Role::Button, label=msg("cft_review_publish"))
+  t.run_for(150.0)
+  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::ReplyCftRequest("rq-cft", comma_app_state::CftAnswer::CftPublish(Some("We refunded the order. Sorry for the wait.")))), "the draft typed before the window narrowed")
+  t.dispose()
+  // One the person sent keeps its properties beside it at any width.
+  let (_m2, _fx2, t2) = rp_inbox(rp_feed(false, "pending_review"))
+  t2.click(view::Role::Button, label="Book a room")
+  t2.run_for(400.0)
+  t2.resize(960.0, 900.0)
+  t2.run_for(400.0)
+  let (_, thread3, side3) = rp_layout(t2, "Book a room")
+  debug_assert(side3.0 >= thread3.0 + thread3.2, "beside its thread")
+  t2.dispose()
+}
+
 test "Share: a Team Workspace's Task offers no public link as soon as the host says the workspace's kind, before any Settings read" {
   let m = comma_app_state::AppModel::new(tasks=[])
   debug_assert(!shares_unavailable(m), "a personal workspace: a link can be made")

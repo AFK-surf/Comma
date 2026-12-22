@@ -1,0 +1,749 @@
+import "comma_ui"
+import "signals"
+import "comma_app_state"
+import "ui"
+import "view"
+import "comma_i18n"
+
+test "P-380 Chinese picture in picture and the thread's return action" {
+  set_locale(comma_i18n::Locale::ZhCn)
+  let l = pip_labels("片段")
+  debug_assert(l.title == "画中画：片段" && l.expand == "全窗口" && l.back == "回到视频", "window")
+  debug_assert(l.close == "关闭" && l.playing == "画中画播放中" && l.here == "在此播放", "controls")
+  debug_assert(pip_labels("片段", chat=true).back == "跳转到消息", "thread")
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "P-380 a playing attachment survives virtual scrolling and Jump to message reveals it" {
+  pip_jump(false)
+}
+
+test "P-380 jumping back after pausing in the window retains the original native player" {
+  pip_jump(true)
+}
+
+fn pip_jump(paused : Bool) -> Unit {
+  let (_m, t, id, stage) = pip_task()
+  let title = pip_labels("clip.mp4", chat=true).title
+  debug_assert(t.query(view::Role::Region, label=title) is None, "starts inline")
+  t.wheel(stage.0 + 40.0, stage.1 + 40.0, -20000.0)
+  t.run_for(700.0)
+  let win = t.get(view::Role::Region, label=title).rect
+  t.move_to(win.0 + 100.0, win.1 + 100.0)
+  t.run_for(300.0)
+  if paused {
+    t.click(view::Role::Button, label="Pause")
+    t.set_player(id, playing=false)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Play") is Some(_), "paused in the window")
+  }
+  t.click(view::Role::Button, label=msg("chat_video_jump_to_message"))
+  t.run_for(1200.0)
+  let back = t.get(view::Role::Group, label="clip.mp4").rect
+  debug_assert(back.1 < 900.0 && back.1 + back.3 > 0.0 && t.query(view::Role::Region, label=title) is None, "returned inline")
+  debug_assert(w45_video(t) == id && !t.views().contains("close \{id}"), "same native player")
+  t.dispose()
+}
+
+fn pip_file(msg_ : String, ix : Int, name : String) -> comma_app_state::ChatFile {
+  comma_app_state::ChatFile::{ message: msg_, index: ix, name, mime: "video/mp4", kind: "video", path: "", size: 0L, local: false, hosted: false }
+}
+
+fn pip_title(n : String) -> String { pip_labels(n, chat=true).title }
+
+fn pip_ids(t : ui::Tester) -> Array[Int] {
+  let out : Array[Int] = []
+  for l in t.views() {
+    let parts = l.split(" ")
+    if parts.length() > 1 && parts[0] == "open" {
+      let mut id = 0
+      let b = parts[1].to_bytes()
+      for i in 0..<b.length() { id = id * 10 + b[i].to_int() - 0x30 }
+      out.push(id)
+    }
+  }
+  out
+}
+
+fn pip_task() -> (comma_app_state::AppModel, ui::Tester, Int, (Double, Double, Double, Double)) {
+  let (m, _fx, t) = task_with(cof_messages(100))
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-99", 2, "clip.mp4")]))
+  t.run_for(500.0)
+  let stage = t.get(view::Role::Group, label="clip.mp4").rect
+  let id = w45_video(t)
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(300.0)
+  (m, t, id, stage)
+}
+
+fn pip_navigate(m : comma_app_state::AppModel, r : comma_app_state::Route) -> Unit { m.act(comma_app_state::AppAction::Navigate(r)) }
+
+fn pip_pair() -> (ui::Tester, Array[Int]) {
+  let (m, _fx, t) = task_with(cof_messages(60))
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-58", 2, "one.mp4"), pip_file("a-59", 2, "two.mp4")]))
+  t.run_for(800.0)
+  t.wheel(700.0, 400.0, -200.0)
+  t.run_for(700.0)
+  (t, pip_ids(t))
+}
+
+test "replaced video acknowledges its pause offscreen" {
+  let (t, ids) = pip_pair()
+  debug_assert(ids.length() == 2, "two native players")
+  t.set_player(ids[0], duration=60000.0, playing=true)
+  t.run_for(200.0)
+  let one = t.get(view::Role::Group, label="one.mp4")
+  let first_is_one = t.query(view::Role::Button, label="Pause", within=one) is Some(_)
+  let one_id = if first_is_one { ids[0] } else { ids[1] }
+  let two_id = if first_is_one { ids[1] } else { ids[0] }
+  t.set_player(ids[1], duration=60000.0, playing=true)
+  t.run_for(300.0)
+  t.wheel(700.0, 400.0, -20000.0)
+  t.run_for(900.0)
+  let first_won = t.query(view::Role::Region, label=pip_title("one.mp4")) is Some(_)
+  let second_won = t.query(view::Role::Region, label=pip_title("two.mp4")) is Some(_)
+  debug_assert(first_won != second_won, "one winner")
+  let loser = if first_won { two_id } else { one_id }
+  let winner = if first_won { "one.mp4" } else { "two.mp4" }
+  debug_assert(t.views().contains("control \{loser} 2 0"), "loser paused")
+  t.set_player(loser, playing=false)
+  t.run_for(900.0)
+  debug_assert(t.views().contains("close \{loser}") && t.query(view::Role::Region, label=pip_title(winner)) is Some(_), "loser released, winner live")
+  t.dispose()
+}
+
+test "close a floating video while a later native player is idle" {
+  let (m, _fx, t) = task_with(cof_messages(60))
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "one.mp4"), pip_file("a-50", 2, "old.mp4")]))
+  t.run_for(800.0)
+  let id = pip_ids(t)[0]
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(300.0)
+  let mut k = 0
+  while k < 12 && t.query(view::Role::Group, label="old.mp4") is None { t.wheel(700.0, 400.0, -150.0); t.run_for(500.0); k = k + 1 }
+  t.wheel(700.0, 400.0, -300.0)
+  t.run_for(900.0)
+  let win = t.get(view::Role::Region, label=pip_title("one.mp4")).rect
+  t.move_to(win.0 + 100.0, win.1 + 100.0)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Close", within=t.get(view::Role::Region, label=pip_title("one.mp4")))
+  t.run_for(500.0)
+  debug_assert(pip_ids(t).length() >= 2, "another native view exists")
+  t.set_player(id, playing=false)
+  t.run_for(900.0)
+  debug_assert(t.views().contains("close \{id}"), "released after pause")
+  t.dispose()
+}
+
+fn pip_long_reply() -> comma_app_state::Message {
+  let mut w = "Long answer."
+  for i in 0..<60 { w = w + "\n\nParagraph \{i}: more of the reply arrives, a whole paragraph of it at a time." }
+  comma_app_state::Message::{ id: "a-long", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 6000000L, parts: [comma_app_state::Part::Markdown(w)] }
+}
+
+fn pip_press(t : ui::Tester, name : String, action : String) -> Unit {
+  pip_press_for(t, name, action, 1200.0)
+}
+
+fn pip_visible(t : ui::Tester, name : String) -> Unit {
+  let r = t.get(view::Role::Group, label=name).rect
+  debug_assert(r.1 >= 0.0 && r.1 + r.3 <= 900.0 && t.query(view::Role::Region, label=pip_title(name)) is None, "inline y=\{r.1} h=\{r.3}")
+}
+
+test "long reply returns to its video from picture in picture and full window" {
+  let ms = cof_messages(60)
+  ms.push(pip_long_reply())
+  let (m, _fx, t) = task_with(ms)
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-long", 2, "clip.mp4")]))
+  t.run_for(800.0)
+  let id = w45_video(t)
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(300.0)
+  for expand in [false, true] {
+    t.wheel(700.0, 400.0, -20000.0)
+    t.run_for(900.0)
+    pip_press(t, "clip.mp4", if expand { "Full window" } else { msg("chat_video_jump_to_message") })
+    if expand {
+      debug_assert(t.query(view::Role::Group, label="Video") is Some(_), "expanded")
+      t.key(ui::key_escape)
+      t.run_for(600.0)
+    }
+    pip_visible(t, "clip.mp4")
+  }
+  t.set_player(id, playing=false)
+  t.run_for(200.0)
+  t.wheel(700.0, 400.0, -20000.0)
+  t.run_for(900.0)
+  debug_assert(t.views().contains("close \{id}"), "paused row released")
+  t.dispose()
+}
+
+test "jump to the fifth video in the same reply" {
+  let (m, _fx, t) = task_with(cof_messages(60))
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "one.mp4"), pip_file("a-59", 3, "two.mp4"), pip_file("a-59", 4, "three.mp4"), pip_file("a-59", 5, "four.mp4"), pip_file("a-59", 6, "five.mp4")]))
+  t.run_for(800.0)
+  let ids = pip_ids(t)
+  for id in ids { t.set_player(id, duration=60000.0) }
+  t.set_player(ids[ids.length() - 1], playing=true)
+  t.run_for(300.0)
+  t.wheel(700.0, 400.0, -20000.0)
+  t.run_for(900.0)
+  pip_press(t, "five.mp4", msg("chat_video_jump_to_message"))
+  pip_visible(t, "five.mp4")
+  t.dispose()
+}
+
+test "Home video survives Tasks and jump returns to Home" {
+  for floating in [false, true] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=[], chat=cof_messages(60, agent_only=true))
+    let t = page(m)
+    t.run_for(500.0)
+    ui::sizes_across_known([("", 8)])
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "clip.mp4")]))
+    t.run_for(800.0)
+    let id = w45_video(t)
+    let s = t.get(view::Role::Group, label="clip.mp4").rect
+    t.set_player(id, duration=60000.0, playing=true)
+    t.run_for(300.0)
+    if floating { t.wheel(s.0 + 40.0, s.1 + 40.0, -20000.0) }
+    t.run_for(900.0)
+    if floating { debug_assert(t.query(view::Role::Region, label=pip_title("clip.mp4")) is Some(_), "already floating") }
+    pip_navigate(m, comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+    t.run_for(1000.0)
+    pip_press(t, "clip.mp4", msg("chat_video_jump_to_message"))
+    pip_visible(t, "clip.mp4")
+    debug_assert(m.route.untracked() == comma_app_state::Route::Home && !t.views().contains("close \{id}"), "kept player")
+    t.dispose()
+  }
+}
+
+test "leaving a task disposes its floating player" {
+  let (m, t, id, s) = pip_task()
+  t.wheel(s.0 + 40.0, s.1 + 40.0, -20000.0)
+  t.run_for(700.0)
+  debug_assert(t.query(view::Role::Region, label=pip_title("clip.mp4")) is Some(_), "floating")
+  pip_navigate(m, comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  t.run_for(1000.0)
+  debug_assert(t.query(view::Role::Region, label=pip_title("clip.mp4")) is None && t.views().contains("close \{id}"), "clean disposal")
+  t.dispose()
+}
+
+test "changing language updates the live picture in picture window" {
+  let (_m, t, id, s) = pip_task()
+  t.wheel(s.0 + 40.0, s.1 + 40.0, -20000.0)
+  t.run_for(700.0)
+  let en = pip_title("clip.mp4")
+  let win = t.get(view::Role::Region, label=en).rect
+  t.move_to(win.0 + 100.0, win.1 + 100.0)
+  t.run_for(300.0)
+  let back = t.get(view::Role::Button, label=msg("chat_video_jump_to_message")).rect
+  t.move_to(back.0 + back.2 / 2.0, back.1 + back.3 / 2.0)
+  t.run_for(700.0)
+  debug_assert(t.query(view::Role::Tooltip, label=msg("chat_video_jump_to_message")) is Some(_), "return tooltip")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(900.0)
+  let changed = t.query(view::Role::Region, label=pip_title("clip.mp4")) is Some(_) && t.query(view::Role::Button, label="跳转到消息") is Some(_)
+  let tip = t.query(view::Role::Tooltip, label="跳转到消息") is Some(_)
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(tip && changed && !t.views().contains("close \{id}"), "translated live " + en)
+  t.dispose()
+}
+
+test "stopping one of two videos in the same message keeps its sibling mounted" {
+  let (m, _fx, t) = task_with(cof_messages(60))
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "one.mp4"), pip_file("a-59", 3, "two.mp4")]))
+  t.run_for(800.0)
+  let ids = pip_ids(t)
+  debug_assert(ids.length() == 2, "two players")
+  for id in ids { t.set_player(id, duration=60000.0, playing=true) }
+  t.run_for(300.0)
+  t.set_player(ids[0], playing=false)
+  t.run_for(300.0)
+  t.wheel(700.0, 400.0, -20000.0)
+  t.run_for(900.0)
+  debug_assert(!t.views().contains("close \{ids[1]}") && t.query(view::Role::Region, label=pip_title("two.mp4")) is Some(_), "second player still live")
+  t.dispose()
+}
+
+fn floating_clip(t : ui::Tester) -> Bool {
+  t.query(view::Role::Region, label=pip_title("clip.mp4")) is Some(_)
+}
+
+fn pip_press_for(t : ui::Tester, n : String, a : String, wait : Double) -> Unit {
+  let win = t.get(view::Role::Region, label=pip_title(n)).rect
+  t.move_to(win.0 + 100.0, win.1 + 100.0)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=a, within=t.get(view::Role::Region, label=pip_title(n)))
+  t.run_for(wait)
+}
+fn pip_home() -> (comma_app_state::AppModel, ui::Tester, Int) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=comma_app_state::fixture_tasks(), chat=cof_messages(60, agent_only=true))
+  let t = page(m)
+  t.run_for(500.0)
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "clip.mp4")]))
+  t.run_for(800.0)
+  let id = w45_video(t)
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(500.0)
+  (m, t, id)
+}
+fn pip_board() -> comma_app_state::Route { comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None) }
+fn pip_drive() -> comma_app_state::Route { comma_app_state::Route::Place(comma_app_state::Nav::Drive) }
+
+fn pip_detail(id : String) -> comma_app_state::Route { comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)) }
+test "P-380 surfaces: floating router video visible while the page beneath changes" {
+  let m = comma_app_state::AppModel::new(route=pip_drive(), tasks=comma_app_state::fixture_tasks(), chat=cof_messages(60, agent_only=true))
+  let t = page(m)
+  t.run_for(600.0)
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "clip.mp4")]))
+  t.click(view::Role::Button, label=msg("router_chat_open", args=[("name", "Comma")]))
+  t.run_for(1200.0)
+  let id = w45_video(t)
+  debug_assert(id != 0, "floating router player")
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(500.0)
+  pip_visible(t, "clip.mp4")
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  pip_visible(t, "clip.mp4")
+  debug_assert(m.router_open() && m.route.untracked() == pip_board(), "underlying page changed")
+  t.dispose()
+}
+
+test "P-380 surfaces: switching Inbox threads disposes the old player" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("t-smoke"), threads=[("t-smoke", cof_messages(60)), ("t-q4", [agent_msg("q1", "Other")])])
+  let t = page(m)
+  t.run_for(600.0)
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "clip.mp4")]))
+  t.run_for(800.0)
+  let id = w45_video(t)
+  debug_assert(id != 0, "Inbox opened the attachment")
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(400.0)
+  pip_navigate(m, comma_app_state::Route::InboxOpen("t-q4"))
+  t.run_for(1200.0)
+  debug_assert(!floating_clip(t) && t.views().contains("close \{id}"), "old inbox thread disposed")
+  t.dispose()
+}
+
+test "P-380 surfaces: task A to B" {
+  let (m, t, id, _s) = pip_task()
+  pip_navigate(m, comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  t.run_for(1200.0)
+  debug_assert(!floating_clip(t) && t.views().contains("close \{id}"), "old task disposed")
+  t.dispose()
+}
+
+test "P-380 surfaces: expand from Tasks and close over Drive" {
+  let (m, t, id) = pip_home()
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  pip_press_for(t, "clip.mp4", "Full window", 1500.0)
+  debug_assert(m.route.untracked() == comma_app_state::Route::Home && t.query(view::Role::Group, label="Video") is Some(_), "expanded on Home")
+  t.key(ui::key_escape)
+  t.run_for(800.0)
+  pip_visible(t, "clip.mp4")
+  pip_navigate(m, pip_drive())
+  t.run_for(1000.0)
+  pip_press_for(t, "clip.mp4", "Close", 500.0)
+  t.set_player(id, playing=false)
+  t.run_for(900.0)
+  debug_assert(!floating_clip(t), "closed over Drive")
+  t.dispose()
+}
+
+test "P-380 surfaces: sign out and switch workspace from Tasks with Home floating" {
+  for how in [0, 1, 2] {
+    let (m, t, id) = pip_home()
+    pip_navigate(m, pip_board())
+    t.run_for(1000.0)
+    debug_assert(floating_clip(t), "Home floating")
+    if how == 0 { m.act(comma_app_state::AppAction::SignOut); m.act(comma_app_state::AppAction::SignedOut) }
+    if how == 1 { m.act(comma_app_state::AppAction::WorkspaceSwitched) }
+    if how == 2 { more_fed(m, comma_app_state::MoreFeed::ChatFiles([])) }
+    t.run_for(1500.0)
+    debug_assert(!floating_clip(t) && t.views().contains("close \{id}"), "detached clip \{how}")
+    t.dispose()
+  }
+}
+
+test "P-380 surfaces: resize small and back while floating on Tasks" {
+  let (m, t, _id) = pip_home()
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  for width in [800.0, 1440.0] {
+    t.resize(width, if width < 1000.0 { 600.0 } else { 900.0 })
+    t.run_for(800.0)
+    let r = t.get(view::Role::Region, label=pip_title("clip.mp4")).rect
+    debug_assert(r.0 >= 0.0 && r.0 + r.2 <= width, "within resized window")
+  }
+  t.dispose()
+}
+
+test "P-380 surfaces: rapid jump and a scroll that interrupts it" {
+  let (_m, t, id, s) = pip_task()
+  t.wheel(s.0 + 40.0, s.1 + 40.0, -20000.0)
+  t.run_for(900.0)
+  let r = t.get(view::Role::Region, label=pip_title("clip.mp4")).rect
+  t.move_to(r.0 + 100.0, r.1 + 100.0)
+  t.run_for(300.0)
+  for _i in 0..<3 {
+    match t.query(view::Role::Region, label=pip_title("clip.mp4")) {
+      Some(w) => t.click(view::Role::Button, label=msg("chat_video_jump_to_message"), within=w)
+      None => ()
+    }
+    t.run_for(30.0)
+  }
+  t.run_for(1500.0)
+  pip_visible(t, "clip.mp4")
+  t.wheel(s.0 + 40.0, s.1 + 40.0, -20000.0)
+  t.run_for(900.0)
+  pip_press_for(t, "clip.mp4", msg("chat_video_jump_to_message"), 60.0)
+  t.wheel(s.0 + 40.0, s.1 + 40.0, -20000.0)
+  t.run_for(2500.0)
+  debug_assert(floating_clip(t), "floats again")
+  match t.query(view::Role::Group, label="clip.mp4") {
+    Some(g) => debug_assert(g.rect.1 > 900.0 || g.rect.1 + g.rect.3 < 0.0, "scroll not reversed")
+    None => ()
+  }
+  t.set_player(id, playing=false)
+  t.run_for(900.0)
+  pip_press_for(t, "clip.mp4", "Close", 900.0)
+  t.dispose()
+}
+
+test "P-380 surfaces: pause then replay, leave, scroll inside the deferred millisecond" {
+  for how in [0, 1, 2, 3] {
+    let (m, t, id, s) = pip_task()
+    t.wheel(s.0 + 40.0, s.1 + 40.0, -20000.0)
+    t.run_for(900.0)
+    pip_press_for(t, "clip.mp4", "Close", 200.0)
+    t.set_player(id, playing=false)
+    if how != 3 { t.run_for(0.5) }
+    if how == 0 { t.set_player(id, playing=true) }
+    if how == 1 { pip_navigate(m, pip_drive()) }
+    if how == 2 { t.wheel(s.0 + 40.0, s.1 + 40.0, 20000.0) }
+    if how == 3 { t.set_player(id, playing=true); t.set_player(id, playing=false); t.set_player(id, playing=true) }
+    t.run_for(1500.0)
+    if how == 3 {
+      // Tester coalesces all status writes before the next frame. The host has
+      // not acknowledged the pause yet, so the player must still be mounted.
+      debug_assert(!t.views().contains("close \{id}") && !floating_clip(t), "waiting for pause")
+      t.set_player(id, playing=false)
+      t.run_for(0.5)
+      t.set_player(id, playing=true)
+      t.run_for(300.0)
+    }
+    if how == 0 || how == 3 { debug_assert(floating_clip(t) && !t.views().contains("close \{id}"), "replay") }
+    if how == 1 { debug_assert(t.views().contains("close \{id}"), "disposed") }
+    if how == 2 { pip_visible(t, "clip.mp4") }
+    t.dispose()
+  }
+}
+
+fn pip_close_from(where : Int) -> Unit {
+  let (m, t, id) = pip_home()
+  if where == 0 { t.wheel(700.0, 400.0, -20000.0) }
+  if where == 1 { pip_navigate(m, pip_board()) }
+  if where == 2 { pip_navigate(m, pip_drive()) }
+  if where == 3 { t.wheel(700.0, 400.0, -20000.0); t.run_for(900.0); pip_navigate(m, pip_board()) }
+  t.run_for(1000.0)
+  pip_press_for(t, "clip.mp4", "Close", 500.0)
+  debug_assert(!floating_clip(t) && t.views().contains("control \{id} 2 0"), "closed and paused")
+  t.set_player(id, playing=false)
+  t.run_for(1000.0)
+  debug_assert(!floating_clip(t), "stays closed")
+  t.dispose()
+}
+test "close picture in picture from Home" { pip_close_from(0) }
+test "close picture in picture from Tasks" { pip_close_from(1) }
+test "close picture in picture from Drive" { pip_close_from(2) }
+test "close picture in picture from Tasks after scrolling Home" { pip_close_from(3) }
+
+test "P-380 surfaces: pause and play from Tasks" {
+  let (m, t, id) = pip_home()
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  pip_press_for(t, "clip.mp4", "Pause", 300.0)
+  t.set_player(id, playing=false)
+  t.run_for(500.0)
+  let w = t.get(view::Role::Region, label=pip_title("clip.mp4"))
+  debug_assert(t.query(view::Role::Button, label="Play", within=w) is Some(_), "paused")
+  pip_press_for(t, "clip.mp4", "Play", 300.0)
+  debug_assert(t.views().contains("control \{id} 1 0"), "resumed")
+  t.dispose()
+}
+
+test "P-380 surfaces: workspace switched" {
+  let (m, t, id) = pip_home()
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_for(1000.0)
+  debug_assert(!floating_clip(t) && t.views().contains("close \{id}"), "workspace released")
+  t.dispose()
+}
+
+test "P-380 surfaces: Home to a task page" {
+  for how in [0, 1, 2, 3] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=comma_app_state::fixture_tasks(), chat=cof_messages(60, agent_only=true), threads=if how == 0 { [] } else { [("t-smoke", cof_messages(50))] })
+    let t = page(m)
+    t.run_for(500.0)
+    ui::sizes_across_known([("", 8)])
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "clip.mp4")]))
+    t.run_for(800.0)
+    let id = w45_video(t)
+    t.set_player(id, duration=60000.0, playing=true)
+    t.run_for(500.0)
+    if how == 2 { pip_navigate(m, pip_board()); t.run_for(800.0) }
+    pip_navigate(m, if how == 3 { comma_app_state::Route::InboxOpen("t-smoke") } else { pip_detail("t-smoke") })
+    t.run_for(100.0)
+    t.run_for(1500.0)
+    debug_assert(floating_clip(t) && !t.views().contains("close \{id}"), "retained Home \{how}")
+    t.dispose()
+  }
+}
+
+test "P-380 surfaces: task video floats while Home's floats" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=comma_app_state::fixture_tasks(), chat=cof_messages(60, agent_only=true), threads=[("t-smoke", cof_messages(50))])
+  let t = page(m)
+  t.run_for(500.0)
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "clip.mp4")]))
+  t.run_for(800.0)
+  let id = w45_video(t)
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(500.0)
+  pip_navigate(m, pip_detail("t-smoke"))
+  t.run_for(1200.0)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "clip.mp4"), pip_file("a-49", 2, "task.mp4")]))
+  t.run_for(1000.0)
+  let id2 = w45_video(t)
+  debug_assert(id2 != id && floating_clip(t), "Home playing over task")
+  t.set_player(id2, duration=60000.0, playing=true)
+  t.run_for(500.0)
+  t.wheel(700.0, 400.0, -20000.0)
+  t.run_for(1500.0)
+  t.set_player(id, playing=false)
+  t.run_for(3000.0)
+  debug_assert(!floating_clip(t) && t.views().contains("control \{id} 2 0") && t.query(view::Role::Region, label=pip_title("task.mp4")) is Some(_), "task replaces Home")
+  t.dispose()
+}
+
+test "P-380 retention: paused jump holds its row until the navigation deadline" {
+  let returning = signals::signal(false)
+  let held = signals::ref_new(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    retain_video(root, fn(on : Bool) { held.v = on }, signals::signal(false), returning, fn() { false })
+  })
+  returning.set(true)
+  t.run_for(1000.0)
+  debug_assert(held.v && returning.get(), "paused row retained")
+  t.run_for(600.0)
+  debug_assert(!held.v && !returning.get(), "interrupted jump expired")
+  t.dispose()
+}
+
+test "P-380 retention: a new hold cancels pending release and a late native resume wins" {
+  let pip = signals::signal(true)
+  let held = signals::ref_new(false)
+  let native = signals::ref_new(false)
+  let pending = signals::ref_new(fn() { 0 })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    pending.v = fn() { root.tree.subtree_timeline_count(root) }
+    retain_video(root, fn(on : Bool) { held.v = on }, pip, signals::signal(false), fn() { native.v })
+  })
+  let base = (pending.v)()
+  pip.set(false)
+  debug_assert((pending.v)() > base, "deferred")
+  pip.set(true)
+  debug_assert((pending.v)() == base, "no stale timer")
+  pip.set(false)
+  native.v = true
+  t.run_for(20.0)
+  debug_assert(held.v, "checked again before releasing")
+  t.dispose()
+  debug_assert(!held.v, "disposed")
+}
+
+test "P-380 retention: reveal requests the virtual row before measuring the attachment" {
+  let place : view::ListPlace[String] = view::ListPlace::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    provide_video_row(root, root, "clip", place, signals::signal([]))
+    match video_row.get(root) {
+      Some(row) => (row.reveal)(root)
+      None => abort("missing row")
+    }
+    debug_assert(place.asking(), "row requested before the first layout")
+  })
+  t.dispose()
+}
+
+fn pip_pdf(id : String, name : String) -> comma_app_state::ChatFile {
+  comma_app_state::ChatFile::{ ..pip_file(id, 2, name), mime: "application/pdf", kind: "file" }
+}
+
+fn pip_shown(t : ui::Tester, n : String) -> Bool { drawn_words(t).contains(n) || t.query(view::Role::Group, label=n) is Some(_) }
+
+fn pip_router_files(how : Int) -> Unit {
+  let task = pip_detail("t-smoke")
+  let m = comma_app_state::AppModel::new(route=if how == 1 { comma_app_state::Route::Home } else { task }, tasks=comma_app_state::fixture_tasks(), chat=cof_messages(60, agent_only=true), threads=[("t-smoke", cof_messages(20))])
+  let t = page(m)
+  t.run_for(600.0)
+  ui::sizes_across_known([("", 8)])
+  // as the bridge feeds them: Home's files then the open Task's, together
+  let both = [pip_pdf("a-59", "report.pdf"), pip_file("a-58", 2, "clip.mp4"), pip_pdf("a-19", "task.pdf")]
+  if how == 1 {
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([both[1]]))
+    t.run_for(400.0)
+    pip_navigate(m, task)
+    t.run_for(800.0)
+  }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(both))
+  t.run_for(600.0)
+  if how == 2 {
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-smoke")))
+    t.run_for(800.0)
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles(both))
+    t.run_for(400.0)
+  }
+  t.click(view::Role::Button, label=msg("router_chat_open", args=[("name", "Comma")]))
+  t.run_for(1200.0)
+  debug_assert(m.router_open() && pip_shown(t, "report.pdf") && pip_shown(t, "clip.mp4"), "both Home attachments")
+  debug_assert(pip_shown(t, "task.pdf"), "task attachment")
+  t.dispose()
+}
+
+test "P-380 playback: floating attachments over a task" { pip_router_files(0) }
+test "P-380 playback: new Home attachments arrive on a task" { pip_router_files(1) }
+test "P-380 playback: floating attachments after opening Inbox" { pip_router_files(2) }
+
+test "P-380 playback: Home answers a fresh read while floating over Tasks" {
+  let (m, t, id) = pip_home()
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  let req = t.view_reads(id, 5000.0, 1000)
+  t.run_for(200.0)
+  more_fed(m, comma_app_state::MoreFeed::MediaSpan("att:a-59:2", 5000L, comma_app_state::SpanRead::SpanHere(Bytes::new(1000), 900000L)))
+  t.run_for(300.0)
+  debug_assert(t.view_answers(id).contains((req, 1000, 900000.0)) && m.media_spans_of("att:a-59:2").is_empty(), "read answered before returning")
+  t.dispose()
+}
+
+test "P-380 playback: a refused read closes the parked Home player" {
+  let (m, t, id) = pip_home()
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  let req = t.view_reads(id, 0.0, 1000)
+  t.run_for(200.0)
+  more_fed(m, comma_app_state::MoreFeed::MediaSpan("att:a-59:2", 0L, comma_app_state::SpanRead::SpanRefused("gone")))
+  t.run_for(500.0)
+  debug_assert(t.view_answers(id).contains((req, 0, -2.0)), "refusal delivered")
+  debug_assert(!floating_clip(t) && t.views().contains("close \{id}"), "failed player released")
+  pip_navigate(m, comma_app_state::Route::Home)
+  t.run_for(800.0)
+  debug_assert(drawn_words(t).contains("clip.mp4"), "file fallback")
+  t.dispose()
+}
+
+fn pip_fail_decoder(t : ui::Tester, id : Int) -> Unit {
+  debug_assert(t.view_said("{\"info\":{\"view\":\{id},\"state\":-1,\"at\":[0,0,0,0,0,0,0,0,0,0]}}"), "decoder failed")
+}
+
+test "P-380 playback: decoder failure while Home is parked closes its window" {
+  let (m, t, id) = pip_home()
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  debug_assert(floating_clip(t), "floating over Tasks")
+  pip_fail_decoder(t, id)
+  t.run_for(500.0)
+  debug_assert(!floating_clip(t) && t.views().contains("close \{id}"), "failed player closed")
+  t.dispose()
+}
+
+test "P-380 playback: decoder failure leaves the native dispatch stack before closing" {
+  let (t, ids) = pip_pair()
+  let id = ids[0]
+  pip_fail_decoder(t, id)
+  t.run_for(0.5)
+  debug_assert(!t.views().contains("close \{id}"), "dispatch finishes first")
+  t.run_for(200.0)
+  debug_assert(t.views().contains("close \{id}") && !t.views().contains("close \{ids[1]}"), "only failed view closed")
+  t.dispose()
+}
+
+test "P-380 playback: leaving Drive stops a floating preview" {
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("w-mp4", "0000ftypisom".to_bytes())
+  w45_reader(bytes)
+  let (m, _fx, t) = dpp_drive(files=[dpp_file("w-mp4", "clip.mp4")])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-mp4")))
+  t.run_for(800.0)
+  let id = w45_video(t)
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(300.0)
+  let g = t.get(view::Role::Group, label="clip.mp4").rect
+  t.move_to(g.0 + g.2 / 2.0, g.1 + g.3 / 2.0)
+  t.run_for(600.0)
+  t.click(view::Role::Button, label="Picture in picture")
+  t.run_for(600.0)
+  let ttl = pip_labels("clip.mp4").title
+  let on = fn() { t.query(view::Role::Region, label=ttl) is Some(_) }
+  debug_assert(on(), "manual window")
+  pip_navigate(m, pip_board())
+  t.run_for(1200.0)
+  debug_assert(!on() && (t.views().contains("close \{id}") || t.views().contains("control \{id} 2 0")), "preview stopped")
+  t.dispose()
+}
+
+test "P-380 playback: closing the floating router or going Home stops its player" {
+  for how in [0, 1] {
+    let m = comma_app_state::AppModel::new(route=pip_drive(), tasks=comma_app_state::fixture_tasks(), chat=cof_messages(60, agent_only=true))
+    let t = page(m)
+    t.run_for(600.0)
+    ui::sizes_across_known([("", 8)])
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("a-59", 2, "clip.mp4")]))
+    t.click(view::Role::Button, label=msg("router_chat_open", args=[("name", "Comma")]))
+    t.run_for(1200.0)
+    let id = w45_video(t)
+    t.set_player(id, duration=60000.0, playing=true)
+    t.run_for(500.0)
+    if how == 0 { m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, false)) } else { pip_navigate(m, comma_app_state::Route::Home) }
+    t.run_for(2000.0)
+    debug_assert(!floating_clip(t) && (t.views().contains("close \{id}") || t.views().contains("control \{id} 2 0")), "hidden router stopped")
+    t.dispose()
+  }
+}
+
+test "P-380 playback: inactive surface floats before its geometry changes" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let file = pip_file("a-59", 2, "clip.mp4")
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([file]))
+  let active = signals::signal(true)
+  let previous = chat_layer()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    video_surface.provide_is(root, VideoSurface::{ active: fn() { active.get() }, return_to_surface: Some(fn() { active.set(true) }) })
+    inline_video_node(root, m, file)
+  }, w=800.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t.set_player(w45_video(t), duration=60000.0, playing=true)
+  t.run_for(300.0)
+  debug_assert(!floating_clip(t), "inline")
+  active.set(false)
+  t.run_for(500.0)
+  debug_assert(floating_clip(t), "page gate independent of placement")
+  t.dispose()
+  chat_layer_ref.v = previous
+}

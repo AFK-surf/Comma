@@ -246,6 +246,7 @@ defmodule SalixIM.ProviderTest do
               telegram_updates: [],
               wechat_body: %{"ret" => 0, "msgs" => []},
               wechat_cdn_status: 200,
+              wechat_send_response: {200, %{"ret" => 0}},
               feishu_reply_response:
                 {200,
                  %{
@@ -286,6 +287,9 @@ defmodule SalixIM.ProviderTest do
 
     def wechat_cdn_status(status),
       do: Agent.update(__MODULE__, &%{&1 | wechat_cdn_status: status})
+
+    def wechat_send_response(status, body),
+      do: Agent.update(__MODULE__, &%{&1 | wechat_send_response: {status, body}})
 
     def feishu_reply_response(status, body),
       do: Agent.update(__MODULE__, &%{&1 | feishu_reply_response: {status, body}})
@@ -473,7 +477,15 @@ defmodule SalixIM.ProviderTest do
             auth: conn |> get_req_header("authorization") |> List.first()
           })
 
-          json(conn, 200, %{"ret" => 0})
+          case Agent.get(__MODULE__, & &1.wechat_send_response) do
+            {status, raw_body} when is_binary(raw_body) ->
+              conn
+              |> put_resp_content_type("application/json")
+              |> send_resp(status, raw_body)
+
+            {status, body} ->
+              json(conn, status, body)
+          end
 
         {"POST", ["cdn", "upload"]} ->
           record(%{
@@ -1696,6 +1708,9 @@ defmodule SalixIM.ProviderTest do
   setup do
     SalixIM.TestSupport.ProviderFixture.native_setup()
   end
+
+  defp log_lines(log, event),
+    do: log |> String.split("\n") |> Enum.filter(&(&1 =~ ~r/\b#{event}\b/))
 
   # put_env(key, nil) shadows get_env defaults — delete when prev was nil.
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
@@ -12992,6 +13007,209 @@ defmodule SalixIM.ProviderTest do
                })
     end
 
+    test "failed sends log the provider code and status without provider text",
+         %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+      start_supervised!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
+
+      seed_connect(group_id, "wx-fail", "wechat", %{
+        "tenant_id" => tenant,
+        "status" => "connected",
+        "wechat_id" => "wx-1",
+        "base_url" => "#{base_url}",
+        "token" => "wx-token",
+        "latest_context_token" => "ctx-private"
+      })
+
+      failure_line = fn api_errors ->
+        log =
+          capture_log(fn ->
+            assert {:error, _} =
+                     call(agent_id, "wechat", "wechat.reply_text", "wx-fail", %{
+                       "text" => "private-body"
+                     })
+          end)
+
+        # Provider text may reach `wechat_api_error`, but not the request or a field.
+        for text <- ["private-body", "ctx-private", "wx-token", "retry_after=9", "errcode=7"],
+            do: refute(log =~ text)
+
+        assert length(log_lines(log, "wechat_api_error")) == api_errors
+        assert [line] = log_lines(log, "im_provider_operation_failure")
+        refute line =~ "private"
+        line
+      end
+
+      # Provider text that names another failure must not change the class.
+      echo = "private echo: rate_limited unsupported errcode=7 retry_after=9"
+
+      MockProviderRuntime.wechat_send_response(200, %{"ret" => -1, "errmsg" => echo})
+      line = failure_line.(1)
+      assert line =~ "error_class=provider_error error_code=-1"
+      refute line =~ "http_status="
+      refute line =~ "retry_after="
+
+      MockProviderRuntime.wechat_send_response(502, %{"errmsg" => echo})
+
+      assert failure_line.(0) =~
+               "error_class=provider_error error_code=http_error http_status=502"
+
+      # A JSON body that does not decode keeps the status and drops the body.
+      broken = ~s({"errmsg": "private rate_limited retry_after=secret-text)
+
+      MockProviderRuntime.wechat_send_response(502, broken)
+      line = failure_line.(0)
+      assert line =~ "error_class=provider_error error_code=http_error http_status=502"
+      refute line =~ "secret"
+      refute line =~ "http_status=429"
+      refute line =~ "retry_after"
+
+      MockProviderRuntime.wechat_send_response(200, broken)
+      line = failure_line.(0)
+      assert line =~ "error_class=provider_error error_code=invalid_response"
+      refute line =~ "secret"
+      refute line =~ "http_status=429"
+      refute line =~ "http_status="
+      refute line =~ "retry_after"
+
+      # -14 ends the session, so the next send is refused before the provider.
+      MockProviderRuntime.wechat_send_response(200, %{"errcode" => -14, "errmsg" => echo})
+      assert failure_line.(1) =~ "error_class=provider_error error_code=-14"
+      assert failure_line.(0) =~ "error_class=connect_not_found error_code=connect_not_found"
+      assert length(MockProviderRuntime.requests(:wechat_send)) == 5
+    end
+
+    test "a WeChat API error logs its codes and redacted provider text",
+         %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+      start_supervised!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
+
+      seed_connect(group_id, "wx-detail", "wechat", %{
+        "tenant_id" => tenant,
+        "status" => "connected",
+        "wechat_id" => "wxp",
+        "base_url" => "#{base_url}",
+        "token" => "wx-token",
+        "latest_context_token" => "ctx-private"
+      })
+
+      send = fn body, text ->
+        MockProviderRuntime.wechat_send_response(200, body)
+        test_pid = SystemsRuntime.Proc.self()
+
+        log =
+          capture_log(fn ->
+            result =
+              call(agent_id, "wechat", "wechat.reply_text", "wx-detail", %{"text" => text})
+
+            SystemsRuntime.Proc.send(test_pid, {:send_result, result})
+          end)
+
+        assert_received {:send_result, result}
+        assert [failure] = log_lines(log, "im_provider_operation_failure")
+        assert failure =~ ~r/error_class=provider_error error_code=-2$/
+        assert [line] = log_lines(log, "wechat_api_error")
+        refute log =~ "retry_after="
+        refute log =~ "http_status="
+        refute log =~ "secret_key"
+        {result, line |> String.split("wechat_api_error ") |> List.last() |> String.trim()}
+      end
+
+      assert send.(%{"ret" => -2, "errcode" => 0, "errmsg" => "prepare failed"}, "hello") ==
+               {{:error, ~s(clawbot sendmessage api error: errcode=-2 errmsg="prepare failed")},
+                "endpoint=sendmessage ret=-2 errcode=0 body_keys=errcode,errmsg,ret " <>
+                  "errmsg_len=14 errmsg=prepare_failed"}
+
+      assert {:ok, %{"status" => "connected"} = after_prepare_failed} =
+               SalixIM.ProviderConnects.get_active_connect_by_id(group_id, "wx-detail", "wechat")
+
+      refute Map.has_key?(after_prepare_failed, "latest_context_token")
+
+      assert :ok =
+               SalixIM.ProviderConnects.update_wechat_im_context(
+                 group_id,
+                 "wx-detail",
+                 "ctx-private",
+                 "in-detail"
+               )
+
+      for {body, fields} <- [
+            {%{"ret" => -2}, "ret=-2 errcode=nil body_keys=ret errmsg_len=0 errmsg=empty"},
+            {%{"errcode" => -2, "errmsg" => "会话已过期"},
+             "ret=nil errcode=-2 body_keys=errcode,errmsg errmsg_len=15 errmsg=会话已过期"},
+            # Blank top-level text does not hide the nested text.
+            {%{
+               "ret" => -2,
+               "errmsg" => "   ",
+               "base_resp" => %{"ret" => -2, "err_msg" => "ctx expired"}
+             },
+             "ret=-2 errcode=nil base_resp_ret=-2 body_keys=base_resp,errmsg,ret " <>
+               "errmsg_len=11 errmsg=ctx_expired"},
+            # A string code selects no error path, so the log does not show it as one.
+            {%{"ret" => -2, "errcode" => "-14", "base_resp" => "down"},
+             "ret=-2 errcode=non_int body_keys=base_resp,errcode,ret errmsg_len=0 errmsg=empty"},
+            {%{"ret" => -2, "secret_key" => 1},
+             "ret=-2 errcode=nil body_keys=ret extra_keys=1 errmsg_len=0 errmsg=empty"}
+          ] do
+        assert {{:error, _}, line} = send.(body, "hello")
+        assert line == "endpoint=sendmessage " <> fields
+      end
+
+      assert {:ok, %{"status" => "connected"}} =
+               SalixIM.ProviderConnects.get_active_connect_by_id(group_id, "wx-detail", "wechat")
+
+      two_lines = "first private line\nsecond private line"
+      long = String.duplicate("private words ", 40) |> String.trim()
+
+      for {text, echo, logged} <- [
+            {two_lines, "bad text: second private line", "bad_text:_[redacted]"},
+            {two_lines, "token wx-token ctx ctx-private to wxp",
+             "token_[redacted]_ctx_[redacted]_to_[redacted]"},
+            {two_lines, "user lin@example.com see https://example.com/a?b=c",
+             "user_[redacted]_see_[redacted]"},
+            {two_lines, "id wxid_a1b2c3d4e5 imc1_abcdefgh", "id_[redacted]_[redacted]"},
+            {two_lines, "limited\nretry_after=9 'http_status'=\"429\"",
+             "limited_retry_after:9_http_status_:_429"},
+            {two_lines, String.duplicate("长", 5_000), String.duplicate("长", 80)},
+            {long, "bad " <> long, "bad_[redacted]"},
+            {"hi", "hi is refused", "hi_is_refused"}
+          ] do
+        assert {{:error, _}, line} = send.(%{"ret" => -2, "errmsg" => echo}, text)
+
+        assert line ==
+                 "endpoint=sendmessage ret=-2 errcode=nil body_keys=errmsg,ret " <>
+                   "errmsg_len=#{byte_size(echo)} errmsg=#{logged}"
+      end
+    end
+
+    test "failure log fields keep an unknown outcome apart from a missing context" do
+      assert SalixIM.Provider.failure_log_fields(%{
+               "error_class" => "delivery_outcome_unknown",
+               "message" => "private-body rate_limited unsupported errcode=7 retry_after=9"
+             }) == ["error_class=delivery_outcome_unknown"]
+
+      assert SalixIM.Provider.failure_log_fields("WeChat context_token is not available yet") ==
+               ["error_class=context_token_missing"]
+
+      assert SalixIM.Provider.failure_log_fields(
+               "WeChat is temporarily unreachable. Try again later."
+             ) == ["error_class=provider_error", "error_code=transport_error"]
+    end
+
+    test "failure log fields ignore failure words in provider text" do
+      assert SalixIM.Provider.failure_log_fields(
+               "Bad Request: rate_limited unsupported retry_after=secret-text"
+             ) == ["error_class=provider_error"]
+
+      assert SalixIM.Provider.failure_log_fields("Slack API error: rate_limited; retry_after=30") ==
+               [
+                 "error_class=rate_limited",
+                 "error_code=rate_limited",
+                 "http_status=429",
+                 "retry_after=30"
+               ]
+    end
+
     test "disabled wechat connects are not callable",
          %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
       seed_connect(group_id, "wx-disabled", "wechat", %{
@@ -15844,6 +16062,96 @@ defmodule SalixIM.ProviderTest do
 
     settle_receive({:agent_delivery, ^agent_id, after_payload, _after_opts})
     assert after_payload.content =~ "and this"
+  end
+
+  test "a Slack mention that is not newer than the leave leaves the thread left",
+       %{
+         tenant: tenant,
+         group_id: group_id,
+         agent_id: agent_id
+       } do
+    previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, FakeAgentDelivery)
+    SystemsRuntime.put_env(:salix_im, :fake_agent_delivery_test_pid, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      restore(:salix_im, :agent_delivery_mod, previous_delivery)
+      SystemsRuntime.delete_env(:salix_im, :fake_agent_delivery_test_pid)
+    end)
+
+    secret = "slack-secret"
+    connect = seed_slack_inbound_connect(group_id, tenant, "sl-stale-mention", secret)
+    channel = "C-stale-mention"
+    thread_ts = "107.000000"
+
+    identity = [
+      group_id,
+      connect["connect_id"],
+      connect["workspace_id"],
+      connect["bot_user_id"],
+      channel,
+      thread_ts
+    ]
+
+    mention = fn event_id, ts ->
+      envelope =
+        slack_envelope(event_id, %{
+          "type" => "app_mention",
+          "user" => "U2",
+          "text" => "<@Ubot> 这个线程先别跟了",
+          "channel" => channel,
+          "channel_type" => "channel",
+          "ts" => ts,
+          "event_ts" => ts,
+          "thread_ts" => thread_ts
+        })
+
+      raw = Jason.encode!(envelope)
+
+      SalixIM.ProviderHTTP.handle_slack_event(
+        connect,
+        envelope,
+        sign_slack_body(raw, secret),
+        raw
+      )
+    end
+
+    send_reply = fn ->
+      call(agent_id, "slack", "slack.reply_message", connect["connect_id"], %{
+        "channel" => channel,
+        "thread_ts" => thread_ts,
+        "text" => "我还在"
+      })
+    end
+
+    # A person asks the Router, by mention, to leave, and it does.
+    assert {:ok, :accepted} = mention.("Ev-stale-mention-ask", "107.000002")
+    settle_receive({:agent_delivery, ^agent_id, _payload, _opts})
+    MockSlack.respond("conversations.replies", %{"ok" => true, "messages" => []})
+
+    assert {:ok, %{"status" => "left"}} =
+             call(agent_id, "slack", "slack.leave_thread", connect["connect_id"], %{
+               "channel" => channel,
+               "thread_ts" => thread_ts
+             })
+
+    # Slack delivers that mention again under another event, and an older
+    # mention late. Neither undoes the leave, so a send stays refused.
+    for {event_id, ts} <- [
+          {"Ev-stale-mention-again", "107.000002"},
+          {"Ev-stale-mention-older", "107.000001"}
+        ] do
+      mention.(event_id, ts)
+      assert apply(SalixStore.SlackRouterThreadParticipations, :status, identity) == :left
+      assert {:error, error} = send_reply.()
+      assert error =~ "thread_left"
+    end
+
+    assert MockSlack.requests("chat.postMessage") == []
+
+    # A mention newer than the leave brings the Router back.
+    mention.("Ev-stale-mention-newer", "107.000003")
+    assert apply(SalixStore.SlackRouterThreadParticipations, :status, identity) == :participating
   end
 
   test "Slack leave incident replay runs through the Router and rejects its terminal duplicate",

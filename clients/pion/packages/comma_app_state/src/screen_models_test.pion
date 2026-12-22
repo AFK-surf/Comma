@@ -135,3 +135,26 @@ test "screen models: the five chosen last are kept by Workspace, computer and pl
   m.ui.workspace_id.set("ws-1")
   sm_eq(m.screen_recent("dev", ScreenPlatform::ScreenIos), [])
 }
+
+test "Duo posture follows the panel, picture turn and nearest hinge angle" {
+  sm_eq(duo_standing("closed", 0, None), "coverPortrait")
+  sm_eq(duo_standing("closed", 270, Some(30)), "coverLandscape")
+  sm_eq(duo_standing("closed", 90, Some(60)), "tent")
+  sm_eq(duo_standing("open", 0, Some(110)), "laptop")
+  sm_eq(duo_standing("open", 90, Some(180)), "innerLandscape")
+  sm_eq(duo_standing("open", 180, None), "innerPortrait")
+}
+
+test "Duo choice survives a sweep and missing angles, then follows a physical fold" {
+  sm_eq(duo_posture_shown("tent", false, "open", 0, Some(160)), "tent")
+  sm_eq(duo_posture_shown("tent", true, "closed", 90, None), "tent")
+  sm_eq(duo_posture_shown("laptop", true, "open", 0, None), "laptop")
+  sm_eq(duo_posture_shown("coverLandscape", true, "closed", 0, Some(0)), "coverPortrait")
+  sm_eq(duo_posture_shown("coverLandscape", true, "open", 0, Some(180)), "innerPortrait")
+  sm_eq(duo_posture_shown("tent", true, "closed", 90, Some(0)), "coverLandscape")
+}
+
+test "screen: the midpoint between laptop and inner portrait favors laptop" {
+  sm_eq(duo_standing("open", 0, Some(145)), "laptop")
+  sm_eq(duo_standing("open", 0, Some(146)), "innerPortrait")
+}

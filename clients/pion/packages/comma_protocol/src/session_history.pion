@@ -3,6 +3,8 @@
 // `clients/packages/app/src/components/chat/session-history/model/sessionHistoryPresentation.ts` +
 // `sessionHistoryModelMetrics.ts`).
 
+import "ecma_string"
+
 pub fn session_history_path(
   group : String,
   conversation : String,
@@ -90,9 +92,7 @@ fn sh_step_words(v : json::Json) -> String {
   for i in 0..<raw.length() {
     let c = raw.code_unit_at(i)
     // (`\s` of a JS regular expression: the ASCII spaces, NBSP, LS/PS, the Unicode spaces and BOM)
-    let space = c == 32 || (c >= 9 && c <= 13) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
-      c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
-    if space {
+    if ecma_string::is_white_space(c) {
       gap = true
     } else {
       if gap && started {

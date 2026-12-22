@@ -44,7 +44,8 @@
     "src/test/productInboxProjectionHarness.ts",
     "src/test/settingsHarness.tsx",
     "src/test/labelsCore.tsx",
-    "src/test/localRunFake.ts"
+    "src/test/localRunFake.ts",
+    "src/test/newStationTaskDialogHarness.tsx"
   ],
   "references": [
     {

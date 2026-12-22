@@ -1,0 +1,383 @@
+// Read-ahead and restart through the host, with delayed and reordered answers.
+
+import "comma_protocol"
+
+let ahead_base : String = "/v1/comma/groups/g_1/conversations/"
+
+fn ahead_detail(id : String) -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"active\",\"updated_at\":42,\"title\":\"Project\",\"messages\":[" + nt_router("first", 1, "Report") + "]}"
+}
+
+fn ahead_restart(h : FakeHost) -> FakeHost {
+  let kept : Array[(String, String)] = []
+  for k in h.store.keys() { if h.store.get(k) is Some(v) { kept.push((k, v)) } }
+  wx_host(kept~)
+}
+
+test "ahead: pointer intent, deduplication, promotion, late response and station exclusion" {
+  let h = lv_host()
+  let a = ahead_base + "t_run"
+  let b = ahead_base + "t_review"
+  h.cmd(.AheadHover("t_run", true))
+  h.advance(69L)
+  debug_assert(!h.has_request("GET", a), "no premature fetch")
+  h.cmd(.AheadHover("t_run", false))
+  h.advance(10L)
+  debug_assert(!h.has_request("GET", a), "left before intent")
+  h.cmd(.AheadTasks(["station:x:y", "t_old", "t_run", "t_run", "t_review"].to_imm()))
+  h.advance(120L)
+  debug_assert(count_exact(h, "GET", a) == 1 && count_exact(h, "GET", b) == 1, "two eligible rows only")
+  debug_assert(!h.has_request("GET", ahead_base + "station") && !h.has_request("GET", ahead_base + "t_old"), "local and archived excluded")
+  let old = match h.find("GET", b) { Some(r) => r.id; None => -1 }
+  h.cmd(.OpenInboxItem("g_1:t_run"))
+  debug_assert(!h.has_request("GET", b) && count_exact(h, "GET", a) == 1, "other read aborted, same read promoted")
+  debug_assert(h.respond("GET", a, 200, ahead_detail("t_run")), "foreground answer")
+  h.answer_id(old, 200, [], ahead_detail("t_review").to_bytes())
+  debug_assert(rl_ids(h, "t_run") == ["first"] && h.core.peek_kept([("g_1", "t_review")]).length() == 0, "only the promoted result landed")
+}
+
+test "ahead: warm transcript before click, restart validators, 304, refusal and sign-out" {
+  let h = lv_host()
+  let path = ahead_base + "t_run"
+  h.cmd(.AheadHover("t_run", true))
+  h.advance(70L)
+  debug_assert(h.respond_with("GET", path, 200, [("ETag", "rev42")], ahead_detail("t_run")), "read ahead")
+  h.cmd(.AheadTasks(["t_run"].to_imm()))
+  h.advance(120L)
+  debug_assert(count_exact(h, "GET", path) == 1 && h.core.chat_view("t_run").is_none(), "no open chat, unchanged row skipped")
+  let r = ahead_restart(h)
+  r.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(rl_ids(r, "t_run") == ["first"] && r.core.chat_title("t_run") == "Project", "readable before network")
+  debug_assert(mx_header(r, "GET", path + "?after_seq=1", "if-none-match") == "rev42", "resume with validator")
+  debug_assert(r.respond("GET", path, 304, ""), "unchanged")
+  debug_assert(rl_view(r, "t_run").live && rl_ids(r, "t_run") == ["first"], "still visible")
+  r.cmd(.RefreshChat("t_run"))
+  debug_assert(r.respond("GET", path, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  debug_assert(ahead_restart(r).core.peek_kept([("g_1", "t_run")]).length() == 0, "no durable stale data")
+  r.advance(1250L)
+  debug_assert(r.respond("GET", path, 404, "{\"error\":{\"code\":\"not_found\"}}"), "confirmed")
+  debug_assert(rl_ids(r, "t_run").length() == 0 && rl_view(r, "t_run").error.is_some(), "stopped and cleared")
+  h.cmd(.SignOut)
+  for k in h.store.keys() { debug_assert(!k.starts_with("acct:u_1:snapshots:"), "account erased") }
+}
+
+test "ahead: LRU slots bound persistent and resident snapshots, including restart" {
+  let h = wx_host()
+  let open = fn(i : Int) {
+    let id = "task" + i.to_string()
+    h.cmd(.OpenTaskIn("g_1", id))
+    debug_assert(h.respond("GET", ahead_base + id, 200, ahead_detail(id)), "loaded task")
+    h.cmd(.CloseChat(id))
+  }
+  for i in 0..<snapshot_limit { open(i) }
+  let key = fn(n : Int) { h.core.task_key("g_1", "task" + n.to_string()) }
+  let again = ahead_restart(h)
+  again.cmd(.OpenTaskIn("g_1", "task0"))
+  debug_assert(rl_ids(again, "task0") == ["first"], "restored oldest")
+  again.cmd(.OpenTaskIn("g_1", "overflow"))
+  debug_assert(again.respond("GET", ahead_base + "overflow", 200, ahead_detail("overflow")), "overflow")
+  let r = ahead_restart(again)
+  debug_assert(r.core.snapshot(key(0)).is_some() && r.core.snapshot(key(1)).is_none(), "least recently used evicted")
+  debug_assert(r.core.snapshot(snapshot_key("ws_2", "task:g_1", "task0")).is_none(), "workspace isolated")
+  let mut n = 0
+  for k in again.store.keys() { if k.starts_with("acct:u_1:snapshots:v1:") { n = n + 1 } }
+  debug_assert(n == snapshot_limit && again.core.snapshot_slots().length() == snapshot_limit, "bounded")
+}
+
+test "ahead: rapid selections cancel cold reads, only the latest survives reversed delivery" {
+  let rows : Array[String] = []
+  for id in ["A", "B", "C", "D"] { rows.push(lv_task(id, "agent_task", "active", 1)) }
+  let h = lv_host_with("{\"data\":[" + rows.join(",") + "]}")
+  let requests : Array[Int] = []
+  h.cmd(.AheadTasks(["A", "B", "C", "D"].to_imm()))
+  h.advance(120L)
+  debug_assert(h.core.ahead.flights.length() == 2 && !h.has_request("GET", ahead_base + "C"), "two slots")
+  let mut last = ""
+  for id in ["A", "B", "C", "D"] {
+    if last != "" { h.cmd(.CloseChat(last)) }
+    h.cmd(.OpenTask(id))
+    if last != "" { debug_assert(!h.has_request("GET", ahead_base + last), "superseded read gone") }
+    if h.find("GET", ahead_base + id) is Some(r) { requests.push(r.id) }
+    last = id
+  }
+  debug_assert(requests.length() == 4, "all selections reached the server")
+  for i, id in ["D", "C", "B", "A"] { h.answer_id(requests[3-i], 200, [], ahead_detail(id).to_bytes()) }
+  debug_assert(h.core.open_chats() == ["D"] && rl_ids(h, "D") == ["first"], "D alone")
+  debug_assert(h.core.peek_kept([("g_1", "A"), ("g_1", "B"), ("g_1", "C")]).length() == 0, "old replies discarded")
+}
+
+test "ahead: offline backoff and workspace fences" {
+  let h = fu_host_two_ws()
+  let path = ahead_base + "t_run"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, lv_tasks(false)), "own task list")
+  h.cmd(.AheadHover("t_run", true))
+  h.advance(70L)
+  debug_assert(h.fail("GET", path, "offline"), "initial failure")
+  h.cmd(.AheadHover("t_run", true))
+  h.advance(14999L)
+  debug_assert(count_exact(h, "GET", path) == 1, "no automatic retry")
+  h.cmd(.AheadHover("t_run", true))
+  h.advance(70L)
+  let id = match h.find("GET", path) { Some(q) => q.id; None => -1 }
+  debug_assert(id >= 0, "intent after cooldown")
+  h.cmd(.SelectWorkspace("ws_2"))
+  debug_assert(!h.has_request("GET", path), "cancelled")
+  h.answer_id(id, 200, [], ahead_detail("t_run").to_bytes())
+  debug_assert(h.core.snapshot_slots().length() == 0, "old workspace could not repopulate")
+}
+
+test "ahead: cold navigation list budget, adoption, restart and access loss" {
+  let h = wx_host()
+  let apps = "/v1/comma/workspaces/ws_1/apps"
+  let tree = "/v1/comma/groups/g_1/drive/tree"
+  h.cmd(.AheadLists)
+  h.advance(1500L)
+  debug_assert(h.has_request("GET", apps) && h.has_request("GET", tree), "two idle reads")
+  ma_cmd(h, .OpenApps)
+  h.cmd(.OpenDrive)
+  debug_assert(count_exact(h, "GET", apps) == 1 && count_exact(h, "GET", tree) == 1, "foreground reuses both requests")
+  debug_assert(h.respond("GET", apps, 200, "{\"data\":[" + MA_APP + "]}"), "listed")
+  dr_core_list(h, 100)
+  let r = ahead_restart(h)
+  ma_cmd(r, .OpenApps)
+  r.cmd(.OpenDrive)
+  debug_assert(r.core.mini_apps().apps.length() == 1 && r.core.mini_apps().apps[0].grants.length() == 0, "display only")
+  debug_assert(r.core.drive().files.length() == 2 && !r.core.drive().spaces[0].writable, "cached names, no write authority")
+  debug_assert(r.respond("GET", apps, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "apps refused")
+  debug_assert(r.respond("GET", tree, 404, "{\"error\":{\"code\":\"not_found\"}}"), "tree refused")
+  debug_assert(r.core.mini_apps().apps.length() == 0 && r.core.drive().files.length() == 0 && r.core.snapshot_slots().length() == 0, "gone in both layers")
+}
+
+test "ahead: request rows before network, live grants only, empty refresh clears old rows" {
+  let h = rp_inbox("{\"data\":[" + rp_incoming("rq_1", "pending", "") + "]}")
+  let r = ahead_restart(h)
+  r.cmd(wx(ExtraCmd::RequestsWatch("")))
+  let page = r.core.requests_page("")
+  debug_assert(page.received.unwrap_or([]).length() == 1 && page.sent.unwrap_or([]).length() == 2 && page.grants.is_none(), "visible without reviving grants")
+  debug_assert(rq_page(r), "all live requests still sent")
+  debug_assert(r.core.requests_page("").received.unwrap_or([]).length() == 0, "empty list supersedes snapshot")
+}
+
+test "ahead: SWR appends once, records the new validator and drops a deleted snapshot" {
+  let h = lv_host()
+  let path = ahead_base + "t_run"
+  h.cmd(.AheadHover("t_run", true))
+  h.advance(70L)
+  debug_assert(h.respond_with("GET", path, 200, [("etag", "v1")], ahead_detail("t_run")), "prefetch")
+  h.cmd(.OpenTask("t_run"))
+  debug_assert(rl_ids(h, "t_run") == ["first"] && mx_header(h, "GET", path, "if-none-match") == "v1", "initial row")
+  let update = "{\"group_id\":\"g_1\",\"id\":\"t_run\",\"title\":\"New\",\"kind\":\"agent_task\",\"status\":\"completed\",\"updated_at\":43,\"after_seq\":1,\"messages\":[" + nt_router("second", 2, "Done") + "]}"
+  debug_assert(h.respond_with("GET", path + "?after_seq=1", 200, [("etag", "v2")], update), "incremental read")
+  let r = ahead_restart(h)
+  r.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(rl_ids(r, "t_run") == ["first", "second"] && r.core.chat_title("t_run") == "New" && mx_header(r, "GET", path + "?after_seq=2", "if-none-match") == "v2", "coherent restart")
+  h.cmd(.CloseChat("t_run"))
+  h.cmd(.DeleteInboxItems(["g_1:t_run"].to_imm()))
+  debug_assert(h.core.peek_kept([("g_1", "t_run")]).length() == 0, "no idle or durable copy")
+}
+
+test "ahead: sign out aborts all work and late answers never enter another account" {
+  let h = lv_host()
+  h.cmd(.AheadTasks(["t_run", "t_review"].to_imm()))
+  h.advance(120L)
+  debug_assert(h.core.ahead.flights.length() == 2, "two active")
+  let pending = h.core.ahead.flights.keys()
+  h.cmd(.SignOut)
+  for id in pending { h.answer_id(id, 200, [], ahead_detail("t_run").to_bytes()) }
+  debug_assert(h.core.ahead.flights.length() == 0 && h.core.ahead.queue.length() == 0, "no background work")
+  for k in h.store.keys() { debug_assert(!k.contains("snapshots:v1"), "no late write") }
+}
+
+test "ahead: a late Drive tree never lands in the next workspace" {
+  let h = fu_host_two_ws()
+  h.cmd(.OpenDrive)
+  let id = match h.find("GET", "/v1/comma/groups/g_1/drive/tree") { Some(q) => q.id; None => -1 }
+  debug_assert(id >= 0, "asked")
+  h.cmd(.SelectWorkspace("ws_2"))
+  h.cmd(.OpenDrive)
+  h.answer_id(id, 200, [], dr_core_tree(100).to_bytes())
+  debug_assert(h.core.drive().files.length() == 0 && h.core.snapshot_slots().length() == 0, "crossed: " + h.core.drive().files.length().to_string())
+}
+
+test "ahead: an answer overtaken by a list change is not stored" {
+  let h = lv_host()
+  h.cmd(.AheadHover("t_run", true))
+  h.advance(70L)
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/events", "event: conversation_list_invalidated\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v7\"}\n\n")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + lv_task("t_run", "agent_task", "active", 99) + "]}"), "list moved")
+  debug_assert(h.respond("GET", ahead_base + "t_run", 200, ahead_detail("t_run")), "older answer")
+  debug_assert(h.core.snapshot_slots().length() == 0, "stored an overtaken answer")
+}
+
+test "ahead: a 500 or no network keeps the cached names" {
+  let h = wx_host()
+  h.cmd(.OpenDrive)
+  dr_core_list(h, 100)
+  let r = ahead_restart(h)
+  r.cmd(.OpenDrive)
+  debug_assert(r.core.drive().files.length() == 2, "cached")
+  debug_assert(r.respond("GET", "/v1/comma/groups/g_1/drive/tree", 500, "{}"), "refresh failed")
+  let offline = ahead_restart(r)
+  offline.cmd(.OpenDrive)
+  debug_assert(offline.fail("GET", "/v1/comma/groups/g_1/drive/tree", "offline"), "no network")
+  debug_assert(offline.core.drive().files.length() == 2 && !offline.core.drive().spaces[0].writable, "names only")
+  let shown = r.core.drive().files.length()
+  let kept = r.core.snapshot_slots().length()
+  debug_assert(shown == 2 && kept == 1, "shown " + shown.to_string() + " kept " + kept.to_string())
+}
+
+test "ahead: cancelled idle lists are asked again" {
+  let h = lv_host()
+  h.cmd(.AheadLists)
+  h.advance(1500L)
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/apps"), "idle read")
+  h.cmd(.AheadTasks(["t_run"].to_imm()))
+  h.advance(120L)
+  let _ = h.respond("GET", ahead_base + "t_run", 200, ahead_detail("t_run"))
+  h.advance(5000L)
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/apps"), "asked again")
+}
+
+test "ahead: the same group and task in another workspace cannot read a slot or its old payload" {
+  let h = fu_host_two_ws()
+  let first = h.core.task_key("g_1", "same")
+  h.core.save_snapshot(first, Some(comma_protocol::jstr("secret")))
+  h.cmd(.SelectWorkspace("ws_2"))
+  let second = h.core.task_key("g_1", "same")
+  debug_assert(h.core.snapshot(second).is_none(), "separate workspace")
+  // A crash between the slot and directory writes leaves a valid but unrelated payload.
+  h.core.save_slots([(second, 0)])
+  debug_assert(h.core.snapshot(second).is_none(), "directory alone cannot authorize the payload")
+}
+
+test "ahead: optional refusal preserves requests, a main refusal clears both layers immediately" {
+  let h = wx_host(kind="team")
+  h.cmd(wx(ExtraCmd::RequestsWatch("")))
+  let incoming = tq_list([tq_row("r1", "pending")])
+  debug_assert(rq_page(h, incoming~), "main lists")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/task-request-blocks", 200, tq_list([]))
+  let swarm = comma_protocol::swarm_requests_path("ws_1")
+  let _ = h.respond("GET", swarm, 403, "{}")
+  let _ = h.respond("GET", comma_protocol::cft_swarm_targets_path("ws_1"), 503, "{}")
+  let rows = fn() { h.core.requests_page("").received.unwrap_or([]).length() }
+  let saved = fn() { h.core.snapshot(snapshot_key("ws_1", "requests", "")).is_some() }
+  debug_assert(rows() == 1 && saved(), "initial row")
+  h.cmd(wx(ExtraCmd::Open("incoming_requests")))
+  debug_assert(h.respond("GET", swarm, 403, "{}") && rows() == 1 && saved(), "optional refusal")
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 403, "{}"), "main refusal")
+  debug_assert(rows() == 0 && !saved(), "no visible or durable rows")
+}
+
+test "ahead: a pre-decline refresh cannot publish over the changed row or its snapshot" {
+  let pending = tq_list([tq_row("r1", "pending")])
+  let h = rp_inbox(pending)
+  h.cmd(wx(ExtraCmd::Open("incoming_requests")))
+  h.cmd(wx(ExtraCmd::DeclineTaskRequest("r1", "")))
+  debug_assert(h.respond("POST", RP_REQUESTS + "/r1/decline", 200, tq_row("r1", "declined")), "decline")
+  debug_assert(rq_page(h, incoming=pending), "older read completes")
+  debug_assert(tq_seen(h, "") == "r1:declined", "declined on screen")
+  let next = ahead_restart(h)
+  next.cmd(wx(ExtraCmd::RequestsWatch("")))
+  debug_assert(tq_seen(next, "") == "r1:declined", "declined after restart")
+}
+
+test "ahead: deleting a cached app survives both a stale list and restart" {
+  let h = wx_host()
+  let apps = "/v1/comma/workspaces/ws_1/apps"
+  let body = "{\"data\":[" + MA_APP + "]}"
+  ma_cmd(h, .OpenApps)
+  debug_assert(h.respond("GET", apps, 200, body), "list")
+  let r = ahead_restart(h)
+  ma_cmd(r, .OpenApps)
+  debug_assert(r.core.mini_apps().apps.length() == 1, "cached")
+  ma_cmd(r, .Delete("a_board"))
+  debug_assert(r.respond("DELETE", apps + "/a_board", 200, "{}"), "delete")
+  debug_assert(r.respond("GET", apps, 200, body) && r.core.mini_apps().apps.length() == 0, "stale list ignored")
+  let next = ahead_restart(r)
+  ma_cmd(next, .OpenApps)
+  debug_assert(next.core.mini_apps().apps.length() == 0, "deleted after restart")
+}
+
+test "ahead: thirty interruptions allow only three idle list attempts" {
+  let h = lv_host()
+  h.cmd(.AheadLists)
+  h.advance(1500L)
+  for i in 0..<30 {
+    h.cmd(.AheadTasks(["t_run"].to_imm()))
+    h.advance(200L)
+    let _ = h.respond("GET", ahead_base + "t_run", 200, ahead_detail("t_run"))
+    h.advance(1800L)
+  }
+  debug_assert(count_exact(h, "GET", "/v1/comma/workspaces/ws_1/apps") == 3, "bounded apps")
+  debug_assert(count_exact(h, "GET", "/v1/comma/groups/g_1/drive/tree") == 3, "bounded drive")
+}
+
+test "ahead: a full cooldown drops its queue, then makes room after expiry" {
+  let h = lv_host()
+  for i in 0..<64 { h.core.ahead.cooldown.set(i.to_string(), h.core.now + 15000L) }
+  h.cmd(.AheadTasks(["t_run", "t_review"].to_imm()))
+  h.advance(120L)
+  debug_assert(!h.has_request("GET", ahead_base + "t_run") && h.core.ahead.queue.length() == 0, "no stranded work")
+  h.advance(15000L)
+  h.cmd(.AheadTasks(["t_run"].to_imm()))
+  h.advance(120L)
+  debug_assert(h.has_request("GET", ahead_base + "t_run") && h.core.ahead.cooldown.length() == 1, "expired slots reclaimed")
+}
+
+test "ahead: hidden sent and archived incoming rows stay gone before the next refresh" {
+  let h = rp_inbox(tq_list([tq_row("r1", "declined"), tq_row("r2", "pending")]))
+  h.cmd(wx(ExtraCmd::HideSentRequest("sr_1")))
+  debug_assert(h.respond("DELETE", "/v1/comma/sent-task-requests/sr_1", 200, "{}"), "hidden")
+  h.cmd(wx(ExtraCmd::ArchiveIncomingRequest("r1")))
+  debug_assert(h.respond("POST", RP_REQUESTS + "/r1/archive", 200, "{}"), "archived")
+  let r = ahead_restart(h)
+  r.cmd(wx(ExtraCmd::RequestsWatch("")))
+  let sent = r.core.requests_page("").sent.unwrap_or([])
+  debug_assert(sent.length() == 1 && sent[0].id == "sr_2", "only the other sent request")
+  debug_assert(tq_seen(r, "") == "r2:pending", "only the other incoming request")
+}
+
+test "ahead: Drive deletion survives a failed listing and restart" {
+  let h = wx_host()
+  h.cmd(.OpenDrive)
+  let tree = "/v1/comma/groups/g_1/drive/tree"
+  debug_assert(h.respond("GET", tree, 200, dr_core_tree(100).replace("\"truncated\"", "\"writable\":true,\"truncated\"")), "tree")
+  let files = h.core.drive().files
+  h.cmd(.DeleteDriveFile("k", files[0].id, None))
+  debug_assert(h.respond("DELETE", "/v1/comma/groups/g_1/drive/file", 200, "{}"), "deleted")
+  debug_assert(h.respond("GET", tree, 500, "{}"), "refresh failed")
+  let r = ahead_restart(h)
+  r.cmd(.OpenDrive)
+  for host in [h, r] {
+    let shown = host.core.drive().files
+    debug_assert(shown.length() == 1 && shown[0].id == files[1].id, "only the untouched file")
+  }
+}
+
+test "ahead: creating during the initial list replaces that read and retries a timeout only once" {
+  let h = wx_host()
+  let apps = "/v1/comma/workspaces/ws_1/apps"
+  ma_cmd(h, .OpenApps)
+  ma_cmd(h, .Create("New", ""))
+  debug_assert(h.respond("POST", apps, 200, MA_APP), "created")
+  debug_assert(count_exact(h, "GET", apps) == 2 && h.core.mini_apps().loading, "replacement requested")
+  debug_assert(h.respond("GET", apps, 200, "{\"data\":[]}"), "old answer")
+  debug_assert(h.core.mini_apps().apps.length() == 1 && h.core.snapshot_slots().length() == 0, "partial list is not saved")
+  h.advance(120000L)
+  debug_assert(count_exact(h, "GET", apps) == 3 && !h.core.mini_apps().loading, "no retry loop")
+}
+
+test "ahead: changing one app outside Apps preserves its offline siblings" {
+  let h = wx_host()
+  let apps = "/v1/comma/workspaces/ws_1/apps"
+  ma_cmd(h, .OpenApps)
+  debug_assert(h.respond("GET", apps, 200, "{\"data\":[" + MA_APP + "," + MA_APP.replace("a_board", "a_other") + "]}"), "list")
+  let r = ahead_restart(h)
+  ma_cmd(r, .OpenApp("a_board"))
+  ma_cmd(r, .Disable("a_board"))
+  debug_assert(r.respond("POST", apps + "/a_board/disable", 200, MA_APP.replace("\"active\"", "\"disabled\"")), "changed")
+  let next = ahead_restart(r)
+  ma_cmd(next, .OpenApps)
+  let rows = next.core.mini_apps().apps
+  debug_assert(rows.length() == 2 && rows[0].status == "disabled" && rows[1].id == "a_other", "only the changed row")
+}

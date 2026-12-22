@@ -45,7 +45,7 @@ import { sentSenderStatus, sentStatusLabel } from "../inbox/TaskRequestInbox";
 
 type Detail =
   | { kind: "swarm"; request: SentSwarmRequest }
-  | { kind: "review"; request: TaskRequestIncoming; title: string }
+  | { kind: "review"; request: TaskRequestIncoming }
   /** An invite link: whose it is, once read (`gone` when it no longer works, `unread` when the read failed). */
   | { kind: "invite"; link: string; from?: InviteFrom | "gone" | "unread" | undefined }
   /** A chat account link a Router posted: who it names, once read. */
@@ -222,7 +222,7 @@ export function useTaskRequestsCategory(
       type: "button",
       label: m.task_requests_review(),
       disabled: busy,
-      onPress: () => setDetail({ kind: "review", request, title: request.title }),
+      onPress: () => setDetail({ kind: "review", request }),
     },
   }));
   if (value?.incoming && incomingRows.length === 0)
@@ -789,7 +789,6 @@ export function useTaskRequestsCategory(
         call("taskRequests.accept", {
           workspace,
           request: detail.request.id,
-          ...(detail.title.trim() ? { title: detail.title.trim() } : {}),
         })
       ).then((done) => done && setDetail(undefined));
     view = {
@@ -826,11 +825,14 @@ export function useTaskRequestsCategory(
         </>
       ),
       content: (
-        <InputField
-          label={m.task_requests_title_label()}
-          onChange={(event) => setDetail({ ...detail, title: event.target.value })}
-          value={detail.title}
-        />
+        <div className="flex flex-col gap-1.5">
+          <div className="text-sm font-medium text-secondary">
+            {m.task_requests_title_label()}
+          </div>
+          <div className="rounded-md border border-primary bg-secondary px-3 py-2 text-sm text-disabled">
+            {detail.request.title}
+          </div>
+        </div>
       ),
     };
   } else if (detail?.kind === "invite") {

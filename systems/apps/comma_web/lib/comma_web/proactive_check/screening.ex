@@ -63,6 +63,8 @@ defmodule CommaWeb.ProactiveCheck.Screening do
     {:google, ~w(accounts.google.com google.com)},
     {:microsoft, ~w(accountprotection.microsoft.com microsoft.com)},
     {:slack, ~w(slack.com)},
+    {:feishu, ~w(feishu.cn)},
+    {:lark, ~w(larksuite.com)},
     {:github, ~w(github.com)},
     {:linear, ~w(linear.app)}
   ]
@@ -71,6 +73,8 @@ defmodule CommaWeb.ProactiveCheck.Screening do
     google: ~w(gmail googlecalendar googledrive),
     microsoft: ~w(outlook),
     slack: ~w(slack),
+    feishu: ~w(feishu),
+    lark: ~w(lark),
     github: ~w(github),
     linear: ~w(linear)
   }
@@ -577,11 +581,11 @@ defmodule CommaWeb.ProactiveCheck.Screening do
               "Urgent/actionable blocker, direct human ask, code, incident, or owner deadline needing prompt interruption",
             "ask" =>
               "Ambiguous ownership where asking the owner once whether to take it is warranted",
-            "signal" => "High-value non-urgent update worth surfacing softly as a capped signal",
-            "briefing" =>
-              "Stay silent now; safe to fold into the passive digest/briefing or ignore",
+            "signal" =>
+              "High-value non-urgent update that changes action or lets the owner drop a matter",
+            "briefing" => "Stay silent with no Home notification",
             "resolved" =>
-              "Already answered, merged, fixed, recovered, or closed in thread context",
+              "The asked matter itself was already answered, resolved, recovered, or closed in thread context (not merely an unrelated merge or update)",
             "unclear" =>
               "Complex cross-source reasoning, date arithmetic, or uncertainty requiring full LLM screening"
           }
@@ -617,7 +621,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
          silent_bp = briefing_bp + resolved_bp,
          true <- silent_bp >= @pregate_silent_threshold_bp and silent_bp <= 10_000,
          true <- interrupt_bp < @pregate_interrupt_ceiling_bp do
-      :quiet
+      {:quiet, choice}
     else
       _ -> :escalate_to_llm
     end
@@ -762,6 +766,29 @@ defmodule CommaWeb.ProactiveCheck.Screening do
     |> Enum.take(@matters_limit)
     |> Enum.with_index(1)
     |> Enum.map(fn {{key, value}, index} ->
+      source_url = value["source_url"] || get_in(value, ["resolution", "url"])
+      prior_advice_eligible? = not excluded_prior_advice_entry?(value)
+
+      prior_advice =
+        if prior_advice_eligible? do
+          case value["advised_text"] do
+            text when is_binary(text) ->
+              trimmed = String.trim(text)
+              if trimmed != "", do: slice_utf8(trimmed, 300)
+
+            _ ->
+              nil
+          end
+        end
+
+      raw_entry =
+        if prior_advice_eligible? do
+          Map.take(
+            value,
+            ~w(decision home_message_id presented_seq subject advised_text pool assessment pending)
+          )
+        end
+
       %{
         "id" => "m#{index}",
         "key" => key,
@@ -775,10 +802,168 @@ defmodule CommaWeb.ProactiveCheck.Screening do
         "cost" => get_in(value, ["assessment", "cost"]),
         "due" => get_in(value, ["assessment", "due"]),
         "continues" => get_in(value, ["continues", "subject"]),
-        "resolution" => value["resolution"]
+        "resolution" => value["resolution"],
+        "sourceUrl" => source_url,
+        "priorAdvice" => prior_advice,
+        "_prior_advice_eligible" => prior_advice_eligible?,
+        "_entry" => if(is_map(raw_entry) and raw_entry != %{}, do: raw_entry)
       }
       |> Map.reject(fn {_key, value} -> value in [nil, ""] end)
     end)
+  end
+
+  defp excluded_prior_advice_entry?(entry) when is_map(entry) do
+    decision_val =
+      case entry["decision"] do
+        %{"decision" => d} -> d
+        d when is_binary(d) -> d
+        _ -> nil
+      end
+
+    assessment = if is_map(entry["assessment"]), do: entry["assessment"], else: %{}
+
+    not is_nil(entry["pending"]) or
+      entry["pool"] == "code" or
+      decision_val in ["code", "agent_code"] or
+      assessment["code"] == true or
+      assessment["code_expiry_guard"] == true
+  end
+
+  defp excluded_prior_advice_entry?(_entry), do: false
+
+  @doc false
+  def matched_prior_advice(matters, items, opts \\ [])
+      when is_list(matters) and is_list(items) and is_list(opts) do
+    lookup_fn = Keyword.get(opts, :lookup_fn)
+    local_context = Keyword.get(opts, :local_context, [])
+    notebook = Keyword.get(opts, :notebook)
+
+    {item_keys, item_urls} = prior_advice_match_sets(items, local_context, notebook)
+
+    Enum.reduce(matters, [], fn matter, acc ->
+      if is_map(matter) and matter["decision"] == "notify" and
+           matter["_prior_advice_eligible"] != false and
+           not excluded_prior_advice_entry?(matter) and
+           not excluded_prior_advice_entry?(matter["_entry"] || %{}) and
+           matter_matches_object?(matter, item_keys, item_urls) do
+        case resolve_prior_advice(matter, lookup_fn) do
+          advice when is_binary(advice) and advice != "" ->
+            entry =
+              %{
+                "matterId" => matter["id"],
+                "priorAdvice" => slice_utf8(advice, 300),
+                "changedAt" => matter["changedAt"]
+              }
+              |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+
+            [entry | acc]
+
+          _ ->
+            acc
+        end
+      else
+        acc
+      end
+    end)
+    |> Enum.reverse()
+  end
+
+  defp resolve_prior_advice(matter, lookup_fn) do
+    explicit =
+      case matter["priorAdvice"] do
+        text when is_binary(text) -> String.trim(text)
+        _ -> nil
+      end
+
+    stored =
+      case get_in(matter, ["_entry", "advised_text"]) do
+        text when is_binary(text) -> String.trim(text)
+        _ -> nil
+      end
+
+    from_lookup =
+      if (is_nil(explicit) or explicit == "") and (is_nil(stored) or stored == "") and
+           is_function(lookup_fn, 1) do
+        case lookup_fn.(matter) do
+          {:ok, text} when is_binary(text) -> String.trim(text)
+          _ -> nil
+        end
+      else
+        nil
+      end
+
+    [explicit, stored, from_lookup]
+    |> Enum.find(&(is_binary(&1) and String.trim(&1) != ""))
+    |> case do
+      text when is_binary(text) -> String.trim(text)
+      _ -> nil
+    end
+  end
+
+  defp prior_advice_match_sets(items, local_context, notebook) do
+    {keys, urls} =
+      Enum.reduce(items, {MapSet.new(), MapSet.new()}, fn item, {keys, urls} ->
+        if is_map(item) do
+          next_keys =
+            if is_binary(item["sourceId"]) and item["sourceId"] != "" do
+              MapSet.put(keys, CommaWeb.ProactiveCheck.Closure.item_key(item))
+            else
+              keys
+            end
+
+          inline_urls =
+            [item["excerpt"], get_in(item, ["context", "text"])]
+            |> Enum.filter(&is_binary/1)
+            |> Enum.flat_map(&Comma.ProactiveText.scan_https_urls/1)
+
+          item_urls = collect_url_fields(item) ++ inline_urls
+          next_urls = Enum.reduce(item_urls, urls, &MapSet.put(&2, &1))
+
+          {next_keys, next_urls}
+        else
+          {keys, urls}
+        end
+      end)
+
+    local_urls =
+      local_context
+      |> List.wrap()
+      |> Enum.flat_map(fn
+        %{} = entry ->
+          structured =
+            [entry["url"], entry["source_url"], entry["permalink"]]
+            |> Enum.filter(&(is_binary(&1) and String.starts_with?(&1, "https://")))
+
+          excerpt_urls =
+            [entry["excerpt"], entry["snippet"], entry["text"]]
+            |> Enum.filter(&is_binary/1)
+            |> Enum.flat_map(&Comma.ProactiveText.scan_https_urls/1)
+
+          structured ++ excerpt_urls
+
+        _ ->
+          []
+      end)
+
+    open_thread_urls =
+      notebook
+      |> ProactiveNotebook.open_threads_section()
+      |> Comma.ProactiveText.scan_https_urls()
+
+    all_urls =
+      Enum.reduce(local_urls ++ open_thread_urls, urls, &MapSet.put(&2, &1))
+
+    {keys, all_urls}
+  end
+
+  defp matter_matches_object?(matter, item_keys, item_urls) do
+    key_match? = is_binary(matter["key"]) and MapSet.member?(item_keys, matter["key"])
+
+    url_match? =
+      [matter["sourceUrl"], matter["source_url"], get_in(matter, ["resolution", "url"])]
+      |> Enum.any?(fn u -> is_binary(u) and MapSet.member?(item_urls, u) end)
+
+    key_match? or url_match?
   end
 
   @doc """
@@ -796,31 +981,27 @@ defmodule CommaWeb.ProactiveCheck.Screening do
         notebook \\ nil,
         member_identity \\ nil,
         standing_memory \\ []
-      ),
-      do:
-        %{
-          "candidates" => Enum.map(items, &model_view(&1, now, member_identity)),
-          "conversation" => history(home_messages, now, items),
-          "memberIdentity" => member_identity,
-          "member" => CommaWeb.MemberPortrait.view(statements),
-          "standingMemory" => standing_memory,
-          "matters" => Enum.map(matters, &model_matter/1),
-          "notebook" => notebook_for_items(notebook, items)
-        }
-        |> Map.reject(fn {key, value} ->
-          key in ~w(memberIdentity member standingMemory matters notebook) and
-            value in [[], %{}, nil, ""]
-        end)
+      ) do
+    effective_notebook = notebook_for_items(notebook, items)
+    matched_prior = matched_prior_advice(matters, items, notebook: effective_notebook)
 
-  @doc false
-  def notebook_for_items(notebook, items) when is_binary(notebook) and is_list(items) do
-    cleaned = ProactiveNotebook.strip_briefing(notebook)
-
-    if meeting_prep_only?(items),
-      do: ProactiveNotebook.strip_open_threads(cleaned),
-      else: cleaned
+    %{
+      "candidates" => Enum.map(items, &model_view(&1, now, member_identity)),
+      "conversation" => history(home_messages, now, items),
+      "memberIdentity" => member_identity,
+      "member" => CommaWeb.MemberPortrait.view(statements),
+      "standingMemory" => standing_memory,
+      "matters" => Enum.map(matters, &model_matter/1),
+      "matchedPriorAdvice" => matched_prior,
+      "notebook" => effective_notebook
+    }
+    |> Map.reject(fn {key, value} ->
+      key in ~w(memberIdentity member standingMemory matters matchedPriorAdvice notebook) and
+        value in [[], %{}, nil, ""]
+    end)
   end
 
+  @doc false
   def notebook_for_items(notebook, _items), do: ProactiveNotebook.strip_briefing(notebook)
 
   defp meeting_prep_only?(items) when is_list(items),
@@ -1133,7 +1314,9 @@ defmodule CommaWeb.ProactiveCheck.Screening do
 
   defp model_matter(matter) when is_map(matter) do
     matter
-    |> Map.delete("key")
+    |> Map.reject(fn {k, _v} ->
+      k in ~w(key priorAdvice sourceRef) or (is_binary(k) and String.starts_with?(k, "_"))
+    end)
     |> then(fn map ->
       case map["resolution"] do
         %{} = res ->

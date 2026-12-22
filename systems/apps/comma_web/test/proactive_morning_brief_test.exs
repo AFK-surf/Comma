@@ -7,7 +7,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
   alias Comma.{Accounts, OpenThreads, Recommendations, Repo}
   alias Comma.Data.{MemberSourceItem, MemberSourceState}
-  alias CommaWeb.{HomeMail, ProactiveMorningBrief}
+  alias CommaWeb.{HomeMail, ProactiveCheck, ProactiveMorningBrief}
   alias SalixIM.{Conversations, ConversationServer, MailInteraction}
 
   setup_all do
@@ -60,7 +60,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       refute Enum.any?(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
     end
 
-    test "aggregates overnight deferred items, today's non-solo meetings, open threads, and past-24h scope_brief_only items into one idempotent Home-only brief" do
+    test "leaves matters held by quiet hours to normal delivery and aggregates today's non-solo meetings, open threads, and past-24h scope_brief_only items into one idempotent Home-only brief" do
       {owner, workspace, profile, ctx, home} = setup_owner_workspace("Asia/Shanghai")
       group_id = workspace["default_group_id"]
       # 2026-12-18 08:00 Asia/Shanghai == 2026-12-18 00:00 UTC
@@ -87,7 +87,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         })
         |> Repo.update()
 
-      # 1) Overnight deferred item (3 hours ago)
+      # 1) Matter held overnight until quiet hours end at 09:00, after this 08:00 brief
       Repo.insert!(%MemberSourceItem{
         profile_id: profile.id,
         source_id: "src_slack",
@@ -104,8 +104,10 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         attention: %{
           "outcome" => "deferred",
           "role" => "act",
-          "reason" => "Deferred during quiet hours",
-          "at" => now_ms - 3 * 3_600_000
+          "reason" => "quiet_hours",
+          "judged_reason" => "Release is blocked on your approval",
+          "at" => now_ms - 3 * 3_600_000,
+          "next_at" => now_ms + 3_600_000
         },
         first_seen_at: now,
         last_seen_at: now,
@@ -190,10 +192,10 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         fingerprint: "v3:dis1",
         baseline: false,
         attention: %{
-          "outcome" => "deferred",
-          "role" => "act",
-          "reason" => "Deferred before disconnect",
-          "at" => now_ms - 3_600_000
+          "outcome" => "quiet",
+          "role" => "reference",
+          "at" => now_ms - 3_600_000,
+          "assessment" => %{"scope_brief_only" => true, "scope_label" => "#private"}
         },
         first_seen_at: now,
         last_seen_at: now,
@@ -247,6 +249,25 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           "urgency" => "critical",
           "pool" => "code",
           "request_id" => "req-brief-code-home"
+        })
+
+      # An unacted Home matter from an enabled source is a pending decision.
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "present",
+          "key" => MailInteraction.key("src_slack", "t_vendor"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "channel" => "slack",
+          "thread_id" => "t_vendor",
+          "message_id" => "m_vendor",
+          "subject" => "Pick the vendor contract",
+          "text" => "Pick the vendor contract",
+          "source_url" => "https://acme.slack.com/archives/C01234567/p1795000098000100",
+          "automatic" => true,
+          "urgency" => "high",
+          "pool" => "ordinary",
+          "request_id" => "req-brief-vendor-home"
         })
 
       # 3) Today's non-solo meeting at 10:00 Asia/Shanghai (02:00 UTC) + solo focus block (excluded)
@@ -367,7 +388,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         {:ok,
          %{
            "message" =>
-             "See [https://evil.invalid/phish](https://acme.slack.com/archives/C01234567/p1795000001000100) today!"
+             "See [https://evil.invalid/phish](https://acme.slack.com/archives/C01234568/p1795000002000100) today!"
          }}
       end
 
@@ -393,7 +414,8 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
 
       assert text =~ "2026-12-18"
-      assert text =~ "Approve release v2.4 hotfix"
+      assert text =~ "Pick the vendor contract"
+      refute text =~ "Approve release v2.4 hotfix"
       assert text =~ "10:00"
       assert text =~ "Q1 Roadmap Design Review"
       assert text =~ "Send updated pricing sheet to Ian"
@@ -418,10 +440,27 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert get_in(ctx_event, ["metadata", "context_only"]) == true
       refute inspect(ctx_event) =~ "123-456"
       refute inspect(ctx_event) =~ "Tomorrow Midnight Kickoff"
+      refute inspect(ctx_event) =~ "Approve release v2.4 hotfix"
 
-      # Zero new MailInteraction.entries pollution: only the 2 pre-seeded entries remain.
+      # The brief leaves the held matter waiting for its own delivery at 09:00.
+      held = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "def_1")
+      assert %{"outcome" => "deferred", "next_at" => next_at} = held.attention
+      assert next_at == now_ms + 3_600_000
+
+      # Router context payload must carry populated sections and full brief text even though
+      # ConversationServer.append_group_conversation_agent_message returns a receipt only.
+      ctx_json = Enum.find(ctx_event["content"], &(&1["type"] == "text"))["text"]
+      router_ctx = Jason.decode!(ctx_json)
+      assert router_ctx["event"] == "proactive_morning_brief_posted"
+      assert router_ctx["text"] == text
+      assert match?([_ | _], router_ctx["meetings"])
+      assert match?([_ | _], router_ctx["open_threads"])
+      assert match?([_ | _], router_ctx["pending_decisions"])
+      assert match?([_ | _], router_ctx["brief_only_items"])
+
+      # Zero new MailInteraction.entries pollution: only the 3 pre-seeded entries remain.
       {:ok, home_conv} = Conversations.get_group_conversation_record(group_id, home)
-      assert 2 == map_size(MailInteraction.entries(home_conv))
+      assert 3 == map_size(MailInteraction.entries(home_conv))
 
       # Idempotency per local date: second run on same local date does NOT duplicate.
       assert {:ok, :already_delivered} =
@@ -1120,6 +1159,102 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       refute rendered =~ "finished buildin\n"
     end
 
+    # `held_h`: hours from the arrival at 23:00 to the end of the hold. `after_ms`: when the
+    # brief runs, from that end.
+    for {name, held_h, after_ms} <- [
+          {"on the latest page", 10, -3_600_000},
+          {"off the latest page", 10, -3_600_000},
+          {"behind 60 newer deferred items", 10, -3_600_000},
+          {"after a quiet window of days, before the check runs", 59, 2_000}
+        ] do
+      @tag held: {name, held_h, after_ms}
+      test "a held obligation stays out of the brief with the open thread it left: #{name}",
+           %{held: {name, held_h, after_ms}} do
+        assert_held_obligation_waits(name, held_h, after_ms)
+      end
+    end
+
+    test "a withdrawn mail no longer hides its follow-up" do
+      {_owner, _workspace, profile, _ctx, _home} = setup_owner_workspace("Etc/UTC")
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+      url = "https://mail.google.com/mail/u/0/#inbox/archived"
+
+      profile =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [%{"connectionId" => "src_mail", "toolkit" => "gmail", "enabled" => true}]
+        })
+        |> Repo.update!()
+
+      state =
+        Repo.insert!(%MemberSourceState{
+          profile_id: profile.id,
+          source_id: "src_mail",
+          toolkit: "gmail",
+          app: "Gmail",
+          bound: %{"truncated" => false},
+          current_keys: ["archived"],
+          collected_at: now,
+          baseline_at: now,
+          attempted_at: now
+        })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_mail",
+        toolkit: "gmail",
+        app: "Gmail",
+        item_key: "archived",
+        fingerprint: "v3:archived",
+        url: url,
+        title: "Send the invoice",
+        relationship: "direct_email",
+        baseline: false,
+        attention: %{
+          "outcome" => "deferred",
+          "reason" => "quiet_hours",
+          "at" => now_ms - 3_600_000,
+          "next_at" => now_ms + 3_600_000
+        },
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+      {:ok, %{open: 1}} =
+        OpenThreads.record(
+          profile.id,
+          "src_mail",
+          "gmail",
+          [
+            %{
+              "thread_key" => "archived",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Send the invoice",
+              "quote" => "Send the invoice",
+              "url" => url,
+              "evidence_at" => now
+            }
+          ],
+          now: now
+        )
+
+      follow_ups = fn ->
+        profile
+        |> ProactiveMorningBrief.gather_sections(%{}, now, now_ms, now, "Etc/UTC")
+        |> Map.fetch!(:open_threads)
+        |> Enum.map(& &1["url"])
+      end
+
+      assert follow_ups.() == []
+
+      # A complete mailbox read no longer returns the mail: nothing will deliver it.
+      state |> Ecto.Changeset.change(current_keys: []) |> Repo.update!()
+      assert follow_ups.() == [url]
+    end
+
     test "excludes signal and prep matters from pending_decisions without shadowing matching open_threads" do
       {owner, workspace, profile, ctx, home} = setup_owner_workspace("Asia/Shanghai")
       group_id = workspace["default_group_id"]
@@ -1145,7 +1280,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         source_id: "src_slack",
         toolkit: "slack",
         app: "Slack",
-        current_keys: ["deferred_signal_1", "deferred_ordinary_1"],
+        current_keys: ["deferred_ordinary_1"],
         collected_at: now,
         baseline_at: now,
         attempted_at: now
@@ -1155,8 +1290,6 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       prep_url = "https://calendar.google.com/calendar/event?eid=meeting-prep-1"
       legacy_signal_url = "https://afk-ai.slack.com/archives/C0BAJ7A71H8/p1797584733359999"
       decision_url = "https://afk-ai.slack.com/archives/C0CS287C316/p1797583807334609"
-      deferred_signal_url = "https://afk-ai.slack.com/archives/C0C8DGLFR5G/p1797584841263739"
-      deferred_ordinary_url = "https://afk-ai.slack.com/archives/C0C8DGLFR5G/p1797584841263999"
 
       # 1. Active Home MailInteraction with pool="signal" must NOT enter pending_decisions
       {:ok, _} =
@@ -1245,33 +1378,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           "text" => "Need your go/no-go."
         })
 
-      # 4. Deferred MemberSourceItem with pool="signal" must NOT enter pending_decisions,
-      # while an ordinary deferred MemberSourceItem in the same SQL result MUST enter.
-      Repo.insert!(%MemberSourceItem{
-        profile_id: profile.id,
-        source_id: "src_slack",
-        toolkit: "slack",
-        app: "Slack",
-        item_key: "deferred_signal_1",
-        fingerprint: "fp_deferred_signal_1",
-        title: "Long SMS fix deployed",
-        excerpt: "Status report only",
-        url: deferred_signal_url,
-        relationship: "mentioned_you",
-        baseline: false,
-        first_seen_at: now,
-        last_seen_at: now,
-        changed_at: now,
-        attention: %{
-          "outcome" => "deferred",
-          "pool" => "signal",
-          "decision" => "signal",
-          "reason" => "quiet_hours",
-          "at" => now_ms - 60_000,
-          "assessment" => %{"signal" => true}
-        }
-      })
-
+      # 4. An ordinary matter that quiet hours hold must NOT enter: it is delivered when they end
       Repo.insert!(%MemberSourceItem{
         profile_id: profile.id,
         source_id: "src_slack",
@@ -1281,7 +1388,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         fingerprint: "fp_deferred_ordinary_1",
         title: "Sign off staging rollback checklist",
         excerpt: "Waiting on your go/no-go before window closes",
-        url: deferred_ordinary_url,
+        url: "https://afk-ai.slack.com/archives/C0C8DGLFR5G/p1797584841263999",
         relationship: "mentioned_you",
         baseline: false,
         first_seen_at: now,
@@ -1296,15 +1403,6 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           "assessment" => %{"role" => "act"}
         }
       })
-
-      # Verify SQL layer returns both deferred rows before gather_pending_decisions filters signal out.
-      deferred_keys =
-        profile.id
-        |> Comma.MemberSourceItems.recent_deferred_items(now_ms - 86_400_000, 12)
-        |> Enum.map(& &1.item_key)
-        |> MapSet.new()
-
-      assert deferred_keys == MapSet.new(["deferred_signal_1", "deferred_ordinary_1"])
 
       # 5. Real OpenThread on the same URL as the excluded signal item must NOT be shadowed
       {:ok, %{open: 1}} =
@@ -1341,11 +1439,70 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           "Asia/Shanghai"
         )
 
-      assert MapSet.new(Enum.map(sections.pending_decisions, & &1["url"])) ==
-               MapSet.new([decision_url, deferred_ordinary_url])
-
-      refute deferred_signal_url in Enum.map(sections.pending_decisions, & &1["url"])
+      assert Enum.map(sections.pending_decisions, & &1["url"]) == [decision_url]
       assert Enum.map(sections.open_threads, & &1["url"]) == [signal_url]
+    end
+
+    test "a year-like number beside a verification cue is treated as a code" do
+      {_owner, _workspace, profile, _ctx, _home} = setup_owner_workspace("Asia/Shanghai")
+      now = ~U[2026-12-18 00:00:00.000000Z]
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      profile =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [%{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true}]
+        })
+        |> Repo.update!()
+
+      titles = [
+        "Use 2026 as your MFA code",
+        "2FA code for sign-in: 2026",
+        "Enter 2026 for 2FA",
+        "OTP for sign-in: 2026",
+        "Plan the 2026 rollout"
+      ]
+
+      for {title, index} <- Enum.with_index(titles) do
+        Repo.insert!(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_slack",
+          toolkit: "slack",
+          item_key: "year-#{index}",
+          url: "https://acme.slack.com/archives/C01234567/p179500000#{index}000300",
+          app: "Slack",
+          title: title,
+          excerpt: "",
+          relationship: "mentioned_you",
+          facts: %{},
+          fingerprint: "v3:year-#{index}",
+          baseline: false,
+          attention: %{
+            "outcome" => "quiet",
+            "at" => now_ms - 3_600_000,
+            "assessment" => %{"scope_brief_only" => true}
+          },
+          first_seen_at: now,
+          last_seen_at: now,
+          changed_at: now
+        })
+      end
+
+      Repo.insert!(%MemberSourceState{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        app: "Slack",
+        current_keys: for(index <- 0..4, do: "year-#{index}"),
+        collected_at: now,
+        baseline_at: now,
+        attempted_at: now
+      })
+
+      sections =
+        ProactiveMorningBrief.gather_sections(profile, %{}, now, now_ms, now, "Etc/UTC")
+
+      assert Enum.map(sections.brief_only_items, & &1["title"]) == ["Plan the 2026 rollout"]
     end
 
     test "render_deterministic balances budget across non-empty sections so verbose decisions never crowd out meetings or open_threads" do
@@ -1527,10 +1684,10 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert Enum.any?(sections.pending_decisions, &(&1["url"] == kept_url))
       assert sections.open_threads == []
 
-      # B1 + N5: Feishu openChatId & Gmail fragment only suppress the dismissed item, not siblings;
+      # B1 + N5: Feishu message ID (`om_*`) & Gmail fragment only suppress the dismissed item, not siblings;
       # brief_only_items also excludes desktop-dismissed URLs.
-      feishu_a = "https://applink.feishu.cn/client/chat/open?openChatId=oc_dismissed_a"
-      feishu_b = "https://applink.feishu.cn/client/chat/open?openChatId=oc_kept_b"
+      feishu_a = "https://applink.feishu.cn/client/message/open?id=om_dismissed_a"
+      feishu_b = "https://applink.feishu.cn/client/message/open?id=om_kept_b"
       gmail_a = "https://mail.google.com/mail/u/0/#inbox/msg_dismissed_a"
       gmail_b = "https://mail.google.com/mail/u/0/#inbox/msg_kept_b"
 
@@ -1661,6 +1818,3905 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       refute Enum.any?(sections2.brief_only_items, &(&1["url"] == dismissed_url))
       assert Enum.any?(sections2.brief_only_items, &(&1["url"] == kept_url))
     end
+
+    test "follows owner's most recent typed Home message language over fallback UI locale" do
+      {_owner, workspace, profile, ctx, _home} = setup_owner_workspace("Asia/Shanghai")
+      group_id = ctx.group_id
+      now = ~U[2026-12-18 00:00:00.000000Z]
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack_lang",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      {:ok, _} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack_lang",
+          "slack",
+          [
+            %{
+              "thread_key" => "C09999999:1795000001.000200",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Send updated billing sheet to Lin",
+              "quote" => "I will send the updated billing sheet today",
+              "counterpart" => "Lin",
+              "url" => "https://acme.slack.com/archives/C09999999/p1795000001000200",
+              "due_on" => ~D[2026-12-18],
+              "evidence_at" => DateTime.add(now, -2 * 3_600, :second)
+            }
+          ],
+          now: now
+        )
+
+      # Owner recently typed Chinese in Home even though fallback UI locale is "en".
+      {:ok, _} =
+        SalixIM.RouterConversationInput.append_user_message(group_id, %{
+          "content" => "今天帮我盯一下账单更新"
+        })
+
+      parent = self()
+
+      ctx_fn = fn _group_id, _req_id, payload, _meta ->
+        SystemsRuntime.Proc.send(parent, {:morning_ctx, Jason.decode!(payload.content)})
+        {:ok, %{"message_id" => "ctx-msg-1"}}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-lang-1", trigger: "schedule"},
+                 "en",
+                 now: now,
+                 use_llm: false,
+                 ctx_fn: ctx_fn
+               )
+
+      assert_received {:morning_ctx, router_ctx}
+      assert router_ctx["locale"] == "zh-CN"
+      assert router_ctx["text"] =~ "今日晨报"
+      assert match?([_ | _], router_ctx["open_threads"])
+    end
+  end
+
+  defp assert_held_obligation_waits(name, held_h, after_ms) do
+    {owner, workspace, profile, ctx, home} = setup_owner_workspace("Asia/Shanghai")
+
+    profile =
+      profile
+      |> Ecto.Changeset.change(%{
+        sources: [%{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true}]
+      })
+      |> Repo.update!()
+
+    # 23:00 local: the matter arrives in the night, due in six days.
+    today = DateTime.to_date(SystemsClock.utc_now())
+    night = DateTime.new!(Date.add(today, 1), ~T[15:00:00.000000], "Etc/UTC")
+    SystemsClock.advance(DateTime.diff(night, SystemsClock.utc_now(), :millisecond))
+    night_ms = DateTime.to_unix(night, :millisecond)
+    held_url = "https://acme.slack.com/archives/C01234567/p1795000011000100"
+    prior_url = "https://acme.slack.com/archives/C01234567/p1795000010000100"
+    other_url = "https://acme.slack.com/archives/C01234567/p1795000012000100"
+
+    Repo.insert!(%MemberSourceState{
+      profile_id: profile.id,
+      source_id: "src_slack",
+      toolkit: "slack",
+      app: "Slack",
+      current_keys: ["held"],
+      collected_at: night,
+      baseline_at: night,
+      attempted_at: night
+    })
+
+    record =
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        app: "Slack",
+        item_key: "held",
+        fingerprint: "v3:held",
+        url: held_url,
+        title: "Sign the vendor contract",
+        excerpt: "Legal waits for you",
+        relationship: "mentioned_you",
+        facts: %{},
+        provider_ids: %{"_prior_urls" => [prior_url]},
+        baseline: false,
+        first_seen_at: night,
+        last_seen_at: night,
+        changed_at: night
+      })
+
+    assessment = %{
+      "role" => "act",
+      "link" => "named",
+      "cost" => "",
+      "reversible" => true,
+      "due" => night |> DateTime.add(6 * 86_400, :second) |> DateTime.to_iso8601()
+    }
+
+    item =
+      record
+      |> ProactiveCheck.view(night_ms)
+      |> Map.merge(%{
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Legal waits for a signature",
+        "assessment" => assessment
+      })
+
+    ends_ms = night_ms + held_h * 3_600_000
+
+    if held_h > 24 do
+      {:ok, _} =
+        ConversationServer.configure_proactive_quiet_window(
+          ctx.group_id,
+          home,
+          owner["id"],
+          %{
+            "from_ms" => night_ms - 1_000,
+            "until_ms" => ends_ms,
+            "request_id" => "brief-held-window"
+          }
+        )
+    end
+
+    {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group_id, home)
+
+    assert {:ok, :deferred} =
+             ProactiveCheck.Delivery.dispose(
+               workspace,
+               ctx,
+               home,
+               profile,
+               conversation,
+               item,
+               "Please sign.",
+               night_ms,
+               :free
+             )
+
+    assert [%{kind: "assigned", url: ^held_url}] = OpenThreads.list(profile.id, night)
+    held = Repo.get!(MemberSourceItem, record.id).attention
+    assert held["next_at"] == ends_ms
+
+    {:ok, %{open: 3}} =
+      OpenThreads.record(
+        profile.id,
+        "src_slack",
+        "slack",
+        for {summary, url} <- [{"Moved copy", prior_url}, {"Send the pricing sheet", other_url}] do
+          %{
+            "thread_key" => url,
+            "kind" => "promised",
+            "status" => "open",
+            "summary" => summary,
+            "quote" => summary,
+            "counterpart" => "Lin",
+            "url" => url,
+            "evidence_at" => night
+          }
+        end,
+        now: night
+      )
+
+    newer = if name =~ "60 newer", do: for(n <- 1..60, do: "newer-#{n}"), else: []
+
+    for key <- newer do
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        app: "Slack",
+        item_key: key,
+        fingerprint: "v3:" <> key,
+        url: "https://acme.slack.com/archives/C01234567/" <> key,
+        title: "Unrelated",
+        relationship: "mentioned_you",
+        baseline: false,
+        attention: %{"outcome" => "deferred", "at" => night_ms + 1, "next_at" => ends_ms + 60_000},
+        first_seen_at: night,
+        last_seen_at: night,
+        changed_at: night
+      })
+    end
+
+    SystemsClock.advance(ends_ms + after_ms - SystemsClock.system_time(:millisecond))
+    morning = SystemsClock.utc_now()
+    page = if name =~ "off the latest page", do: [], else: ["held" | newer]
+
+    Repo.update_all(from(s in MemberSourceState, where: s.profile_id == ^profile.id),
+      set: [current_keys: page, collected_at: morning, attempted_at: morning]
+    )
+
+    test_pid = self()
+
+    llm = fn messages, _opts ->
+      SystemsRuntime.Proc.send(test_pid, {:brief_input, inspect(messages, limit: :infinity)})
+      {:error, :unavailable}
+    end
+
+    assert {:ok, :delivered} =
+             ProactiveMorningBrief.maybe_deliver(
+               workspace,
+               profile,
+               %{id: "run-held", trigger: "schedule"},
+               %{},
+               "en",
+               now: morning,
+               llm_fn: llm
+             )
+
+    assert_received {:brief_input, input}
+    {:ok, messages} = Conversations.list_group_conversation_messages(ctx.group_id, home)
+
+    text_of = fn message ->
+      Enum.find(message["content"], &(&1["type"] == "text"))["text"]
+    end
+
+    brief = Enum.find(messages, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+    router_context =
+      Enum.find(
+        messages,
+        &(get_in(&1, ["metadata", "event_type"]) == "proactive_morning_brief_posted")
+      )
+
+    for output <- [input, text_of.(brief), text_of.(router_context)] do
+      assert output =~ "Send the pricing sheet"
+      refute output =~ "Sign the vendor contract"
+      refute output =~ "Moved copy"
+    end
+
+    # The matter is untouched and comes up for its own delivery when the hold ends.
+    assert Repo.get!(MemberSourceItem, record.id).attention == held
+    if after_ms < 0, do: assert(Comma.MemberSourceItems.pending(profile.id, 24) == [])
+    SystemsClock.advance(max(-after_ms, 0) + 1_000)
+    assert [%{id: id}] = Comma.MemberSourceItems.pending(profile.id, 24)
+    assert id == record.id
+  end
+
+  describe "daily ledger review and cross-source open_threads closure" do
+    test "closes grounded open_threads from pool + Home handled activity, rejects hallucinated/older/corrected closures, and omits closed threads from deterministic fallback" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("Asia/Shanghai")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      pr_url = "https://github.com/acme/app/pull/42"
+      home_url = "https://acme.slack.com/archives/C01/p1795000009000100"
+      old_url = "https://github.com/acme/app/pull/10"
+
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github), now)
+
+      # Newer pool activity (merged PR) + older pool activity + untrusted + OTP negative controls
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "pr_42",
+        url: pr_url,
+        app: "GitHub",
+        title: "PR #42 merged: Q4 pricing sheet",
+        excerpt: "Merged to main by Ian",
+        relationship: "your_pull_request",
+        facts: %{
+          "state" => "merged",
+          "updated_at" => DateTime.to_iso8601(DateTime.add(now, -2 * 3_600, :second))
+        },
+        fingerprint: "v3:pr42",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => now_ms - 2 * 3_600_000},
+        first_seen_at: DateTime.add(now, -2 * 3_600, :second),
+        last_seen_at: DateTime.add(now, -2 * 3_600, :second),
+        changed_at: DateTime.add(now, -2 * 3_600, :second)
+      })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "pr_10_old",
+        url: old_url,
+        app: "GitHub",
+        title: "Old PR #10 merged",
+        excerpt: "Older than the thread evidence",
+        relationship: "your_pull_request",
+        facts: %{
+          "state" => "merged",
+          "updated_at" => DateTime.to_iso8601(DateTime.add(now, -10 * 3_600, :second))
+        },
+        fingerprint: "v3:pr10",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => now_ms - 10 * 3_600_000},
+        first_seen_at: DateTime.add(now, -10 * 3_600, :second),
+        last_seen_at: DateTime.add(now, -10 * 3_600, :second),
+        changed_at: DateTime.add(now, -10 * 3_600, :second)
+      })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        item_key: "otp_activity",
+        url: "https://acme.slack.com/archives/C01/p1795000099000100",
+        app: "Slack",
+        title: "Your login verification code is 998-112",
+        excerpt: "Use 998-112 to sign in",
+        relationship: "direct_message_to_you",
+        facts: %{},
+        fingerprint: "v3:otp998",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000},
+        first_seen_at: DateTime.add(now, -3_600, :second),
+        last_seen_at: DateTime.add(now, -3_600, :second),
+        changed_at: DateTime.add(now, -3_600, :second)
+      })
+
+      # Home handled entry (within 48h)
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "present",
+          "key" => MailInteraction.key("src_slack", "t_handled_contract"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "channel" => "slack",
+          "thread_id" => "t_handled_contract",
+          "message_id" => "m_handled_contract",
+          "subject" => "Signed vendor contract",
+          "text" => "Signed vendor contract",
+          "source_url" => home_url,
+          "automatic" => true,
+          "urgency" => "high",
+          "pool" => "ordinary",
+          "request_id" => "req-handled-present"
+        })
+
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "handled",
+          "key" => MailInteraction.key("src_slack", "t_handled_contract"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "generation" => 1,
+          "resolution" => %{"summary" => "Owner signed and returned contract", "url" => home_url},
+          "request_id" => "req-handled-resolve"
+        })
+
+      SystemsClock.advance(60_000)
+      now = SystemsClock.utc_now()
+      today = DateTime.to_date(now)
+
+      # Seed 5 open threads: 2 valid closures, 1 user-corrected (protected), 1 newer than evidence, 1 fake URL
+      {:ok, %{open: 5}} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_pool",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Merge Q4 pricing PR",
+              "quote" => "Will merge PR #42",
+              "counterpart" => "Ian",
+              "url" => "https://acme.slack.com/archives/C01/p1795000001000100",
+              "due_on" => today,
+              "evidence_at" => DateTime.add(now, -20 * 3_600, :second)
+            },
+            %{
+              "thread_key" => "C01:t_home",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Sign vendor contract",
+              "quote" => "I'll sign it",
+              "counterpart" => "Legal",
+              "url" => "https://acme.slack.com/archives/C01/p1795000002000100",
+              "due_on" => today,
+              "evidence_at" => DateTime.add(now, -12 * 3_600, :second)
+            },
+            %{
+              "thread_key" => "C01:t_corrected",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "User-corrected open thread",
+              "quote" => "Keep this open",
+              "counterpart" => "Maya",
+              "url" => "https://acme.slack.com/archives/C01/p1795000003000100",
+              "due_on" => today,
+              "evidence_at" => DateTime.add(now, -20 * 3_600, :second)
+            },
+            %{
+              "thread_key" => "C01:t_newer_than_ev",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "New promise after old PR",
+              "quote" => "Follow up on PR #10",
+              "counterpart" => "Leo",
+              "url" => "https://acme.slack.com/archives/C01/p1795000004000100",
+              "due_on" => today,
+              "evidence_at" => DateTime.add(now, -1 * 3_600, :second)
+            },
+            %{
+              "thread_key" => "C01:t_fake_url",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Send board slides",
+              "quote" => "Will send slides",
+              "counterpart" => "Sam",
+              "url" => "https://acme.slack.com/archives/C01/p1795000005000100",
+              "due_on" => today,
+              "evidence_at" => DateTime.add(now, -20 * 3_600, :second)
+            }
+          ],
+          now: now
+        )
+
+      threads_by_key =
+        OpenThreads.list(profile.id, now)
+        |> Map.new(&{&1.thread_key, &1})
+
+      # Mark t_corrected as user-corrected
+      corrected_ts = DateTime.add(now, -3_600, :second)
+
+      Repo.update_all(
+        from(t in Comma.Data.OpenThread, where: t.id == ^threads_by_key["C01:t_corrected"].id),
+        set: [corrected_at: corrected_ts]
+      )
+
+      test_pid = self()
+
+      # Return valid closes + invalid closes + a smuggled URL in message so deterministic fallback runs
+      llm = fn messages, _opts ->
+        user_payload =
+          messages
+          |> Enum.find(&(&1.role == "user"))
+          |> Map.fetch!(:content)
+          |> Jason.decode!()
+
+        SystemsRuntime.Proc.send(test_pid, {:brief_payload, user_payload})
+
+        {:ok,
+         %{
+           "message" => "Bad [link](https://evil.invalid/phish)",
+           "closes" => [
+             %{
+               "id" => threads_by_key["C01:t_pool"].id,
+               "reason" => "PR #42 merged",
+               "evidence_url" => pr_url
+             },
+             %{
+               "id" => threads_by_key["C01:t_home"].id,
+               "reason" => "Handled in Home",
+               "evidence_url" => home_url
+             },
+             %{
+               "id" => threads_by_key["C01:t_corrected"].id,
+               "reason" => "Should be blocked by corrected_at",
+               "evidence_url" => pr_url
+             },
+             %{
+               "id" => threads_by_key["C01:t_newer_than_ev"].id,
+               "reason" => "Older evidence should be rejected",
+               "evidence_url" => old_url
+             },
+             %{
+               "id" => threads_by_key["C01:t_fake_url"].id,
+               "reason" => "Hallucinated URL",
+               "evidence_url" => "https://github.com/acme/app/pull/99999"
+             }
+           ]
+         }}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-ledger-close", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      assert_received {:brief_payload, payload}
+      activity_urls = Enum.map(payload["recentActivity"], & &1["url"])
+      assert pr_url in activity_urls
+      assert home_url in activity_urls
+      refute Enum.any?(payload["recentActivity"], &String.contains?(&1["title"] || "", "998-112"))
+
+      # Verify DB state: only the 2 grounded uncorrected threads were resolved, and corrected_at stayed nil
+      reloaded =
+        Repo.all(from(t in Comma.Data.OpenThread, where: t.profile_id == ^profile.id))
+        |> Map.new(&{&1.thread_key, &1})
+
+      assert reloaded["C01:t_pool"].status == "resolved"
+      assert is_nil(reloaded["C01:t_pool"].corrected_at)
+
+      assert reloaded["C01:t_home"].status == "resolved"
+      assert is_nil(reloaded["C01:t_home"].corrected_at)
+
+      assert reloaded["C01:t_corrected"].status == "open"
+      assert reloaded["C01:t_corrected"].corrected_at == corrected_ts
+
+      assert reloaded["C01:t_newer_than_ev"].status == "open"
+      assert reloaded["C01:t_fake_url"].status == "open"
+
+      # Deterministic fallback and router_context MUST NOT mention closed threads
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+      refute brief_text =~ "Merge Q4 pricing PR"
+      refute brief_text =~ "Sign vendor contract"
+      refute brief_text =~ "evil.invalid"
+      assert brief_text =~ "User-corrected open thread"
+      assert brief_text =~ "Send board slides"
+
+      ctx_event =
+        Enum.find(
+          msgs,
+          &(get_in(&1, ["metadata", "event_type"]) == "proactive_morning_brief_posted")
+        )
+
+      ctx_text = Enum.find(ctx_event["content"], &(&1["type"] == "text"))["text"]
+      refute ctx_text =~ "Merge Q4 pricing PR"
+      refute ctx_text =~ "Sign vendor contract"
+    end
+
+    test "returns {:ok, :empty} and posts no brief when verified closures empty all four sections" do
+      {_owner, workspace, profile, _ctx, home} = setup_owner_workspace("Asia/Shanghai")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      pr_url = "https://github.com/acme/app/pull/88"
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github), now)
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "pr_88",
+        url: pr_url,
+        app: "GitHub",
+        title: "PR #88 merged: release notes",
+        excerpt: "Merged",
+        relationship: "your_pull_request",
+        facts: %{
+          "state" => "merged",
+          "updated_at" => DateTime.to_iso8601(DateTime.add(now, -3_600, :second))
+        },
+        fingerprint: "v3:pr88",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000},
+        first_seen_at: DateTime.add(now, -3_600, :second),
+        last_seen_at: DateTime.add(now, -3_600, :second),
+        changed_at: DateTime.add(now, -3_600, :second)
+      })
+
+      {:ok, %{open: 1}} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_only",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Ship release notes PR",
+              "quote" => "Will merge today",
+              "counterpart" => "Ian",
+              "url" => "https://acme.slack.com/archives/C01/p1795000010000100",
+              "due_on" => ~D[2026-12-18],
+              "evidence_at" => DateTime.add(now, -10 * 3_600, :second)
+            }
+          ],
+          now: now
+        )
+
+      [only_thread] = OpenThreads.list(profile.id, now)
+
+      llm = fn _messages, _opts ->
+        {:ok,
+         %{
+           "message" => "",
+           "closes" => [
+             %{"id" => only_thread.id, "reason" => "Merged in PR #88", "evidence_url" => pr_url}
+           ]
+         }}
+      end
+
+      assert {:ok, :empty} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-close-all", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      reloaded = Repo.get!(Comma.Data.OpenThread, only_thread.id)
+      assert reloaded.status == "resolved"
+      assert is_nil(reloaded.corrected_at)
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+      refute Enum.any?(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+    end
+
+    test "does not apply closures if a used source is disabled mid-polish" do
+      {_owner, workspace, profile, _ctx, _home} = setup_owner_workspace("Asia/Shanghai")
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      pr_url = "https://github.com/acme/app/pull/89"
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github), now)
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "pr_89",
+        url: pr_url,
+        app: "GitHub",
+        title: "PR #89 merged",
+        excerpt: "Merged",
+        relationship: "your_pull_request",
+        facts: %{
+          "state" => "merged",
+          "updated_at" => DateTime.to_iso8601(DateTime.add(now, -3_600, :second))
+        },
+        fingerprint: "v3:pr89",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000},
+        first_seen_at: DateTime.add(now, -3_600, :second),
+        last_seen_at: DateTime.add(now, -3_600, :second),
+        changed_at: DateTime.add(now, -3_600, :second)
+      })
+
+      {:ok, %{open: 1}} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_mid_disable",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Ship PR #89",
+              "quote" => "Will merge",
+              "counterpart" => "Ian",
+              "url" => "https://acme.slack.com/archives/C01/p1795000011000100",
+              "due_on" => ~D[2026-12-18],
+              "evidence_at" => DateTime.add(now, -10 * 3_600, :second)
+            }
+          ],
+          now: now
+        )
+
+      [thread] = OpenThreads.list(profile.id, now)
+      test_pid = self()
+
+      llm = fn messages, _opts ->
+        payload = Jason.decode!(List.last(messages).content)
+        send(test_pid, {:mid_disable_payload, payload})
+
+        # Disable ONLY the evidence source (src_github), keeping src_slack enabled
+        Repo.get!(Comma.Data.RecommendationProfile, profile.id)
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update!()
+
+        {:ok,
+         %{
+           "message" => "",
+           "closes" => [
+             %{"id" => thread.id, "reason" => "Merged", "evidence_url" => pr_url}
+           ]
+         }}
+      end
+
+      assert {:ok, :skipped} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-mid-disable", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      assert_received {:mid_disable_payload, payload}
+      assert pr_url in Enum.map(payload["recentActivity"], & &1["url"])
+      assert Repo.get!(Comma.Data.OpenThread, thread.id).status == "open"
+    end
+
+    test "blocks self-ref/future/draft/dismissed/pending/OTP-in-reason evidence, prevents late T2 reopen, handles concurrent dismiss, and unifies exposed set" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("Asia/Shanghai")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github), now)
+
+      t1 = DateTime.add(now, -20 * 3_600, :second)
+      t2 = DateTime.add(now, -10 * 3_600, :second)
+      t3 = DateTime.add(now, -2 * 3_600, :second)
+
+      self_url = "https://acme.slack.com/archives/C01/p1795000020000100"
+      future_url = "https://github.com/acme/app/pull/501"
+      draft_url = "https://github.com/acme/app/pull/502"
+      valid_close_url = "https://github.com/acme/app/pull/503"
+      dismissed_home_url = "https://acme.slack.com/archives/C01/p1795000021000100"
+      otp_reason_url = "https://acme.slack.com/archives/C01/p1795000022000100"
+
+      # Same-timestamp seen item at thread's own URL (must NOT self-close)
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        item_key: "self_ref",
+        url: self_url,
+        app: "Slack",
+        title: "Self-ref thread message",
+        excerpt: "I will handle this",
+        relationship: "mentioned_you",
+        facts: %{"messageTimestamp" => DateTime.to_iso8601(t1)},
+        fingerprint: "v3:selfref",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(t1, :millisecond)},
+        first_seen_at: t1,
+        last_seen_at: t1,
+        changed_at: t1
+      })
+
+      # Future timestamp item (must be filtered out)
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "future_pr",
+        url: future_url,
+        app: "GitHub",
+        title: "Future PR #501",
+        excerpt: "From the future",
+        relationship: "your_pull_request",
+        facts: %{"updated_at" => DateTime.to_iso8601(DateTime.add(now, 3_600, :second))},
+        fingerprint: "v3:future",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => now_ms},
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+      # Draft PR item (must be filtered out)
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "draft_pr",
+        url: draft_url,
+        app: "GitHub",
+        title: "Draft PR #502",
+        excerpt: "WIP",
+        relationship: "your_pull_request",
+        facts: %{"draft" => true},
+        fingerprint: "v3:draft",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000},
+        first_seen_at: t3,
+        last_seen_at: t3,
+        changed_at: t3
+      })
+
+      # Valid newer PR item at T3
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "valid_pr",
+        url: valid_close_url,
+        app: "GitHub",
+        title: "PR #503 merged: API migration",
+        excerpt: "Merged to main",
+        relationship: "your_pull_request",
+        facts: %{"state" => "merged", "updated_at" => DateTime.to_iso8601(t3)},
+        fingerprint: "v3:valid503",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(t3, :millisecond)},
+        first_seen_at: t3,
+        last_seen_at: t3,
+        changed_at: t3
+      })
+
+      # Home handled entries: one dismissed (must be excluded), one with OTP in decision.reason (must be excluded)
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "present",
+          "key" => MailInteraction.key("src_slack", "t_home_dismissed"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "channel" => "slack",
+          "thread_id" => "t_home_dismissed",
+          "message_id" => "m_home_dismissed",
+          "subject" => "Dismissed card",
+          "text" => "Dismissed card",
+          "source_url" => dismissed_home_url,
+          "automatic" => true,
+          "urgency" => "normal",
+          "pool" => "ordinary",
+          "request_id" => "req-dismiss-present"
+        })
+
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "handled",
+          "key" => MailInteraction.key("src_slack", "t_home_dismissed"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "generation" => 1,
+          "resolution" => %{"kind" => "card_dismissed", "url" => dismissed_home_url},
+          "request_id" => "req-dismiss-resolve"
+        })
+
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "present",
+          "key" => MailInteraction.key("src_slack", "t_home_otp_reason"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "channel" => "slack",
+          "thread_id" => "t_home_otp_reason",
+          "message_id" => "m_home_otp_reason",
+          "subject" => "Account alert",
+          "text" => "Account alert",
+          "source_url" => otp_reason_url,
+          "automatic" => true,
+          "urgency" => "high",
+          "pool" => "ordinary",
+          "decision" => "interrupt",
+          "reason" => "Your verification code is 774-209",
+          "request_id" => "req-otp-reason-present"
+        })
+
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "notify",
+          "key" => MailInteraction.key("src_slack", "t_home_otp_reason"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "generation" => 1,
+          "reason" => "Your verification code is 774-209",
+          "request_id" => "req-otp-reason-notify"
+        })
+
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "handled",
+          "key" => MailInteraction.key("src_slack", "t_home_otp_reason"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "generation" => 1,
+          "resolution" => %{"url" => otp_reason_url},
+          "request_id" => "req-otp-reason-resolve"
+        })
+
+      SystemsClock.advance(60_000)
+      now = SystemsClock.utc_now()
+      today = DateTime.to_date(now)
+
+      # Seed 3 open threads: one closed validly at T3, one self-ref target, one concurrently dismissed during llm_fn
+      {:ok, %{open: 3}} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_close_t3",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Ship API migration PR",
+              "quote" => "Will merge PR #503",
+              "counterpart" => "Ian",
+              "url" => "https://acme.slack.com/archives/C01/p1795000023000100",
+              "due_on" => today,
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:t_self_ref",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Handle self-ref task",
+              "quote" => "I will handle this",
+              "counterpart" => "Maya",
+              "url" => self_url,
+              "due_on" => today,
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:t_concurrent_dismiss",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Concurrent dismissed promise",
+              "quote" => "Will check later",
+              "counterpart" => "Leo",
+              "url" => "https://acme.slack.com/archives/C01/p1795000024000100",
+              "due_on" => today,
+              "evidence_at" => t1
+            }
+          ],
+          now: now
+        )
+
+      threads_by_key =
+        OpenThreads.list(profile.id, now) |> Map.new(&{&1.thread_key, &1})
+
+      test_pid = self()
+
+      llm = fn messages, _opts ->
+        user_payload =
+          messages
+          |> Enum.find(&(&1.role == "user"))
+          |> Map.fetch!(:content)
+          |> Jason.decode!()
+
+        SystemsRuntime.Proc.send(test_pid, {:r1_brief_payload, user_payload})
+
+        # Concurrently dismiss t_concurrent_dismiss while LLM is running
+        Repo.update_all(
+          from(t in Comma.Data.OpenThread,
+            where: t.id == ^threads_by_key["C01:t_concurrent_dismiss"].id
+          ),
+          set: [status: "dismissed", corrected_at: now]
+        )
+
+        {:ok,
+         %{
+           "message" =>
+             "Remaining: [Concurrent dismissed](https://acme.slack.com/archives/C01/p1795000024000100) and [Self-ref](#{self_url})",
+           "closes" => [
+             %{
+               "id" => threads_by_key["C01:t_close_t3"].id,
+               "reason" => "Merged PR #503",
+               "evidence_url" => valid_close_url
+             },
+             %{
+               "id" => threads_by_key["C01:t_self_ref"].id,
+               "reason" => "Self-reference should fail",
+               "evidence_url" => self_url
+             }
+           ]
+         }}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r1-hardening", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      assert_received {:r1_brief_payload, payload}
+      act_urls = Enum.map(payload["recentActivity"], & &1["url"])
+      assert valid_close_url in act_urls
+      refute future_url in act_urls
+      refute draft_url in act_urls
+      refute dismissed_home_url in act_urls
+      refute otp_reason_url in act_urls
+
+      # Self-ref thread stayed open; valid T3 thread resolved AND advanced evidence_at to T3
+      closed_row = Repo.get!(Comma.Data.OpenThread, threads_by_key["C01:t_close_t3"].id)
+      assert closed_row.status == "resolved"
+      assert is_nil(closed_row.corrected_at)
+      assert DateTime.compare(closed_row.evidence_at, t3) == :eq
+
+      assert Repo.get!(Comma.Data.OpenThread, threads_by_key["C01:t_self_ref"].id).status ==
+               "open"
+
+      # Late T2 open record MUST NOT reopen the thread closed at T3!
+      {:ok, _} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_close_t3",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Ship API migration PR",
+              "quote" => "Late T2 replay",
+              "counterpart" => "Ian",
+              "url" => "https://acme.slack.com/archives/C01/p1795000023000100",
+              "evidence_at" => t2
+            }
+          ],
+          now: now
+        )
+
+      assert Repo.get!(Comma.Data.OpenThread, threads_by_key["C01:t_close_t3"].id).status ==
+               "resolved"
+
+      # Concurrently dismissed thread MUST NOT appear in final delivered text or router_context
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+      refute brief_text =~ "Concurrent dismissed"
+      assert brief_text =~ "Handle self-ref task"
+    end
+
+    test "blocks projected drafts, Outlook events, OTP URLs, stale updates, reverted Home entries, and forces deterministic re-render" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("UTC")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_outlook",
+              "toolkit" => "outlook",
+              "appId" => "outlook",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github src_outlook), now)
+
+      t1 = DateTime.add(now, -6 * 3_600, :second)
+      t2 = DateTime.add(now, -2 * 3_600, :second)
+      t2_iso = DateTime.to_iso8601(t2)
+
+      # Verify real RecommendationMemberSelection projection preserves GitHub draft: true
+      draft_url = "https://github.com/acme/app/pull/701"
+
+      [projected_draft] =
+        Comma.RecommendationMemberSelection.candidates(%{
+          prepared_at: now,
+          references: %{
+            "ref_draft_701" => %{"sourceId" => "src_github", "href" => draft_url}
+          },
+          sources: %{
+            "github" => %{
+              "sourceId" => "src_github",
+              "toolkit" => "github",
+              "data" => %{
+                "issues" => [
+                  %{
+                    "id" => 701,
+                    "number" => 701,
+                    "title" => "WIP real draft PR",
+                    "html_url" => draft_url,
+                    "state" => "open",
+                    "draft" => true,
+                    "updated_at" => t2_iso
+                  }
+                ]
+              }
+            }
+          }
+        })
+
+      assert projected_draft["facts"]["draft"] == true
+
+      # Insert negative-control pool items: real projected draft, Outlook event, dismissed, no external timestamp, OTP URL
+      for attrs <- [
+            %{
+              source_id: "src_github",
+              toolkit: "github",
+              item_key: "pr_draft_701",
+              url: projected_draft["url"],
+              app: "GitHub",
+              title: projected_draft["title"],
+              excerpt: projected_draft["excerpt"] || "WIP",
+              relationship: projected_draft["relationship"] || "your_pull_request",
+              facts: projected_draft["facts"],
+              fingerprint: "v3:draft701",
+              attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000}
+            },
+            %{
+              source_id: "src_outlook",
+              toolkit: "outlook",
+              item_key: "outlook_ev_1",
+              url: "https://outlook.office.com/calendar/item/ev1",
+              app: "Outlook",
+              title: "Weekly sync",
+              excerpt: "Calendar event",
+              relationship: "invited_you",
+              facts: %{"kind" => "event", "updated_at" => t2_iso},
+              fingerprint: "v3:outev1",
+              attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000}
+            },
+            %{
+              source_id: "src_github",
+              toolkit: "github",
+              item_key: "dismissed_pr",
+              url: "https://github.com/acme/app/pull/702",
+              app: "GitHub",
+              title: "Dismissed PR #702",
+              excerpt: "Merged",
+              relationship: "your_pull_request",
+              facts: %{"state" => "merged", "updated_at" => t2_iso},
+              fingerprint: "v3:dis702",
+              attention: %{"outcome" => "dismissed", "at" => now_ms - 3_600_000}
+            },
+            %{
+              source_id: "src_github",
+              toolkit: "github",
+              item_key: "no_ts_pr",
+              url: "https://github.com/acme/app/pull/703",
+              app: "GitHub",
+              title: "No external ts PR #703",
+              excerpt: "Merged",
+              relationship: "your_pull_request",
+              facts: %{"state" => "merged"},
+              fingerprint: "v3:nots703",
+              attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000}
+            },
+            %{
+              source_id: "src_slack",
+              toolkit: "slack",
+              item_key: "otp_url_item",
+              url: "https://acme.example.com/login?otp=847291",
+              app: "Slack",
+              title: "Sign in link",
+              excerpt: "Click to continue",
+              relationship: "direct_message_to_you",
+              facts: %{"updated_at" => t2_iso},
+              fingerprint: "v3:otpurl",
+              attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000}
+            },
+            %{
+              source_id: "src_github",
+              toolkit: "github",
+              item_key: "valid_pr_704",
+              url: "https://github.com/acme/app/pull/704",
+              app: "GitHub",
+              title: "PR #704 merged: billing fix",
+              excerpt: "Merged",
+              relationship: "your_pull_request",
+              facts: %{"state" => "merged", "updated_at" => t2_iso},
+              fingerprint: "v3:pr704",
+              attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000}
+            },
+            # Also a brief_only item sharing the exact URL of the thread that will be closed
+            %{
+              source_id: "src_slack",
+              toolkit: "slack",
+              item_key: "brief_dup_closed",
+              url: "https://acme.slack.com/archives/C01/p1795000070000100",
+              app: "Slack",
+              title: "Ship billing fix PR",
+              excerpt: "Reminder",
+              relationship: "mentioned_you",
+              facts: %{"updated_at" => DateTime.to_iso8601(t1)},
+              fingerprint: "v3:briefdup",
+              attention: %{
+                "outcome" => "briefing",
+                "at" => now_ms - 3_600_000,
+                "assessment" => %{
+                  "scope_brief_only" => true,
+                  "scope_label" => "#eng"
+                }
+              }
+            }
+          ] do
+        Repo.insert!(
+          Map.merge(
+            %MemberSourceItem{
+              profile_id: profile.id,
+              baseline: false,
+              first_seen_at: t2,
+              last_seen_at: t2,
+              changed_at: t2
+            },
+            attrs
+          )
+        )
+      end
+
+      Repo.update_all(
+        from(s in Comma.Data.MemberSourceState,
+          where: s.profile_id == ^profile.id and s.source_id == "src_slack"
+        ),
+        set: [current_keys: ["brief_dup_closed"]]
+      )
+
+      # Verify brief_dup_closed is genuinely eligible as a brief_only item before dedupe/closure
+      assert Enum.any?(
+               Comma.MemberSourceItems.recent_brief_only_items(
+                 profile.id,
+                 now_ms - 86_400_000,
+                 8
+               ),
+               &(&1.item_key == "brief_dup_closed")
+             )
+
+      # Home handled entry that will be reverted to active during llm_fn
+      reverted_home_key = MailInteraction.key("src_slack", "t_revert_home")
+      reverted_home_url = "https://acme.slack.com/archives/C01/p1795000071000100"
+
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "present",
+          "key" => reverted_home_key,
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "channel" => "slack",
+          "thread_id" => "t_revert_home",
+          "message_id" => "m_rev_1",
+          "subject" => "Reverted Home item",
+          "text" => "Reverted Home item",
+          "source_url" => reverted_home_url,
+          "automatic" => true,
+          "urgency" => "normal",
+          "pool" => "ordinary",
+          "request_id" => "req-rev-present-1"
+        })
+
+      {:ok, handled_rev_entry} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "handled",
+          "key" => reverted_home_key,
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "generation" => 1,
+          "resolution" => %{"summary" => "Done", "url" => reverted_home_url},
+          "request_id" => "req-rev-handled-1"
+        })
+
+      {:ok, %{open: 3}} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_close_rerender",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Ship billing fix PR",
+              "quote" => "Will merge",
+              "counterpart" => "Ian",
+              "url" => "https://acme.slack.com/archives/C01/p1795000070000100",
+              "due_on" => ~D[2026-12-20],
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:t_stale_updated",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Thread updated mid-polish",
+              "quote" => "Initial quote",
+              "counterpart" => "Ada",
+              "url" => "https://acme.slack.com/archives/C01/p1795000072000100",
+              "due_on" => ~D[2026-12-21],
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:t_home_reverted",
+              "kind" => "assigned",
+              "status" => "open",
+              "summary" => "Thread relying on reverted Home item",
+              "quote" => "Assigned",
+              "counterpart" => "Lin",
+              "url" => "https://acme.slack.com/archives/C01/p1795000073000100",
+              "due_on" => ~D[2026-12-21],
+              "evidence_at" => t1
+            }
+          ],
+          now: now
+        )
+
+      threads_by_key =
+        OpenThreads.list(profile.id) |> Map.new(&{&1.thread_key, &1})
+
+      test_pid = self()
+
+      llm = fn messages, _opts ->
+        payload = Jason.decode!(List.last(messages).content)
+        send(test_pid, {:r2_payload, payload})
+
+        # 1. Update t_stale_updated's changed_at mid-polish (same evidence_at, newer changed_at)
+        Repo.update_all(
+          from(t in Comma.Data.OpenThread,
+            where: t.id == ^threads_by_key["C01:t_stale_updated"].id
+          ),
+          set: [changed_at: DateTime.add(now, 30, :second)]
+        )
+
+        # 2. Revert the Home entry from handled back to active mid-polish
+        {:ok, _} =
+          ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+            "action" => "present",
+            "key" => reverted_home_key,
+            "generation" => handled_rev_entry["generation"],
+            "owner_id" => owner["id"],
+            "account_id" => "src_slack",
+            "channel" => "slack",
+            "thread_id" => "t_revert_home",
+            "message_id" => "m_rev_2",
+            "subject" => "Reverted Home item",
+            "text" => "Back to active",
+            "source_url" => reverted_home_url,
+            "automatic" => true,
+            "urgency" => "normal",
+            "pool" => "ordinary",
+            "request_id" => "req-rev-present-2"
+          })
+
+        # Return prose that still nags about the closed item + attempts all 3 closures
+        {:ok,
+         %{
+           "message" =>
+             "**Open threads**\n- STILL NAGGING: [Ship billing fix PR](https://acme.slack.com/archives/C01/p1795000070000100)\n- [Thread updated mid-polish](https://acme.slack.com/archives/C01/p1795000072000100)",
+           "closes" => [
+             %{
+               "id" => threads_by_key["C01:t_close_rerender"].id,
+               "reason" => "Merged in PR #704",
+               "evidence_url" => "https://github.com/acme/app/pull/704"
+             },
+             %{
+               "id" => threads_by_key["C01:t_stale_updated"].id,
+               "reason" => "Stale snapshot",
+               "evidence_url" => "https://github.com/acme/app/pull/704"
+             },
+             %{
+               "id" => threads_by_key["C01:t_home_reverted"].id,
+               "reason" => "Home was handled",
+               "evidence_url" => reverted_home_url
+             }
+           ]
+         }}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r2-guards", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      assert_received {:r2_payload, payload}
+      act_urls = Enum.map(payload["recentActivity"], & &1["url"])
+      assert "https://github.com/acme/app/pull/704" in act_urls
+      refute "https://github.com/acme/app/pull/701" in act_urls
+      refute "https://outlook.office.com/calendar/item/ev1" in act_urls
+      refute "https://github.com/acme/app/pull/702" in act_urls
+      refute "https://github.com/acme/app/pull/703" in act_urls
+      refute "https://acme.example.com/login?otp=847291" in act_urls
+
+      # Only t_close_rerender closed; stale-updated and home-reverted stayed open
+      assert Repo.get!(Comma.Data.OpenThread, threads_by_key["C01:t_close_rerender"].id).status ==
+               "resolved"
+
+      assert Repo.get!(Comma.Data.OpenThread, threads_by_key["C01:t_stale_updated"].id).status ==
+               "open"
+
+      assert Repo.get!(Comma.Data.OpenThread, threads_by_key["C01:t_home_reverted"].id).status ==
+               "open"
+
+      # Closure forced deterministic re-render AND stripped matching URL from brief_only_items
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+      refute brief_text =~ "STILL NAGGING"
+      refute brief_text =~ "Ship billing fix PR"
+      assert brief_text =~ "Thread updated mid-polish"
+      assert brief_text =~ "Thread relying on reverted Home item"
+    end
+
+    test "re-reads all sections after llm_fn, enforces live pool locks, merges GitHub drafts, and blocks #fragment OTP URLs" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("UTC")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github), now)
+
+      t1 = DateTime.add(now, -6 * 3_600, :second)
+      t2 = DateTime.add(now, -2 * 3_600, :second)
+      t2_iso = DateTime.to_iso8601(t2)
+
+      # 1. R3 #8: Upstream RecommendationOAuthSource -> RecommendationMemberSelection -> Morning Brief
+      #    mention comes BEFORE authored (without draft on mention), while authored carries draft: true;
+      #    assigned and review_items carry draft: true directly.
+      mention_pr_url = "https://github.com/acme/app/pull/801"
+      assigned_pr_url = "https://github.com/acme/app/pull/802"
+      review_pr_url = "https://github.com/acme/app/pull/803"
+
+      mention_item =
+        CommaWeb.RecommendationOAuthSource.github_mention(
+          %{
+            "id" => 801,
+            "number" => 801,
+            "title" => "Mentioned draft PR",
+            "html_url" => mention_pr_url,
+            "state" => "open",
+            "updated_at" => t2_iso,
+            "pull_request" => %{}
+          },
+          %{
+            "id" => 8010,
+            "html_url" => "#{mention_pr_url}#issuecomment-8010",
+            "body" => "@owner please look",
+            "user" => %{"login" => "teammate"}
+          }
+        )
+
+      oauth_data =
+        CommaWeb.RecommendationOAuthSource.github_items(
+          42,
+          [
+            %{
+              "id" => 802,
+              "number" => 802,
+              "title" => "Assigned draft PR",
+              "html_url" => assigned_pr_url,
+              "state" => "open",
+              "draft" => true,
+              "updated_at" => t2_iso,
+              "pull_request" => %{},
+              "assignees" => [%{"id" => 42}]
+            }
+          ],
+          [
+            %{
+              "id" => 803,
+              "number" => 803,
+              "title" => "Review draft PR",
+              "html_url" => review_pr_url,
+              "state" => "open",
+              "draft" => true,
+              "updated_at" => t2_iso,
+              "pull_request" => %{}
+            }
+          ],
+          [mention_item],
+          [
+            %{
+              "id" => 801,
+              "number" => 801,
+              "title" => "Mentioned draft PR",
+              "html_url" => mention_pr_url,
+              "state" => "open",
+              "draft" => true,
+              "updated_at" => t2_iso,
+              "pull_request" => %{},
+              "memberRelation" => "authored_by_you"
+            }
+          ],
+          []
+        )
+
+      projected_drafts =
+        Comma.RecommendationMemberSelection.candidates(%{
+          prepared_at: now,
+          references: %{
+            "r1" => %{"sourceId" => "src_github", "href" => "#{mention_pr_url}#issuecomment-8010"},
+            "r2" => %{"sourceId" => "src_github", "href" => assigned_pr_url},
+            "r3" => %{"sourceId" => "src_github", "href" => review_pr_url}
+          },
+          sources: %{
+            "github" => %{
+              "sourceId" => "src_github",
+              "toolkit" => "github",
+              "data" => oauth_data
+            }
+          }
+        })
+
+      assert MapSet.new(Enum.map(projected_drafts, & &1["url"])) ==
+               MapSet.new([
+                 "#{mention_pr_url}#issuecomment-8010",
+                 assigned_pr_url,
+                 review_pr_url
+               ])
+
+      assert Enum.all?(projected_drafts, &(&1["facts"]["draft"] == true))
+
+      for {cand, idx} <- Enum.with_index(projected_drafts, 1) do
+        Repo.insert!(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_github",
+          toolkit: "github",
+          item_key: "oauth_draft_#{idx}",
+          url: cand["url"],
+          app: "GitHub",
+          title: cand["title"],
+          excerpt: cand["excerpt"] || "WIP",
+          relationship: cand["relationship"] || "your_pull_request",
+          facts: cand["facts"],
+          fingerprint: "v3:oauth_draft_#{idx}",
+          baseline: false,
+          attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000},
+          first_seen_at: t2,
+          last_seen_at: t2,
+          changed_at: t2
+        })
+      end
+
+      # 2. R3 #9: Pool items that mutate mid-polish to quiet+code=true and dismissed
+      code_ev_url = "https://github.com/acme/app/pull/804"
+      dismissed_ev_url = "https://github.com/acme/app/pull/805"
+
+      code_ev_item =
+        Repo.insert!(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_github",
+          toolkit: "github",
+          item_key: "pr_turns_code",
+          url: code_ev_url,
+          app: "GitHub",
+          title: "PR #804 merged",
+          excerpt: "Merged",
+          relationship: "your_pull_request",
+          facts: %{"state" => "merged", "updated_at" => t2_iso},
+          fingerprint: "v3:pr804",
+          baseline: false,
+          attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000},
+          first_seen_at: t2,
+          last_seen_at: t2,
+          changed_at: t2
+        })
+
+      dismissed_ev_item =
+        Repo.insert!(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_github",
+          toolkit: "github",
+          item_key: "pr_turns_dismissed",
+          url: dismissed_ev_url,
+          app: "GitHub",
+          title: "PR #805 merged",
+          excerpt: "Merged",
+          relationship: "your_pull_request",
+          facts: %{"state" => "merged", "updated_at" => t2_iso},
+          fingerprint: "v3:pr805",
+          baseline: false,
+          attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000},
+          first_seen_at: t2,
+          last_seen_at: t2,
+          changed_at: t2
+        })
+
+      # 3. R3 #10: Sensitive #fragment OTP URLs in recent_activity, pending_decisions, open_threads, brief_only
+      frag_otp_activity_url = "https://acme.example.com/app#/verify?otp=847291"
+      frag_token_pending_url = "https://acme.example.com/app#token=secret999"
+      frag_otp_thread_url = "https://acme.example.com/app#/verify?code=123456"
+      frag_otp_brief_only_url = "https://acme.example.com/app#/passcode/123456"
+      safe_brief_only_url = "https://acme.slack.com/archives/C01/p1795000079000100"
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        item_key: "safe_brief_control",
+        url: safe_brief_only_url,
+        app: "Slack",
+        title: "Safe brief only item",
+        excerpt: "Regular update",
+        relationship: "mentioned_you",
+        facts: %{"updated_at" => t2_iso},
+        fingerprint: "v3:safebrief",
+        baseline: false,
+        attention: %{
+          "outcome" => "briefing",
+          "at" => now_ms - 3_600_000,
+          "assessment" => %{"scope_brief_only" => true, "scope_label" => "#ops"}
+        },
+        first_seen_at: t2,
+        last_seen_at: t2,
+        changed_at: t2
+      })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        item_key: "frag_otp_act",
+        url: frag_otp_activity_url,
+        app: "Slack",
+        title: "Verify link",
+        excerpt: "Open app",
+        relationship: "mentioned_you",
+        facts: %{"updated_at" => t2_iso},
+        fingerprint: "v3:fragact",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => now_ms - 3_600_000},
+        first_seen_at: t2,
+        last_seen_at: t2,
+        changed_at: t2
+      })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        item_key: "frag_otp_brief",
+        url: frag_otp_brief_only_url,
+        app: "Slack",
+        title: "Brief only OTP link",
+        excerpt: "Verify",
+        relationship: "mentioned_you",
+        facts: %{"updated_at" => t2_iso},
+        fingerprint: "v3:fragbrief",
+        baseline: false,
+        attention: %{
+          "outcome" => "briefing",
+          "at" => now_ms - 3_600_000,
+          "assessment" => %{"scope_brief_only" => true, "scope_label" => "#ops"}
+        },
+        first_seen_at: t2,
+        last_seen_at: t2,
+        changed_at: t2
+      })
+
+      Repo.update_all(
+        from(s in Comma.Data.MemberSourceState,
+          where: s.profile_id == ^profile.id and s.source_id == "src_slack"
+        ),
+        set: [current_keys: ["frag_otp_brief", "safe_brief_control"]]
+      )
+
+      # Pending Home decision with #token= fragment (must be blocked), plus one valid active Home decision
+      # that will be marked handled mid-polish (R3 #7)
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "present",
+          "key" => MailInteraction.key("src_slack", "t_frag_token"),
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "channel" => "slack",
+          "thread_id" => "t_frag_token",
+          "message_id" => "m_frag_token",
+          "subject" => "Sensitive fragment decision",
+          "text" => "Sensitive fragment decision",
+          "source_url" => frag_token_pending_url,
+          "automatic" => true,
+          "urgency" => "normal",
+          "pool" => "ordinary",
+          "request_id" => "req-frag-token"
+        })
+
+      handled_mid_key = MailInteraction.key("src_slack", "t_handled_mid")
+      handled_mid_url = "https://acme.slack.com/archives/C01/p1795000080000100"
+
+      {:ok, _} =
+        ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+          "action" => "present",
+          "key" => handled_mid_key,
+          "owner_id" => owner["id"],
+          "account_id" => "src_slack",
+          "channel" => "slack",
+          "thread_id" => "t_handled_mid",
+          "message_id" => "m_handled_mid",
+          "subject" => "Active decision handled mid-polish",
+          "text" => "Please approve",
+          "source_url" => handled_mid_url,
+          "automatic" => true,
+          "urgency" => "normal",
+          "pool" => "ordinary",
+          "request_id" => "req-handled-mid-present"
+        })
+
+      # Open threads: one mutated mid-polish + rejected close, one blocked by live code=true, one blocked by live dismissed, one with #fragment OTP URL
+      {:ok, %{open: 4}} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_mutated_rejected",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Original summary before edit",
+              "quote" => "Will send",
+              "counterpart" => "Kai",
+              "url" => "https://acme.slack.com/archives/C01/p1795000081000100",
+              "due_on" => ~D[2026-12-20],
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:t_live_code",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Thread citing item that turns code=true",
+              "quote" => "Will verify",
+              "counterpart" => "Noa",
+              "url" => "https://acme.slack.com/archives/C01/p1795000082000100",
+              "due_on" => ~D[2026-12-20],
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:t_live_dismissed",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Thread citing item that turns dismissed",
+              "quote" => "Will check",
+              "counterpart" => "Eli",
+              "url" => "https://acme.slack.com/archives/C01/p1795000083000100",
+              "due_on" => ~D[2026-12-20],
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:t_frag_otp_thread",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "OTP fragment open thread",
+              "quote" => "Open link",
+              "counterpart" => "Sam",
+              "url" => frag_otp_thread_url,
+              "due_on" => ~D[2026-12-20],
+              "evidence_at" => t1
+            }
+          ],
+          now: now
+        )
+
+      threads_by_key = OpenThreads.list(profile.id, now) |> Map.new(&{&1.thread_key, &1})
+      test_pid = self()
+
+      llm = fn messages, _opts ->
+        payload = Jason.decode!(List.last(messages).content)
+        send(test_pid, {:r4_payload, payload})
+
+        # R3 #7a: Mutate open_thread summary & due_on mid-polish
+        Repo.update_all(
+          from(t in Comma.Data.OpenThread,
+            where: t.id == ^threads_by_key["C01:t_mutated_rejected"].id
+          ),
+          set: [summary: "Updated summary after edit", due_on: ~D[2026-12-25]]
+        )
+
+        # R3 #7b: Mark initially active Home decision as handled mid-polish
+        {:ok, _} =
+          ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+            "action" => "handled",
+            "key" => handled_mid_key,
+            "owner_id" => owner["id"],
+            "account_id" => "src_slack",
+            "generation" => 1,
+            "resolution" => %{"summary" => "Approved", "url" => handled_mid_url},
+            "request_id" => "req-handled-mid-done"
+          })
+
+        # R3 #9: Mutate pool evidence items mid-polish (one to quiet+code=true, one to dismissed)
+        Repo.update_all(
+          from(i in MemberSourceItem, where: i.id == ^code_ev_item.id),
+          set: [attention: %{"outcome" => "quiet", "assessment" => %{"code" => true}}]
+        )
+
+        Repo.update_all(
+          from(i in MemberSourceItem, where: i.id == ^dismissed_ev_item.id),
+          set: [attention: %{"outcome" => "dismissed"}]
+        )
+
+        # Model returns prose omitting the rejected-close thread & still showing the handled decision
+        {:ok,
+         %{
+           "message" =>
+             "**Needs your decision**\n- [Active decision handled mid-polish](#{handled_mid_url})",
+           "closes" => [
+             %{
+               "id" => threads_by_key["C01:t_mutated_rejected"].id,
+               "reason" => "Bogus non-existent evidence",
+               "evidence_url" => "https://github.com/acme/app/pull/9999"
+             },
+             %{
+               "id" => threads_by_key["C01:t_live_code"].id,
+               "reason" => "Merged 804",
+               "evidence_url" => code_ev_url
+             },
+             %{
+               "id" => threads_by_key["C01:t_live_dismissed"].id,
+               "reason" => "Merged 805",
+               "evidence_url" => dismissed_ev_url
+             }
+           ]
+         }}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r4-guards", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      assert_received {:r4_payload, payload}
+      act_urls = Enum.map(payload["recentActivity"], & &1["url"])
+      assert code_ev_url in act_urls
+      assert dismissed_ev_url in act_urls
+      refute "#{mention_pr_url}#issuecomment-8010" in act_urls
+      refute mention_pr_url in act_urls
+      refute assigned_pr_url in act_urls
+      refute review_pr_url in act_urls
+      refute frag_otp_activity_url in act_urls
+
+      # R3 #10: Sensitive #fragment URLs excluded from all sections in model input (with positive control in rolledIntoBrief)
+      refute Enum.any?(payload["pendingDecisions"] || [], &(&1["url"] == frag_token_pending_url))
+      refute Enum.any?(payload["openThreads"] || [], &(&1["url"] == frag_otp_thread_url))
+      rolled = Map.fetch!(payload, "rolledIntoBrief")
+      assert Enum.any?(rolled, &(&1["url"] == safe_brief_only_url))
+      refute Enum.any?(rolled, &(&1["url"] == frag_otp_brief_only_url))
+
+      # R3 #9: Both live-mutated pool evidence closures were rejected inside FOR SHARE lock
+      assert Repo.get!(Comma.Data.OpenThread, threads_by_key["C01:t_live_code"].id).status ==
+               "open"
+
+      assert Repo.get!(Comma.Data.OpenThread, threads_by_key["C01:t_live_dismissed"].id).status ==
+               "open"
+
+      # R3 #7: Deterministic re-render from sections_after reflects updated summary/due_on and omits handled Home decision
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+      router_ctx = get_in(brief_msg, ["metadata", "proactive_router_context"])
+
+      refute brief_text =~ "Active decision handled mid-polish"
+      refute Enum.any?(router_ctx["pending_decisions"], &(&1["url"] == handled_mid_url))
+      assert brief_text =~ "Updated summary after edit"
+      refute brief_text =~ "Original summary before edit"
+
+      mutated_in_ctx =
+        Enum.find(
+          router_ctx["open_threads"],
+          &(&1["id"] == threads_by_key["C01:t_mutated_rejected"].id)
+        )
+
+      assert mutated_in_ctx["summary"] == "Updated summary after edit"
+      assert mutated_in_ctx["due_on"] == "2026-12-25"
+    end
+
+    test "isolates extra review context, fails closed on Home re-read, and dedupes resolved threads" do
+      {_owner, workspace, profile, _ctx, home} = setup_owner_workspace("UTC")
+      group_id = workspace["default_group_id"]
+      now = ~U[2026-12-22 09:00:00.000000Z]
+      now_ms = DateTime.to_unix(now, :millisecond)
+      t1 = DateTime.add(now, -5 * 3_600, :second)
+      t2 = DateTime.add(now, -2 * 3_600, :second)
+      t3 = DateTime.add(now, -30 * 60, :second)
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_cal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github), now)
+
+      Repo.insert!(
+        %Comma.Data.MemberSourceState{
+          profile_id: profile.id,
+          source_id: "src_cal",
+          toolkit: "googlecalendar",
+          collected_at: now,
+          attempted_at: now,
+          current_keys: ["mtg_1"]
+        },
+        on_conflict: :nothing
+      )
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_cal",
+        toolkit: "googlecalendar",
+        item_key: "mtg_1",
+        url: "https://calendar.google.com/event/mtg_1",
+        app: "Google Calendar",
+        title: "Design review",
+        excerpt: "Sync",
+        relationship: "invited_you",
+        facts: %{
+          "start" => DateTime.to_iso8601(DateTime.add(now, 2 * 3_600, :second)),
+          "end" => DateTime.to_iso8601(DateTime.add(now, 3 * 3_600, :second)),
+          "attendeeCount" => 2
+        },
+        fingerprint: "v3:mtg1",
+        baseline: false,
+        first_seen_at: t1,
+        last_seen_at: t1,
+        changed_at: t1
+      })
+
+      # Seed source B (src_github) recentActivity item that will be disabled mid-polish
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "pr_secret_b",
+        url: "https://github.com/acme/secret/pull/901",
+        app: "GitHub",
+        title: "Secret from source B",
+        excerpt: "Private update",
+        relationship: "your_pull_request",
+        facts: %{"state" => "merged", "updated_at" => DateTime.to_iso8601(t2)},
+        fingerprint: "v3:pr901",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(t2, :millisecond)},
+        first_seen_at: t2,
+        last_seen_at: t2,
+        changed_at: t2
+      })
+
+      # Persisted resolved OpenThreads (simulating re-entry after prior closure + crash before send):
+      #   - resolved_old_url: brief_only item has timestamp t1 <= t2 -> must be excluded
+      #   - resolved_new_url: brief_only item has timestamp t3 > t2 -> must be kept!
+      resolved_old_url = "https://acme.slack.com/archives/C01/p1795000091000100"
+      resolved_new_url = "https://acme.slack.com/archives/C01/p1795000092000100"
+
+      {:ok, _} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_already_resolved_old",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Already resolved old",
+              "quote" => "Will do",
+              "counterpart" => "Kai",
+              "url" => resolved_old_url,
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:t_already_resolved_new",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Already resolved then updated",
+              "quote" => "Will do",
+              "counterpart" => "Lin",
+              "url" => resolved_new_url,
+              "evidence_at" => t1
+            }
+          ],
+          now: t1
+        )
+
+      {:ok, _} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:t_already_resolved_old",
+              "kind" => "promised",
+              "status" => "resolved",
+              "summary" => "Already resolved old",
+              "quote" => "Done",
+              "counterpart" => "Kai",
+              "url" => resolved_old_url,
+              "evidence_at" => t2
+            },
+            %{
+              "thread_key" => "C01:t_already_resolved_new",
+              "kind" => "promised",
+              "status" => "resolved",
+              "summary" => "Already resolved then updated",
+              "quote" => "Done",
+              "counterpart" => "Lin",
+              "url" => resolved_new_url,
+              "evidence_at" => t2
+            }
+          ],
+          now: t2
+        )
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        item_key: "brief_resolved_old",
+        url: resolved_old_url,
+        app: "Slack",
+        title: "Stale brief duplicate of resolved thread",
+        excerpt: "Old msg",
+        relationship: "mentioned_you",
+        facts: %{"updated_at" => DateTime.to_iso8601(t1)},
+        fingerprint: "v3:brold",
+        baseline: false,
+        attention: %{
+          "outcome" => "briefing",
+          "at" => now_ms - 3_600_000,
+          "assessment" => %{"scope_brief_only" => true, "scope_label" => "#eng"}
+        },
+        first_seen_at: t1,
+        last_seen_at: t1,
+        changed_at: t1
+      })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        item_key: "brief_resolved_new",
+        url: resolved_new_url,
+        app: "Slack",
+        title: "Newer brief activity after resolve",
+        excerpt: "Follow-up",
+        relationship: "mentioned_you",
+        facts: %{"updated_at" => DateTime.to_iso8601(t3)},
+        fingerprint: "v3:brnew",
+        baseline: false,
+        attention: %{
+          "outcome" => "briefing",
+          "at" => now_ms - 1_800_000,
+          "assessment" => %{"scope_brief_only" => true, "scope_label" => "#eng"}
+        },
+        first_seen_at: t3,
+        last_seen_at: t3,
+        changed_at: t3
+      })
+
+      Repo.update_all(
+        from(s in Comma.Data.MemberSourceState,
+          where: s.profile_id == ^profile.id and s.source_id == "src_slack"
+        ),
+        set: [current_keys: ["brief_resolved_old", "brief_resolved_new"]]
+      )
+
+      # 1. Home re-read failure returns retryable error instead of falling back to stale conversation
+      assert {:error, :home_read_unavailable} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r5-home-err", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 use_llm: false,
+                 conversation_fn: fn _gid, _hid -> {:error, :home_read_unavailable} end
+               )
+
+      # 2. Model sees recentActivity (source B) + valid source A link, disables source B mid-polish,
+      #    returns closes: [] with unlinked "Secret from source B" text -> deterministic re-render omits source B
+      llm = fn _messages, _opts ->
+        Repo.get!(Comma.Data.RecommendationProfile, profile.id)
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_cal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update!()
+
+        {:ok,
+         %{
+           "message" =>
+             "**Morning brief**\n- [Design review](https://calendar.google.com/event/mtg_1)\n- Note: Secret from source B was merged.",
+           "closes" => []
+         }}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r5-isolation", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+      router_ctx = get_in(brief_msg, ["metadata", "proactive_router_context"])
+
+      refute brief_text =~ "Secret from source B"
+      refute brief_text =~ "Stale brief duplicate of resolved thread"
+      assert brief_text =~ "Newer brief activity after resolve"
+      refute Enum.any?(router_ctx["brief_only_items"], &(&1["url"] == resolved_old_url))
+      assert Enum.any?(router_ctx["brief_only_items"], &(&1["url"] == resolved_new_url))
+    end
+
+    test "re-renders deterministically when attendee_count changes mid-polish without extra review context" do
+      {_owner, workspace, profile, _ctx, home} = setup_owner_workspace("UTC")
+      group_id = workspace["default_group_id"]
+      now = ~U[2026-12-22 09:00:00.000000Z]
+      t1 = DateTime.add(now, -5 * 3_600, :second)
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_cal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      Repo.insert!(
+        %Comma.Data.MemberSourceState{
+          profile_id: profile.id,
+          source_id: "src_cal",
+          toolkit: "googlecalendar",
+          collected_at: now,
+          attempted_at: now,
+          current_keys: ["mtg_only"]
+        },
+        on_conflict: :nothing
+      )
+
+      meeting =
+        Repo.insert!(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_cal",
+          toolkit: "googlecalendar",
+          item_key: "mtg_only",
+          url: "https://calendar.google.com/event/mtg_only",
+          app: "Google Calendar",
+          title: "Architecture sync",
+          excerpt: "Sync",
+          relationship: "invited_you",
+          facts: %{
+            "start" => DateTime.to_iso8601(DateTime.add(now, 2 * 3_600, :second)),
+            "end" => DateTime.to_iso8601(DateTime.add(now, 3 * 3_600, :second)),
+            "attendeeCount" => 2
+          },
+          fingerprint: "v3:mtg_only",
+          baseline: false,
+          first_seen_at: t1,
+          last_seen_at: t1,
+          changed_at: t1
+        })
+
+      llm = fn messages, _opts ->
+        payload = messages |> Enum.at(1) |> Map.fetch!(:content) |> Jason.decode!()
+        assert Map.get(payload, "recentActivity", []) == []
+        assert Map.get(payload, "openThreads", []) == []
+
+        Repo.update_all(
+          from(i in MemberSourceItem, where: i.id == ^meeting.id),
+          set: [
+            facts: %{
+              "start" => DateTime.to_iso8601(DateTime.add(now, 2 * 3_600, :second)),
+              "end" => DateTime.to_iso8601(DateTime.add(now, 3 * 3_600, :second)),
+              "attendeeCount" => 5
+            }
+          ]
+        )
+
+        {:ok,
+         %{
+           "message" =>
+             "Custom LLM prose: [Architecture sync](https://calendar.google.com/event/mtg_only) with 2 attendees.",
+           "closes" => []
+         }}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r6-attendee", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+      router_ctx = get_in(brief_msg, ["metadata", "proactive_router_context"])
+
+      refute brief_text =~ "Custom LLM prose"
+      assert brief_text =~ "Architecture sync"
+      assert [mtg_ctx] = router_ctx["meetings"]
+      assert mtg_ctx["attendee_count"] == 5
+    end
+
+    test "keeps open sibling on same URL when only one kind closes (initial and re-entry)" do
+      {_owner, workspace, profile, _ctx, home} = setup_owner_workspace("UTC")
+      group_id = workspace["default_group_id"]
+      now = ~U[2026-12-22 09:00:00.000000Z]
+      t1 = DateTime.add(now, -5 * 3_600, :second)
+      t2 = DateTime.add(now, -2 * 3_600, :second)
+      shared_url = "https://acme.slack.com/archives/C01/p1795000095000100"
+      evidence_url = "https://github.com/acme/repo/pull/777"
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github), now)
+
+      {:ok, _} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:shared_sibling",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Send PR #777",
+              "quote" => "I'll push the PR today",
+              "counterpart" => "Kai",
+              "url" => shared_url,
+              "evidence_at" => t1
+            },
+            %{
+              "thread_key" => "C01:shared_sibling",
+              "kind" => "blocked",
+              "status" => "open",
+              "summary" => "Waiting on staging credentials from Ops",
+              "quote" => "Still blocked on staging creds",
+              "counterpart" => "Ops",
+              "url" => shared_url,
+              "evidence_at" => t1
+            }
+          ],
+          now: t1
+        )
+
+      [promised_thread] =
+        OpenThreads.list(profile.id, now) |> Enum.filter(&(&1.kind == "promised"))
+
+      [blocked_thread] =
+        OpenThreads.list(profile.id, now) |> Enum.filter(&(&1.kind == "blocked"))
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "pr_777",
+        url: evidence_url,
+        app: "GitHub",
+        title: "PR #777 merged",
+        excerpt: "Merged",
+        relationship: "your_pull_request",
+        facts: %{"state" => "merged", "updated_at" => DateTime.to_iso8601(t2)},
+        fingerprint: "v3:pr777",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(t2, :millisecond)},
+        first_seen_at: t2,
+        last_seen_at: t2,
+        changed_at: t2
+      })
+
+      llm = fn _messages, _opts ->
+        {:ok,
+         %{
+           "message" => "**Morning brief**",
+           "closes" => [
+             %{
+               "id" => promised_thread.id,
+               "reason" => "PR #777 merged",
+               "evidence_url" => evidence_url
+             }
+           ]
+         }}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r6-sibling-1", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+      router_ctx = get_in(brief_msg, ["metadata", "proactive_router_context"])
+
+      refute brief_text =~ "Send PR #777"
+      assert brief_text =~ "Waiting on staging credentials from Ops"
+      assert Enum.map(router_ctx["open_threads"], & &1["id"]) == [blocked_thread.id]
+
+      # Re-entry (next day with same DB state): still shows the open blocked sibling identically
+      next_day = DateTime.add(now, 86_400, :second)
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r6-sibling-2", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: next_day,
+                 use_llm: false
+               )
+
+      {:ok, msgs2} = Conversations.list_group_conversation_messages(group_id, home)
+
+      reentry_msg =
+        msgs2
+        |> Enum.filter(&(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+        |> List.last()
+
+      reentry_text = Enum.find(reentry_msg["content"], &(&1["type"] == "text"))["text"]
+      reentry_ctx = get_in(reentry_msg, ["metadata", "proactive_router_context"])
+
+      refute reentry_text =~ "Send PR #777"
+      assert reentry_text =~ "Waiting on staging credentials from Ops"
+      assert Enum.map(reentry_ctx["open_threads"], & &1["id"]) == [blocked_thread.id]
+    end
+
+    test "same-turn closure at t2 keeps newer t3 brief_only item on initial run and re-entry" do
+      {_owner, workspace, profile, _ctx, home} = setup_owner_workspace("UTC")
+      group_id = workspace["default_group_id"]
+      now = ~U[2026-12-22 09:00:00.000000Z]
+      now_ms = DateTime.to_unix(now, :millisecond)
+      t1 = DateTime.add(now, -5 * 3_600, :second)
+      t2 = DateTime.add(now, -3 * 3_600, :second)
+      t3 = DateTime.add(now, -30 * 60, :second)
+      thread_url = "https://acme.slack.com/archives/C01/p1795000096000100"
+      evidence_url = "https://github.com/acme/repo/pull/778"
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_github",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      seed_healthy_source_states!(profile.id, ~w(src_slack src_github), now)
+
+      {:ok, _} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "C01:same_turn_t2",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Ship PR #778",
+              "quote" => "Will ship PR #778",
+              "counterpart" => "Kai",
+              "url" => thread_url,
+              "evidence_at" => t1
+            }
+          ],
+          now: t1
+        )
+
+      [thread] = OpenThreads.list(profile.id, now)
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_github",
+        toolkit: "github",
+        item_key: "pr_778",
+        url: evidence_url,
+        app: "GitHub",
+        title: "PR #778 merged",
+        excerpt: "Merged",
+        relationship: "your_pull_request",
+        facts: %{"state" => "merged", "updated_at" => DateTime.to_iso8601(t2)},
+        fingerprint: "v3:pr778",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(t2, :millisecond)},
+        first_seen_at: t2,
+        last_seen_at: t2,
+        changed_at: t2
+      })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        item_key: "brief_newer_t3",
+        url: thread_url,
+        app: "Slack",
+        title: "New follow-up comment at t3",
+        excerpt: "Also check canary metrics",
+        relationship: "mentioned_you",
+        facts: %{"updated_at" => DateTime.to_iso8601(t3)},
+        fingerprint: "v3:br_t3",
+        baseline: false,
+        attention: %{
+          "outcome" => "briefing",
+          "at" => now_ms - 1_800_000,
+          "assessment" => %{"scope_brief_only" => true, "scope_label" => "#eng"}
+        },
+        first_seen_at: t3,
+        last_seen_at: t3,
+        changed_at: t3
+      })
+
+      Repo.update_all(
+        from(s in Comma.Data.MemberSourceState,
+          where: s.profile_id == ^profile.id and s.source_id == "src_slack"
+        ),
+        set: [current_keys: ["brief_newer_t3"]]
+      )
+
+      llm = fn _messages, _opts ->
+        {:ok,
+         %{
+           "message" => "**Morning brief**",
+           "closes" => [
+             %{
+               "id" => thread.id,
+               "reason" => "PR #778 merged",
+               "evidence_url" => evidence_url
+             }
+           ]
+         }}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r6-t3-1", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+      router_ctx = get_in(brief_msg, ["metadata", "proactive_router_context"])
+
+      refute brief_text =~ "Ship PR #778"
+      assert brief_text =~ "New follow-up comment at t3"
+      assert Enum.any?(router_ctx["brief_only_items"], &(&1["url"] == thread_url))
+
+      # Re-entry with persisted resolved thread (next calendar day at 08:15Z, within 24h lookback): identical brief_only retention
+      reentry_now = ~U[2026-12-23 08:15:00.000000Z]
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-r6-t3-2", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: reentry_now,
+                 use_llm: false
+               )
+
+      {:ok, msgs2} = Conversations.list_group_conversation_messages(group_id, home)
+
+      reentry_msg =
+        msgs2
+        |> Enum.filter(&(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+        |> List.last()
+
+      reentry_text = Enum.find(reentry_msg["content"], &(&1["type"] == "text"))["text"]
+      reentry_ctx = get_in(reentry_msg, ["metadata", "proactive_router_context"])
+
+      refute reentry_text =~ "Ship PR #778"
+      assert reentry_text =~ "New follow-up comment at t3"
+      assert Enum.any?(reentry_ctx["brief_only_items"], &(&1["url"] == thread_url))
+    end
+
+    test "appends 1-line reflection check-in on non-empty brief, writes router_context + metadata, skips empty briefs, skips disabled sources, and omits when exceeding 900 chars" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("Asia/Shanghai")
+      group_id = workspace["default_group_id"]
+      now = ~U[2026-12-22 00:00:00.000000Z]
+      now_ms = DateTime.to_unix(now, :millisecond)
+      old_72h = now_ms - 72 * 3_600_000
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_gh",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_gcal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_disabled",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => false
+            }
+          ]
+        })
+        |> Repo.update()
+
+      # Seed 3 unengaged automatic notifications from enabled src_gh and 4 from disabled src_disabled.
+      gh_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 3, "Noise alert")
+      disabled_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 4, "Disabled alert")
+      {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+
+      unengaged_entries =
+        gh_ids
+        |> Enum.with_index(1)
+        |> Map.new(fn {msg_id, i} ->
+          {"gh-noise-#{i}",
+           %{
+             "owner_id" => owner["id"],
+             "automatic" => true,
+             "account_id" => "src_gh",
+             "state" => "active",
+             "home_message_id" => msg_id,
+             "subject" => "Routine CI digest ##{i}",
+             "source_url" => "https://github.com/AFK-surf/noise-repo/pull/#{i}",
+             "decision" => %{"decision" => "notify"},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_72h
+           }}
+        end)
+        |> Map.merge(
+          disabled_ids
+          |> Enum.with_index(1)
+          |> Map.new(fn {msg_id, i} ->
+            {"disabled-noise-#{i}",
+             %{
+               "owner_id" => owner["id"],
+               "automatic" => true,
+               "account_id" => "src_disabled",
+               "state" => "active",
+               "home_message_id" => msg_id,
+               "subject" => "Disabled source digest ##{i}",
+               "source_url" => "https://github.com/AFK-surf/disabled-repo/pull/#{i}",
+               "decision" => %{"decision" => "notify"},
+               "assessment" => %{"link" => "portrait"},
+               "changed_at" => old_72h
+             }}
+          end)
+        )
+
+      updated_meta = Map.put(conv["metadata"] || %{}, "mail_interactions", unengaged_entries)
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation(group_id, home, %{
+                 "metadata" => updated_meta
+               })
+
+      # 1) Empty brief MUST stay strictly :empty even with borderline noise candidates present.
+      assert {:ok, :empty} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-empty-refl", trigger: "schedule"},
+                 %{},
+                 "zh-CN",
+                 now: now,
+                 use_llm: false
+               )
+
+      # 2) Add a real meeting so the brief is non-empty -> appends check-in for enabled src_gh (skipping disabled src_disabled even though it has count=4!).
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        item_key: "mtg_refl_1",
+        url: "https://calendar.google.com/event?eid=refl1",
+        app: "Google Calendar",
+        title: "Product Sync",
+        excerpt: "Weekly sync",
+        relationship: "your_recent_inbox_and_upcoming_events",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-22T02:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-22T03:00:00Z"},
+          "attendeeCount" => 3,
+          "attendeesSummary" => "Alex, Sam"
+        },
+        fingerprint: "v3:mtg_refl_1",
+        baseline: false,
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+      Repo.insert!(%MemberSourceState{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        app: "Google Calendar",
+        collected_at: now,
+        baseline_at: now,
+        attempted_at: now,
+        current_keys: ["mtg_refl_1"]
+      })
+
+      test_pid = self()
+
+      ctx_fn = fn _gid, _req_id, payload, _meta ->
+        send(test_pid, {:router_ctx_payload, Jason.decode!(payload.content)})
+        {:ok, %{}}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-zh-refl", trigger: "schedule"},
+                 %{},
+                 "zh-CN",
+                 now: now,
+                 use_llm: false,
+                 ctx_fn: ctx_fn
+               )
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+
+      assert brief_text =~ "顺带一问：过去两周来自 AFK-surf/noise-repo 的 3 条常规提醒你都没点开"
+      assert String.length(brief_text) <= 900
+
+      expected_token =
+        CommaWeb.MemberPortrait.reflection_dedupe_token("github_repo:afk-surf/noise-repo")
+
+      assert get_in(brief_msg, ["metadata", "proactive_reflection_bucket"]) == expected_token
+
+      assert get_in(brief_msg, ["metadata", "proactive_router_context", "reflection_checkin"]) ==
+               %{
+                 "bucket" => expected_token,
+                 "label" => "AFK-surf/noise-repo",
+                 "unengaged" => 3
+               }
+
+      assert_received {:router_ctx_payload, posted_ctx}
+
+      assert posted_ctx["reflection_checkin"] == %{
+               "bucket" => expected_token,
+               "label" => "AFK-surf/noise-repo",
+               "unengaged" => 3
+             }
+
+      # 3) Next day (within 30-day cooldown): same bucket is NOT asked again.
+      next_day = ~U[2026-12-23 00:00:00.000000Z]
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        item_key: "mtg_refl_2",
+        url: "https://calendar.google.com/event?eid=refl2",
+        app: "Google Calendar",
+        title: "Design Review",
+        excerpt: "Review",
+        relationship: "your_recent_inbox_and_upcoming_events",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-23T02:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-23T03:00:00Z"},
+          "attendeeCount" => 2,
+          "attendeesSummary" => "Sam"
+        },
+        fingerprint: "v3:mtg_refl_2",
+        baseline: false,
+        first_seen_at: next_day,
+        last_seen_at: next_day,
+        changed_at: next_day
+      })
+
+      Repo.update_all(
+        from(s in MemberSourceState,
+          where: s.profile_id == ^profile.id and s.source_id == "src_gcal"
+        ),
+        set: [current_keys: ["mtg_refl_2"], collected_at: next_day, attempted_at: next_day]
+      )
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-day2-dedup", trigger: "schedule"},
+                 %{},
+                 "zh-CN",
+                 now: next_day,
+                 use_llm: false,
+                 ctx_fn: ctx_fn
+               )
+
+      {:ok, msgs2} = Conversations.list_group_conversation_messages(group_id, home)
+
+      day2_msg =
+        msgs2
+        |> Enum.filter(&(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+        |> List.last()
+
+      day2_text = Enum.find(day2_msg["content"], &(&1["type"] == "text"))["text"]
+      refute day2_text =~ "顺带一问"
+      assert get_in(day2_msg, ["metadata", "proactive_reflection_bucket"]) == nil
+
+      assert get_in(day2_msg, ["metadata", "proactive_router_context", "reflection_checkin"]) ==
+               nil
+
+      _ = ctx
+    end
+
+    test "omits reflection check-in line when appending it would exceed 900 chars without truncating core brief" do
+      {owner, workspace, profile, _ctx, home} = setup_owner_workspace("Etc/UTC")
+      group_id = workspace["default_group_id"]
+      now = ~U[2026-12-22 08:00:00.000000Z]
+      now_ms = DateTime.to_unix(now, :millisecond)
+      old_72h = now_ms - 72 * 3_600_000
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_gh",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_gcal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+
+      entries =
+        Map.new(1..3, fn i ->
+          {"gh-long-#{i}",
+           %{
+             "owner_id" => owner["id"],
+             "automatic" => true,
+             "account_id" => "src_gh",
+             "state" => "active",
+             "home_message_id" => "msg-gh-long-#{i}",
+             "subject" => "Routine CI ##{i}",
+             "source_url" => "https://github.com/AFK-surf/long-brief-repo/pull/#{i}",
+             "decision" => %{"decision" => "notify"},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_72h
+           }}
+        end)
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation(group_id, home, %{
+                 "metadata" => Map.put(conv["metadata"] || %{}, "mail_interactions", entries)
+               })
+
+      url = "https://calendar.google.com/event?eid=long1"
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        item_key: "mtg_long_1",
+        url: url,
+        app: "Google Calendar",
+        title: "Architecture Review",
+        excerpt: "Sync",
+        relationship: "your_recent_inbox_and_upcoming_events",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-22T10:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-22T11:00:00Z"},
+          "attendeeCount" => 4,
+          "attendeesSummary" => "Alex, Sam, Pat"
+        },
+        fingerprint: "v3:mtg_long_1",
+        baseline: false,
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+      Repo.insert!(%MemberSourceState{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        app: "Google Calendar",
+        collected_at: now,
+        baseline_at: now,
+        attempted_at: now,
+        current_keys: ["mtg_long_1"]
+      })
+
+      # Craft an 860-char polished brief (leaves < 40 chars, so 140-char English check-in must be omitted).
+      long_body =
+        "**Morning brief (2026-12-22)**\n\nToday's meetings:\n- 10:00 [Architecture Review](#{url}) — " <>
+          String.duplicate("detailed context ", 43)
+
+      assert String.length(long_body) in 800..890
+
+      llm = fn _messages, _opts ->
+        {:ok, %{"message" => long_body, "closes" => []}}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-long-refl", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+
+      assert brief_text == String.trim(long_body)
+      refute brief_text =~ "Quick check:"
+      assert get_in(brief_msg, ["metadata", "proactive_reflection_bucket"]) == nil
+    end
+
+    test "deduplicates reflection across 30-day PG briefs even when 15+ newer Home messages push yesterday's brief out of history, and fail-closes reflection only on DB error" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("Etc/UTC")
+      group_id = workspace["default_group_id"]
+      day1 = ~U[2026-12-22 08:00:00.000000Z]
+      day1_ms = DateTime.to_unix(day1, :millisecond)
+      old_72h = day1_ms - 72 * 3_600_000
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_gh",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_gcal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      pg_dedup_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 3, "PG dedup alert")
+      {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+
+      entries =
+        pg_dedup_ids
+        |> Enum.with_index(1)
+        |> Map.new(fn {msg_id, i} ->
+          {"gh-pgdedup-#{i}",
+           %{
+             "owner_id" => owner["id"],
+             "automatic" => true,
+             "account_id" => "src_gh",
+             "state" => "active",
+             "home_message_id" => msg_id,
+             "subject" => "CI Digest ##{i}",
+             "source_url" => "https://github.com/AFK-surf/pg-dedup-repo/pull/#{i}",
+             "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_72h
+           }}
+        end)
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation(group_id, home, %{
+                 "metadata" => Map.put(conv["metadata"] || %{}, "mail_interactions", entries)
+               })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        item_key: "mtg_pg_1",
+        url: "https://calendar.google.com/event?eid=pg1",
+        app: "Google Calendar",
+        title: "Daily Standup",
+        excerpt: "Sync",
+        relationship: "your_recent_inbox_and_upcoming_events",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-22T10:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-22T10:30:00Z"},
+          "attendeeCount" => 3,
+          "attendeesSummary" => "Alex, Sam"
+        },
+        fingerprint: "v3:mtg_pg_1",
+        baseline: false,
+        first_seen_at: day1,
+        last_seen_at: day1,
+        changed_at: day1
+      })
+
+      Repo.insert!(%MemberSourceState{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        app: "Google Calendar",
+        collected_at: day1,
+        baseline_at: day1,
+        attempted_at: day1,
+        current_keys: ["mtg_pg_1"]
+      })
+
+      # Day 1: brief asks reflection question and includes src_gh in proactive_used_source_ids
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-pg-d1", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: day1,
+                 use_llm: false
+               )
+
+      {:ok, msgs1} = Conversations.list_group_conversation_messages(group_id, home)
+
+      day1_msg =
+        Enum.find(msgs1, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      assert get_in(day1_msg, ["metadata", "proactive_reflection_bucket"]) ==
+               CommaWeb.MemberPortrait.reflection_dedupe_token(
+                 "github_repo:afk-surf/pg-dedup-repo"
+               )
+
+      assert "src_gh" in get_in(day1_msg, ["metadata", "proactive_used_source_ids"])
+
+      # Insert 15 newer messages in Home so Day 1's brief is pushed out of the last-12 history window
+      Enum.each(1..15, fn idx ->
+        assert {:ok, _} =
+                 ConversationServer.append_group_conversation_agent_message(
+                   group_id,
+                   home,
+                   ctx.agent_id,
+                   %{"content" => [%{"type" => "text", "text" => "chatter #{idx}"}]}
+                 )
+      end)
+
+      day2 = ~U[2026-12-23 08:00:00.000000Z]
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        item_key: "mtg_pg_2",
+        url: "https://calendar.google.com/event?eid=pg2",
+        app: "Google Calendar",
+        title: "Planning",
+        excerpt: "Sync",
+        relationship: "your_recent_inbox_and_upcoming_events",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-23T10:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-23T10:30:00Z"},
+          "attendeeCount" => 3,
+          "attendeesSummary" => "Alex, Sam"
+        },
+        fingerprint: "v3:mtg_pg_2",
+        baseline: false,
+        first_seen_at: day2,
+        last_seen_at: day2,
+        changed_at: day2
+      })
+
+      Repo.update_all(
+        from(s in MemberSourceState,
+          where: s.profile_id == ^profile.id and s.source_id == "src_gcal"
+        ),
+        set: [current_keys: ["mtg_pg_2"], collected_at: day2, attempted_at: day2]
+      )
+
+      # Day 2: still deduplicated via 30-day PG lookup despite >12 newer messages!
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-pg-d2", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: day2,
+                 use_llm: false
+               )
+
+      {:ok, msgs2} = Conversations.list_group_conversation_messages(group_id, home)
+
+      day2_msg =
+        msgs2
+        |> Enum.filter(&(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+        |> List.last()
+
+      day2_text = Enum.find(day2_msg["content"], &(&1["type"] == "text"))["text"]
+      refute day2_text =~ "Quick check:"
+      assert get_in(day2_msg, ["metadata", "proactive_reflection_bucket"]) == nil
+
+      # Day 3: if recent_briefs_fn returns an error, fail-closed skips ONLY the reflection line and delivers core brief
+      day3 = ~U[2026-12-24 08:00:00.000000Z]
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        item_key: "mtg_pg_3",
+        url: "https://calendar.google.com/event?eid=pg3",
+        app: "Google Calendar",
+        title: "Retro",
+        excerpt: "Sync",
+        relationship: "your_recent_inbox_and_upcoming_events",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-24T10:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-24T10:30:00Z"},
+          "attendeeCount" => 3,
+          "attendeesSummary" => "Alex, Sam"
+        },
+        fingerprint: "v3:mtg_pg_3",
+        baseline: false,
+        first_seen_at: day3,
+        last_seen_at: day3,
+        changed_at: day3
+      })
+
+      Repo.update_all(
+        from(s in MemberSourceState,
+          where: s.profile_id == ^profile.id and s.source_id == "src_gcal"
+        ),
+        set: [current_keys: ["mtg_pg_3"], collected_at: day3, attempted_at: day3]
+      )
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-pg-d3", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: day3,
+                 use_llm: false,
+                 recent_briefs_fn: fn _scope, _ids -> {:error, :db_unavailable} end
+               )
+
+      {:ok, msgs3} = Conversations.list_group_conversation_messages(group_id, home)
+
+      day3_msg =
+        msgs3
+        |> Enum.filter(&(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+        |> List.last()
+
+      day3_text = Enum.find(day3_msg["content"], &(&1["type"] == "text"))["text"]
+      assert day3_text =~ "Retro"
+      refute day3_text =~ "Quick check:"
+    end
+
+    test "downgrades cleanly to core brief without reflection line if reflection source is disabled just before posting" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("Etc/UTC")
+      group_id = workspace["default_group_id"]
+      now = ~U[2026-12-22 08:00:00.000000Z]
+      now_ms = DateTime.to_unix(now, :millisecond)
+      old_72h = now_ms - 72 * 3_600_000
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_gh",
+              "toolkit" => "github",
+              "appId" => "github",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_gcal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      race_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 3, "Race alert")
+      {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+
+      entries =
+        race_ids
+        |> Enum.with_index(1)
+        |> Map.new(fn {msg_id, i} ->
+          {"gh-race-#{i}",
+           %{
+             "owner_id" => owner["id"],
+             "automatic" => true,
+             "account_id" => "src_gh",
+             "state" => "active",
+             "home_message_id" => msg_id,
+             "subject" => "CI Race ##{i}",
+             "source_url" => "https://github.com/AFK-surf/race-repo/pull/#{i}",
+             "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_72h
+           }}
+        end)
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation(group_id, home, %{
+                 "metadata" => Map.put(conv["metadata"] || %{}, "mail_interactions", entries)
+               })
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        item_key: "mtg_race_1",
+        url: "https://calendar.google.com/event?eid=race1",
+        app: "Google Calendar",
+        title: "Design Sync",
+        excerpt: "Sync",
+        relationship: "your_recent_inbox_and_upcoming_events",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-22T10:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-22T10:30:00Z"},
+          "attendeeCount" => 2,
+          "attendeesSummary" => "Sam"
+        },
+        fingerprint: "v3:mtg_race_1",
+        baseline: false,
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+      Repo.insert!(%MemberSourceState{
+        profile_id: profile.id,
+        source_id: "src_gcal",
+        toolkit: "googlecalendar",
+        app: "Google Calendar",
+        collected_at: now,
+        baseline_at: now,
+        attempted_at: now,
+        current_keys: ["mtg_race_1"]
+      })
+
+      # Simulate disabling src_gh right when recent_briefs_fn runs (after fresh_enabled_ids was read, before post_home_brief's still_deliverable?)
+      recent_briefs_fn = fn _scope, _ids ->
+        Repo.get!(Comma.Data.RecommendationProfile, profile.id)
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_gcal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update!()
+
+        {:ok, []}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-race-downgrade", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 use_llm: false,
+                 recent_briefs_fn: recent_briefs_fn
+               )
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief_msg =
+        Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      brief_text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
+
+      assert brief_text =~ "Design Sync"
+      refute brief_text =~ "Quick check:"
+      assert get_in(brief_msg, ["metadata", "proactive_reflection_bucket"]) == nil
+      assert get_in(brief_msg, ["metadata", "proactive_used_source_ids"]) == ["src_gcal"]
+    end
+
+    test "supports Slack/Feishu check-ins, compacted dismissed, cross-window replies, 29d22h dedupe, and repair guard" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("Etc/UTC")
+      group_id = workspace["default_group_id"]
+      day1 = ~U[2026-12-22 08:00:00.000000Z]
+      day1_ms = DateTime.to_unix(day1, :millisecond)
+      old_72h = day1_ms - 72 * 3_600_000
+
+      {:ok, profile} =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_feishu",
+              "toolkit" => "feishu",
+              "appId" => "feishu",
+              "enabled" => true
+            },
+            %{
+              "connectionId" => "src_gcal",
+              "toolkit" => "googlecalendar",
+              "appId" => "googlecalendar",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update()
+
+      # 1) Create a Direct Home alert message + real owner reply, plus a close-action card + close reply,
+      # then push them out of the 24-msg window with 25 chatter messages AND archive them (payload -> NULL in PG)
+      {:ok, direct_msg} =
+        ConversationServer.append_group_conversation_agent_message(
+          group_id,
+          home,
+          ctx.agent_id,
+          %{"content" => [%{"type" => "text", "text" => "Replied Slack alert"}]}
+        )
+
+      {:ok, _reply_msg} =
+        SalixIM.RouterConversationInput.append_user_message(
+          group_id,
+          %{
+            "user_id" => owner["id"],
+            "reply_to_message_id" => direct_msg["message_id"],
+            "content" => [%{"type" => "text", "text" => "Got it, handling now"}]
+          }
+        )
+
+      replied_extra_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 3, "Replied extra")
+      unsafe_feishu_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 4, "Unsafe label")
+      build_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 3, "Build alert")
+
+      Enum.each(1..25, fn idx ->
+        assert {:ok, _} =
+                 ConversationServer.append_group_conversation_agent_message(
+                   group_id,
+                   home,
+                   ctx.agent_id,
+                   %{"content" => [%{"type" => "text", "text" => "chatter #{idx}"}]}
+                 )
+      end)
+
+      # Explicitly archive messages so PG payload is set to NULL and reply_window_for_targets MUST hydrate from archive!
+      assert {:ok, _} = ConversationServer.archive_messages(group_id, home)
+
+      # Seed: (a) compacted >7d dismissed entry with %{"dismissed" => true}, (b) replied Slack bucket (must NOT be asked),
+      # (c) higher-count unsafe label "Build oc_abcd_efgh" (must be rejected BEFORE Enum.take(1)),
+      # (d) unengaged Slack #build (slack_channel:C222222222) which becomes the fallback winner
+      {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+
+      entries =
+        %{
+          "compacted-dismissed" => %{
+            "owner_id" => owner["id"],
+            "automatic" => true,
+            "account_id" => "src_slack",
+            "state" => "handled",
+            "resolution" => %{"dismissed" => true},
+            "subject" => "Old dismissed item",
+            "source_url" => "https://acme.slack.com/archives/C999999999/p1",
+            "decision" => %{"decision" => "notify", "decided_at" => day1_ms - 9 * 86_400_000},
+            "changed_at" => day1_ms - 9 * 86_400_000
+          }
+        }
+        |> Map.merge(
+          [direct_msg["message_id"] | replied_extra_ids]
+          |> Enum.with_index(1)
+          |> Map.new(fn {msg_id, i} ->
+            {"replied-slack-#{i}",
+             %{
+               "owner_id" => owner["id"],
+               "automatic" => true,
+               "account_id" => "src_slack",
+               "channel" => "#replied-chan",
+               "scope" => %{"key" => "slack_channel:C111111111", "label" => "#replied-chan"},
+               "state" => "active",
+               "home_message_id" => msg_id,
+               "subject" => "Alert ##{i}",
+               "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+               "assessment" => %{"link" => "portrait"},
+               "changed_at" => old_72h
+             }}
+          end)
+        )
+        |> Map.merge(
+          unsafe_feishu_ids
+          |> Enum.with_index(1)
+          |> Map.new(fn {msg_id, i} ->
+            {"unsafe-oc-#{i}",
+             %{
+               "owner_id" => owner["id"],
+               "automatic" => true,
+               "account_id" => "src_feishu",
+               "channel" => "Build oc_abcd_efgh",
+               "scope" => %{
+                 "key" => "feishu_chat:oc_abcd_efgh",
+                 "label" => "Build oc_abcd_efgh"
+               },
+               "state" => "active",
+               "home_message_id" => msg_id,
+               "subject" => "Unsafe Feishu ##{i}",
+               "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+               "assessment" => %{"link" => "portrait"},
+               "changed_at" => old_72h
+             }}
+          end)
+        )
+        |> Map.merge(
+          build_ids
+          |> Enum.with_index(1)
+          |> Map.new(fn {msg_id, i} ->
+            {"slack-build-#{i}",
+             %{
+               "owner_id" => owner["id"],
+               "automatic" => true,
+               "account_id" => "src_slack",
+               "channel" => "#build",
+               "scope" => %{"key" => "slack_channel:C222222222", "label" => "#build"},
+               "state" => "active",
+               "home_message_id" => msg_id,
+               "subject" => "Build failed ##{i}",
+               "advised_text" => if(i == 1, do: "Build failed on main", else: nil),
+               "source_url" => "https://acme.slack.com/archives/C222222222/p#{i}",
+               "decision" => %{"decision" => "notify", "decided_at" => old_72h},
+               "assessment" => %{"link" => "portrait"},
+               "changed_at" => old_72h
+             }}
+          end)
+        )
+
+      assert {:ok, updated_conv} =
+               ConversationServer.update_group_conversation(group_id, home, %{
+                 "metadata" => Map.put(conv["metadata"] || %{}, "mail_interactions", entries)
+               })
+
+      # Verify compacted %{"dismissed" => true} does NOT crash Screening.matched_prior_advice
+      # and still returns the active positive-control match (correct argument order: matters first, items second)
+      matters = CommaWeb.ProactiveCheck.Screening.matters(updated_conv, owner["id"], day1)
+
+      matched =
+        CommaWeb.ProactiveCheck.Screening.matched_prior_advice(
+          matters,
+          [
+            %{"url" => "https://acme.slack.com/archives/C999999999/p1"},
+            %{"url" => "https://acme.slack.com/archives/C222222222/p1"}
+          ]
+        )
+
+      assert Enum.any?(matched, &(&1["priorAdvice"] == "Build failed on main"))
+
+      seed_meeting = fn date_dt, key, title ->
+        Repo.insert!(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_gcal",
+          toolkit: "googlecalendar",
+          item_key: key,
+          url: "https://calendar.google.com/event?eid=#{key}",
+          app: "Google Calendar",
+          title: title,
+          excerpt: "Sync",
+          relationship: "your_recent_inbox_and_upcoming_events",
+          facts: %{
+            "start" => %{"dateTime" => DateTime.to_iso8601(DateTime.add(date_dt, 3_600, :second))},
+            "end" => %{"dateTime" => DateTime.to_iso8601(DateTime.add(date_dt, 5_400, :second))},
+            "attendeeCount" => 2,
+            "attendeesSummary" => "Sam"
+          },
+          fingerprint: "v3:#{key}",
+          baseline: false,
+          first_seen_at: date_dt,
+          last_seen_at: date_dt,
+          changed_at: date_dt
+        })
+
+        Repo.insert!(
+          %MemberSourceState{
+            profile_id: profile.id,
+            source_id: "src_gcal",
+            toolkit: "googlecalendar",
+            app: "Google Calendar",
+            collected_at: date_dt,
+            baseline_at: date_dt,
+            attempted_at: date_dt,
+            current_keys: [key]
+          },
+          on_conflict: {:replace, [:collected_at, :attempted_at, :current_keys]},
+          conflict_target: [:profile_id, :source_id]
+        )
+      end
+
+      seed_meeting.(day1, "mtg_sf_1", "Standup 1")
+
+      # Deliver Day 1: #replied-chan is skipped (replied 25+ msgs ago!), #build IS asked with opaque scope token & no raw C222222222!
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-sf-1", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: day1,
+                 use_llm: false
+               )
+
+      {:ok, msgs1} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief1 =
+        Enum.find(msgs1, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+
+      text1 = Enum.find(brief1["content"], &(&1["type"] == "text"))["text"]
+      assert text1 =~ "#build"
+      refute text1 =~ "#replied-chan"
+      refute text1 =~ "C222222222"
+
+      bucket1 = get_in(brief1, ["metadata", "proactive_reflection_bucket"])
+
+      assert bucket1 ==
+               CommaWeb.MemberPortrait.reflection_dedupe_token("slack_channel:C222222222")
+
+      refute bucket1 =~ "C222222222"
+
+      # 2) At 29d 22h later (30th calendar day, pushed out of last 12 msgs), #build is STILL deduplicated!
+      # Add 15 chatter messages & shift #build entries to stay inside 14d window relative to day30
+      day30 = DateTime.add(day1, 29 * 86_400 + 22 * 3_600, :second)
+      day30_ms = DateTime.to_unix(day30, :millisecond)
+      old_72h_d30 = day30_ms - 72 * 3_600_000
+
+      Enum.each(1..15, fn idx ->
+        assert {:ok, _} =
+                 ConversationServer.append_group_conversation_agent_message(
+                   group_id,
+                   home,
+                   ctx.agent_id,
+                   %{"content" => [%{"type" => "text", "text" => "late chatter #{idx}"}]}
+                 )
+      end)
+
+      d30_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 3, "Build d30")
+      {:ok, conv2} = Conversations.get_group_conversation_record(group_id, home)
+
+      d30_entries =
+        d30_ids
+        |> Enum.with_index(1)
+        |> Map.new(fn {msg_id, i} ->
+          {"slack-build-d30-#{i}",
+           %{
+             "owner_id" => owner["id"],
+             "automatic" => true,
+             "account_id" => "src_slack",
+             "channel" => "#build",
+             "scope" => %{"key" => "slack_channel:C222222222", "label" => "#build"},
+             "state" => "active",
+             "home_message_id" => msg_id,
+             "subject" => "Build failed ##{i}",
+             "decision" => %{"decision" => "notify", "decided_at" => old_72h_d30},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_72h_d30
+           }}
+        end)
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation(group_id, home, %{
+                 "metadata" => Map.put(conv2["metadata"] || %{}, "mail_interactions", d30_entries)
+               })
+
+      seed_meeting.(day30, "mtg_sf_30", "Standup 30")
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-sf-30", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: day30,
+                 use_llm: false
+               )
+
+      {:ok, msgs30} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief30 =
+        msgs30
+        |> Enum.filter(&(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+        |> List.last()
+
+      text30 = Enum.find(brief30["content"], &(&1["type"] == "text"))["text"]
+      refute text30 =~ "Quick check:"
+
+      # 3) Feishu group (feishu_chat:oc_abcdef12) check-in works with no raw oc_ ID, and repair_committed_delivery skips if src_feishu is disabled during retry!
+      day31 = DateTime.add(day30, 86_400, :second)
+      day31_ms = DateTime.to_unix(day31, :millisecond)
+      old_72h_d31 = day31_ms - 72 * 3_600_000
+
+      feishu_ids = append_home_alert_ids!(group_id, home, ctx.agent_id, 3, "Feishu CI")
+      {:ok, conv3} = Conversations.get_group_conversation_record(group_id, home)
+
+      feishu_entries =
+        feishu_ids
+        |> Enum.with_index(1)
+        |> Map.new(fn {msg_id, i} ->
+          {"feishu-grp-#{i}",
+           %{
+             "owner_id" => owner["id"],
+             "automatic" => true,
+             "account_id" => "src_feishu",
+             "channel" => "Build Alerts",
+             "scope" => %{"key" => "feishu_chat:oc_abcdef12", "label" => "Build Alerts"},
+             "state" => "active",
+             "home_message_id" => msg_id,
+             "subject" => "Feishu CI ##{i}",
+             "decision" => %{"decision" => "notify", "decided_at" => old_72h_d31},
+             "assessment" => %{"link" => "portrait"},
+             "changed_at" => old_72h_d31
+           }}
+        end)
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation(group_id, home, %{
+                 "metadata" =>
+                   Map.put(conv3["metadata"] || %{}, "mail_interactions", feishu_entries)
+               })
+
+      seed_meeting.(day31, "mtg_sf_31", "Standup 31")
+
+      # First attempt: Home brief commits with Feishu reflection, but ctx_fn fails transiently
+      assert {:error, {:router_context_failed, :temp_down}} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-sf-31", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: day31,
+                 use_llm: false,
+                 ctx_fn: fn _, _, _, _ -> {:error, :temp_down} end
+               )
+
+      {:ok, msgs31} = Conversations.list_group_conversation_messages(group_id, home)
+
+      brief31 =
+        msgs31
+        |> Enum.filter(&(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
+        |> List.last()
+
+      text31 = Enum.find(brief31["content"], &(&1["type"] == "text"))["text"]
+      assert text31 =~ "Build Alerts"
+      refute text31 =~ "oc_abcdef12"
+      assert "src_feishu" in get_in(brief31, ["metadata", "proactive_used_source_ids"])
+
+      # Now disable src_feishu before retry -> repair_committed_delivery must return :skipped and NOT call ctx_fn
+      Repo.get!(Comma.Data.RecommendationProfile, profile.id)
+      |> Ecto.Changeset.change(%{
+        sources: [
+          %{
+            "connectionId" => "src_gcal",
+            "toolkit" => "googlecalendar",
+            "appId" => "googlecalendar",
+            "enabled" => true
+          }
+        ]
+      })
+      |> Repo.update!()
+
+      test_pid = self()
+
+      assert {:ok, :skipped} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "run-sf-31", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: day31,
+                 use_llm: false,
+                 ctx_fn: fn _, _, _, _ ->
+                   send(test_pid, :unexpected_ctx_call)
+                   {:ok, %{}}
+                 end
+               )
+
+      refute_received :unexpected_ctx_call
+    end
+  end
+
+  defp append_home_alert_ids!(group_id, home, agent_id, count, prefix) do
+    Enum.map(1..count, fn idx ->
+      {:ok, msg} =
+        ConversationServer.append_group_conversation_agent_message(
+          group_id,
+          home,
+          agent_id,
+          %{"content" => [%{"type" => "text", "text" => "#{prefix} ##{idx}"}]}
+        )
+
+      msg["message_id"]
+    end)
+  end
+
+  defp seed_healthy_source_states!(profile_id, source_ids, now) do
+    Enum.each(source_ids, fn sid ->
+      toolkit =
+        cond do
+          String.contains?(sid, "github") -> "github"
+          String.contains?(sid, "gmail") -> "gmail"
+          true -> "slack"
+        end
+
+      Repo.insert!(
+        %Comma.Data.MemberSourceState{
+          profile_id: profile_id,
+          source_id: sid,
+          toolkit: toolkit,
+          collected_at: now,
+          attempted_at: now,
+          current_keys: []
+        },
+        on_conflict: :nothing
+      )
+    end)
   end
 
   defp setup_owner_workspace(timezone) do

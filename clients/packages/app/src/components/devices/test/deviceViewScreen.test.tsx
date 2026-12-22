@@ -25,11 +25,6 @@ vi.mock("../../commaClientSettings", async (original) => {
     }),
   };
 });
-// (Home's route, where the tab opens: no router here)
-vi.mock("@tanstack/react-router", async (original) => ({
-  ...(await original<typeof import("@tanstack/react-router")>()),
-  useNavigate: () => () => Promise.resolve(),
-}));
 vi.mock("../../remote-screen/pendingScreen", async (original) => ({
   ...(await original<typeof import("../../remote-screen/pendingScreen")>()),
   requestScreenOnHome: vi.fn(),

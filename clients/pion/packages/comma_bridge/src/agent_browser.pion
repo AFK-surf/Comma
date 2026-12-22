@@ -67,17 +67,41 @@ fn Bridge::agent_browser_fx(self : Bridge, fx : comma_app_state::AgentBrowserFx)
 fn Bridge::watch_agent_browser(self : Bridge) -> Unit {
   let send = self.ports.dispatch
   let ws = self.ports.core.current_workspace().unwrap_or("")
-  let conv = self.open_conv
-  let part = if self.signed_in && ws != "" && conv != "" {
-    self.ports.core.task_browser_participant(conv).unwrap_or("")
+  let (conv, part) = if !self.signed_in || ws == "" {
+    self.home_browser_participant = ("", "", "")
+    ("", "")
+  } else if self.open_conv != "" {
+    (self.open_conv, self.ports.core.task_browser_participant(self.open_conv).unwrap_or(""))
+  } else if signals::untracked(fn() { self.model.route.get() }) == comma_app_state::Route::Home {
+    // ConversationView watches the Router's participant only for the current Home chat.
+    let home = self.ports.core.home_chat()
+    let id = home.conversation_id.unwrap_or("")
+    let live_part = match home.chat {
+      Some(c) => match c.participant_status {
+        Some(ps) if ps.conversation_id == id => ps.participant_id
+        _ => ""
+      }
+      None => ""
+    }
+    // useSessionBrowser #4710: sending clears a stopped/error status. Keep discovery
+    // on the last participant only within the same workspace and Router conversation.
+    let known = self.home_browser_participant
+    if id == "" {
+      self.home_browser_participant = ("", "", "")
+      ("", "")
+    } else if live_part != "" {
+      self.home_browser_participant = (ws, id, live_part)
+      (id, live_part)
+    } else if known.0 == ws && known.1 == id && known.2 != "" {
+      (id, known.2)
+    } else {
+      self.home_browser_participant = ("", "", "")
+      (id, "")
+    }
   } else {
-    ""
+    ("", "")
   }
-  let target = if self.signed_in && ws != "" && conv != "" && part != "" {
-    (ws, conv, part)
-  } else {
-    ("", "", "")
-  }
+  let target = if conv != "" && part != "" { (ws, conv, part) } else { ("", "", "") }
   if target == self.agent_browser_watch {
     return
   }

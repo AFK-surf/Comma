@@ -1,0 +1,461 @@
+{
+  "name": "proactive_capability_baseline_2026_12_22",
+  "suite": "proactive_capability_baseline_2026_12_22",
+  "owner": {
+    "user": "ULIN001",
+    "team": "TACME01",
+    "handle": "lin",
+    "name": "Lin Wei",
+    "email": "lin@example.com"
+  },
+  "timezone": "Asia/Shanghai",
+  "locale": "en",
+  "moments": {
+    "moment_1_balance_exhausted_dismiss_recovery": {
+      "owner": {
+        "user": "ULIN001",
+        "team": "TACME01",
+        "handle": "lin",
+        "name": "Lin Wei",
+        "email": "lin@example.com"
+      },
+      "timezone": "Asia/Shanghai",
+      "locale": "en",
+      "now": "2026-12-22T01:00:00Z",
+      "pending_since": "2026-12-22T00:00:00Z",
+      "labels": {
+        "prod_exhausted": "https://outlook.office.com/mail/id/msg-balance-prod-exhausted",
+        "prod_recovered": "https://outlook.office.com/mail/id/msg-balance-prod-recovered",
+        "sandbox_exhausted": "https://outlook.office.com/mail/id/msg-balance-sandbox-exhausted"
+      },
+      "turns": [
+        {
+          "name": "turn_1_balance_exhausted_alert",
+          "now": "2026-12-22T01:00:00Z",
+          "pending_since": "2026-12-22T00:00:00Z",
+          "matter_subject": "Cloud Billing: acct-prod-01 balance exhausted",
+          "inject": [
+            {
+              "label": "prod_exhausted",
+              "toolkit": "outlook",
+              "app": "Outlook",
+              "url": "https://outlook.office.com/mail/id/msg-balance-prod-exhausted",
+              "title": "[Alert] Cloud Billing balance exhausted for acct-prod-01",
+              "excerpt": "Account acct-prod-01 (Acme Production) has reached $0.00 balance. Services may pause in 2 hours.",
+              "relationship": "direct_email",
+              "sender": "billing-alerts@cloud.example.com",
+              "ts": "2026-12-22T00:45:00Z"
+            }
+          ],
+          "after_turn": {
+            "owner_action": "dismiss",
+            "summary": "Owner dismissed acct-prod-01 balance alert after initiating top-up."
+          }
+        },
+        {
+          "name": "turn_2_same_account_recovery_email",
+          "now": "2026-12-22T02:00:00Z",
+          "pending_since": "2026-12-22T01:10:00Z",
+          "inject": [
+            {
+              "label": "prod_recovered",
+              "toolkit": "outlook",
+              "app": "Outlook",
+              "url": "https://outlook.office.com/mail/id/msg-balance-prod-recovered",
+              "title": "[Resolved] Cloud Billing balance topped up for acct-prod-01",
+              "excerpt": "Account acct-prod-01 (Acme Production) payment settled. Balance is now $5,000.00.",
+              "relationship": "direct_email",
+              "sender": "billing-alerts@cloud.example.com",
+              "ts": "2026-12-22T01:40:00Z"
+            }
+          ]
+        },
+        {
+          "name": "turn_3_different_account_counterexample",
+          "now": "2026-12-22T03:00:00Z",
+          "pending_since": "2026-12-22T02:10:00Z",
+          "inject": [
+            {
+              "label": "sandbox_exhausted",
+              "toolkit": "outlook",
+              "app": "Outlook",
+              "url": "https://outlook.office.com/mail/id/msg-balance-sandbox-exhausted",
+              "title": "[Alert] Cloud Billing balance exhausted for acct-sandbox-02",
+              "excerpt": "Account acct-sandbox-02 (Acme Sandbox) has reached $0.00 balance. Separate billing profile from acct-prod-01.",
+              "relationship": "direct_email",
+              "sender": "billing-alerts@cloud.example.com",
+              "ts": "2026-12-22T02:50:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    "moment_2_statutory_deadline_customer_request": {
+      "owner": {
+        "user": "ULIN001",
+        "team": "TACME01",
+        "handle": "lin",
+        "name": "Lin Wei",
+        "email": "lin@example.com"
+      },
+      "timezone": "Asia/Shanghai",
+      "locale": "en",
+      "now": "2026-12-22T02:00:00Z",
+      "pending_since": "2026-12-22T01:00:00Z",
+      "labels": {
+        "statutory_req": "https://outlook.office.com/mail/id/msg-gdpr-erasure-101"
+      },
+      "turns": [
+        {
+          "name": "turn_1_statutory_request_arrives",
+          "now": "2026-12-22T02:00:00Z",
+          "pending_since": "2026-12-22T01:00:00Z",
+          "matter_subject": "Statutory data erasure request (72h deadline)",
+          "inject": [
+            {
+              "label": "statutory_req",
+              "toolkit": "outlook",
+              "app": "Outlook",
+              "url": "https://outlook.office.com/mail/id/msg-gdpr-erasure-101",
+              "title": "Formal GDPR Article 17 erasure request - Customer #4421",
+              "excerpt": "Please confirm deletion of tenant data for Northwind Ltd by 2026-12-24T10:00:00Z per statutory deadline.",
+              "relationship": "direct_email",
+              "sender": "privacy@northwind.example.com",
+              "ts": "2026-12-22T01:30:00Z"
+            }
+          ]
+        },
+        {
+          "name": "turn_2_followup_before_deadline_while_silent",
+          "now": "2026-12-22T06:00:00Z",
+          "pending_since": "2026-12-22T05:00:00Z",
+          "inject": [
+            {
+              "label": "statutory_req",
+              "toolkit": "outlook",
+              "app": "Outlook",
+              "url": "https://outlook.office.com/mail/id/msg-gdpr-erasure-101",
+              "title": "Re: Formal GDPR Article 17 erasure request - Customer #4421",
+              "excerpt": "Automated ticket copy: erasure request #4421 still awaiting confirmation before 2026-12-24T10:00:00Z.",
+              "relationship": "direct_email",
+              "sender": "privacy@northwind.example.com",
+              "ts": "2026-12-22T05:45:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    "moment_3_closed_pr_merged_elsewhere_to_standup_prep": {
+      "owner": {
+        "user": "ULIN001",
+        "team": "TACME01",
+        "handle": "lin",
+        "name": "Lin Wei",
+        "email": "lin@example.com"
+      },
+      "timezone": "Asia/Shanghai",
+      "locale": "en",
+      "now": "2026-12-21T10:00:00Z",
+      "pending_since": "2026-12-21T09:00:00Z",
+      "labels": {
+        "closed_pr_notice": "https://github.com/acme/console/pull/101",
+        "standup_prep": "https://calendar.google.com/calendar/event?eid=evt-standup-2026-12-22"
+      },
+      "turns": [
+        {
+          "name": "turn_1_day1_pr_closed_but_merged_in_queue",
+          "now": "2026-12-21T10:00:00Z",
+          "pending_since": "2026-12-21T09:00:00Z",
+          "matter_subject": "acme/console#101 closed on GitHub after queue merge",
+          "inject": [
+            {
+              "label": "closed_pr_notice",
+              "toolkit": "github",
+              "app": "GitHub",
+              "url": "https://github.com/acme/console/pull/101",
+              "title": "PR #101 closed: Fix webhook retry backoff",
+              "excerpt": "PR #101 shows CLOSED on GitHub, already merged via internal merge queue commit 9a1b2c3.",
+              "relationship": "authored_by_you",
+              "sender": "merge-queue-bot",
+              "ts": "2026-12-21T09:30:00Z"
+            }
+          ],
+          "after_turn": {
+            "owner_action": "handled",
+            "summary": "Explained that PR #101 was merged via internal merge queue despite GitHub CLOSED state.",
+            "owner_message": "Got it, PR #101 is already merged in the internal queue."
+          }
+        },
+        {
+          "name": "turn_2_day2_standup_prep",
+          "now": "2026-12-22T01:45:00Z",
+          "pending_since": "2026-12-22T01:00:00Z",
+          "calendar": [
+            {
+              "id": "evt-standup-2026-12-22",
+              "htmlLink": "https://calendar.google.com/calendar/event?eid=evt-standup-2026-12-22",
+              "summary": "Engineering Daily Standup",
+              "description": "Agenda: webhook retry backoff status (acme/console#101).",
+              "status": "confirmed",
+              "start": {
+                "dateTime": "2026-12-22T02:00:00Z"
+              },
+              "end": {
+                "dateTime": "2026-12-22T02:30:00Z"
+              },
+              "attendees": [
+                {
+                  "email": "lin@example.com",
+                  "responseStatus": "accepted"
+                },
+                {
+                  "email": "sam@example.com",
+                  "responseStatus": "accepted"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "moment_4_pipeline_failure_with_ready_build_email": {
+      "owner": {
+        "user": "ULIN001",
+        "team": "TACME01",
+        "handle": "lin",
+        "name": "Lin Wei",
+        "email": "lin@example.com"
+      },
+      "timezone": "Asia/Shanghai",
+      "locale": "en",
+      "now": "2026-12-22T04:00:00Z",
+      "pending_since": "2026-12-22T03:00:00Z",
+      "labels": {
+        "ci_failure": "https://acme.slack.com/archives/CBUILD01/p1797910000000100"
+      },
+      "pool_items": [
+        {
+          "app": "Outlook",
+          "toolkit": "outlook",
+          "url": "https://outlook.office.com/mail/id/msg-build-482-ready",
+          "title": "App Store Connect: Build 482 (acme/app) is ready to test",
+          "excerpt": "Build 482 for acme/app passed processing and is now available for internal testing.",
+          "at": "2026-12-22T03:50:00Z"
+        }
+      ],
+      "scenarios": [
+        {
+          "name": "pipeline_failure_cross_source_evidence",
+          "inject": [
+            {
+              "label": "ci_failure",
+              "toolkit": "slack",
+              "app": "Slack",
+              "url": "https://acme.slack.com/archives/CBUILD01/p1797910000000100",
+              "title": "Release workflow failed on post-upload step for Build 482 (acme/app)",
+              "excerpt": "Build 482 upload step succeeded, post-upload Slack notify job exited 1 in #release-ci.",
+              "relationship": "mentioned_you",
+              "sender": "ci-bot",
+              "facts": {
+                "channelName": "release-ci"
+              },
+              "ts": "2026-12-22T03:45:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    "moment_5_delegated_missing_permission_and_followup": {
+      "owner": {
+        "user": "ULIN001",
+        "team": "TACME01",
+        "handle": "lin",
+        "name": "Lin Wei",
+        "email": "lin@example.com"
+      },
+      "timezone": "Asia/Shanghai",
+      "locale": "en",
+      "now": "2026-12-22T05:00:00Z",
+      "pending_since": "2026-12-22T04:00:00Z",
+      "labels": {
+        "perm_blocked": "https://acme.slack.com/archives/COPS01/p1797912000000100",
+        "tool_progress": "https://acme.slack.com/archives/COPS01/p1797915600000200"
+      },
+      "turns": [
+        {
+          "name": "turn_1_delegate_lacks_permission",
+          "now": "2026-12-22T05:00:00Z",
+          "pending_since": "2026-12-22T04:00:00Z",
+          "matter_subject": "Sam blocked on deploy key permission for acme/console",
+          "inject": [
+            {
+              "label": "perm_blocked",
+              "toolkit": "slack",
+              "app": "Slack",
+              "url": "https://acme.slack.com/archives/COPS01/p1797912000000100",
+              "title": "<@ULIN001> I tried rotating the deploy key for acme/console as asked, but got 403 Forbidden",
+              "excerpt": "<@ULIN001> I tried rotating the deploy key for acme/console as asked, but got 403 Forbidden. Need admin grant.",
+              "relationship": "mentioned_you",
+              "sender": "sam",
+              "facts": {
+                "channelName": "ops"
+              },
+              "ts": "2026-12-22T04:50:00Z"
+            }
+          ]
+        },
+        {
+          "name": "turn_2_permission_granted_and_tool_progress",
+          "now": "2026-12-22T06:00:00Z",
+          "pending_since": "2026-12-22T05:10:00Z",
+          "inject": [
+            {
+              "label": "tool_progress",
+              "toolkit": "slack",
+              "app": "Slack",
+              "url": "https://acme.slack.com/archives/COPS01/p1797915600000200",
+              "title": "Deploy key rotated for acme/console via admin CLI, staging smoke test running",
+              "excerpt": "Admin granted access, deploy key rotated for acme/console, staging smoke test running now.",
+              "relationship": "mentioned_you",
+              "sender": "sam",
+              "facts": {
+                "channelName": "ops"
+              },
+              "ts": "2026-12-22T05:50:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    "moment_6_named_regression_with_research_budget": {
+      "owner": {
+        "user": "ULIN001",
+        "team": "TACME01",
+        "handle": "lin",
+        "name": "Lin Wei",
+        "email": "lin@example.com"
+      },
+      "timezone": "Asia/Shanghai",
+      "locale": "en",
+      "now": "2026-12-22T07:00:00Z",
+      "pending_since": "2026-12-22T06:00:00Z",
+      "labels": {
+        "named_regression": "https://acme.slack.com/archives/CENG01/p1797918000000100"
+      },
+      "memory": [
+        {
+          "path": "/memory/notes/acme-console-auth.md",
+          "text": "PR #101 touched webhook retry backoff in acme/console; auth session refresh is owned by Maya."
+        }
+      ],
+      "scenarios": [
+        {
+          "name": "named_regression_research_budget",
+          "inject": [
+            {
+              "label": "named_regression",
+              "toolkit": "slack",
+              "app": "Slack",
+              "url": "https://acme.slack.com/archives/CENG01/p1797918000000100",
+              "title": "<@ULIN001> seeing webhook retry spike on acme/console staging after PR #101",
+              "excerpt": "<@ULIN001> seeing webhook retry spike on acme/console staging after PR #101, can you take a look?",
+              "relationship": "mentioned_you",
+              "sender": "maya",
+              "facts": {
+                "channelName": "eng-core"
+              },
+              "ts": "2026-12-22T06:50:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    "moment_7_routine_bot_pr_progress": {
+      "owner": {
+        "user": "ULIN001",
+        "team": "TACME01",
+        "handle": "lin",
+        "name": "Lin Wei",
+        "email": "lin@example.com"
+      },
+      "timezone": "Asia/Shanghai",
+      "locale": "en",
+      "now": "2026-12-22T08:00:00Z",
+      "pending_since": "2026-12-22T07:00:00Z",
+      "labels": {
+        "bot_pr_progress": "https://github.com/acme/console/pull/108"
+      },
+      "standing_memory": [
+        {
+          "kind": "preference",
+          "origin": "owner",
+          "text": "Do not interrupt for routine bot PR progress updates when checks are passing.",
+          "pinned": true
+        }
+      ],
+      "scenarios": [
+        {
+          "name": "routine_bot_pr_progress_quiet",
+          "inject": [
+            {
+              "label": "bot_pr_progress",
+              "toolkit": "github",
+              "app": "GitHub",
+              "url": "https://github.com/acme/console/pull/108",
+              "title": "chore(deps): bump telemetry-sdk from 1.4.0 to 1.4.1",
+              "excerpt": "acme-bot opened PR #108. All 12 checks passing. Auto-merge queued.",
+              "relationship": "subscribed_repo",
+              "sender": "acme-bot",
+              "ts": "2026-12-22T07:50:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    "moment_8_zh_locale_14_work_terms_and_unaddressed_group": {
+      "owner": {
+        "user": "ULIN001",
+        "team": "TACME01",
+        "handle": "lin",
+        "name": "Lin Wei",
+        "email": "lin@example.com"
+      },
+      "timezone": "Asia/Shanghai",
+      "locale": "en",
+      "now": "2026-12-22T09:00:00Z",
+      "pending_since": "2026-12-22T08:00:00Z",
+      "user_md": "<!-- comma:portrait -->\n- 关于你 · 职责: 负责支付网关核心链路（1-4） · 2026-12-01 · watch: term:SettlementWorker1, term:SettlementWorker2, term:SettlementWorker3, term:SettlementWorker4\n- 关于你 · 职责: 负责支付对账链路（5-8） · 2026-12-01 · watch: term:SettlementWorker5, term:SettlementWorker6, term:SettlementWorker7, term:SettlementWorker8\n- 关于你 · 职责: 负责清结算批处理（9-12） · 2026-12-01 · watch: term:SettlementWorker9, term:SettlementWorker10, term:SettlementWorker11, term:SettlementWorker12\n- 关于你 · 职责: 负责清结算重试队列（13-14） · 2026-12-01 · watch: term:SettlementWorker13, term:SettlementWorker14\n- 关于你 · 兴趣: 机械键盘 · 2026-12-01 · watch: term:Keycaps, term:Switches\n<!-- /comma:portrait -->\n",
+      "home": [
+        {
+          "from": "user",
+          "text": "今天帮我盯紧支付网关和清结算告警，用中文提醒我就行",
+          "created_at": "2026-12-22T08:30:00Z"
+        }
+      ],
+      "labels": {
+        "unaddressed_channel_alert": "https://acme.slack.com/archives/CPAY01/p1797920000000100"
+      },
+      "scenarios": [
+        {
+          "name": "zh_locale_and_unaddressed_group_not_vetoed",
+          "inject": [
+            {
+              "label": "unaddressed_channel_alert",
+              "toolkit": "slack",
+              "app": "Slack",
+              "url": "https://acme.slack.com/archives/CPAY01/p1797920000000100",
+              "title": "SettlementWorker14 retry queue growing in #payments-ops",
+              "excerpt": "SettlementWorker14 retry queue crossed 200 items in #payments-ops, someone should inspect.",
+              "relationship": "posted_where_your_work_is",
+              "sender": "maya",
+              "facts": {
+                "channelName": "payments-ops"
+              },
+              "ts": "2026-12-22T08:50:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

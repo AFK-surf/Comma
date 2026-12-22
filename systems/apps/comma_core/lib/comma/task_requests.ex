@@ -11,8 +11,8 @@ defmodule Comma.TaskRequests do
   grant: without an active one a send is refused and the owner sees nothing.
 
   A Task Request runs nothing and costs nothing until it is accepted. The
-  owner accepts it (and may edit its words, place and model), which creates an
-  ordinary Task in the Workspace, or declines it. Only the owner's own session
+  owner accepts it with its original words (and may choose its place and model),
+  which creates an ordinary Task in the Workspace, or declines it. Only the owner's own session
   accepts: no Agent can. An `auto_accept` request becomes a Task only where the
   Workspace would run it inside Comma or on its Cloud VM; one that would run on
   the owner's own station waits for the owner like a `review` one. A pending
@@ -343,10 +343,11 @@ defmodule Comma.TaskRequests do
 
   @doc """
   Accepts a pending request. By default (`to: "task"`) it creates its Task in
-  the Workspace, with the request's words or the owner's edit of them
-  (`title`, `content`) and an optional place (`runs_on`) and model (`model`),
-  checked as any Task's are. With `to: "router"` the owner sends it to their
-  Router's chat as their own Message, and the Router decides what to do.
+  the Workspace with the request's immutable words and an optional place
+  (`runs_on`) and model (`model`), checked as any Task's are. Modifying `title`
+  or `content` on accept is refused (`:task_request_edit_not_allowed`). With
+  `to: "router"` the owner sends it to their Router's chat as their own
+  Message, and the Router decides what to do.
   Accepting again answers the first acceptance.
   """
   def accept_request(user, session, workspace_id, request_id, attrs \\ %{}) do
@@ -361,10 +362,16 @@ defmodule Comma.TaskRequests do
         # (`client_request_id`), so accepting again finishes what is left: a
         # Task acceptance until it has its Task, a Router one every time.
         "accepted" when request.accepted_as == "task" and is_nil(request.task_id) ->
-          cft_checked(request, fn -> start_task(workspace, request, edit, users, :owner) end)
+          with :ok <- ensure_request_unchanged(request, edit) do
+            cft_checked(request, fn -> start_task(workspace, request, edit, users, :owner) end)
+          end
 
         "accepted" when request.accepted_as == "router" ->
-          cft_checked(request, fn -> to_router(user, session, workspace, request, edit, users) end)
+          with :ok <- ensure_request_unchanged(request, edit) do
+            cft_checked(request, fn ->
+              to_router(user, session, workspace, request, edit, users)
+            end)
+          end
 
         "accepted" ->
           {:ok, incoming_view(request, users, now())}
@@ -374,13 +381,18 @@ defmodule Comma.TaskRequests do
             expired?(request, now()) ->
               {:error, :task_request_expired}
 
-            edit["to"] == "router" ->
-              cft_checked(request, fn ->
-                to_router(user, session, workspace, request, edit, users)
-              end)
-
             true ->
-              cft_checked(request, fn -> start_task(workspace, request, edit, users, :owner) end)
+              with :ok <- ensure_request_unchanged(request, edit) do
+                if edit["to"] == "router" do
+                  cft_checked(request, fn ->
+                    to_router(user, session, workspace, request, edit, users)
+                  end)
+                else
+                  cft_checked(request, fn ->
+                    start_task(workspace, request, edit, users, :owner)
+                  end)
+                end
+              end
           end
 
         _other ->
@@ -2750,13 +2762,12 @@ defmodule Comma.TaskRequests do
   # The owner's own Message in their Router chat, sent with the owner's
   # session as any Message they write there; a retry is the same Message. It
   # names the request, whose result the Router reports (`task_request.report`).
-  defp to_router(user, session, workspace, request, edit, users) do
+  defp to_router(user, session, workspace, request, _edit, users) do
     sender = sender_name(users[request.sender_user_id] || user(request.sender_user_id))
-    content = edit["content"] || request.content
+    content = request.content
 
     text =
       "Task request from #{sender || "another person"}" <>
-        if(edit["title"], do: ": #{edit["title"]}", else: "") <>
         "\n\n" <>
         content <>
         "\n\nThe request_id is #{request.id}. Open a Task for this with task_request_id set to it. Nothing goes back to #{sender || "them"} unless you call task_request.report once it has finished, with what they should get; your replies here stay in this chat."
@@ -2780,12 +2791,11 @@ defmodule Comma.TaskRequests do
 
   defp start_task(workspace, request, edit, users, by) do
     sender = users[request.sender_user_id] || user(request.sender_user_id)
-    content_edited = is_binary(edit["content"]) and edit["content"] != request.content
 
     attrs =
       %{
-        "title" => edit["title"] || request.title,
-        "content" => edit["content"] || request.content,
+        "title" => request.title,
+        "content" => request.content,
         "client_request_id" => "comma-task-request:" <> request.id,
         "owner_user_id" => workspace["owner_user_id"],
         "task_request" => %{
@@ -2795,7 +2805,7 @@ defmodule Comma.TaskRequests do
           # The Task shows the sender's avatar at this revision (`sender_avatar/5`).
           "sender_avatar_id" => sender && sender.avatar_id,
           "workspace_id" => request.workspace_id,
-          "content_edited" => content_edited,
+          "content_edited" => false,
           # How the Task's result goes back (`SalixIM.TaskRequestTask`): to the
           # person's own chat, as a draft for an organization's chat, or to the sender.
           "own_request" => is_nil(request.grant_id),
@@ -3534,8 +3544,8 @@ defmodule Comma.TaskRequests do
   defp settings(_attrs, _defaults), do: {:error, {:bad_request, "invalid task request grant"}}
 
   defp accept_edit(attrs) when is_map(attrs) do
-    with {:ok, title} <- optional_text(attrs["title"], @title_bytes),
-         {:ok, content} <- optional_text(attrs["content"], @content_bytes),
+    with {:ok, title} <- optional_accept_text(attrs["title"]),
+         {:ok, content} <- optional_accept_text(attrs["content"]),
          true <- is_nil(attrs["runs_on"]) or is_map(attrs["runs_on"]),
          true <- is_nil(attrs["model"]) or is_map(attrs["model"]),
          true <- is_nil(attrs["repo"]) or is_map(attrs["repo"]),
@@ -3558,6 +3568,26 @@ defmodule Comma.TaskRequests do
   end
 
   defp accept_edit(_attrs), do: {:error, {:bad_request, "invalid task request acceptance"}}
+
+  defp ensure_request_unchanged(%TaskRequest{} = request, edit) do
+    title_changed? = is_binary(edit["title"]) and edit["title"] != request.title
+    content_changed? = is_binary(edit["content"]) and edit["content"] != request.content
+
+    if title_changed? or content_changed?,
+      do: {:error, :task_request_edit_not_allowed},
+      else: :ok
+  end
+
+  defp optional_accept_text(nil), do: {:ok, nil}
+
+  defp optional_accept_text(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> {:ok, nil}
+      trimmed -> {:ok, trimmed}
+    end
+  end
+
+  defp optional_accept_text(_value), do: {:error, {:bad_request, "text must be a string"}}
 
   defp incoming_filter(nil), do: {:ok, :pending}
   defp incoming_filter("pending"), do: {:ok, :pending}

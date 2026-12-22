@@ -406,62 +406,24 @@ $prebuiltSkydiveHost = Join-Path $Clients "apps/electron/dist/native/win32/x64/S
 $prebuiltSkydiveRtc = Join-Path $Clients "apps/electron/dist/native/win32/x64/skydive_rtc.dll"
 if (-not $SkydiveHost -and (Test-Path -LiteralPath $prebuiltSkydiveHost)) { $SkydiveHost = $prebuiltSkydiveHost }
 if (-not $SkydiveRtc -and (Test-Path -LiteralPath $prebuiltSkydiveRtc)) { $SkydiveRtc = $prebuiltSkydiveRtc }
-if ((-not $SkydiveHost -or -not $SkydiveRtc) -and (Get-Command cargo -ErrorAction SilentlyContinue) -and $env:PIONC -and (Test-Path -LiteralPath $env:PIONC)) {
-  $skydiveRtcDir = Join-Path $Clients "apps/electron/native/skydive-rtc"
-  if (-not $SkydiveRtc -and (Test-Path -LiteralPath (Join-Path $skydiveRtcDir "Cargo.toml"))) {
-    # cargo targets x86_64-pc-windows-msvc: keep pionc's clang CC/CXX out of cc-rs, and put MSVC link.exe ahead of
-    # Git Bash's /usr/bin/link. Restored before pionc runs.
-    $savedCc = $env:CC
-    $savedCxx = $env:CXX
-    $savedPath = $env:PATH
-    $savedLinker = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
-    Push-Location $skydiveRtcDir
-    try {
-      Remove-Item Env:CC -ErrorAction SilentlyContinue
-      Remove-Item Env:CXX -ErrorAction SilentlyContinue
-      $msvcLink = $null
-      if ($env:VCToolsInstallDir) {
-        $candidate = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
-        if (Test-Path -LiteralPath $candidate) { $msvcLink = $candidate }
-      }
-      if (-not $msvcLink) {
-        foreach ($dir in ($env:PATH -split ';')) {
-          if (-not $dir -or $dir -match '(?i)[\\/]usr[\\/]bin$' -or $dir -match '(?i)[\\/]Git[\\/]') { continue }
-          $candidate = Join-Path $dir "link.exe"
-          if (Test-Path -LiteralPath $candidate) { $msvcLink = $candidate; break }
-        }
-      }
-      if ($msvcLink) {
-        $env:PATH = "$(Split-Path -Parent $msvcLink);$env:PATH"
-        if (-not $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER) {
-          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $msvcLink
-        }
-      }
-      Invoke-Checked "cargo" @("build", "--release", "--locked")
-    } finally {
-      Pop-Location
-      if ($null -eq $savedCc) { Remove-Item Env:CC -ErrorAction SilentlyContinue } else { $env:CC = $savedCc }
-      if ($null -eq $savedCxx) { Remove-Item Env:CXX -ErrorAction SilentlyContinue } else { $env:CXX = $savedCxx }
-      $env:PATH = $savedPath
-      if ($null -eq $savedLinker) {
-        Remove-Item Env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER -ErrorAction SilentlyContinue
-      } else {
-        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $savedLinker
-      }
-    }
-    $builtRtc = Join-Path $skydiveRtcDir "target/release/skydive_rtc.dll"
-    if (Test-Path -LiteralPath $builtRtc) { $SkydiveRtc = $builtRtc }
+if ((-not $SkydiveHost -or -not $SkydiveRtc) -and $env:COMMA_SKYDIVE_FETCH -ne "0" -and (Get-Command node -ErrorAction SilentlyContinue)) {
+  $skydiveStage = Join-Path $OutDir "skydive-release"
+  $fetchArgs = @(
+    (Join-Path $Clients "scripts/fetch-skydive-release.mjs"),
+    "--platform", "win32",
+    "--arch", "x64",
+    "--out-dir", $skydiveStage
+  )
+  if ($SkydiveHost) { $fetchArgs += @("--host", $SkydiveHost) }
+  if ($SkydiveRtc) { $fetchArgs += @("--rtc", $SkydiveRtc) }
+  & node @fetchArgs
+  if ($LASTEXITCODE -eq 0) {
+    $SkydiveHost = Join-Path $skydiveStage "SkydiveHost.exe"
+    $SkydiveRtc = Join-Path $skydiveStage "skydive_rtc.dll"
+  } elseif ($SkydiveReq) {
+    throw "package-win: failed to fetch pinned Skydive release for win32/x64 (exit $LASTEXITCODE)"
   }
-  if (-not $SkydiveHost -and $SkydiveRtc) {
-    $builtHost = Join-Path $OutDir "SkydiveHost.built.exe"
-    Push-Location (Join-Path $Clients "pion")
-    try {
-      Invoke-Checked $env:PIONC @("build", "--release", "packages/comma_skydive_host", "-o", ($builtHost -replace '\\', '/'))
-    } finally {
-      Pop-Location
-    }
-    if (Test-Path -LiteralPath $builtHost) { $SkydiveHost = $builtHost }
-  }
+  $global:LASTEXITCODE = 0
 }
 if ($SkydiveHost -and $SkydiveRtc) {
   if (-not (Test-Path -LiteralPath $SkydiveHost)) { throw "package-win: SkydiveHost.exe not found at $SkydiveHost" }
@@ -471,9 +433,9 @@ if ($SkydiveHost -and $SkydiveRtc) {
   Copy-Item -LiteralPath $SkydiveHost -Destination (Join-Path $nativeWin "SkydiveHost.exe") -Force
   Copy-Item -LiteralPath $SkydiveRtc -Destination (Join-Path $nativeWin "skydive_rtc.dll") -Force
 } elseif ($SkydiveReq) {
-  throw "package-win: COMMA_SKYDIVE_REQUIRED / -StagingFull set but SkydiveHost.exe + skydive_rtc.dll missing (pass -SkydiveHost/-SkydiveRtc or provide cargo + PIONC)"
+  throw "package-win: COMMA_SKYDIVE_REQUIRED / -StagingFull set but SkydiveHost.exe + skydive_rtc.dll missing (pass -SkydiveHost/-SkydiveRtc or allow fetch-skydive-release.mjs)"
 } else {
-  Write-Host "package-win: note: SkydiveHost not bundled (pass -SkydiveHost/-SkydiveRtc or provide cargo + PIONC)"
+  Write-Host "package-win: note: SkydiveHost not bundled (pass -SkydiveHost/-SkydiveRtc or run with fetch-skydive-release.mjs)"
 }
 
 if ($env:GITHUB_ACTIONS) { Write-Host "package mesh $($phase.ElapsedMilliseconds)ms" }

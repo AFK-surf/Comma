@@ -1,0 +1,95 @@
+import "comma_core"
+import "comma_app_state"
+import "comma_protocol"
+
+test "ASC New Tab subscribes only after installation, opens the returned task outside the list, and retries on return" {
+  let (h, sigs, b) = ctw_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "expected pending request")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard")])), "expected pending request")
+  ctw_sync(h, sigs, b)
+  let m = b.model
+  b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("")))
+  ctw_sync(h, sigs, b)
+  let catalog = "/v1/comma/workspaces/ws_p/plugins"
+  let base = catalog + "/app-store-connect/"
+  debug_assert(m.asc.get().workspace == "" && !h.has_request("GET", base), "hidden")
+  debug_assert(ctw_respond_exact(h, "GET", catalog, 200, ctw_page(["{\"id\":\"app-store-connect\",\"name\":\"ASC\",\"summary\":\"\",\"category\":\"apps\",\"installed\":true,\"locked\":false,\"mcps\":[],\"skills\":[]}"])), "catalog")
+  ctw_sync(h, sigs, b)
+  let page = m.sidebar_view().active()
+  debug_assert(h.respond("GET", base + "status", 409, "{\"code\":\"reauthorization_required\"}"), "status")
+  ctw_sync(h, sigs, b)
+  debug_assert(m.asc.get().problem == Some(comma_protocol::AscProblem::Reauthorize), "expired")
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::AscDo("connect", "")))
+  debug_assert(h.respond("POST", base + "connect", 200, "{\"status\":\"task_started\",\"group_id\":\"g_asc\",\"conversation_id\":\"c_asc\"}"), "start")
+  ctw_sync(h, sigs, b)
+  debug_assert(m.side_task() == "c_asc", "sidebar")
+  // A group outside the workspace waits for the membership lookup before opening.
+  debug_assert(h.respond("GET", comma_protocol::collaborations_of_path("ws_p"), 200, ctw_page([])), "expected pending request")
+  ctw_sync(h, sigs, b)
+  debug_assert(h.core.chat_view("c_asc") is Some(chat) && chat.group_id == "g_asc", "the response owns its group")
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab(page)))
+  ctw_sync(h, sigs, b)
+  debug_assert(h.has_request("GET", base + "status"), "retry")
+}
+
+let asc_catalog_row : String = "{\"id\":\"app-store-connect\",\"name\":\"ASC\",\"summary\":\"\",\"category\":\"apps\",\"installed\":true,\"locked\":false,\"mcps\":[],\"skills\":[]}"
+let asc_ok : String = "{\"plugin_enabled\":true,\"connected\":true,\"needs_reauthorization\":false,\"has_vendor_number\":false,\"default_app_id\":\"a\",\"default_app_name\":null,\"default_bundle_id\":null,\"apps\":[{\"id\":\"a\",\"name\":\"A\",\"bundle_id\":\"org.example.a\"},{\"id\":\"b\",\"name\":\"B\",\"bundle_id\":\"org.example.b\"}]}"
+
+test "ASC quick workspace switches, late answers, an uninstalled workspace" {
+  let (h, sigs, b) = ctw_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "probe")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard"), ctw_ws("ws_q", "Other", "standard")])), "ws")
+  ctw_sync(h, sigs, b)
+  let m = b.model
+  let open = fn() {
+    b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+    b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("")))
+    ctw_sync(h, sigs, b)
+  }
+  open()
+  debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_p/plugins", 200, ctw_page([asc_catalog_row])), "catalog p")
+  ctw_sync(h, sigs, b)
+  let mut old = 0
+  for r in h.waiting() { if r.req.path.contains("ws_p/plugins/app-store-connect/status") { old = r.id } }
+  debug_assert(old != 0, "status p asked")
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_q"))
+  ctw_sync(h, sigs, b)
+  h.answer_id(old, 200, [], asc_ok.to_bytes())
+  ctw_sync(h, sigs, b)
+  debug_assert(m.asc.get().workspace == "", "nothing of p in q")
+  open()
+  debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_q/plugins", 200, ctw_page([asc_catalog_row.replace("\"installed\":true", "\"installed\":false")])), "catalog q")
+  ctw_sync(h, sigs, b)
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_q/plugins/app-store-connect") && m.asc.get().workspace == "", "not installed: nothing asked")
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_p"))
+  ctw_sync(h, sigs, b)
+  open()
+  if h.has_request("GET", "/v1/comma/workspaces/ws_p/plugins") {
+    debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_p/plugins", 200, ctw_page([asc_catalog_row])), "catalog on return")
+  }
+  ctw_sync(h, sigs, b)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_p/plugins/app-store-connect/status", 200, asc_ok), "back in p reads again")
+  ctw_sync(h, sigs, b)
+  debug_assert(m.asc.get().workspace == "ws_p" && m.asc.get().status is Some(_), "p shown")
+  // (the refused change, the whole way: what the person is left with)
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenAsc("ws_p", "iap")))
+  ctw_sync(h, sigs, b)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_p/plugins/app-store-connect/status", 200, asc_ok), "tab status")
+  ctw_sync(h, sigs, b)
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_p/plugins/app-store-connect/iap"), "iap asked")
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::AscDo("default-app", "b")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_p/plugins/app-store-connect/default-app", 422, "{\"error\":\"app_not_found\",\"code\":\"app_not_found\"}"), "refused")
+  ctw_sync(h, sigs, b)
+  let base = "/v1/comma/workspaces/ws_p/plugins/app-store-connect/"
+  debug_assert(m.asc.get().failed_action == "default-app" && m.asc.get().reading, "refusal shown during recovery")
+  debug_assert(h.respond("GET", base + "status", 200, asc_ok), "resume status")
+  debug_assert(h.respond("GET", base + "iap?app_id=a", 200, "{}"), "resume IAP for A")
+  ctw_sync(h, sigs, b)
+  let v = m.asc.get()
+  debug_assert(!v.reading && v.read_at.is_some() && v.failed_action == "default-app", "IAP available with refusal")
+}

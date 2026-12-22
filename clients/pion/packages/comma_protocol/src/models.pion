@@ -873,6 +873,8 @@ pub struct ParticipantStatus {
   pub issue : String
   pub issue_trigger : String
   pub issue_source : String
+  pub issue_profile_id : String
+  pub issue_credits : Bool
   pub issue_profile_name : String
   // Epoch ms (0 when absent).
   pub issue_reset_at_ms : Int64
@@ -1179,6 +1181,11 @@ fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
     issue,
     issue_trigger,
     issue_source,
+    issue_profile_id: match d.get("issue_detail") {
+      Some(detail) => detail.get_str("profile_id").unwrap_or(detail.get_str("profileId").unwrap_or(""))
+      None => ""
+    },
+    issue_credits: match d.get("issue_detail") { Some(detail) => detail.get_bool("credits").unwrap_or(false); None => false },
     issue_profile_name,
     issue_reset_at_ms,
     issue_scope,

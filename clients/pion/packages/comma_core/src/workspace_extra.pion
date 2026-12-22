@@ -121,6 +121,7 @@ pub enum ExtraCmd {
   // The owner's automatic proactive messages turned on or off (recommendations.ts `proactive.set`).
   SetProactive(Bool)
   RemoveVoiceNumber(String)
+  ClearBrowserStorage(String, Bool)
   VoiceVerifyStart(String, String)
   VoiceVerifyCheck(String, String, String)
   ClearVoiceVerify
@@ -265,6 +266,7 @@ enum ExtraReq {
   VoiceLine(String)
   VoiceKeys(String)
   VoiceChange(String, String)
+  BrowserCleared(String, Bool)
   VoiceVerifyStart(String, String, Int)
   VoicePreview(String)
   VoiceKeyCreated(String)
@@ -486,6 +488,7 @@ pub struct ExtraView {
   pub proactive_error : Option[String]
   pub voice_line : Option[comma_protocol::VoiceLine]
   pub voice_keys : Option[Array[comma_protocol::VoiceKey]]
+  pub browser_clear : Option[(String, String)]
   pub voice_error : Bool
   pub voice_verify_sent : String
   pub voice_created_key : Option[comma_protocol::VoiceKeyCreated]
@@ -648,6 +651,8 @@ struct ExtraState {
   proactive_live : Map[String, String]
   mut voice_line : Option[comma_protocol::VoiceLine]
   mut voice_keys : Option[Array[comma_protocol::VoiceKey]]
+  mut browser_clear : Option[(String, String)]
+  mut browser_local : Option[(String, Bool)]
   mut voice_error : Bool
   mut voice_verify_sent : String
   mut voice_verify_gen : Int
@@ -789,6 +794,8 @@ fn new_extra_state() -> ExtraState {
     proactive_live: Map::new(),
     voice_line: None,
     voice_keys: None,
+    browser_clear: None,
+    browser_local: None,
     voice_error: false,
     voice_verify_sent: "",
     voice_verify_gen: 0,
@@ -1096,6 +1103,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
     proactive_error: match x.proactive.get(x.group) { Some(ProactiveValue::OwnerOnly) => Some("owner_only"); Some(ProactiveValue::Failed(e)) => Some(e); _ => None },
     voice_line: x.voice_line,
     voice_keys: x.voice_keys,
+    browser_clear: x.browser_clear,
     voice_error: x.voice_error,
     voice_verify_sent: x.voice_verify_sent,
     voice_created_key: x.voice_created_key,
@@ -1210,6 +1218,19 @@ pub fn Core::billing_checkouts(self : Core) -> (Int, (Int, String)) {
 }
 
 ///|
+pub fn Core::take_browser_partition_clear(self : Core) -> Option[(String, Bool)] {
+  let target = self.extra.browser_local
+  self.extra.browser_local = None
+  target
+}
+
+pub fn Core::browser_partition_clear_failed(self : Core, ws : String) -> Unit {
+  if self.extra.browser_clear == Some((ws, "cleared")) {
+    self.extra.browser_clear = Some((ws, "failed"))
+    self.bump_extra()
+  }
+}
+
 pub fn Core::version_extra(self : Core) -> Int {
   self.extra.ver
 }
@@ -1269,6 +1290,20 @@ fn Core::extra_start(self : Core, entries : Array[(String, String)]) -> Unit {
   self.bump_extra()
 }
 
+// Account and workspace changes keep unknown preference rows and explicit choices made since launch.
+fn copy_device_prefs(previous : ExtraState, fresh : ExtraState) -> Unit {
+  for k in previous.prefs.keys() {
+    if previous.prefs.get(k) is Some(v) { fresh.prefs.set(k, v) }
+  }
+  for row in previous.prefs_kept_rows { fresh.prefs_kept_rows.push(row) }
+  fresh.prefs_whole_unreadable = previous.prefs_whole_unreadable
+  for k in previous.prefs_set.keys() { fresh.prefs_set.set(k, true) }
+  for k in previous.credit_dismissed.keys() {
+    if previous.credit_dismissed.get(k) is Some(v) { fresh.credit_dismissed.set(k, v) }
+  }
+  fresh.mesh_at_launch = previous.mesh_at_launch
+}
+
 // Another account (or none): nothing of the one before is kept; this device's preferences stay.
 fn Core::forget_extra(self : Core) -> Unit {
   self.loop_end_all()
@@ -1276,27 +1311,13 @@ fn Core::forget_extra(self : Core) -> Unit {
     Some(id) => self.cancel_timer(id)
     None => ()
   }
-  let prefs = self.extra.prefs
-  let dismissed = self.extra.credit_dismissed
   let ver = self.extra.ver
   let ws_epoch = self.extra.workspace_epoch
-  let mesh_at_launch = self.extra.mesh_at_launch
   let pending_cft = self.extra.pending_cft_grant
-  self.extra = new_extra_state()
+  let fresh = new_extra_state()
+  copy_device_prefs(self.extra, fresh)
+  self.extra = fresh
   self.extra.pending_cft_grant = pending_cft
-  self.extra.mesh_at_launch = mesh_at_launch
-  for k in prefs.keys() {
-    match prefs.get(k) {
-      Some(v) => self.extra.prefs.set(k, v)
-      None => ()
-    }
-  }
-  for k in dismissed.keys() {
-    match dismissed.get(k) {
-      Some(v) => self.extra.credit_dismissed.set(k, v)
-      None => ()
-    }
-  }
   self.extra.ver = ver + 1
   self.extra.workspace_epoch = ws_epoch + 1
   self.requests_forget_account()
@@ -1542,14 +1563,12 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
   match self.current_ws() {
     Some(ws) => {
       if ws.id != self.extra.workspace {
-        let prefs = self.extra.prefs
         let ver = self.extra.ver
         let ws_epoch = self.extra.workspace_epoch
         let sessions = self.extra.sessions
         // (the chat's credit warning watches whichever workspace is current (`useCreditWarning.ts`): its watchers and
         // the dismissals, which are per billing account, stay; the poll moves to this one)
         let watchers = self.extra.credit_watchers
-        let dismissed = self.extra.credit_dismissed
         let pm_group = self.extra.personal_meeting_group
         let pm_loaded = self.extra.personal_meeting_loaded
         let pm_enabled = self.extra.personal_meeting_enabled
@@ -1563,14 +1582,18 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
         let link_preview = self.extra.link_preview
         let link_read = self.extra.entered_read
         match self.extra.credit_poll_timer { Some(id) => self.cancel_timer(id); None => () }
-        let mesh_at_launch = self.extra.mesh_at_launch
         let pending_cft = self.extra.pending_cft_grant
         // (the loopback sign-ins are the account's, not the workspace's: they go on, shown nowhere)
         let loops = self.extra.loops
-        self.extra = new_extra_state()
+        let fresh = new_extra_state()
+        copy_device_prefs(self.extra, fresh)
+        // The single outstanding clear belongs to this account and targets its original partition.
+        if self.extra.busy.contains("browser:clear") { fresh.busy.push("browser:clear") }
+        fresh.browser_local = self.extra.browser_local
+        fresh.browser_clear = self.extra.browser_clear
+        self.extra = fresh
         self.loop_keep(loops)
         self.extra.pending_cft_grant = pending_cft
-        self.extra.mesh_at_launch = mesh_at_launch
         self.extra.entered = entered
         match entered {
           Some(("invite", t, _)) => {
@@ -1592,14 +1615,7 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
           self.extra.personal_meeting_sessions = pm_sessions
           self.extra.personal_meeting_leaving_ids = pm_leaving
         }
-        for k in dismissed.keys() { match dismissed.get(k) { Some(v) => self.extra.credit_dismissed.set(k, v); None => () } }
         self.extra.credit_watchers = watchers
-        for k in prefs.keys() {
-          match prefs.get(k) {
-            Some(v) => self.extra.prefs.set(k, v)
-            None => ()
-          }
-        }
         // (the account's sessions are not the workspace's)
         self.extra.sessions = sessions
         self.extra.ver = ver + 1
@@ -2116,10 +2132,20 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       }
     ExtraCmd::RemoveVoiceNumber(e164) =>
       self.extra_change("voice:" + e164, "DELETE", comma_protocol::voice_number_path(ws, e164), None, ExtraReq::VoiceChange(ws, "voice:" + e164))
+    ExtraCmd::ClearBrowserStorage(workspace, team) => {
+      if ws == workspace && !self.extra.busy.contains("browser:clear") {
+        self.extra.browser_clear = None
+        self.extra_change("browser:clear", "POST", comma_protocol::browser_clear_storage_path(ws), Some(comma_protocol::jobj([])), ExtraReq::BrowserCleared(ws, team))
+        if !self.extra.busy.contains("browser:clear") {
+          self.extra.browser_clear = Some((ws, "failed"))
+          self.bump_extra()
+        }
+      }
+    }
     ExtraCmd::VoiceVerifyStart(e164, line) => {
       let clean = e164.trim(" \t\r\n").to_string()
       if clean != "" {
-        self.extra.voice_verify_sent = ""
+        if self.extra.voice_verify_sent != clean { self.extra.voice_verify_sent = "" }
         self.extra.voice_verify_gen = self.extra.voice_verify_gen + 1
         let gen = self.extra.voice_verify_gen
         let opt_line = if line.trim(" \t\r\n").to_string() == "" { None } else { Some(line.trim(" \t\r\n").to_string()) }
@@ -2484,6 +2510,11 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       }
     ExtraCmd::AcceptTaskRequestOn(req_id, place) =>
       if req_id != "" {
+        // A computer chosen before a workspace switch cannot run a Team's request.
+        if place is comma_protocol::AcceptPlace::PlaceStation(_, _, _, _) && comma_workspace::is_team(self.workspace_kind(ws)) {
+          self.requests_result(ws, "task_request:" + req_id, Some("task_run_refused"), None)
+          return
+        }
         // (`personalBilling`, workspace-capabilities.ts: a workspace that is not a team's bills the person)
         let body = comma_protocol::accept_task_request_body_on(place, comma_workspace::workspace_grants(self.workspace_kind(ws)).personal_billing)
         self.requests_call(ws, "task_request:" + req_id, "POST", comma_protocol::incoming_task_request_accept_path(ws, req_id), Some(body), ExtraReq::TaskRequestAccepted(ws, "task_request:" + req_id, req_id))
@@ -3534,6 +3565,16 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       if ws == x.workspace {
         self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
       }
+    }
+    ExtraReq::BrowserCleared(ws, team) => {
+      let result = match r {
+        Ok(v) => if v.get_bool("cleared") == Some(true) { "cleared" } else { "failed" }
+        Err("browser_shared_profile_in_use") => "busy"
+        Err(_) => "failed"
+      }
+      if result == "cleared" { x.browser_local = Some((ws, team)) }
+      x.browser_clear = Some((ws, result))
+      self.extra_settled("browser:clear", None)
     }
     ExtraReq::VoiceVerifyStart(ws, e164, gen) => {
       match r {

@@ -468,7 +468,7 @@ pub let dark : Colors = Colors::{
   text_error_primary: 0xF97066FFL,
   text_warning_primary: 0xFDB022FFL,
   text_success_primary: 0x47CD89FFL,
-  border_primary: 0x333538FFL,
+  border_primary: 0x393B3FFFL,
   border_menu_primary: 0x53565AFFL,
   border_secondary: 0x26282BFFL,
   border_tertiary: 0x26282BFFL,
@@ -495,13 +495,13 @@ pub let dark : Colors = Colors::{
   fg_warning_secondary: 0xFDB022FFL,
   fg_success_primary: 0x17B26AFFL,
   bg_primary: 0x0E0F11FFL,
-  bg_popup_primary: 0x18191BFFL,
-  bg_popup_secondary: 0x26282BFFL,
+  bg_popup_primary: 0x1C1E21FFL,
+  bg_popup_secondary: 0x2C2E31FFL,
   bg_secondary: 0x18191BFFL,
   bg_secondary_hover: 0x26282BFFL,
   bg_tertiary: 0x26282BFFL,
-  bg_quaternary: 0x333538FFL,
-  bg_quaternary_hover: 0x333538FFL,
+  bg_quaternary: 0x393B3FFFL,
+  bg_quaternary_hover: 0x393B3FFFL,
   bg_active: 0x26282BFFL,
   bg_disabled: 0x26282BFFL,
   bg_overlay: 0x26282BFFL,
@@ -541,10 +541,10 @@ pub let dark : Colors = Colors::{
   button_secondary_color_fg_hover: 0xF1F1F2FFL,
   button_tertiary_fg: 0xA3A5A9FFL,
   button_tertiary_fg_hover: 0xECEDEEFFL,
-  button_tertiary_bg_hover: 0x26282BFFL,
+  button_tertiary_bg_hover: 0x2C2E31FFL,
   button_tertiary_color_fg: 0xD0D1D3FFL,
   button_tertiary_color_fg_hover: 0xF1F1F2FFL,
-  button_tertiary_color_bg_hover: 0x26282BFFL,
+  button_tertiary_color_bg_hover: 0x2C2E31FFL,
   button_primary_error_bg: 0xD92D20FFL,
   button_primary_error_bg_hover: 0xB42318FFL,
   button_primary_error_border: 0xD92D20FFL,
@@ -560,8 +560,8 @@ pub let dark : Colors = Colors::{
   slider_handle_border: 0x0E0F11FFL,
   avatar_bg: 0x26282BFFL,
   avatar_profile_photo_border: 0x0E0F11FFL,
-  tooltip_bg: 0x26282BFFL,
-  tooltip_border: 0x333538FFL,
+  tooltip_bg: 0x333538FFL,
+  tooltip_border: 0x53565AFFL,
   tooltip_text: 0xF6F6F7FFL,
   tooltip_supporting_text: 0xD0D1D3FFL,
   tooltip_shortcut_bg: 0x53565AFFL,
@@ -695,7 +695,7 @@ pub fn colors_for(dark_mode : Bool, t : Theme) -> Colors {
       text_error_primary: 0xF97066FFL,
       text_warning_primary: 0xFDB022FFL,
       text_success_primary: 0x47CD89FFL,
-      border_primary: retint(t, 0x343538FFL, 0.329115641057),
+      border_primary: retint(t, 0x3A3B3FFFL, 0.352849637736),
       border_menu_primary: retint(t, 0x54565AFFL, 0.452733702709),
       border_secondary: retint(t, 0x27282BFFL, 0.277012256466),
       border_tertiary: retint(t, 0x27282BFFL, 0.277012256466),
@@ -722,13 +722,13 @@ pub fn colors_for(dark_mode : Bool, t : Theme) -> Colors {
       fg_warning_secondary: 0xFDB022FFL,
       fg_success_primary: 0x17B26AFFL,
       bg_primary: retint(t, 0x0F0F10FFL, 0.16885954804),
-      bg_popup_primary: retint(t, 0x18191BFFL, 0.213175118369),
-      bg_popup_secondary: retint(t, 0x27282BFFL, 0.277012256466),
+      bg_popup_primary: retint(t, 0x1D1E20FFL, 0.234784255696),
+      bg_popup_secondary: retint(t, 0x2D2E31FFL, 0.30133876858),
       bg_secondary: retint(t, 0x18191BFFL, 0.213175118369),
       bg_secondary_hover: retint(t, 0x27282BFFL, 0.277012256466),
       bg_tertiary: retint(t, 0x27282BFFL, 0.277012256466),
-      bg_quaternary: retint(t, 0x343538FFL, 0.329115641057),
-      bg_quaternary_hover: retint(t, 0x343538FFL, 0.329115641057),
+      bg_quaternary: retint(t, 0x3A3B3FFFL, 0.352849637736),
+      bg_quaternary_hover: retint(t, 0x3A3B3FFFL, 0.352849637736),
       bg_active: retint(t, 0x27282BFFL, 0.277012256466),
       bg_disabled: retint(t, 0x27282BFFL, 0.277012256466),
       bg_overlay: retint(t, 0x27282BFFL, 0.277012256466),
@@ -768,10 +768,10 @@ pub fn colors_for(dark_mode : Bool, t : Theme) -> Colors {
       button_secondary_color_fg_hover: retint(t, 0xF1F1F1FFL, 0.958146887027),
       button_tertiary_fg: retint(t, 0xA4A5A9FFL, 0.722339910398),
       button_tertiary_fg_hover: retint(t, 0xEDEDEDFFL, 0.946105285133),
-      button_tertiary_bg_hover: retint(t, 0x27282BFFL, 0.277012256466),
+      button_tertiary_bg_hover: retint(t, 0x2D2E31FFL, 0.30133876858),
       button_tertiary_color_fg: retint(t, 0xD1D1D1FFL, 0.860693902735),
       button_tertiary_color_fg_hover: retint(t, 0xF1F1F1FFL, 0.958146887027),
-      button_tertiary_color_bg_hover: retint(t, 0x27282BFFL, 0.277012256466),
+      button_tertiary_color_bg_hover: retint(t, 0x2D2E31FFL, 0.30133876858),
       button_primary_error_bg: 0xD92D20FFL,
       button_primary_error_bg_hover: 0xB42318FFL,
       button_primary_error_border: 0xD92D20FFL,
@@ -787,8 +787,8 @@ pub fn colors_for(dark_mode : Bool, t : Theme) -> Colors {
       slider_handle_border: retint(t, 0x0F0F10FFL, 0.16885954804),
       avatar_bg: retint(t, 0x27282BFFL, 0.277012256466),
       avatar_profile_photo_border: retint(t, 0x0F0F10FFL, 0.16885954804),
-      tooltip_bg: retint(t, 0x27282BFFL, 0.277012256466),
-      tooltip_border: retint(t, 0x343538FFL, 0.329115641057),
+      tooltip_bg: retint(t, 0x343538FFL, 0.329115641057),
+      tooltip_border: retint(t, 0x54565AFFL, 0.452733702709),
       tooltip_text: retint(t, 0xF6F6F6FFL, 0.973145933035),
       tooltip_supporting_text: retint(t, 0xD1D1D1FFL, 0.860693902735),
       tooltip_shortcut_bg: retint(t, 0x54565AFFL, 0.452733702709),
@@ -1638,12 +1638,24 @@ pub let palette_gray_dark_mode_500 : Int64 = 0x7E8185FFL
 pub let palette_gray_dark_mode_600 : Int64 = 0x53565AFFL
 
 ///|
+/// Palette grayDarkMode 650 (as theme.css draws it: a neutral grey retinted).
+pub let palette_gray_dark_mode_650 : Int64 = 0x393B3FFFL
+
+///|
 /// Palette grayDarkMode 700 (as theme.css draws it: a neutral grey retinted).
 pub let palette_gray_dark_mode_700 : Int64 = 0x333538FFL
 
 ///|
+/// Palette grayDarkMode 750 (as theme.css draws it: a neutral grey retinted).
+pub let palette_gray_dark_mode_750 : Int64 = 0x2C2E31FFL
+
+///|
 /// Palette grayDarkMode 800 (as theme.css draws it: a neutral grey retinted).
 pub let palette_gray_dark_mode_800 : Int64 = 0x26282BFFL
+
+///|
+/// Palette grayDarkMode 850 (as theme.css draws it: a neutral grey retinted).
+pub let palette_gray_dark_mode_850 : Int64 = 0x1C1E21FFL
 
 ///|
 /// Palette grayDarkMode 900 (as theme.css draws it: a neutral grey retinted).
@@ -4114,7 +4126,7 @@ pub fn css_comma_badge_brand_fg(dark_mode : Bool) -> Int64 { if dark_mode { 0x84
 
 ///|
 /// styles.css --comma-badge-brand-border: color-mix(in srgb, var(--color-brand-400) 22%, var(--color-border-primary)); dark color-mix(in srgb, var(--color-brand-300) 28%, var(--color-border-primary)) (at the default theme sample).
-pub fn css_comma_badge_brand_border(dark_mode : Bool) -> Int64 { if dark_mode { 0x354970FFL } else { 0xB5C3E8FFL } }
+pub fn css_comma_badge_brand_border(dark_mode : Bool) -> Int64 { if dark_mode { 0x3A4D75FFL } else { 0xB5C3E8FFL } }
 
 ///|
 /// styles.css --comma-badge-error-bg: color-mix(in srgb, var(--color-error-500) 9%, transparent); dark color-mix(in srgb, var(--color-utility-error-700) 13%, transparent) (at the default theme sample).
@@ -4126,7 +4138,7 @@ pub fn css_comma_badge_warning_bg(dark_mode : Bool) -> Int64 { if dark_mode { 0x
 
 ///|
 /// styles.css --comma-badge-warning-border: color-mix(in srgb, var(--color-utility-warning-700) 22%, var(--color-border-primary)); dark color-mix(in srgb, var(--color-utility-warning-700) 28%, var(--color-border-primary)) (at the default theme sample).
-pub fn css_comma_badge_warning_border(dark_mode : Bool) -> Int64 { if dark_mode { 0x6C5E3DFFL } else { 0xD6BEB2FFL } }
+pub fn css_comma_badge_warning_border(dark_mode : Bool) -> Int64 { if dark_mode { 0x706242FFL } else { 0xD6BEB2FFL } }
 
 ///|
 /// styles.css --comma-badge-success-bg: color-mix(in srgb, var(--color-utility-success-700) 9%, transparent); dark color-mix(in srgb, var(--color-utility-success-700) 13%, transparent) (at the default theme sample).

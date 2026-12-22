@@ -1,0 +1,22 @@
+test "ASC paths scope and encode the app and workspace, and each panel uses its own query" {
+  let base = "/v1/comma/workspaces/w%2F1/plugins/app-store-connect/"
+  debug_assert(asc_path("w/1", "summary", "a+b", "", true) == base + "summary?app_id=a%2Bb&locale=en&refresh=1", "forced fallback locale")
+  for name in asc_views {
+    let suffix = match name {
+      "aso" => "&country=us"
+      "sales-reports" => "&days=30"
+      "app-review" => "&platform=IOS"
+      _ => ""
+    }
+    debug_assert(asc_path("w/1", name, "a", "en", false) == base + name + "?app_id=a" + suffix, "view query")
+  }
+}
+
+test "ASC summary refuses unknown view and tone, and a partial connect target cannot open a task" {
+  for pair in [("other", "attention"), ("aso", "bad")] {
+    let raw = "{\"app_id\":\"a\",\"cached\":true,\"items\":[{\"view\":\"" + pair.0 + "\",\"tone\":\"" + pair.1 + "\",\"text\":\"x\"}]}"
+    debug_assert(parse_body(raw.to_bytes()) is Some(v) && decode_asc_summary(v) is Err(_), "invalid summary")
+  }
+  let answer = jobj([("status", jstr("task_started")), ("group_id", jstr("g"))])
+  debug_assert(decode_asc_connect(answer) is Ok(AscConnectResult::Connected), "no conversation")
+}

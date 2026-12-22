@@ -104,6 +104,15 @@ defmodule CommaWeb.IMessagePhotonTest do
             "content" => %{"type" => "text", "text" => "the blue one"}
           })
 
+        "pho_msg_sms" ->
+          json(conn, 200, %{
+            "id" => id,
+            "space" => %{"id" => space},
+            "sentBy" => %{"id" => alice},
+            "metadata" => %{"transport" => "sms"},
+            "content" => %{"type" => "text", "text" => "sent over sms"}
+          })
+
         "pho_msg_elsewhere" ->
           json(conn, 200, %{"id" => id, "space" => %{"id" => "pho_spc_other"}})
 
@@ -156,6 +165,7 @@ defmodule CommaWeb.IMessagePhotonTest do
     # Received attachments: content type, file name, declared size and bytes.
     @attachments %{
       "att-in" => {"image/png", "../in.png", 16, "test image bytes"},
+      "att-gif" => {"image/gif", "party.gif", 16, "GIF89a0123456789"},
       "att-video" => {"video/quicktime", "IMG_0001.MOV", 16, "test video bytes"},
       "att-voice" => {"audio/x-caf", nil, 16, "test voice bytes"},
       "att-big" => {"video/mp4", "long.mp4", 100 * 1024 * 1024 + 1, nil}
@@ -928,6 +938,56 @@ defmodule CommaWeb.IMessagePhotonTest do
     SystemsRuntime.put_env(:comma_web, :photon_test_received, [img_msg2, mention_msg2])
     assert {:hold, _ms} = IMessagePhotonRuntime.run_once()
 
+    # Reply-to-Comma messages in a group also enter the hold window so a preceding image merges.
+    reply_msg =
+      received(
+        "grp-reply-1",
+        @alice,
+        %{"type" => "text", "format" => "plain", "text" => "follow-up question"},
+        t1
+      )
+      |> Map.put("parentMessageId", "pho_msg_comma_prev")
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [reply_msg])
+    assert {:hold, _ms} = IMessagePhotonRuntime.run_once()
+
+    # Replies targeting different parents within 2 s split into separate bursts instead of merging.
+    reply_other =
+      received(
+        "grp-reply-other",
+        @alice,
+        %{"type" => "text", "format" => "plain", "text" => "replying to friend"},
+        t0
+      )
+      |> Map.put("parentMessageId", "pho_msg_friend_1")
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    reply_comma =
+      received(
+        "grp-reply-comma",
+        @alice,
+        %{"type" => "text", "format" => "plain", "text" => "replying to comma"},
+        t1
+      )
+      |> Map.put("parentMessageId", "pho_msg_comma_prev")
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    # Pass 1 splits reply_other into ready (checkpointed) while holding reply_comma alone.
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [reply_other, reply_comma])
+    assert {:hold, _ms} = IMessagePhotonRuntime.run_once()
+    settle_receive({:photon, "GET", "/messages/pho_msg_friend_1", _, _})
+    refute_received {:photon, "GET", "/messages/pho_msg_comma_prev", _, _}
+
+    # Advancing past quiet window flushes reply_comma as its own single-message event.
+    SystemsClock.advance(2_500)
+    assert :ok = IMessagePhotonRuntime.run_once()
+    settle_receive({:photon, "GET", "/messages/pho_msg_comma_prev", _, _})
+    settle()
+
     # Plain group chatter and unbound senders do not enter the hold window.
     chatter =
       received("grp-chat", @alice, %{"type" => "text", "format" => "plain", "text" => "lol"}, t0)
@@ -1039,6 +1099,33 @@ defmodule CommaWeb.IMessagePhotonTest do
                "m-2",
                long_key
              )
+
+    # 422 MESSAGE_TYPE_UNSUPPORTED on a reply also falls back once to plain send under "-plain".
+    flush_requests()
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, %{
+      with_parent:
+        {422,
+         %{
+           "code" => "MESSAGE_TYPE_UNSUPPORTED",
+           "detail" =>
+             "The message you're replying to isn't an iMessage, so we can't reply to it."
+         }},
+      without_parent: {202, %{"id" => "pho_msg_sms_plain", "status" => "dispatched"}}
+    })
+
+    assert {:ok, %{"message_id" => "pho_msg_sms_plain", "reply_fallback" => "ordinary_message"}} =
+             PhotonIMessage.send_text_idempotent(
+               @agent_user,
+               group_space,
+               "hello sms fallback",
+               "m-3",
+               long_key
+             )
+
+    assert_received {:photon, "POST", "/messages", _, [^long_key]}
+    assert_received {:photon, "POST", "/messages", sms_fallback_body, [^expected_fallback_key]}
+    refute Map.has_key?(Jason.decode!(sms_fallback_body), "parentMessageId")
   end
 
   test "NUL characters in a pasted code do not stop the receiver", %{
@@ -1209,27 +1296,29 @@ defmodule CommaWeb.IMessagePhotonTest do
     assert warn_log =~ "imessage_photon_message_failed"
     refute warn_log =~ "private user text must not be logged"
 
-    typing_failed =
-      Jason.encode!(%{
-        "type" => "message.failed",
-        "data" => %{
-          "object" => %{
-            "id" => "pho_msg_failed_typing",
-            "platform" => "imessage",
-            "status" => "failed",
-            "space" => %{"id" => @space},
-            "content" => %{"type" => "space.typing.update"},
-            "failure" => %{"code" => "message_failed"}
+    for aux_type <- ["space.typing.update", "typing", "profile"] do
+      aux_failed =
+        Jason.encode!(%{
+          "type" => "message.failed",
+          "data" => %{
+            "object" => %{
+              "id" => "pho_msg_failed_#{aux_type}",
+              "platform" => "imessage",
+              "status" => "failed",
+              "space" => %{"id" => @space},
+              "content" => %{"type" => aux_type},
+              "failure" => %{"code" => "MESSAGE_TYPE_UNSUPPORTED"}
+            }
           }
-        }
-      })
+        })
 
-    aux_warn_log =
-      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
-        assert webhook(typing_failed, now, sign(typing_failed, now)).status == 200
-      end)
+      aux_warn_log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          assert webhook(aux_failed, now, sign(aux_failed, now)).status == 200
+        end)
 
-    refute aux_warn_log =~ "imessage_photon_message_failed"
+      refute aux_warn_log =~ "imessage_photon_message_failed"
+    end
   end
 
   test "to_event and burst merge carry Photon metadata.transport" do
@@ -1794,6 +1883,30 @@ defmodule CommaWeb.IMessagePhotonTest do
     assert [explicit] = drain_sends()
     assert Jason.decode!(explicit)["parentMessageId"] == "pho_msg_mine"
 
+    # Explicit or threaded SMS targets omit parentMessageId so Photon does not 422 reject.
+    assert {:ok, sms_explicit_result} =
+             call_with_origin.(plain_origin, "imessage.send_message", %{
+               "text" => "Plain over SMS.",
+               "reply_to_message_id" => "pho_msg_sms"
+             })
+
+    settle_receive({:photon, "GET", "/messages/pho_msg_sms", _, _})
+    refute Map.has_key?(sms_explicit_result, "reply_to_message_id")
+    assert [sms_explicit] = drain_sends()
+    refute Map.has_key?(Jason.decode!(sms_explicit), "parentMessageId")
+
+    sms_threaded_origin =
+      put_in(threaded_origin, ["provider_context", "message_transport"], "sms")
+
+    assert {:ok, sms_threaded_result} =
+             call_with_origin.(sms_threaded_origin, "imessage.send_message", %{
+               "text" => "No thread on SMS."
+             })
+
+    refute Map.has_key?(sms_threaded_result, "reply_to_message_id")
+    assert [sms_threaded] = drain_sends()
+    refute Map.has_key?(Jason.decode!(sms_threaded), "parentMessageId")
+
     # Non-threaded origins and other connects keep ordinary untargeted sends.
     for origin <- [plain_origin, other_connect_origin] do
       assert {:ok, sent_result} =
@@ -2058,6 +2171,50 @@ defmodule CommaWeb.IMessagePhotonTest do
         assert voice_path =~ "audio.caf"
       end
     end
+  end
+
+  test "Photon parse_content handles app cards and stickers, and fetch_image_for_model streams bounded static images only" do
+    assert {app_text, [%{"attachment_id" => "att-app-1"}], []} =
+             PhotonIMessage.parse_content(%{
+               "type" => "app",
+               "url" => "https://x.com/shizidada/status/1",
+               "fallbackText" => "Hongqiao Airport",
+               "layout" => %{
+                 "title" => "Hongqiao Airport",
+                 "subtitle" => "Taxi queue",
+                 "imageAttachmentId" => "att-app-1"
+               }
+             })
+
+    assert app_text == "Hongqiao Airport — Taxi queue — https://x.com/shizidada/status/1"
+
+    assert {nil, [%{"attachment_id" => "att-sticker-1"}], []} =
+             PhotonIMessage.parse_content(%{
+               "type" => "sticker",
+               "attachmentId" => "att-sticker-1"
+             })
+
+    flush_requests()
+
+    assert {:ok, "test image bytes"} = PhotonIMessage.download_attachment_bytes("att-in", 64)
+
+    assert {:error, {:size_limit, 16, 8}} = PhotonIMessage.download_attachment_bytes("att-in", 8)
+
+    flush_requests()
+
+    assert {:ok, %{attachment_id: "att-in", mime: "image/png", data: "test image bytes"}} =
+             PhotonIMessage.fetch_image_for_model("att-in")
+
+    assert_received {:photon, "GET", "/attachments/att-in", "", _}
+    assert_received {:photon, "GET", "/attachments/att-in/content", "", _}
+
+    # Non-images, GIFs, and oversized attachments are rejected from metadata without downloading bytes.
+    assert {:error, :unsupported_format} = PhotonIMessage.fetch_image_for_model("att-video")
+    assert {:error, :unsupported_format} = PhotonIMessage.fetch_image_for_model("att-gif")
+    assert {:error, :oversized} = PhotonIMessage.fetch_image_for_model("att-big")
+    refute_received {:photon, "GET", "/attachments/att-video/content", _, _}
+    refute_received {:photon, "GET", "/attachments/att-gif/content", _, _}
+    refute_received {:photon, "GET", "/attachments/att-big/content", _, _}
   end
 
   defp bind(workspace, user) do

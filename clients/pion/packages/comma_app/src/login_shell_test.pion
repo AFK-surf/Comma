@@ -187,3 +187,15 @@ test "Command palette journey: arrow wrap, file->Drive preview, English query in
   debug_assert(shows(t, "Saved preferences"), "toast visible over Settings modal")
   t.dispose()
 }
+
+test "Tasks: floating Router shows unread replies and caps the count" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m.act(comma_app_state::AppAction::RouterUnread(101L))
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(shows(t, "99+"), "badge visible")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  t.run_shown(400.0)
+  debug_assert(m.router_open() && m.router_unread.get() == 0L, "opened and cleared")
+  t.dispose()
+}

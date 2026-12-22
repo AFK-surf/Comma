@@ -1861,36 +1861,18 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     assert first["plugin"]["stations"]
     assert {:ok, _} = PluginConnections.install(user, %{}, w["id"], "stillfail")
 
-    assert {:ok, %{"stations" => [_, _] = stations, "notification_level" => "action_needed"}} =
+    assert {:ok, %{"stations" => [_, _] = stations}} =
              PluginConnections.stillfail_stations(user, %{}, w["id"], "stillfail")
 
     [gone, kept] = Enum.map(stations, & &1["id"])
 
-    assert {:ok, %{"stations" => [%{"id" => ^kept}], "notification_level" => "action_needed"}} =
+    assert {:ok, %{"stations" => [%{"id" => ^kept}]}} =
              PluginConnections.disconnect_stillfail_station(user, %{}, w["id"], "stillfail", gone)
 
     assert Enum.map(stillfail_devices(group), & &1["device_id"]) == [kept]
 
-    assert {:ok, %{"stations" => [%{"id" => ^kept}], "notification_level" => "issues"}} =
-             PluginConnections.set_stillfail_notification_level(
-               user,
-               %{},
-               w["id"],
-               "stillfail",
-               "issues"
-             )
-
-    assert {:ok, %{"stations" => [%{"id" => ^kept}], "notification_level" => "issues"}} =
+    assert {:ok, %{"stations" => [%{"id" => ^kept}]}} =
              PluginConnections.stillfail_stations(user, %{}, w["id"], "stillfail")
-
-    assert {:error, {:bad_request, _}} =
-             PluginConnections.set_stillfail_notification_level(
-               user,
-               %{},
-               w["id"],
-               "stillfail",
-               "invalid_level"
-             )
 
     assert {:ok, %{"connection" => %{"state" => "connected"}}} =
              PluginConnections.get(user, %{}, w["id"], "stillfail")

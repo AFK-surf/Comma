@@ -959,6 +959,48 @@ defmodule Comma.MemberSourceItemsTest do
     assert collapsed.url == "https://team.slack.com/archives/C0FLAT/p1796550200000100"
   end
 
+  test "current_events/2 reads the same calendar events as current/1, solo holds included" do
+    {profile, _workspace} = profile_fixture!()
+    now = SystemsClock.utc_now()
+
+    event = fn key, facts ->
+      key
+      |> mail("Event")
+      |> Map.merge(%{"toolkit" => "googlecalendar", "relationship" => "on_your_calendar"})
+      |> Map.put("facts", facts)
+    end
+
+    times = %{"start" => "2026-12-21T10:00:00Z", "end" => "2026-12-21T11:00:00Z"}
+
+    local = %{
+      "start" => %{"dateTime" => "2026-12-21T10:00:00", "timeZone" => "Asia/Shanghai"},
+      "end" => %{"dateTime" => "2026-12-21T11:00:00", "timeZone" => "Asia/Shanghai"}
+    }
+
+    {:ok, _} =
+      collect(
+        profile,
+        "ca-cal",
+        "googlecalendar",
+        [event.("solo", times), event.("local", local), event.("untimed", %{})],
+        nil,
+        now
+      )
+
+    keys = fn -> Enum.map(events(profile.id), & &1.item_key) end
+    assert keys.() == ["solo", "local"]
+
+    # What left the page, or a source whose last read failed, is not current.
+    {:ok, _} = collect(profile, "ca-cal", "googlecalendar", [event.("local", local)], nil, now)
+    assert keys.() == ["local"]
+
+    Repo.update_all(from(s in Comma.Data.MemberSourceState, where: s.profile_id == ^profile.id),
+      set: [failure: %{"class" => "read"}, attempted_at: DateTime.add(now, 60, :second)]
+    )
+
+    assert keys.() == []
+  end
+
   test "a retryable item keeps a bounded recovery window across rolling source pages and survives the 400-item pool sweep" do
     {profile, _workspace} = profile_fixture!()
     now = ~U[2026-11-20 02:00:00.000000Z]
@@ -1368,6 +1410,9 @@ defmodule Comma.MemberSourceItemsTest do
     }
   end
 
+  defp events(profile_id),
+    do: MemberSourceItems.current_events(profile_id, ~w(googlecalendar outlook))
+
   defp items(profile_id), do: from(i in MemberSourceItem, where: i.profile_id == ^profile_id)
 
   defp sources(profile_id),
@@ -1596,6 +1641,424 @@ defmodule Comma.MemberSourceItemsTest do
       )
 
     refute "m-def" in Enum.map(MemberSourceItems.pending(profile.id, 24), & &1.item_key)
+  end
+
+  for days <- [3, 6] do
+    @tag quiet_days: days
+    test "a #{days}-day quiet window keeps an off-page item until 24h after it ends", %{
+      quiet_days: days
+    } do
+      SystemsClock.manual()
+      on_exit(fn -> SystemsClock.reset() end)
+      {profile, _workspace} = profile_fixture!()
+      day0 = SystemsClock.utc_now()
+      hour = 3_600_000
+      ends_at = DateTime.to_unix(day0, :millisecond) + days * 24 * hour
+
+      Repo.get!(RecommendationProfile, profile.id)
+      |> Ecto.Changeset.change(
+        sources:
+          Enum.map(~w(ca-slack ca-mail ca-big), &%{"connectionId" => &1, "enabled" => true})
+      )
+      |> Repo.update!()
+
+      collect_all = fn slack, mail, big, at ->
+        source = fn toolkit, truncated, items ->
+          %{
+            "toolkit" => toolkit,
+            "app" => toolkit,
+            "bound" => %{"truncated" => truncated},
+            "items" => items
+          }
+        end
+
+        {:ok, _} =
+          MemberSourceItems.record(
+            profile.id,
+            %{
+              collected: %{
+                "ca-slack" => source.("slack", false, slack),
+                "ca-mail" => source.("gmail", false, mail),
+                "ca-big" => source.("gmail", true, big)
+              }
+            },
+            ~w(ca-slack ca-mail ca-big),
+            at
+          )
+      end
+
+      # Moves the clock to `hours` after the start and collects a page without the held items.
+      at_hour = fn hours ->
+        target = DateTime.add(day0, hours * 3_600)
+        SystemsClock.advance(DateTime.diff(target, SystemsClock.utc_now(), :millisecond))
+        collect_all.([], [], [], SystemsClock.utc_now())
+      end
+
+      pending_keys = fn ->
+        profile.id |> MemberSourceItems.pending(24) |> Enum.map(& &1.item_key) |> Enum.sort()
+      end
+
+      stored_keys = fn ->
+        Repo.all(from(i in items(profile.id), select: i.item_key, order_by: i.item_key))
+      end
+
+      slack = fn key -> %{mail(key, key) | "toolkit" => "slack", "app" => "Slack"} end
+      collect_all.([], [], [], day0)
+
+      collect_all.(
+        [slack.("s-quiet"), slack.("s-meeting"), slack.("s-old")],
+        [mail("m-archived", "Archived")],
+        [mail("m-truncated", "Beyond the page")],
+        DateTime.add(day0, 60)
+      )
+
+      rows = Map.new(MemberSourceItems.pending(profile.id, 24), &{&1.item_key, &1})
+      deferred = %{"outcome" => "deferred", "reason" => "quiet_hours", "next_at" => ends_at}
+
+      # The archived mail and the meeting deferral would wake the check first if they still waited.
+      sooner = %{deferred | "next_at" => ends_at - hour}
+      held = Map.take(rows, ~w(s-quiet s-old m-truncated))
+      :ok = MemberSourceItems.settle(Map.values(held), deferred)
+      :ok = MemberSourceItems.settle([rows["m-archived"]], sooner)
+      :ok = MemberSourceItems.settle([rows["s-meeting"]], %{sooner | "reason" => "in_meeting"})
+
+      # The absolute retention limit from first sight still applies.
+      Repo.update_all(from(i in items(profile.id), where: i.item_key == "s-old"),
+        set: [first_seen_at: DateTime.add(day0, -91 * 86_400)]
+      )
+
+      for day <- 1..(days - 1), do: at_hour.(day * 24)
+      assert pending_keys.() == []
+      at_hour.(days * 24 - 12)
+
+      assert MemberSourceItems.next_wakeup_at(
+               profile.id,
+               SystemsClock.system_time(:millisecond)
+             ) == ends_at
+
+      MemberSourceItems.expire(SystemsClock.utc_now())
+
+      if days > MemberSourceItems.retention_days() do
+        assert stored_keys.() == ~w(m-truncated s-quiet)
+      end
+
+      at_hour.(days * 24 + 1)
+      MemberSourceItems.expire(SystemsClock.utc_now())
+      expected = if days > MemberSourceItems.retention_days(), do: [], else: ["s-old"]
+      assert pending_keys.() == Enum.sort(~w(m-truncated s-quiet) ++ expected)
+      assert MemberSourceItems.ready_followup_pending?(profile.id)
+
+      assert {:ok, :ran} =
+               MemberSourceItems.while_pending(rows["s-quiet"], fn -> {:ok, :ran} end)
+
+      at_hour.(days * 24 + 25)
+      assert pending_keys.() == []
+
+      assert {:error, :withdrawn} =
+               MemberSourceItems.while_pending(rows["s-quiet"], fn -> {:ok, :ran} end)
+
+      at_hour.(days * 24 + 96)
+      MemberSourceItems.expire(SystemsClock.utc_now())
+      assert stored_keys.() == []
+    end
+  end
+
+  test "recoverable deferred items are those that pending returns once they wake" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+    {profile, _workspace} = profile_fixture!()
+    start = SystemsClock.utc_now()
+    day = 86_400
+    ends_at = DateTime.to_unix(start, :millisecond) + 3 * day * 1_000
+    ids = ~w(ca-slack ca-mail ca-big)
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: Enum.map(ids, &%{"connectionId" => &1, "enabled" => true}))
+    |> Repo.update!()
+
+    collect_all = fn slack, mail, big, at ->
+      source = fn toolkit, truncated, items ->
+        %{
+          "toolkit" => toolkit,
+          "app" => toolkit,
+          "bound" => %{"truncated" => truncated},
+          "items" => items
+        }
+      end
+
+      collected = %{
+        "ca-slack" => source.("slack", false, slack),
+        "ca-mail" => source.("gmail", false, mail),
+        "ca-big" => source.("gmail", true, big)
+      }
+
+      {:ok, _} = MemberSourceItems.record(profile.id, %{collected: collected}, ids, at)
+    end
+
+    slack = fn key -> %{mail(key, key) | "toolkit" => "slack", "app" => "Slack"} end
+    kept = [slack.("s-on-page"), slack.("s-budget")]
+    collect_all.([], [], [], start)
+
+    collect_all.(
+      [slack.("s-off-page"), slack.("s-routed"), slack.("s-no-wake") | kept],
+      [mail("m-withdrawn", "Archived"), mail("m-due", "Archived, has a due time")],
+      [mail("m-truncated", "Beyond the page")],
+      DateTime.add(start, 60)
+    )
+
+    held = %{"outcome" => "deferred", "reason" => "quiet_hours", "next_at" => ends_at}
+
+    special = %{
+      "s-routed" => %{"outcome" => "routed"},
+      "s-no-wake" => Map.delete(held, "next_at"),
+      "s-budget" => %{held | "reason" => "notification_budget"},
+      "m-due" => Map.put(held, "due_at", ends_at)
+    }
+
+    for item <- MemberSourceItems.pending(profile.id, 24),
+        do: :ok = MemberSourceItems.settle([item], special[item.item_key] || held)
+
+    keys = fn source_ids ->
+      profile.id
+      |> MemberSourceItems.recoverable_deferred_items(source_ids)
+      |> Enum.map(& &1.item_key)
+      |> Enum.sort()
+    end
+
+    # The later pages return only the items still in the channel.
+    SystemsClock.advance(2 * day * 1_000)
+    collect_all.(kept, [], [], SystemsClock.utc_now())
+
+    expected = ~w(m-due m-truncated s-off-page s-on-page)
+    assert MemberSourceItems.pending(profile.id, 24) == []
+    assert keys.(ids) == expected
+    assert keys.(["ca-slack"]) == ~w(s-off-page s-on-page)
+    assert keys.([]) == []
+
+    # Just after the hold, both agree until a check settles the item.
+    SystemsClock.advance(day * 1_000 + 2_000)
+    collect_all.(kept, [], [], SystemsClock.utc_now())
+    pending = MemberSourceItems.pending(profile.id, 24)
+    assert pending |> Enum.map(& &1.item_key) |> Enum.sort() == expected
+    assert keys.(ids) == expected
+
+    :ok = MemberSourceItems.settle(pending, %{"outcome" => "routed"})
+    assert keys.(ids) == []
+  end
+
+  test "one unreadable stored number neither breaks the pool nor hides other items" do
+    {profile, _workspace} = profile_fixture!()
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+    bad = ["", "abc", "1.5", String.duplicate("9", 30), %{}]
+    keys = for n <- 0..(length(bad) - 1), do: "bad-#{n}"
+    page = Enum.map(["good" | keys], &mail(&1, &1))
+
+    {:ok, _} = collect(profile, "ca-big", "gmail", [], %{"truncated" => true}, now)
+    {:ok, _} = collect(profile, "ca-big", "gmail", page, %{"truncated" => true}, now)
+
+    attention = %{"outcome" => "deferred", "reason" => "quiet_hours", "role" => "act"}
+
+    put =
+      &Repo.update_all(from(i in items(profile.id), where: i.item_key == ^&1),
+        set: [attention: &2]
+      )
+
+    put.("good", Map.put(attention, "next_at", now_ms - 1_000))
+
+    for outcome <- ~w(deferred retry waiting quiet), read? <- [true, false] do
+      for {key, value} <- Enum.zip(keys, bad) do
+        fields = ~w(next_at due_at at quiet_hold_until attempts failures)
+        put.(key, Map.merge(%{attention | "outcome" => outcome}, Map.new(fields, &{&1, value})))
+      end
+
+      current = if read?, do: page, else: []
+      {:ok, _} = collect(profile, "ca-big", "gmail", current, %{"truncated" => true}, now)
+
+      assert "good" in Enum.map(MemberSourceItems.pending(profile.id, 24), & &1.item_key)
+      assert MemberSourceItems.ready_followup_pending?(profile.id)
+      assert MemberSourceItems.next_wakeup_at(profile.id, now_ms) == nil
+      assert length(MemberSourceItems.judged(profile.id, 24)) == 6
+      assert is_list(MemberSourceItems.active_obligations(profile.id))
+      assert MemberSourceItems.recent_deferred_items(profile.id, 0) == []
+      MemberSourceItems.move_quiet_deferrals(items(profile.id), now_ms, now_ms, 0)
+    end
+
+    # A largest stored number must not overflow the hold either.
+    put.("bad-0", Map.put(attention, "next_at", 9_223_372_036_854_775_807))
+    assert "good" in Enum.map(MemberSourceItems.pending(profile.id, 24), & &1.item_key)
+
+    Repo.update_all(items(profile.id), set: [last_seen_at: DateTime.add(now, -6 * 86_400)])
+    MemberSourceItems.expire(now)
+    left = Repo.all(from(i in items(profile.id), select: i.item_key, order_by: i.item_key))
+    assert left == ~w(bad-0 good)
+  end
+
+  test "a quiet hold ends for mail a complete read withdrew, and never outlasts its limit" do
+    {profile, _workspace} = profile_fixture!()
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+    day = 86_400_000
+
+    read = fn items, truncated ->
+      {:ok, _} = collect(profile, "ca-big", "gmail", items, %{"truncated" => truncated}, now)
+      Enum.map(MemberSourceItems.pending(profile.id, 24), & &1.item_key)
+    end
+
+    age = fn days ->
+      at = DateTime.add(now, -days * 86_400)
+      Repo.update_all(items(profile.id), set: [changed_at: at])
+    end
+
+    read.([], true)
+    read.([mail("m", "Held")], true)
+    [row] = MemberSourceItems.pending(profile.id, 24)
+    deferred = %{"outcome" => "deferred", "reason" => "quiet_hours", "next_at" => now_ms}
+    hold = fn -> Repo.get!(MemberSourceItem, row.id).attention["quiet_hold_until"] end
+
+    age.(6)
+    1 = MemberSourceItems.settle_if_pending([row], deferred)
+    assert hold.() == now_ms + day
+    assert read.([], true) == ["m"]
+    # The mail is not in the whole inbox: the member handled it.
+    assert read.([], false) == []
+    assert read.([], true) == []
+
+    # Back in the inbox, the next quiet deferral holds it again, at most 15 days after its last change.
+    read.([mail("m", "Held")], true)
+
+    1 = MemberSourceItems.settle_if_pending([row], %{deferred | "next_at" => now_ms + 30 * day})
+    assert hold.() == DateTime.to_unix(DateTime.add(now, 9 * 86_400), :millisecond)
+
+    # A row stored before the hold passes it on, and a decision drops it.
+    Repo.update_all(items(profile.id), set: [attention: deferred])
+    1 = MemberSourceItems.settle_if_pending([row], %{"outcome" => "retry", "attempts" => 1})
+    assert hold.() == now_ms + day
+    1 = MemberSourceItems.settle_if_pending([row], %{"outcome" => "quiet"})
+    assert hold.() == nil
+  end
+
+  test "withdrawn mail stays withdrawn within its first day, until it is back in the inbox" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+    {profile, _workspace} = profile_fixture!()
+    start = SystemsClock.system_time(:millisecond)
+    hour = 3_600_000
+
+    read = fn hours, items, truncated ->
+      SystemsClock.advance(start + hours * hour - SystemsClock.system_time(:millisecond))
+      bound = %{"truncated" => truncated}
+      {:ok, _} = collect(profile, "ca-big", "gmail", items, bound, SystemsClock.utc_now())
+      Enum.map(MemberSourceItems.pending(profile.id, 24), & &1.item_key)
+    end
+
+    stored = fn row -> Repo.get!(MemberSourceItem, row.id).attention end
+    now_ms = fn -> SystemsClock.system_time(:millisecond) end
+    page = [mail("held", "Held"), mail("retried", "Retried")]
+    read.(0, [], true)
+    read.(0, page, true)
+    rows = Map.new(MemberSourceItems.pending(profile.id, 24), &{&1.item_key, &1})
+    ends_at = start + 4 * hour
+    deferred = %{"outcome" => "deferred", "reason" => "quiet_hours", "next_at" => ends_at}
+    2 = MemberSourceItems.settle_if_pending(Map.values(rows), deferred)
+
+    read.(1, [], false)
+    read.(3, [], true)
+    assert MemberSourceItems.next_wakeup_at(profile.id, now_ms.()) == nil
+
+    # Neither a shorter window nor a screening that started before brings it back.
+    MemberSourceItems.move_quiet_deferrals(items(profile.id), now_ms.(), now_ms.(), 0)
+    assert stored.(rows["held"])["next_at"] == ends_at
+    assert MemberSourceItems.pending(profile.id, 24) == []
+    1 = MemberSourceItems.settle_if_pending([rows["held"]], deferred)
+    1 = MemberSourceItems.settle_if_pending([rows["retried"]], %{"outcome" => "retry"})
+    assert read.(5, [], true) == []
+
+    # Back in the inbox it waits as before, also after it leaves a truncated page.
+    assert Enum.sort(read.(6, page, true)) == ~w(held retried)
+    later = %{deferred | "next_at" => start + 30 * hour}
+    1 = MemberSourceItems.settle_if_pending([rows["held"]], later)
+    assert stored.(rows["held"])["quiet_hold_until"] == start + 54 * hour
+    read.(29, [], true)
+    assert MemberSourceItems.next_wakeup_at(profile.id, now_ms.()) == start + 30 * hour
+    assert "held" in read.(31, [], true)
+  end
+
+  test "a complete read withdraws a retried mail also after its quiet hold ended" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+    {profile, _workspace} = profile_fixture!()
+    start = SystemsClock.system_time(:millisecond)
+    hour = 3_600_000
+
+    read = fn hours, items, truncated ->
+      SystemsClock.advance(start + hours * hour - SystemsClock.system_time(:millisecond))
+      bound = %{"truncated" => truncated}
+      {:ok, _} = collect(profile, "ca-big", "gmail", items, bound, SystemsClock.utc_now())
+      profile.id |> MemberSourceItems.pending(24) |> Enum.map(& &1.item_key) |> Enum.sort()
+    end
+
+    page = [mail("due", "Due"), mail("retried", "Retried")]
+    read.(0, [], true)
+    read.(0, page, true)
+    rows = Map.new(MemberSourceItems.pending(profile.id, 24), &{&1.item_key, &1})
+    ends_at = start + 4 * hour
+    deferred = %{"outcome" => "deferred", "reason" => "quiet_hours", "next_at" => ends_at}
+    due = Map.put(deferred, "due_at", start + 31 * hour)
+    1 = MemberSourceItems.settle_if_pending([rows["retried"]], deferred)
+    1 = MemberSourceItems.settle_if_pending([rows["due"]], due)
+
+    assert read.(4, page, true) == ~w(due retried)
+    retry = %{"outcome" => "retry", "attempts" => 1}
+    1 = MemberSourceItems.settle_if_pending([rows["retried"]], retry)
+
+    # The hold ended at hour 28. The mail first leaves the whole inbox after that.
+    assert read.(29, [], false) == []
+    assert read.(30, [], true) == []
+    # Its own due time still wakes a withdrawn mail.
+    assert read.(31, [], true) == ["due"]
+    assert read.(32, page, true) == ~w(due retried)
+    assert read.(33, [], true) == ~w(due retried)
+  end
+
+  test "the per-source cap keeps a retry that a quiet hold still protects" do
+    {profile, _workspace} = profile_fixture!()
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+    {:ok, _} = collect(profile, "ca-gh", "github", [], nil, now)
+
+    {:ok, _} =
+      collect(
+        profile,
+        "ca-gh",
+        "github",
+        [run("held"), run("stale"), run("gone"), run("gone-later")],
+        nil,
+        now
+      )
+
+    for {key, hold} <- [{"held", now_ms + 60_000}, {"stale", now_ms - 60_000}] do
+      Repo.update_all(from(i in items(profile.id), where: i.item_key == ^key),
+        set: [
+          changed_at: DateTime.add(now, -6 * 86_400),
+          attention: %{"outcome" => "retry", "attempts" => 1, "quiet_hold_until" => hold}
+        ]
+      )
+    end
+
+    # Withdrawn items lose their place, however recent.
+    for {key, attention} <- [
+          {"gone", %{"outcome" => "retry", "attempts" => 1}},
+          {"gone-later", %{"outcome" => "deferred", "next_at" => now_ms + 60_000}}
+        ] do
+      Repo.update_all(from(i in items(profile.id), where: i.item_key == ^key),
+        set: [attention: Map.put(attention, "quiet_hold_until", 0)]
+      )
+    end
+
+    flood = for n <- 1..400, do: run("noise-#{n}")
+    {:ok, _} = collect(profile, "ca-gh", "github", flood, nil, now)
+    assert kept_special_keys(profile, "ca-gh") == ["held"]
   end
 
   test "pending/2 reserves bounded wakeup slots so new-arrival bursts cannot starve due deferred items" do
@@ -3690,5 +4153,577 @@ defmodule Comma.MemberSourceItemsTest do
     })
 
     assert MemberSourceItems.unique_url_by_message_id(profile.id, "ca-gm-1", "gm-u1") == nil
+  end
+
+  test "waiting next_at survives pagination for rolling/truncated sources while non-truncated mail withdraws, and waiting with independent due_at still wakes at due_at after archive" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+    {profile, _workspace} = profile_fixture!()
+    start = SystemsClock.utc_now()
+    start_ms = DateTime.to_unix(start, :millisecond)
+    hour = 3_600_000
+
+    # Baseline all 3 sources together so none are pruned
+    ids = ~w(ca-slack ca-gm-full ca-gm-trunc)
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: Enum.map(ids, &%{"connectionId" => &1, "enabled" => true}))
+    |> Repo.update!()
+
+    collect_all = fn slack, gm_full, gm_trunc, at ->
+      collected = %{
+        "ca-slack" => %{
+          "toolkit" => "slack",
+          "app" => "Slack",
+          "bound" => %{"truncated" => false},
+          "items" => slack
+        },
+        "ca-gm-full" => %{
+          "toolkit" => "gmail",
+          "app" => "Gmail",
+          "bound" => %{"truncated" => false},
+          "items" => gm_full
+        },
+        "ca-gm-trunc" => %{
+          "toolkit" => "gmail",
+          "app" => "Gmail",
+          "bound" => %{"truncated" => true},
+          "items" => gm_trunc
+        }
+      }
+
+      {:ok, _} = MemberSourceItems.record(profile.id, %{collected: collected}, ids, at)
+    end
+
+    collect_all.([], [], [], start)
+
+    slack_item = %{mail("s-wait", "Waiting on teammate") | "toolkit" => "slack", "app" => "Slack"}
+    gmail_full = mail("m-wait-full", "Mail waiting full")
+    gmail_due = mail("m-wait-due", "Mail waiting with due_at")
+    gmail_trunc = mail("m-wait-trunc", "Mail waiting truncated")
+
+    t1 = DateTime.add(start, 60)
+    collect_all.([slack_item], [gmail_full, gmail_due], [gmail_trunc], t1)
+
+    rows = Map.new(MemberSourceItems.pending(profile.id, 24), &{&1.item_key, &1})
+
+    wait_wake = start_ms + 36 * hour
+    due_wake = start_ms + 72 * hour
+
+    for key <- ~w(s-wait m-wait-full m-wait-trunc) do
+      assert 1 ==
+               MemberSourceItems.settle_if_pending([rows[key]], %{
+                 "outcome" => "waiting",
+                 "waiting_checks" => 0,
+                 "next_at" => wait_wake
+               })
+    end
+
+    # Waiting mail with independent due_at (T+72h) has NO silence next_at
+    assert 1 ==
+             MemberSourceItems.settle_if_pending([rows["m-wait-due"]], %{
+               "outcome" => "waiting",
+               "waiting_checks" => 0,
+               "due_at" => due_wake
+             })
+
+    # Subsequent reads drop all items off the latest page (non-truncated archive for ca-gm-full)
+    SystemsClock.advance(37 * hour)
+    t_wait = SystemsClock.utc_now()
+    collect_all.([], [], [], t_wait)
+
+    # Rolling Slack and truncated Gmail survive off-window waiting sleep; non-truncated Gmail withdrew immediately!
+    woken_keys =
+      MemberSourceItems.pending(profile.id, 24) |> Enum.map(& &1.item_key) |> Enum.sort()
+
+    assert woken_keys == ~w(m-wait-trunc s-wait)
+    assert MemberSourceItems.ready_followup_pending?(profile.id)
+
+    # Settle the waiting items -> nothing remains pending before due_wake
+    :ok =
+      MemberSourceItems.settle([rows["s-wait"], rows["m-wait-trunc"]], %{"outcome" => "quiet"})
+
+    refute MemberSourceItems.ready_followup_pending?(profile.id)
+    assert MemberSourceItems.pending(profile.id, 24) == []
+
+    # At T+72h, archived waiting mail with independent due_at still wakes normally
+    SystemsClock.advance(36 * hour)
+    t_due = SystemsClock.utc_now()
+    collect_all.([], [], [], t_due)
+
+    assert [%{item_key: "m-wait-due"}] = MemberSourceItems.pending(profile.id, 24)
+    assert MemberSourceItems.ready_followup_pending?(profile.id)
+  end
+
+  test "complete mailbox read withdraws waiting.next_at permanently across later truncated reads, and recent_activity_items enforces enabled sources by default" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+    {profile, _workspace} = profile_fixture!()
+    t0 = SystemsClock.utc_now()
+    t0_ms = DateTime.to_unix(t0, :millisecond)
+    hour = 3_600_000
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(
+      sources: Enum.map(~w(src_gmail src_slack), &%{"connectionId" => &1, "enabled" => true})
+    )
+    |> Repo.update!()
+
+    ids = ~w(src_gmail src_slack)
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: Enum.map(ids, &%{"connectionId" => &1, "enabled" => true}))
+    |> Repo.update!()
+
+    base_mail = mail("m-base", "Baseline mail")
+    mail_item = mail("m-wait-withdraw", "Waiting on vendor reply")
+
+    slack_item = %{
+      mail("s-terminal-guard", "Terminal guard item")
+      | "toolkit" => "slack",
+        "app" => "Slack"
+    }
+
+    # Initial baseline + live collection
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "src_gmail" => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "bound" => %{"truncated" => false},
+              "items" => [base_mail]
+            },
+            "src_slack" => %{
+              "toolkit" => "slack",
+              "app" => "Slack",
+              "bound" => %{"truncated" => false},
+              "items" => []
+            }
+          }
+        },
+        ids,
+        DateTime.add(t0, -60, :second)
+      )
+
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "src_gmail" => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "bound" => %{"truncated" => false},
+              "items" => [mail_item]
+            },
+            "src_slack" => %{
+              "toolkit" => "slack",
+              "app" => "Slack",
+              "bound" => %{"truncated" => false},
+              "items" => [slack_item]
+            }
+          }
+        },
+        ids,
+        t0
+      )
+
+    rows =
+      Repo.all(from(i in MemberSourceItem, where: i.profile_id == ^profile.id))
+      |> Map.new(&{&1.item_key, &1})
+
+    # Set waiting.next_at on mail item
+    assert 1 ==
+             MemberSourceItems.settle_if_pending([rows["m-wait-withdraw"]], %{
+               "outcome" => "waiting",
+               "waiting_checks" => 0,
+               "waiting_since" => t0_ms,
+               "next_at" => t0_ms + 24 * hour,
+               "at" => t0_ms
+             })
+
+    # Complete mailbox read (not truncated) without m-wait-withdraw -> marks quiet_hold_until = 0
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "src_gmail" => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "bound" => %{"truncated" => false},
+              "items" => []
+            }
+          }
+        },
+        ids,
+        DateTime.add(t0, 3_600, :second)
+      )
+
+    withdrawn = Repo.get!(MemberSourceItem, rows["m-wait-withdraw"].id)
+    assert withdrawn.attention["quiet_hold_until"] == 0
+
+    # Later switch to truncated: true at wake time -> must NOT resurrect m-wait-withdraw!
+    SystemsClock.advance(25 * hour)
+    t_wake = SystemsClock.utc_now()
+
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "src_gmail" => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "bound" => %{"truncated" => true},
+              "items" => []
+            }
+          }
+        },
+        ids,
+        t_wake
+      )
+
+    pending_keys = MemberSourceItems.pending(profile.id, 24) |> Enum.map(& &1.item_key)
+    refute "m-wait-withdraw" in pending_keys
+
+    # recent_activity_items filters baseline items, disabled sources, and failed source states,
+    # and defaults to the profile's enabled sources when :enabled_source_ids is omitted.
+    recent_ids =
+      MemberSourceItems.recent_activity_items(
+        profile.id,
+        DateTime.add(t0, -3_600, :second),
+        enabled_source_ids: ["src_gmail", "src_slack"]
+      )
+      |> Enum.map(& &1.item_key)
+
+    refute "m-base" in recent_ids
+    assert "s-terminal-guard" in recent_ids
+
+    only_gmail =
+      MemberSourceItems.recent_activity_items(
+        profile.id,
+        DateTime.add(t0, -3_600, :second),
+        enabled_source_ids: ["src_gmail"]
+      )
+      |> Enum.map(& &1.item_key)
+
+    refute "s-terminal-guard" in only_gmail
+
+    # Disable src_slack on the profile -> calling without explicit allowlist excludes it
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "src_gmail", "enabled" => true}])
+    |> Repo.update!()
+
+    default_enabled_ids =
+      MemberSourceItems.recent_activity_items(
+        profile.id,
+        DateTime.add(t0, -3_600, :second)
+      )
+      |> Enum.map(& &1.item_key)
+
+    refute "s-terminal-guard" in default_enabled_ids
+  end
+
+  test "complete mailbox read withdraws both unjudged and ordinary in-flight retry rows so late waiting settle cannot revive on later truncated reads" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+    {profile, _workspace} = profile_fixture!()
+    t0 = SystemsClock.utc_now()
+    t0_ms = DateTime.to_unix(t0, :millisecond)
+    hour = 3_600_000
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "src_gmail", "enabled" => true}])
+    |> Repo.update!()
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_gmail" => %{
+                     "toolkit" => "gmail",
+                     "app" => "Gmail",
+                     "bound" => %{"truncated" => false},
+                     "items" => []
+                   }
+                 }
+               },
+               ["src_gmail"],
+               DateTime.add(t0, -60, :second)
+             )
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_gmail" => %{
+                     "toolkit" => "gmail",
+                     "app" => "Gmail",
+                     "bound" => %{"truncated" => false},
+                     "items" => [
+                       %{
+                         "item_key" => "m-inflight",
+                         "toolkit" => "gmail",
+                         "app" => "Gmail",
+                         "url" => "https://mail.google.com/mail/u/0/#inbox/m-inflight",
+                         "title" => "Archived while unjudged",
+                         "excerpt" => "Waiting on reply",
+                         "relationship" => "addressed_to_you",
+                         "facts" => %{"threadId" => "th-inflight", "messageId" => "m-inflight"}
+                       },
+                       %{
+                         "item_key" => "m-retry-ordinary",
+                         "toolkit" => "gmail",
+                         "app" => "Gmail",
+                         "url" => "https://mail.google.com/mail/u/0/#inbox/m-retry-ordinary",
+                         "title" => "Archived while in ordinary retry",
+                         "excerpt" => "Waiting on reply",
+                         "relationship" => "addressed_to_you",
+                         "facts" => %{"threadId" => "th-retry", "messageId" => "m-retry-ordinary"}
+                       }
+                     ]
+                   }
+                 }
+               },
+               ["src_gmail"],
+               t0
+             )
+
+    rows =
+      Repo.all(from(i in MemberSourceItem, where: i.profile_id == ^profile.id))
+      |> Map.new(&{&1.item_key, &1})
+
+    # Put m-retry-ordinary into ordinary retry (no waiting_anchor!)
+    assert 1 ==
+             MemberSourceItems.settle_if_pending([rows["m-retry-ordinary"]], %{
+               "outcome" => "retry",
+               "attempts" => 1,
+               "at" => t0_ms + 1_000
+             })
+
+    # Complete Gmail read sees both m-inflight and m-retry-ordinary missing -> stamps quiet_hold_until: 0 on both
+    t1 = DateTime.add(t0, 60, :second)
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_gmail" => %{
+                     "toolkit" => "gmail",
+                     "app" => "Gmail",
+                     "bound" => %{"truncated" => false},
+                     "items" => []
+                   }
+                 }
+               },
+               ["src_gmail"],
+               t1
+             )
+
+    assert Repo.get!(MemberSourceItem, rows["m-inflight"].id).attention["quiet_hold_until"] == 0
+
+    assert Repo.get!(MemberSourceItem, rows["m-retry-ordinary"].id).attention["waiting_withdrawn"] ==
+             true
+
+    # Late waiting settlements arrive with stale snapshots -> quiet_hold_until: 0 preserved AND next_at stripped
+    for key <- ~w(m-inflight m-retry-ordinary) do
+      assert [_] =
+               MemberSourceItems.settle_if_pending_ids([rows[key]], %{
+                 "outcome" => "waiting",
+                 "at" => t0_ms + 60_000,
+                 "next_at" => t0_ms + 2 * hour,
+                 "waiting_checks" => 0
+               })
+
+      reloaded = Repo.get!(MemberSourceItem, rows[key].id)
+      assert reloaded.attention["quiet_hold_until"] == 0
+      assert is_nil(reloaded.attention["next_at"])
+    end
+
+    # Subsequent truncated read (still missing both mails) must NOT revive either
+    SystemsClock.advance(3 * hour)
+    t_wait = SystemsClock.utc_now()
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_gmail" => %{
+                     "toolkit" => "gmail",
+                     "app" => "Gmail",
+                     "bound" => %{"truncated" => true},
+                     "items" => []
+                   }
+                 }
+               },
+               ["src_gmail"],
+               t_wait
+             )
+
+    pending_keys = MemberSourceItems.pending(profile.id, 20) |> Enum.map(& &1.item_key)
+    refute "m-inflight" in pending_keys
+    refute "m-retry-ordinary" in pending_keys
+  end
+
+  test "R5 P1-2: Feishu/Lark upgrade adding messageId/threadId rebases without resetting baseline, deferred next_at, or changed_at, while ID change or content edit still re-screens" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+    {profile, _workspace} = profile_fixture!()
+    t0 = SystemsClock.utc_now()
+    t0_ms = DateTime.to_unix(t0, :millisecond)
+    hour = 3_600_000
+    chat_url = "https://applink.feishu.cn/client/chat/open?openChatId=oc_rebase_1"
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "src_feishu", "enabled" => true}])
+    |> Repo.update!()
+
+    feishu_item = fn key, excerpt, pids ->
+      %{
+        "item_key" => key,
+        "toolkit" => "feishu",
+        "app" => "Feishu",
+        "url" => chat_url,
+        "title" => "Feishu group message",
+        "excerpt" => excerpt,
+        "relationship" => "addressed_to_you",
+        "facts" => %{"messageTimestamp" => "2026-12-22T10:00:00Z"},
+        "provider_ids" => pids
+      }
+    end
+
+    # 1. Baseline row with empty provider_ids
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_feishu" => %{
+                     "toolkit" => "feishu",
+                     "app" => "Feishu",
+                     "bound" => %{"truncated" => false},
+                     "items" => [feishu_item.("fk_base", "Old baseline msg", %{})]
+                   }
+                 }
+               },
+               ["src_feishu"],
+               DateTime.add(t0, -120, :second)
+             )
+
+    # 2. Live row with empty provider_ids, then deferred with future next_at
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_feishu" => %{
+                     "toolkit" => "feishu",
+                     "app" => "Feishu",
+                     "bound" => %{"truncated" => false},
+                     "items" => [
+                       feishu_item.("fk_base", "Old baseline msg", %{}),
+                       feishu_item.("fk_def", "Deferred msg", %{})
+                     ]
+                   }
+                 }
+               },
+               ["src_feishu"],
+               t0
+             )
+
+    rows0 =
+      Repo.all(from(i in MemberSourceItem, where: i.profile_id == ^profile.id))
+      |> Map.new(&{&1.item_key, &1})
+
+    assert rows0["fk_base"].baseline == true
+    assert rows0["fk_def"].baseline == false
+
+    future_next_at = t0_ms + 4 * hour
+
+    assert 1 ==
+             MemberSourceItems.settle_if_pending([rows0["fk_def"]], %{
+               "outcome" => "deferred",
+               "reason" => "quiet_hours",
+               "next_at" => future_next_at
+             })
+
+    old_base = Repo.get!(MemberSourceItem, rows0["fk_base"].id)
+    old_def = Repo.get!(MemberSourceItem, rows0["fk_def"].id)
+
+    # 3. Upgrade collection adds messageId for the first time with identical content -> REBASED
+    t1 = DateTime.add(t0, 60, :second)
+
+    assert {:ok, %{changed: 0, new: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_feishu" => %{
+                     "toolkit" => "feishu",
+                     "app" => "Feishu",
+                     "bound" => %{"truncated" => false},
+                     "items" => [
+                       feishu_item.("fk_base", "Old baseline msg", %{"messageId" => "om_base_1"}),
+                       feishu_item.("fk_def", "Deferred msg", %{"messageId" => "om_def_1"})
+                     ]
+                   }
+                 }
+               },
+               ["src_feishu"],
+               t1
+             )
+
+    rebased_base = Repo.get!(MemberSourceItem, old_base.id)
+    rebased_def = Repo.get!(MemberSourceItem, old_def.id)
+
+    assert rebased_base.baseline == true
+    assert rebased_base.changed_at == old_base.changed_at
+    assert rebased_base.provider_ids["messageId"] == "om_base_1"
+    assert old_base.fingerprint in (rebased_base.provider_ids["_prior_fps"] || [])
+
+    assert rebased_def.baseline == false
+    assert rebased_def.changed_at == old_def.changed_at
+    assert rebased_def.attention["outcome"] == "deferred"
+    assert rebased_def.attention["next_at"] == future_next_at
+    assert rebased_def.provider_ids["messageId"] == "om_def_1"
+    assert old_def.fingerprint in (rebased_def.provider_ids["_prior_fps"] || [])
+
+    # 4. Subsequent ID change (`om_base_1 -> om_base_2`) or real content edit -> CHANGED (re-screened)
+    t2 = DateTime.add(t0, 120, :second)
+
+    assert {:ok, %{changed: 2, new: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_feishu" => %{
+                     "toolkit" => "feishu",
+                     "app" => "Feishu",
+                     "bound" => %{"truncated" => false},
+                     "items" => [
+                       feishu_item.("fk_base", "Old baseline msg", %{"messageId" => "om_base_2"}),
+                       feishu_item.("fk_def", "Edited deferred msg", %{"messageId" => "om_def_1"})
+                     ]
+                   }
+                 }
+               },
+               ["src_feishu"],
+               t2
+             )
+
+    changed_base = Repo.get!(MemberSourceItem, old_base.id)
+    changed_def = Repo.get!(MemberSourceItem, old_def.id)
+    assert changed_base.changed_at == t2
+    assert is_nil(changed_base.attention)
+    assert changed_def.changed_at == t2
+    assert is_nil(changed_def.attention)
   end
 end

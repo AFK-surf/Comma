@@ -6,9 +6,27 @@ defmodule SalixIM.TaskActivityProjection do
   alias SalixIM.ConversationPGStore
   alias SalixStore.Repo
 
-  def list(group_id, limit \\ 2) when is_integer(limit) and limit in 1..20 do
-    # Fetch extra rows within a fixed bound for parent-reported and direct QCC Tasks.
-    fetch_limit = min(limit * 4, 40)
+  def list(group_id, limit \\ 2, opts \\ [])
+      when is_integer(limit) and limit in 1..20 and is_list(opts) do
+    exclude_recurring? = Keyword.get(opts, :exclude_recurring, false)
+
+    # Fetch extra rows within a fixed bound for parent-reported, direct QCC,
+    # and scheduled Tasks filtered after decoding.
+    fetch_limit = if exclude_recurring?, do: 40, else: min(limit * 4, 40)
+
+    loop_filter =
+      if exclude_recurring? do
+        """
+          AND NOT EXISTS (
+            SELECT 1 FROM agent_loops l
+            WHERE l.group_id = salix_conversations.group_id
+              AND l.task_conversation_id = salix_conversations.conversation_id
+              AND jsonb_typeof(l.trigger) = 'object'
+          )
+        """
+      else
+        ""
+      end
 
     case Repo.query(
            """
@@ -18,6 +36,7 @@ defmodule SalixIM.TaskActivityProjection do
            WHERE group_id=$1 AND revision>0 AND deleted_at IS NULL AND kind='agent_task'
              AND status IN ('active','in_progress','running','working','needs_review',
                             'ready_for_review','escalated','review','waiting_for_review')
+           #{loop_filter}
            ORDER BY COALESCE(updated_at,to_timestamp(0)) DESC,conversation_id COLLATE "C" DESC LIMIT $2
            """,
            [group_id, fetch_limit]
@@ -50,10 +69,11 @@ defmodule SalixIM.TaskActivityProjection do
               "deleted_at" => deleted
             })
           end)
-          |> Enum.reject(
-            &(SalixIM.ChildTaskReport.reports_to_parent?(&1) or
-                SalixIM.Conversations.quick_cua_task?(&1))
-          )
+          |> Enum.reject(fn record ->
+            SalixIM.ChildTaskReport.reports_to_parent?(record) or
+              SalixIM.Conversations.quick_cua_task?(record) or
+              (exclude_recurring? and SalixIM.Conversations.scheduled_task?(record))
+          end)
           |> Enum.take(limit)
 
         {:ok, %{"data" => records}}

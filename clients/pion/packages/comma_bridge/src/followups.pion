@@ -586,6 +586,12 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
   // workspace has no local computers))
   let machines = core.task_machines()
   let mesh = core.station_mesh()
+  // The Inbox card owns its selection separately from the New task draft.
+  let request = self.model.more.request_runs.untracked()
+  if request.station != "" && (self.model.route.untracked() is comma_app_state::Route::InboxOpen(_)) {
+    let runs = computer_runs(request.station, core.station_profiles_here(request.station))
+    if runs != request { self.fed(comma_app_state::MoreFeed::RequestRuns(runs)) }
+  }
   let preview = self.warm_new_task_computer(machines, mesh)
   let devices = new_task_computer_devices(machines)
   let roster : Array[(String, Bool)] = []

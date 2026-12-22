@@ -186,6 +186,16 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
       15
     )
 
+    SalixIM.GroupTriage.Telemetry.emit_batch(
+      "lark",
+      :router,
+      %{state: "applied", decision_kind: "silence", reason_code: "bot_rate_limited"},
+      7
+    )
+
+    SalixIM.GroupTriage.Telemetry.emit_ingest_error("lark", "append")
+    SalixIM.GroupTriage.Telemetry.emit_ingest_error("secret-provider", "secret-stage")
+
     SalixIM.GroupTriage.Telemetry.emit_intake_gate("slack", "silence_chatter", 110)
     SalixIM.GroupTriage.Telemetry.emit_intake_gate("feishu", "secret-outcome-xyz", 80)
 
@@ -196,6 +206,15 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
 
     assert scrape =~
              ~s(salix_im_group_triage_batches_total{kind="reply",mode="other",provider="other",reason="other",state="applied"} 1)
+
+    assert scrape =~
+             ~s(salix_im_group_triage_batches_total{kind="silence",mode="router",provider="lark",reason="bot_rate_limited",state="applied"} 1)
+
+    assert scrape =~
+             ~s(salix_im_group_triage_ingest_errors_total{operation="append",provider="lark"} 1)
+
+    assert scrape =~
+             ~s(salix_im_group_triage_ingest_errors_total{operation="other",provider="other"} 1)
 
     assert scrape =~ "salix_im_group_triage_batch_duration_ms_bucket"
 

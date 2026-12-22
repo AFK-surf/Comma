@@ -75,6 +75,10 @@ defmodule Comma.NativePushTest.Salix do
     {:ok, Map.take(Process.get(:native_push_threads, %{}), root_ids)}
   end
 
+  def task_loops(_workspace, conversation_ids) do
+    {:ok, Map.take(Process.get(:native_push_task_loops, %{}), conversation_ids)}
+  end
+
   def get_group_conversation(_workspace, id) do
     if callback = Process.get(:native_push_read_callback), do: callback.()
 
@@ -1024,6 +1028,59 @@ defmodule Comma.NativePushTest do
     assert fallback_payload["thread_root_message_id"] == root_a
     assert fallback_payload["aps"]["badge"] == 1
     assert fallback_payload["aps"]["alert"]["body"] == "Router 有新消息。"
+  end
+
+  test "scheduled Tasks and Loop Tasks are excluded from Live Activity", ctx do
+    owner = SystemsRuntime.Proc.self()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      SystemsRuntime.Proc.send(owner, {:activity, Jason.decode!(body)})
+      Plug.Conn.send_resp(conn, 200, "")
+    end)
+
+    scheduled =
+      Map.merge(ctx.task, %{
+        "conversation_id" => Ids.new_conversation_id(),
+        "title" => "Daily digest",
+        "updated_at" => ctx.task["updated_at"] + 1_000,
+        "schedule" => %{"schedule_id" => "sch_daily", "command" => "run"}
+      })
+
+    loop_task =
+      Map.merge(ctx.task, %{
+        "conversation_id" => Ids.new_conversation_id(),
+        "title" => "Watch PRs",
+        "updated_at" => ctx.task["updated_at"] + 2_000
+      })
+
+    Process.put(:native_push_tasks, %{
+      scheduled["conversation_id"] => scheduled,
+      loop_task["conversation_id"] => loop_task
+    })
+
+    Process.put(:native_push_task_loops, %{
+      loop_task["conversation_id"] => %{
+        "loop_id" => Ids.new_loop_id(),
+        "status" => "active",
+        "trigger" => %{"every_minutes" => 15},
+        "run_count" => 3
+      }
+    })
+
+    assert {:ok, %{"data" => []}} =
+             Comma.Conversations.activity_tasks(ctx.user, ctx.session, ctx.attrs["group_id"])
+
+    {:ok, start_reg} =
+      Notifications.register(
+        ctx.user,
+        ctx.session,
+        "push_to_start",
+        Map.delete(ctx.attrs, "activity_id")
+      )
+
+    assert :current = deliver_activity(start_reg["id"])
+    refute_received {:activity, _}
   end
 
   defp put_task(task),

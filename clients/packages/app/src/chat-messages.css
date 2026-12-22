@@ -1053,16 +1053,27 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   justify-content: center;
 }
 
+/* Small, on the mark's rim at its lower right: a larger one hides the logo.
+   Its thin ring, outside it, is the color it stands on. */
 .comma-worker-session-dot {
   position: absolute;
   right: 0;
   bottom: 0;
-  width: calc(var(--spacing-md) + var(--spacing-xxs));
-  height: calc(var(--spacing-md) + var(--spacing-xxs));
-  box-sizing: border-box;
-  border: var(--spacing-xxs) solid var(--color-bg-primary);
+  width: var(--spacing-sm);
+  height: var(--spacing-sm);
+  box-shadow: 0 0 0 calc(var(--spacing-xxs) / 2)
+    var(--comma-worker-session-ring, var(--color-bg-primary));
   border-radius: var(--radius-full);
   background: var(--color-fg-quaternary);
+}
+
+/* In a Task's details the ring is what the details stand on: the route, or the popover's surface. */
+.comma-task-panel .comma-worker-session-dot {
+  --comma-worker-session-ring: var(--color-main-panel-bg);
+}
+
+.comma-task-panel[data-layout="popover"] .comma-worker-session-dot {
+  --comma-worker-session-ring: var(--color-bg-popup-secondary);
 }
 
 .comma-worker-session-dot[data-state="active"] {
@@ -1115,6 +1126,27 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 
 .comma-worker-session-item:focus-visible {
   box-shadow: var(--shadow-focus-gray);
+}
+
+/* A session whose history opens here is a button in a Properties row's look:
+   its hover fill hangs outside the column, so the mark stays in line. */
+button.comma-worker-session-item {
+  max-width: 100%;
+  margin-inline-start: calc(-1 * var(--spacing-xs));
+  border: 0;
+  border-radius: var(--radius-full);
+  padding: 0 var(--spacing-md) 0 var(--spacing-xs);
+  background: none;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+button.comma-worker-session-item:hover {
+  background: var(--color-bg-quaternary-hover);
+}
+
+button.comma-worker-session-item:hover .comma-worker-session-dot {
+  --comma-worker-session-ring: var(--color-bg-quaternary-hover);
 }
 
 .comma-worker-session-item > .comma-worker-session-slot {

@@ -176,6 +176,10 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::SetBriefing(w, v) => send(extra(comma_core::ExtraCmd::SetBriefing(w, v)))
     comma_app_state::SettingsCmd::SetProactive(on) => send(extra(comma_core::ExtraCmd::SetProactive(on)))
     comma_app_state::SettingsCmd::RemoveVoiceNumber(n) => send(extra(comma_core::ExtraCmd::RemoveVoiceNumber(n)))
+    comma_app_state::SettingsCmd::ClearBrowserStorage(ws) => {
+      let team = signals::untracked(fn() { self.model.browser_partition_team_now() })
+      send(extra(comma_core::ExtraCmd::ClearBrowserStorage(ws, team)))
+    }
     comma_app_state::SettingsCmd::VoiceVerifyStart(e, line) => send(extra(comma_core::ExtraCmd::VoiceVerifyStart(e, line)))
     comma_app_state::SettingsCmd::VoiceVerifyCheck(e, code, line) => send(extra(comma_core::ExtraCmd::VoiceVerifyCheck(e, code, line)))
     comma_app_state::SettingsCmd::ClearVoiceVerify => send(extra(comma_core::ExtraCmd::ClearVoiceVerify))
@@ -241,6 +245,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::AcceptTaskRequestOn(id, place) =>
     send(extra(comma_core::ExtraCmd::AcceptTaskRequestOn(id, match place {
       comma_app_state::RequestPlace::RequestDefault => comma_protocol::AcceptPlace::PlaceDefault
+      comma_app_state::RequestPlace::RequestStation(d, p, model, effort) => comma_protocol::AcceptPlace::PlaceStation(d, p, model, effort)
       comma_app_state::RequestPlace::RequestCloudImplicit => comma_protocol::AcceptPlace::PlaceCloudImplicit
       comma_app_state::RequestPlace::RequestCloud(model, effort) => comma_protocol::AcceptPlace::PlaceCloud(model, effort)
     })))
@@ -1019,6 +1024,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       }
       None => None
     },
+    briefing_sources_checked: match v.briefing { Some(b) => b.sources_checked; None => false },
     briefing_failed: v.briefing_error.unwrap_or(""),
     proactive: match (v.proactive, v.proactive_error) {
       (Some(true), _) => "on"
@@ -1085,6 +1091,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
         })
       }
     },
+    browser_clear: v.browser_clear,
     voice_failed: v.voice_error,
     people: people_rows_of(v.contacts),
     requests_pages: {
@@ -1351,6 +1358,12 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
   let tasks_changed = self.tasks_ver != x.tasks_ver && core.extra().labels.is_some()
   if !ver_changed && !tasks_changed {
     return
+  }
+  // Consume once before publishing SettingsFeed, even when Settings is closed.
+  match (core.take_browser_partition_clear(), comma_app::browser_view()) {
+    (Some((ws, team)), Some(port)) =>
+      if !(port.clear_workspace_logins)(ws, team) { core.browser_partition_clear_failed(ws) }
+    _ => ()
   }
   x.ver = core.version_extra()
   x.tasks_ver = self.tasks_ver

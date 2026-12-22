@@ -167,9 +167,38 @@ fn Bridge::attachments_from_core(self : Bridge) -> Unit {
   for t in x.attachments.by {
     let mut next = t.1
     for it in t.1.items {
+      let core_st = core.group_upload(it.key)
+      if t.0 == comma_app_state::new_task_thread && !(it.status is comma_app_state::AttachmentStatus::AttachFailed(_)) &&
+        !(core_st is Some(comma_core::GroupUpload::UploadFailed(_))) &&
+        core.upload_station(it.key) != self.attachment_station(t.0) {
+        // The first message can already own the receipt while the task awaits its send acknowledgement.
+        if signals::untracked(fn() { self.model.new_task.get() }) is Some(d) {
+          if d.stage == comma_app_state::NewTaskStage::NewTaskStarting { continue }
+        }
+        // A receipt belongs to one computer. Reuse the retained draft on the newly selected computer.
+        let station = self.attachment_station(t.0)
+        (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(it.key))
+        if station != "" {
+          if x.file_kept(it.key) is Some(f) {
+            (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(it.key, t.0, station, f.name, f.path, f.size, to_imm(f.bytes)))
+            // Core can reject the file before it registers the upload.
+            next = match core.group_upload(it.key) {
+              Some(comma_core::GroupUpload::UploadFailed(e)) => next.uploaded(it.key, Err(e))
+              _ => next.mark_uploading(it.key)
+            }
+            continue
+          }
+        }
+        next = next.uploaded(it.key, Err("cancelled"))
+        continue
+      }
+      if it.status is comma_app_state::AttachmentStatus::Uploaded(_) && core_st == Some(comma_core::GroupUpload::UploadFailed("cancelled")) {
+        next = next.uploaded(it.key, Err("cancelled"))
+        continue
+      }
       match it.status {
         comma_app_state::AttachmentStatus::Uploading | comma_app_state::AttachmentStatus::Queued =>
-          match core.group_upload(it.key) {
+          match core_st {
             Some(comma_core::GroupUpload::Uploaded(p)) => next = next.uploaded(it.key, Ok(p))
             Some(comma_core::GroupUpload::UploadFailed(e)) => next = next.uploaded(it.key, Err(e))
             _ =>
@@ -251,7 +280,7 @@ fn Bridge::keep_files(self : Bridge) -> Unit {
       let is_img = comma_app_state::kind_of_name(f.name) == comma_app_state::FileKind::KindImage
       let uploaded = self.ports.core.group_upload(f.key) is Some(comma_core::GroupUpload::Uploaded(_))
       // Release completed non-image raw-byte buffers promptly so uploaded files do not stay resident in RAM.
-      let item = if !is_img && uploaded && f.bytes.length() > 0 {
+      let item = if !is_img && uploaded && f.bytes.length() > 0 && x.attachments.thread_of(f.key) != Some(comma_app_state::new_task_thread) {
         KeptFile::{ ..f, bytes: Bytes::new(0) }
       } else {
         f
@@ -349,13 +378,16 @@ fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, Str
       }
     }
   }
+  let station = self.attachment_station(thread)
   let (next, start) = all.of(thread).add(fresh, pasted)
   self.more.attachments = all.with(thread, next)
   let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
   for f in files {
     if start.contains(f.0) {
       self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: f.2, path: "", size: f.2.length().to_int64(), workspace_id: explicit_ws })
-      if explicit_ws != "" {
+      if station != "" {
+        (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, "", f.2.length().to_int64(), to_imm(f.2)))
+      } else if explicit_ws != "" {
         (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(f.0, explicit_ws, f.1, to_imm(f.2)))
       } else {
         (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(f.0, f.1, to_imm(f.2)))
@@ -400,11 +432,12 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
         }
     }
   }
-  let (next, start) = all.of(thread).add(fresh, false)
+  let station = self.attachment_station(thread)
+  let (next, start) = all.of(thread).add(fresh, false, max_bytes=if station != "" { comma_app_state::station_file_limit } else { comma_app_state::ATTACHMENT_MAX_BYTES })
   self.more.attachments = all.with(thread, next)
   let ws = self.upload_workspace_for(thread)
   let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
-  let use_local_snap = self.local_files_ready_for(ws)
+  let use_local_snap = station == "" && self.local_files_ready_for(ws)
   for f in files {
     if start.contains(f.0) {
       if use_local_snap && f.2 != "" && !is_local_image_name(f.1) {
@@ -412,7 +445,11 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
         self.more.attachments = self.more.attachments.with(thread, self.more.attachments.of(thread).mark_local_staged(f.0))
       } else {
         self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: Bytes::new(0), path: f.2, size: f.3, workspace_id: explicit_ws })
-        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(f.0, ws, f.1, f.2, f.3))
+        if station != "" {
+          (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, f.2, f.3, [].to_imm()))
+        } else {
+          (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(f.0, ws, f.1, f.2, f.3))
+        }
       }
     }
   }
@@ -470,7 +507,10 @@ pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
       let (next, go) = all.of(t).retry(key)
       self.more.attachments = all.with(t, next)
       if go {
-        if f.path != "" {
+        let station = self.attachment_station(t)
+        if station != "" {
+          (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(key, t, station, f.name, f.path, f.size, to_imm(f.bytes)))
+        } else if f.path != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, f.name, f.path, f.size))
         } else if f.workspace_id != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, ws, f.name, to_imm(f.bytes)))
@@ -753,4 +793,17 @@ pub fn DemoMore::settle(self : DemoMore, h : comma_core::FakeHost, g : String, w
   answer("GET", g + "/conversations/search?", "{\"data\":[{\"conversation_id\":\"t-smoke\",\"title\":\"冒烟任务\",\"snippet\":\"Deploy the smoke build\",\"matched_field\":\"content\",\"highlights\":[{\"start\":0,\"end\":6}],\"message_id\":\"m2\",\"message_seq\":2}]}")
   answer("GET", g + "/task-files?limit=20&q=", "{\"data\":[{\"conversation_id\":\"t-smoke\",\"task_title\":\"冒烟任务\",\"message_id\":\"m2\",\"seq\":2,\"index\":0,\"type\":\"file\",\"file_name\":\"deploy-notes.md\",\"mime_type\":\"text/markdown\",\"size\":120,\"created_at\":1700000000}],\"next_cursor\":null}")
   moved[0]
+}
+
+// Resolve the same destination the composer uses. Team computer Tasks use the cloud composer.
+pub fn Bridge::attachment_station(self : Bridge, thread : String) -> String {
+  if thread == comma_app_state::new_task_thread {
+    return signals::untracked(fn() {
+      match self.model.new_task_place_now() {
+        comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(s)) if !self.model.workspace_team.get() => s
+        _ => ""
+      }
+    })
+  }
+  match comma_core::station_chat_of(thread) { Some((s, _)) => s; None => "" }
 }

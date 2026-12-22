@@ -48,6 +48,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
+import "ecma_string"
 import "signals"
 import "text"
 
@@ -403,11 +404,6 @@ fn cua_mark(c : Int) -> Bool {
   (c >= 0xFF5B && c <= 0xFF65)
 }
 
-fn cua_blank(c : Int) -> Bool {
-  c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
-  c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
-}
-
 // Writing with no spaces between its words: Han, Hiragana, Katakana, Thai, Lao, Khmer, Myanmar.
 fn cua_unspaced(c : Int) -> Bool {
   (c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0x3400 && c <= 0x4DBF) ||
@@ -418,7 +414,7 @@ fn cua_unspaced(c : Int) -> Bool {
 
 // (spacing as one space, trimmed, lower case)
 fn cua_fold(t : String) -> String {
-  comma_protocol::unicode_lower(cua_spaced(t))
+  ecma_string::to_lower_case(cua_spaced(t))
 }
 
 // (every run of spaces, Unicode's and line breaks among them, as one space; trimmed)
@@ -428,7 +424,7 @@ fn cua_spaced(t : String) -> String {
   let mut i = 0
   while i < t.length() {
     let (c, n) = cua_cp(t, i)
-    if cua_blank(c) {
+    if ecma_string::is_white_space(c) {
       gap = true
     } else {
       if gap && sb.to_string() != "" {
@@ -447,7 +443,7 @@ fn cua_word_char(c : Int) -> Bool {
   if c < 0x80 {
     return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
   }
-  !cua_mark(c) && !cua_blank(c) && !(c >= 0x2190 && c <= 0x2BFF) && !(c >= 0x1F000 && c <= 0x1FAFF)
+  !cua_mark(c) && !ecma_string::is_white_space(c) && !(c >= 0x2190 && c <= 0x2BFF) && !(c >= 0x1F000 && c <= 0x1FAFF)
 }
 
 // (without its closing spaces and marks)
@@ -459,7 +455,7 @@ fn cua_bare(t : String) -> String {
       i = i - 1
     }
     let c = cua_cp(t, i).0
-    if !cua_mark(c) && !cua_blank(c) {
+    if !cua_mark(c) && !ecma_string::is_white_space(c) {
       break
     }
     end = i
@@ -829,7 +825,7 @@ pub fn cua_asked_app(text : String) -> Option[Array[String]] {
     match n {
       Some(x) => {
         let app = comma_protocol::ascii_lower(x).ends_with(".app")
-        let name = comma_protocol::unicode_lower(if app { x.slice(0, x.length() - 4).to_string() } else { x })
+        let name = ecma_string::to_lower_case(if app { x.slice(0, x.length() - 4).to_string() } else { x })
         if !names.contains(name) {
           names.push(name)
         }
@@ -860,7 +856,7 @@ pub fn cua_lookup(names : Array[String], bundles : Array[String]) -> (Option[(St
         slash = i
       }
     }
-    let name = comma_protocol::unicode_lower(path.slice(slash + 1, path.length() - 4).to_string())
+    let name = ecma_string::to_lower_case(path.slice(slash + 1, path.length() - 4).to_string())
     if names.contains(name) && !paths.contains(path) {
       paths.push(path)
     }

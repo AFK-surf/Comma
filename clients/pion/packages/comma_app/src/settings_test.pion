@@ -165,6 +165,7 @@ test "Settings: Task labels list the host's labels with their filter; New label 
   t.run_for(600.0)
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NewLabel, "its dialog")
   t.tap_text(msg("settings_labels_name_placeholder"))
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_custom_color")) is Some(_), "custom color opens the area")
   t.type_text("Ops")
   t.tap_text(msg("settings_profile_save"))
   t.run_for(600.0)
@@ -401,6 +402,16 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
   t.run_for(200.0)
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::CondensedWorkspace), "Escape keeps Settings open")
   debug_assert(settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) is None, "Escape leaves Edit subpage")
+  t.key(ui::key_code_right, mods=ui::mod_alt)
+  t.run_for(200.0)
+  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) == Some(SettingsSubpage::CondensedWorkspaceEditor(Some("s1"))), "Forward restores the edited statement")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(250.0)
+  t.key(ui::key_code_left, mods=ui::mod_alt)
+  t.run_for(250.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::CondensedWorkspace) && settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) == Some(SettingsSubpage::CondensedWorkspaceEditor(Some("s1"))), "Back across categories restores the statement")
+  t.key(ui::key_code_left, mods=ui::mod_alt)
+  t.run_for(200.0)
   // Condensed Add statement subpage (S6): not a modal Dialog; Escape returns to list without closing Settings;
   // fail preserves input & stays on subpage -> retry via Enter/Save succeeds & returns to list.
   t.click(view::Role::Button, label=msg("settings_condensed_workspace_add"))
@@ -527,6 +538,11 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..vf, verify_sent_e164: "+14155550199" }) })))
   t.run_for(250.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_code_title")) is Some(_), "Step 2 code dialog shown after verify_start")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_voice_resend")) is Some(_), "P-339 resend in code step")
+  t.click(view::Role::Button, label=msg("settings_voice_resend"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceVerifyStart("+14155550199", "+14155550100")), "resend uses the verified number and line")
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_code_title")) is Some(_), "stay on code step")
   let mut saw_code_e164 = false
   let mut saw_raw_placeholder = false
   for w in drawn_words(t) {
@@ -687,28 +703,33 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   debug_assert(fx0.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://t.me/comma_bot"))), "Return to Telegram opens return_url")
   t0.dispose()
 
-  // 4) Sidebar Workers tab shows Session History ONLY when sessionHistoryEnabled=true AND a real participant_id is known.
+  // 4) A Task's details open a Worker session's history ONLY when sessionHistoryEnabled=true AND its participant is known.
   let m1 = comma_app_state::AppModel::new(w=1280.0, h=800.0, tasks=comma_app_state::fixture_tasks(), threads=comma_app_state::fixture_threads())
   let more_fx : Array[comma_app_state::MoreCmd] = []
   m1.on_effect(fn(e : comma_app_state::Effect) { match e { comma_app_state::Effect::More(c) => more_fx.push(c); _ => () } })
   m1.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))))
-  m1.act(comma_app_state::AppAction::ToggleRightSidebar)
-  m1.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
+  let kai = comma_app_state::TaskWorkerRow::{ participant: "", slot: "kai", label: "Kai", model: "", runtime: "claude", primary: true, state: "active", status: "", live: true }
+  let sessions = fn(participant : String) {
+    tfd_fed(m1, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), workers: [comma_app_state::TaskWorkerRow::{ ..kai, participant }, comma_app_state::TaskWorkerRow::{ ..kai, slot: "mia", label: "Mia", primary: false }] })
+  }
+  sessions("worker-q4-real")
   let t1 = page(m1)
   ui::words_over_known([("", 16)])
   t1.run_for(350.0)
-  let kai_hist = msg("session_history_open", args=[("name", "Kai")])
-  debug_assert(!shows(t1, kai_hist), "Session history hidden when Debug flag is off")
+  t1.click(view::Role::Button, label=msg("task_panel_toggle"))
+  t1.run_for(350.0)
+  let kai_hist = "Kai, " + msg("task_worker_session_state_active") + ", " + msg("session_history_open", args=[("name", "Kai")])
+  let opens = fn() { t1.query(view::Role::Button, label=kai_hist) is Some(_) }
+  debug_assert(shows(t1, msg("task_panel_sessions")) && !opens(), "its row is read only while the Debug flag is off")
   m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+  sessions("")
   t1.run_for(250.0)
-  debug_assert(!shows(t1, kai_hist), "Session history stays hidden when no real SSE participant is known")
-  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskParticipants([
-    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "worker-q4-real", name: "Kai", actor_role: "worker", state: "active" },
-  ]))))
+  debug_assert(!opens(), "and while its participant is not known")
+  sessions("worker-q4-real")
   t1.run_for(250.0)
-  debug_assert(shows(t1, kai_hist), "Session history button shown once real participant is known")
-  t1.click(view::Role::Button, label=kai_hist, within=t1.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")))
+  t1.click(view::Role::Button, label=kai_hist)
   t1.run_for(200.0)
+  debug_assert(m1.right_sidebar_open.get() && opens(), "opened in the Chat Sidebar, the details still there for the next one")
   let mut asked_hist = false
   for c in more_fx {
     match c { comma_app_state::MoreCmd::LoadSessionHistory("t-q4", "worker-q4-real", None) => asked_hist = true; _ => () }
@@ -1178,4 +1199,133 @@ test "Slash task choices identify the selected Swarm's organization" {
   t.run_for(400.0)
   debug_assert(shows(t, "Design") && shows(t, msg("cft_swarm_group", args=[("org", "Lab")])), "selected organization: \{joined(drawn_words(t))}")
   t.dispose()
+}
+
+test "P-336 cloud browser logins can be cleared without a local browser" {
+  set_browser_view(None)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Browser)
+  m.ui.workspace_id.set("ws_cloud")
+  t.run_for(300.0)
+  debug_assert(!bg_button(t, msg("settings_browser_storage_clear")).disabled, "P-336 cloud clear enabled")
+  t.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_browser_storage_warning")), "confirm first")
+  let cmd = comma_app_state::SettingsCmd::ClearBrowserStorage("ws_cloud")
+  debug_assert(!sent(fx, cmd), "nothing before confirmation")
+  t.click(view::Role::Button, label=msg("settings_browser_storage_confirm"))
+  debug_assert(sent(fx, cmd), "clear only the named workspace")
+  for pair in [("busy", msg("settings_browser_storage_busy")), ("failed", msg("settings_browser_storage_failed")), ("cleared", msg("settings_browser_storage_success"))] {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, browser_clear: Some(("ws_cloud", pair.0)) })))
+    t.run_for(300.0)
+    debug_assert(shows(t, pair.1), "workspace outcome " + pair.0)
+    if pair.0 != "cleared" { t.click(view::Role::Button, label=msg("settings_browser_storage_confirm")) }
+  }
+  t.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
+  t.run_for(300.0)
+  m.ui.workspace_id.set("ws_other")
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("settings_browser_storage_warning")), "never confirm for another workspace")
+  t.dispose()
+}
+
+test "P-345 web notifications lead to the desktop download" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::Linux, tasks=[])
+  gate_more(m, comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Notifications))
+  b2_pref(m, "notificationPermission", "unsupported")
+  let t = gate_page(m)
+  debug_assert(t.get(view::Role::Switch, label=msg("settings_system_notifications")).check != Some(view::Check::On), "unavailable stays off")
+  t.click(view::Role::Switch, label=msg("settings_system_notifications"))
+  t.run_for(300.0)
+  debug_assert(gate_shows(t, msg("desktop_app_required_title")), "P-345 desktop prompt")
+  debug_assert(gate_shows(t, msg("desktop_app_required_description", args=[("feature", msg("desktop_app_feature_notifications"))])), "notification feature")
+  t.dispose()
+}
+
+test "P-338 only an eligible subscription offers both actions for the same profile" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let ps = comma_app_state::ParticipantStatusFeed::{ ..cas_status("home", "error", issue="quota_exhausted"), credits: true, profile_id: "plan-1" }
+  match stop_notice(m, ps, false) {
+    Some(n) => {
+      debug_assert(n.actions.length() == 2 && n.actions[0].label == msg("billing_use_credits") && n.actions[1].label == msg("billing_switch_model"), "credits first")
+      for action in n.actions {
+        models_go(m, comma_app_state::ModelsPage::ModelsRoot)
+        action.run()
+        debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("plan-1"), "opens the plan")
+      }
+    }
+    None => debug_assert(false, "missing stop")
+  }
+  for other in [comma_app_state::ParticipantStatusFeed::{ ..ps, credits: false }, comma_app_state::ParticipantStatusFeed::{ ..ps, profile_id: "" }] {
+    match stop_notice(m, other, false) {
+      Some(n) => debug_assert(n.actions.length() == 1 && n.actions[0].label == msg("billing_switch_model"), "switch only")
+      None => debug_assert(false, "missing stop")
+    }
+  }
+}
+
+test "P-336 Escape cannot dismiss a pending clear and reopening keeps the workspace result" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Browser)
+  m.ui.workspace_id.set("ws_cloud")
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_browser_storage_confirm"))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, busy: ["browser:clear"] })))
+  t.run_for(300.0)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_browser_storage_confirm")) is Some(_), "pending clear stays open")
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, browser_clear: Some(("ws_cloud", "cleared")) })))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Browser))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_browser_storage_success")), "result survives settings")
+  m.ui.workspace_id.set("ws_other")
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("settings_browser_storage_success")), "other workspace sees no result")
+  t.dispose()
+}
+
+test "Label color: dragging outside clamps the area and hue, and Save uses the displayed hex" {
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([]), label_colors: ["blue", "pink"] })
+  t.tap_text(msg("settings_labels_new"))
+  t.run_for(400.0)
+  t.tap_text(msg("settings_labels_name_placeholder"))
+  t.type_text("Review")
+  t.click(view::Role::Button, label=msg("settings_labels_color") + " pink")
+  let title = msg("settings_labels_custom_color")
+  t.click(view::Role::Button, label=title)
+  t.run_for(400.0)
+  let hex = fn() { t.get(view::Role::TextField, label=msg("settings_labels_hex")).value }
+  debug_assert(hex() == hex_of(label_dot_color("pink")), "preset to hex " + hex())
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("#008000")
+  t.run_for(200.0)
+  let a = t.get(view::Role::Region, label=title).rect
+  t.drag(a.0 + a.2 / 2.0, a.1 + a.3 / 2.0, a.0 + a.2 + 8.0, a.1 - 8.0, steps=5)
+  debug_assert(hex() == "#00ff00", "the area keeps the typed green hue " + hex())
+  let h = t.get(view::Role::Slider, label=title).rect
+  t.drag(h.0 + h.2 / 2.0, h.1 + h.3 / 2.0, h.0 - 8.0, h.1, steps=5)
+  t.run_for(200.0)
+  debug_assert(hex() == "#ff0000", "full saturation, full brightness and zero hue " + hex())
+  t.key(ui::key_code_right)
+  t.run_for(100.0)
+  debug_assert(hex() != "#ff0000", "keyboard hue step")
+  t.key(ui::key_code_left)
+  t.run_for(100.0)
+  t.tap_text(msg("settings_profile_save"))
+  t.run_for(400.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateLabel("Review", "#ff0000", "")), "committed")
+  t.dispose()
+}
+
+test "Labels: saturation and brightness keep the right red endpoint" {
+  let right = label_point(label_hsb("#ffffff"), true, 1.0, 0.0)
+  let c = label_point(right, false, 0.6, 0.3)
+  debug_assert(c.h == 360.0 && c.s == 0.6 && c.v == 0.7, "SV keeps hue at 360")
+  let edge = label_point(c, false, 1.2, 1.1)
+  debug_assert(edge.h == 360.0 && edge.s == 1.0 && edge.v == 0.0, "clamped at black")
 }

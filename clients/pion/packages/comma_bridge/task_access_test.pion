@@ -1,0 +1,84 @@
+import "comma_app_state"
+import "comma_core"
+
+let JOINED_WS : String = "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+fn joined_role(b : Bridge, t : String) -> String { match b.model.task_people(t) { Some(p) => p.role; None => "none" } }
+fn joined_go(b : Bridge, id : String) -> Unit {
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some(id))))
+}
+let JOINED_PAGE : String = "{\"data\":[{\"id\":\"m1\",\"status\":\"active\",\"title\":\"J\",\"task\":{\"id\":\"t_x\",\"group_id\":\"g_x\",\"workspace_id\":\"ws_h\"},\"host\":null,\"members\":[]}]}"
+let JOINED_MS : String = "/v1/comma/collaborations?workspace_id=ws_1"
+fn joined_reread(host : comma_core::FakeHost, settle : () -> Unit, body : String) -> Unit {
+  host.cmd(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadMemberships))
+  settle()
+  debug_assert(host.respond("GET", JOINED_MS, 200, body), "memberships asked" + waiting_paths(host))
+  settle()
+  settle()
+}
+// (joined, its page open over the member route; then the memberships read again say `memberships`)
+fn joined_open(kind : String, memberships : String) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let (host, b, settle) = signed_in_host(JOINED_WS.replace("standard", kind))
+  settle()
+  joined_reread(host, settle, JOINED_PAGE)
+  joined_go(b, "t_x")
+  settle()
+  settle()
+  debug_assert(b.task_location("t_x").1 == "g_x", "precondition: in g_x, is " + b.task_location("t_x").1)
+  debug_assert(joined_role(b, "t_x") == "member", "precondition member, is " + joined_role(b, "t_x"))
+  if memberships != JOINED_PAGE { joined_reread(host, settle, memberships) }
+  (host, b, settle)
+}
+let JOINED_ROSTER : String = "/v1/comma/workspaces/ws_1/collaborations/t_x/members"
+
+test "outside: a refused roster (403, guest workspace) is removal (collaborations.ts:515-518)" {
+  let (host, b, settle) = joined_open("guest", "{\"data\":[]}")
+  debug_assert(host.has_request("GET", JOINED_ROSTER), "precondition roster asked")
+  debug_assert(host.respond("GET", JOINED_ROSTER, 403, "{\"error\":\"forbidden\"}"), "roster read")
+  settle()
+  settle()
+  debug_assert(joined_role(b, "t_x") == "outside", "403: role " + joined_role(b, "t_x") + " asked again " + host.has_request("GET", JOINED_ROSTER).to_string())
+}
+
+test "outside: a refused roster (404) is removal" {
+  let (host, b, settle) = joined_open("standard", "{\"data\":[]}")
+  debug_assert(host.respond("GET", JOINED_ROSTER, 404, "{\"error\":\"not_found\"}"), "roster read")
+  settle()
+  debug_assert(joined_role(b, "t_x") == "outside", "404: role " + joined_role(b, "t_x"))
+}
+
+test "outside: removed while viewing is learnt from the member route's 404 (memberRouteGone)" {
+  let (host, b, settle) = joined_open("standard", JOINED_PAGE)
+  let path = "/v1/comma/collaborations/g_x/t_x"
+  debug_assert(host.respond("GET", path, 404, "{\"error\":\"not_found\"}"), "404")
+  settle()
+  settle()
+  debug_assert(host.has_request("GET", JOINED_MS), "memberships not read again; answered 404 on " + path)
+  debug_assert(host.respond("GET", JOINED_MS, 200, "{\"data\":[]}"), "membership gone")
+  settle()
+  settle()
+  debug_assert(host.respond("GET", JOINED_ROSTER, 404, "{}"), "check the roster")
+  settle()
+  debug_assert(joined_role(b, "t_x") == "outside", "removed from the open Task")
+}
+
+test "A transient roster failure does not establish removal" {
+  let (host, b, settle) = joined_open("standard", "{\"data\":[]}")
+  debug_assert(host.respond("GET", JOINED_ROSTER, 503, "{}"), "roster read")
+  settle()
+  debug_assert(joined_role(b, "t_x") != "outside", "still unknown")
+}
+
+test "A Team Workspace cannot accept an Inbox request with a stale computer selection" {
+  let (host, b, settle) = signed_in_host(JOINED_WS.replace("standard", "team"))
+  settle()
+  debug_assert(b.model.workspace_team.get(), "team")
+  let accept = fn(place : comma_app_state::RequestPlace) {
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq1", place))))
+    settle()
+  }
+  let path = "/v1/comma/workspaces/ws_1/task-requests/rq1/accept"
+  accept(comma_app_state::RequestPlace::RequestStation("dev-2", "codex", "gpt-a", ""))
+  debug_assert(!host.has_request("POST", path), "the computer belongs to a different workspace")
+  accept(comma_app_state::RequestPlace::RequestDefault)
+  debug_assert(host.has_request("POST", path), "workspace default still works")
+}

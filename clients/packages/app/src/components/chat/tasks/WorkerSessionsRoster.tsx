@@ -1,7 +1,7 @@
 import { STATION_RUNTIME_VENDORS, type ChatWorkerSession } from "@comma/core/chat";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Tooltip } from "@comma/ui/components/tooltip";
-import { Focusable } from "react-aria-components";
+import { Button, Focusable } from "react-aria-components";
 import { WorkerModelMark } from "../thread/activity/WorkerModelMark";
 
 /** Whether a name needs its @handle beside it: not when the name already is the handle ("Lead @lead"). */
@@ -142,14 +142,16 @@ function sessionActivity(
 
 /**
  * One session on one line: its model maker's mark, whose corner dot is its state, its name and its @handle.
- * The model and what the session is doing show on hover or focus.
+ * The model and what the session is doing show on hover or focus. With `onOpen` the row is a button that opens it.
  */
 function SessionItem({
   className,
+  onOpen,
   primaryModelFallback,
   session,
 }: {
   className: string;
+  onOpen?: ((session: ChatWorkerSession) => void) | undefined;
   primaryModelFallback?: string | undefined;
   session: ChatWorkerSession;
 }) {
@@ -172,7 +174,32 @@ function SessionItem({
   const srLabel = displayLabel !== primaryText ? displayLabel : undefined;
   const srModel =
     displayModel && displayModel !== primaryText ? displayModel : undefined;
-  const srText = [srLabel, srModel, detail].filter(Boolean).join(", ");
+  const srOpen = onOpen
+    ? messages.session_history_open({ name: session.label })
+    : undefined;
+  const srText = [srLabel, srModel, detail, srOpen].filter(Boolean).join(", ");
+  const content = (
+    <>
+      <span className="comma-worker-session-mark">
+        <WorkerModelMark
+          className="size-4"
+          vendor={workerSessionVendor(session.runtime, displayModel)}
+        />
+        {hasLiveState ? (
+          <span
+            aria-hidden
+            className="comma-worker-session-dot"
+            data-state={session.state}
+          />
+        ) : null}
+      </span>
+      <span className="comma-worker-session-label">{primaryText}</span>
+      {showsWorkerSessionSlot(primaryText, session.slot) ? (
+        <span className="comma-worker-session-slot">@{session.slot}</span>
+      ) : null}
+      {srText ? <span className="sr-only">{srText}</span> : null}
+    </>
+  );
 
   return (
     <li
@@ -186,28 +213,15 @@ function SessionItem({
         placement="bottom"
         supportingText={activity}
       >
-        <Focusable>
-          <span className="comma-worker-session-item">
-            <span className="comma-worker-session-mark">
-              <WorkerModelMark
-                className="size-4"
-                vendor={workerSessionVendor(session.runtime, displayModel)}
-              />
-              {hasLiveState ? (
-                <span
-                  aria-hidden
-                  className="comma-worker-session-dot"
-                  data-state={session.state}
-                />
-              ) : null}
-            </span>
-            <span className="comma-worker-session-label">{primaryText}</span>
-            {showsWorkerSessionSlot(primaryText, session.slot) ? (
-              <span className="comma-worker-session-slot">@{session.slot}</span>
-            ) : null}
-            {srText ? <span className="sr-only">{srText}</span> : null}
-          </span>
-        </Focusable>
+        {onOpen ? (
+          <Button className="comma-worker-session-item" onPress={() => onOpen(session)}>
+            {content}
+          </Button>
+        ) : (
+          <Focusable>
+            <span className="comma-worker-session-item">{content}</span>
+          </Focusable>
+        )}
       </Tooltip>
     </li>
   );
@@ -218,9 +232,12 @@ function SessionItem({
  * Renders nothing for single-worker Tasks so single-worker visual layout is 100% unchanged.
  */
 export function WorkerSessionsRoster({
+  onOpenSession,
   primaryModelFallback,
   sessions,
 }: {
+  /** Opens a session's history; absent where this device shows none. */
+  onOpenSession?: ((session: ChatWorkerSession) => void) | undefined;
   primaryModelFallback?: string | undefined;
   sessions?: readonly ChatWorkerSession[] | undefined;
 }) {
@@ -240,6 +257,7 @@ export function WorkerSessionsRoster({
           <SessionItem
             className="comma-worker-sessions-panel-item"
             key={session.participantId}
+            onOpen={onOpenSession}
             primaryModelFallback={primaryModelFallback}
             session={session}
           />

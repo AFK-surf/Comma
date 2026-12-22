@@ -6,6 +6,7 @@ version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
+comma_protocol = { workspace = true }
 comma_app_state = { workspace = true }
 comma_workspace = { workspace = true }
 comma_ui = { workspace = true }
@@ -35,5 +36,9 @@ text = { workspace = true }
 markdown = { workspace = true }
 # (the codes a phone scans to connect WeChat, iMessage and LINE)
 qrcode = { workspace = true }
-ooxml_zip = { workspace = true }
+zip = { workspace = true }
+flate = { workspace = true }
+# (a TIFF decoded for the preview; a BMP's, an ICO's and a TIFF's sides)
+tiff = { workspace = true }
+image_probe = { workspace = true }
 xml = { workspace = true }

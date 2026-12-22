@@ -97,6 +97,7 @@ test("compare.mjs fails closed on 900px L1 diff, 1 vs 99 L0 diff, all t_ms=0, an
     const spec = {
       v: 1,
       id: "demo.case",
+      env: { viewport: [1440, 900] },
       steps: [
         { op: "check", id: "c1", nodes: ["n1"], expect: { browserInputsMin: 1 } },
         { op: "check", id: "c2", nodes: ["n1"], expect: { browserInputsMin: 1 } },
@@ -553,6 +554,103 @@ test("visual.mjs fails closed on empty or out-of-bounds ROI", () => {
       0,
       "valid ROI must pass"
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+for (const [name, delta] of Object.entries({
+  "x drift": { x: 108 },
+  "y drift": { y: 18 },
+  "card width": { w: 192 },
+  "menu height": { h: 28 },
+  "outside viewport": { x: 600 },
+  "sidebar conversation": { sidebarConversationOpen: true },
+})) {
+  test(`compare rejects ${name}`, () => {
+    const tmp = makeTempDir();
+    try {
+      const write = (file, data) => {
+        const p = path.join(tmp, file);
+        fs.writeFileSync(p, JSON.stringify(data));
+        return p;
+      };
+      const spec = write("spec.json", {
+        v: 1,
+        id: "demo.case",
+        env: { viewport: [800, 600] },
+        steps: ["c1", "c2"].map((id) => ({
+          op: "check",
+          id,
+          nodes: ["n1"],
+          expect: { sidebarConversationOpen: false },
+        })),
+      });
+      const run = (engine, changes = {}) => {
+        const report = mkRun(engine, 16, 32, 1, 100, { w: 320 });
+        for (const cp of report.scenarios[0].checkpoints) {
+          cp.l0.sidebarConversationOpen = changes.sidebarConversationOpen ?? false;
+          Object.assign(cp.l1.n1, { h: 32 }, changes);
+        }
+        return write(engine + ".json", report);
+      };
+      const args = ["--scenarios", spec, "--pion", run("pion")];
+      const compare = () => runNode(compareBin, [...args, "--js", run("js", delta)]);
+      assert.equal(runNode(compareBin, [...args, "--js", run("js")]).status, 0);
+      if (delta.x === 600) {
+        run("pion", delta);
+        assert.equal(runNode(compareBin, args).status, 1);
+      }
+      assert.equal(compare().status, 1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
+
+test("knownDelta checks signed residuals and raw viewport bounds", () => {
+  const tmp = makeTempDir();
+  try {
+    const write = (file, data) => {
+      const p = path.join(tmp, file);
+      fs.writeFileSync(p, JSON.stringify(data));
+      return p;
+    };
+    const check = (y, reason = "single-row header", dy = -32, jsY = 100) => {
+      const spec = write("s.json", {
+        v: 1,
+        id: "demo.case",
+        env: { viewport: [800, 600] },
+        steps: ["c1", "c2"].map((id) => ({
+          op: "check",
+          id,
+          nodes: ["n1"],
+          knownDelta: { dy, reason },
+        })),
+      });
+      const report = (engine, top) => {
+        const r = mkRun(engine, 16, 32, 1, 100);
+        for (const cp of r.scenarios[0].checkpoints) cp.l1.n1.y = top;
+        return write(engine + ".json", r);
+      };
+      return runNode(compareBin, [
+        "--scenarios",
+        spec,
+        "--pion",
+        report("pion", y),
+        "--js",
+        report("js", y < 0 ? 31 : jsY),
+      ]).status;
+    };
+    assert.equal(check(68), 0);
+    assert.equal(check(70), 0);
+    assert.equal(check(65), 1);
+    assert.equal(check(64), 1);
+    assert.equal(check(100), 1);
+    assert.equal(check(-1), 1);
+    assert.equal(check(68, ""), 1);
+    assert.equal(check(52, "one header", -48), 0);
+    assert.equal(check(68, "oversized offset", -400, 468), 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -180,10 +180,13 @@ const globalSettingsPatchSchema = z
 // words. onboardingCompletedUserIds and routerProfileNoticeSeen record what
 // the user has already seen; nothing an agent should rewrite.
 // usageAnalyticsEnabled is the user's own consent to analytics.
+// quickControlComputerUnrestricted lifts the limits on an agent, so only the
+// user turns it on, past the warning in Settings.
 const {
   onboardingCompletedUserIds: _onboardingCompletedUserIds,
   routerProfileNoticeSeen: _routerProfileNoticeSeen,
   usageAnalyticsEnabled: _usageAnalyticsEnabled,
+  quickControlComputerUnrestricted: _quickControlComputerUnrestricted,
   ...agentClientSettingsShape
 } = commaClientSettingsPatchSchema.shape;
 const clientSettingsPatchSchema = z

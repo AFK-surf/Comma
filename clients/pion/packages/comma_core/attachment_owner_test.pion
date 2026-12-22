@@ -1,8 +1,4 @@
-// Who keeps a message's attachment is decided in one place (`comma_protocol::attachment_owner`): a Task a station hosts
-// keeps its files on that station (files.ts `hostedAttachment`), so no entry that reads, saves, links or stores one of
-// its files asks Comma's server for it; this client has no channel to the station and says so
-// (`station_mesh_unavailable`).
-
+// A station file never goes to Comma’s server. Unknown messages have no readable file.
 import "comma_protocol"
 
 let AO_STATION_TASK : String = "station:device1:task1"
@@ -39,9 +35,9 @@ test "attachment owner: no entry asks the server for a station-hosted Task's fil
   h.cmd(CoreCmd::TaskWork(TaskWorkCmd::StoreFile("s1", AO_STATION_TASK, "m1", 0)))
   let asked = ao_station_requests(h, from)
   debug_assert(asked.length() == 0, "asked the server: " + asked.join(", "))
-  debug_assert(h.core.media_span_read(src, 0L) is MediaRead::MediaFailed("station_mesh_unavailable"), "play refused")
-  debug_assert(h.core.media(src) is MediaRead::MediaFailed("station_mesh_unavailable"), "read refused")
-  debug_assert(h.core.media_download("k1") == Some(MediaDownload::DownloadFailed("station_mesh_unavailable")), "download refused")
+  debug_assert(h.core.media_span_read(src, 0L) is MediaRead::MediaFailed("not_found"), "play refused")
+  debug_assert(h.core.media(src) is MediaRead::MediaFailed("not_found"), "read refused")
+  debug_assert(h.core.media_download("k1") == Some(MediaDownload::DownloadFailed("not_found")), "download refused")
   debug_assert(h.core.media_link(src) is None, "no link")
   debug_assert(h.core.dynamic_ui("g_1", AO_STATION_TASK, "m1", 0) is DynamicUiStatus::Failed("load", "station_mesh_unavailable"), "UI refused")
   let mut stored = false

@@ -142,6 +142,24 @@ const inlineElementContracts = {
       ].join("\n");
     },
   },
+  // It stands within a text block's words, so the block walk decodes it, for agent messages (`verificationCodeParts`).
+  "verification-code": {
+    decode() {
+      return undefined;
+    },
+    equals(left, right) {
+      return (
+        left.code === right.code &&
+        left.superseded === right.superseded &&
+        left.service === right.service &&
+        left.messageId === right.messageId &&
+        left.matchedText === right.matchedText
+      );
+    },
+    toPlainText(part) {
+      return part.matchedText;
+    },
+  },
   "question-answer": {
     decode(rawBlock) {
       return questionAnswerPartValue(rawBlock);

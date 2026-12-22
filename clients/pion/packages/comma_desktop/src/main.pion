@@ -19,6 +19,7 @@ import "host"
 import "json"
 import "hostapi"
 import "signals"
+import "skydive_client"
 import "ui"
 import "view"
 
@@ -188,14 +189,18 @@ pub enum StartPath {
 // The start, before any window (design: velopack-self-update v5 §4.5): the main instance qualified first (one named mutex
 // for every step after it), then the updater's part: a hand-over under way judged and a ready candidate handed over
 // (None: this process ends for the update). Later steps (the takeover, the settings import) read `main` and add nothing.
-fn start_role(w : World, opts : Opts, info : BuildInfo) -> StartPath {
+fn start_role(w : World, opts : Opts, info : BuildInfo, early : EarlyLog, diagnosed : signals::Ref[Bool]) -> StartPath {
+  let report = fn(line : String) {
+    io_eprintln(line)
+    early.say(line, handoff_now_ms())
+  }
   let os = desktop_os()
   // (on Windows the program says what it was packed as; an inheriting program whose build.json is missing or does not
   // agree ends here rather than starting as some other build)
   if os == DesktopOs::Windows {
     let packed = packed_app_id(packed_identity())
     if !start_identity_ok(packed, info.identity, app_id(info)) {
-      io_eprintln("comma_desktop: this program is " + packed + " but its build.json is missing or says otherwise; not starting")
+      report("comma_desktop: this program is " + packed + " but its build.json is missing or says otherwise; not starting")
       return StartPath::StartEnd(4)
     }
   }
@@ -203,7 +208,7 @@ fn start_role(w : World, opts : Opts, info : BuildInfo) -> StartPath {
   if os != DesktopOs::Windows || info.identity != AppIdentity::Inherit {
     // (an inheriting build off Windows: the main instance by `primary.lock`; one that is not builds nothing and ends)
     if info.identity == AppIdentity::Inherit && !primary_lock(w, data_dir(w, opts, info)) {
-      io_eprintln("comma_desktop: another Comma is running")
+      report("comma_desktop: another Comma is running")
       return StartPath::StartEnd(3)
     }
     return StartPath::StartRun(StartRole::{ main: true, kind: UpdateKind::InvarUpdates, velo: None })
@@ -215,7 +220,7 @@ fn start_role(w : World, opts : Opts, info : BuildInfo) -> StartPath {
   let q = qualify_main_instance(id)
   if q == 2 {
     // (neither the main instance nor its window within the wait: start nothing of our own)
-    io_eprintln("comma_desktop: another Comma is starting and has no window yet; not starting a second one")
+    report("comma_desktop: another Comma is starting and has no window yet; not starting a second one")
     return StartPath::StartEnd(3)
   }
   if q == 1 {
@@ -234,7 +239,7 @@ fn start_role(w : World, opts : Opts, info : BuildInfo) -> StartPath {
     UpdateKind::VelopackUpdates => ()
     _ => {
       if kind == UpdateKind::VelopackLibraryMissing {
-        io_eprintln("comma_desktop: velopack: the updater library is missing (" + exe + "\\" + velo_library_name + ")")
+        report("comma_desktop: velopack: the updater library is missing (" + exe + "\\" + velo_library_name + ")")
       }
       return StartPath::StartRun(StartRole::{ main, kind, velo: None })
     }
@@ -243,7 +248,6 @@ fn start_role(w : World, opts : Opts, info : BuildInfo) -> StartPath {
     Some(i) => i
     None => return StartPath::StartRun(StartRole::{ main, kind: UpdateKind::NoUpdates, velo: None })
   }
-  io_eprintln("comma_desktop: velopack: " + velo_bound_entries().to_string() + "/14 bound")
   let dir = data_dir(w, opts, info)
   let drill_text = fs_read(w, dir + "\\velopack-drill.json").unwrap_or("")
   let same_drill = velo_same_drill_folder(inst.root, dir)
@@ -259,7 +263,12 @@ fn start_role(w : World, opts : Opts, info : BuildInfo) -> StartPath {
     return StartPath::StartRun(StartRole::{ main: false, kind, velo: None })
   }
   let restarted = env_get(w, "VELOPACK_RESTART").unwrap_or("") != ""
-  match velo_start(w, ctx, restarted, 120000, fn(ms : Int) { ls_sleep_ms(ms) }) {
+  // The main mutex is held. A helper can now delay window creation by two minutes.
+  let result = observed_start(w, dir, diagnosed, fn() { install_start_diagnostics(dir, info) }, report, fn(log) {
+    log("comma_desktop: velopack: " + velo_bound_entries().to_string() + "/14 bound")
+    velo_start(w, ctx, restarted, 120000, fn(ms : Int) { ls_sleep_ms(ms) }, log)
+  })
+  match result {
     VeloStart::VeloEndForUpdate => StartPath::StartEnd(0)
     VeloStart::VeloGoOn => StartPath::StartRun(StartRole::{ main: true, kind, velo: Some(ctx) })
   }
@@ -304,10 +313,46 @@ fn primary_lock(w : World, dir : String) -> Bool {
   }
 }
 
-fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
-  // (what is said before the host's log begins with the window, the handoff's steps above all: kept and written, each
-  // with when it was said, once the window is up)
-  let early = EarlyLog::new(handoff_now_ms())
+fn install_draft_hooks(shell : Shell, reg : QuitRegistry, app : comma_host::NetApp) -> Unit {
+  shell.draft_app = Some(app)
+  reg.on_quit("drafts", fn() {
+    if !app.flush_drafts() { hostapi::log("cache: draft commit failed or timed out during quit") }
+  })
+}
+
+fn observed_start(w : World, dir : String, diagnosed : signals::Ref[Bool], install : () -> Bool, report : (String) -> Unit, run : ((String) -> Unit) -> VeloStart) -> VeloStart {
+  // Keep a bounded log across restarts, including launches that end before
+  // the window can initialize its own log. Never follow an existing link.
+  let path = dir + "/startup.log"
+  let usable = dir != "" && (ls_fs_kind(dir) == "dir" || (ls_fs_kind(dir) == "none" && fs_mkdir_private(dir)))
+  diagnosed.v = install()
+  let size = if usable && ls_fs_kind(path).starts_with("file:") { fs_size(w, path) } else { 0L }
+  let prior = if size > 0L && size <= 49152L {
+    match fs_read_range_nofollow(w, path, 0L, size.to_int(), size) {
+      Ok(bytes) => bytes.to_string()
+      Err(_) => ""
+    }
+  } else { "" }
+  let saved = signals::ref_new(prior)
+  let log = fn(line : String) {
+    report(line)
+    if usable && saved.v.length() < 64512 {
+      let text = if line.length() <= 960 { line } else { "oversized startup message omitted" }
+      saved.v = saved.v + clock_now_ms(w).to_string() + " " + text + "\n"
+      let _ = fs_write_atomic(path, saved.v)
+    }
+  }
+  log("comma_desktop: velopack: checking for an update at start")
+  let result = run(log)
+  if result is VeloStart::VeloEndForUpdate { log("comma_desktop: velopack: handed over to Update.exe, exiting") }
+  result
+}
+
+fn install_start_diagnostics(dir : String, info : BuildInfo) -> Bool {
+  dir != "" && crash_diag_install(dir + "/crashes", info.version, info.commit, info.channel.name())
+}
+
+fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : EarlyLog, diagnosed : Bool) -> Int {
   let say_early = fn(line : String) { early.say(line, handoff_now_ms()) }
   if host_data_said.v != "" {
     say_early(host_data_said.v)
@@ -315,7 +360,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let queue : ui::EventQueue[comma_net::NetEvent] = ui::EventQueue::new()
   let dir = data_dir(w, opts, info)
-  let diagnostics = role.main && dir != "" && crash_diag_install(dir + "/crashes", info.version, info.commit, info.channel.name())
+  let diagnostics = diagnosed || (role.main && install_start_diagnostics(dir, info))
   let place = comma_host::Place::{
     memory: false,
     dir,
@@ -557,7 +602,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let lc_enabled = mac && comma_net::live_control_enabled(w, channel=opts.channel)
   let lc_model = if lc_enabled { comma_bridge::normalize_live_control_model(env_get(w, "COMMA_LIVE_CONTROL_MODEL").unwrap_or("")) } else { None }
   let cua = install_quick_cua(bridge, book, quick, cua_wake, cua_apps_worker, live_control=lc_enabled, live_control_model=lc_model)
-  let (skydive_worker, skydive_ctx) : (ui::Worker[SkydiveCmd, SkydiveEv], ui::WorkerCtx[SkydiveCmd, SkydiveEv]) = ui::Worker::pair()
+  let (skydive_worker, skydive_ctx) : (ui::Worker[SkydiveCmd, skydive_client::SkydiveEv], ui::WorkerCtx[SkydiveCmd, skydive_client::SkydiveEv]) = ui::Worker::pair()
   let skydive_stop = AtomicInt::new(0)
   let skydive_prog = match probe_helper(Helper::SkydiveHost, desktop_os(), helper_candidates(Helper::SkydiveHost, desktop_os(), env_get(w, Helper::SkydiveHost.env_name()).unwrap_or(""), resources_dir(w), "", env_get(w, "PATH").unwrap_or("")), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }) {
     HelperState::Found(p) => p
@@ -772,12 +817,19 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   })
   configure_window_backdrop(desktop_os())
   // Unified quit teardown registration: runs once inside `begin_quit()` regardless of whether quit enters from
-  // Cmd+Q / tray / updater restart (which ends the process in the frame loop) or after `ui::run()` returns.
+  // Cmd+Q, tray, Windows update restart or window close. Native macOS and Linux updates may exit
+  // without this callback, so the shell also commits drafts before and during installation.
   // Managed workers spawned in `scope` below register their stop hooks and completion flags atomically via
-  // `quit_ctl.reg.register_slot(...)`; `window_and_shell` is registered here first so `shell.enter_quitting()`
+  // `quit_ctl.reg.register_slot(...)`; `window_and_shell` runs before those slots so `shell.enter_quitting()`
   // disposes notch/proactivity/file_card helpers before their worker channels close.
+  install_draft_hooks(shell, quit_ctl.reg, app)
+  let finish_diagnostics = install_diagnostics(bridge, if diagnostics { dir + "/crashes" } else { "" }, desk_worker)
   quit_ctl.reg.on_quit("analytics", fn() {
-    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsStop(comma_net::ANALYTICS_ENDED)))
+    // Let the final batch run during teardown. NetHost::shut cancels it at
+    // the normal deadline. Revoking consent still stops the sender immediately.
+    if !finish_diagnostics() {
+      calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsStop(comma_net::ANALYTICS_ENDED)))
+    }
   })
   quit_ctl.reg.register("the station", fn() {
     station_quit.store(1)
@@ -1411,7 +1463,9 @@ pub fn main(world : World) -> Int {
     }
     Mode::Window => {
       // (the updater first: a ready update is handed over before anything else of the app starts)
-      let role = match start_role(world, opts, info) {
+      let early = EarlyLog::new(handoff_now_ms())
+      let diagnosed = signals::ref_new(false)
+      let role = match start_role(world, opts, info, early, diagnosed) {
         StartPath::StartRun(r) => r
         StartPath::StartEnd(code) => return code
       }
@@ -1430,7 +1484,7 @@ pub fn main(world : World) -> Int {
       // (the system's language, before the first page: the sign-in page speaks it while the choice is "Follow system")
       comma_app::set_system_locale(comma_app::system_locale_of(hostapi::preferred_languages()))
       let _ = use_fonts(world)
-      window(world, opts, info, role)
+      window(world, opts, info, role, early, diagnosed.v)
     }
   }
 }

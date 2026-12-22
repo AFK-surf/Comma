@@ -61,6 +61,38 @@ pub enum Part {
   // A Task together's line for its people: someone joined, left it or was taken out (status: joined, left or removed;
   // their user id), MessageRow.tsx `memberChange`.
   MemberChange(String, String)
+  // What an agent's proactive message carries beside its words: drawn by the words that follow it, nothing of its own.
+  Proactive(ProactiveMark)
+}
+
+///|
+/// A verification code in a message's words (comma_protocol `MessageCode`): the code as it is copied, how the
+/// words write it, whether a newer one of its service came.
+#derive(Eq)
+pub struct MessageCode {
+  code : String
+  written : Array[String]
+  superseded : Bool
+}
+
+///|
+/// An agent's proactive message: the codes in its words, and whether its use is told to the server (`receipt`).
+#derive(Eq)
+pub struct ProactiveMark {
+  codes : Array[MessageCode]
+  receipt : Bool
+}
+
+///|
+/// What `m` carries as a proactive message, None for any other.
+pub fn Message::proactive(self : Message) -> Option[ProactiveMark] {
+  if self.parts.length() == 0 {
+    return None
+  }
+  match self.parts[0] {
+    Part::Proactive(mark) => Some(mark)
+    _ => None
+  }
 }
 
 ///|
@@ -192,9 +224,8 @@ pub fn find_task(tasks : Array[TaskItem], id : String) -> Option[TaskItem] {
 }
 
 ///|
-/// Resolve a Task referenced by a message: live Tasks list first, then message-embedded
-/// `conversation_ref` snapshot (`title`/`status`), and finally a placeholder card so a
-/// referenced Task never vanishes when it is absent from the loaded Tasks list.
+/// Keep the live task unless a newer named snapshot or summary is available.
+/// Fall back to the reference's own state and a localized label while loading.
 pub fn resolve_task_ref(
   tasks : Array[TaskItem],
   snapshots : Array[TaskItem],
@@ -202,7 +233,11 @@ pub fn resolve_task_ref(
   fallback_title : String,
 ) -> TaskItem {
   match find_task(tasks, id) {
-    Some(t) => t
+    Some(t) =>
+      match find_task(snapshots, id) {
+        Some(snap) if snap.title != "" && (t.title == "" || snap.updated_ms > t.updated_ms) => snap
+        _ => t
+      }
     None =>
       match find_task(snapshots, id) {
         Some(snap) =>
@@ -492,12 +527,13 @@ pub fn drive_stamp_short(ms : Int64, zh : Bool) -> String {
 /// A chat message's time label (ConversationTimestamp.tsx, messageTimestamp.ts `formatConversationTimestamp`) on this
 /// machine's clock, `now` the moment it is read at: today "Today 9:46 AM" / "今天 09:46"; another day "Dec 6, 9:46 AM"
 /// / "12月6日 09:46", another year's too (its `formatDate` asks for no year).
-pub fn message_stamp(ms : Int64, now : Int64, zh : Bool) -> String {
+pub fn message_stamp(ms : Int64, now : Int64, zh : Bool, compact~ : Bool = false) -> String {
   let local = local_ms(ms)
   let today = day_of(local_ms(now))
   let day = day_of(local)
   let clock = time_of_day(local, zh)
   if day == today {
+    if compact { return clock }
     return (if zh { "今天 " } else { "Today " }) + clock
   }
   let (_y, m, d) = civil(day)

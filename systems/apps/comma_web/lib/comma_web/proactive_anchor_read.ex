@@ -12,8 +12,9 @@ defmodule CommaWeb.ProactiveAnchorRead do
 
     with :ok <- admit(scope, anchor, root.root_key, purpose, ports),
          {:ok, body} <- port(ports).(:thread, root.anchor, scope),
-         :ok <- same_subject(body, root.subject) do
-      {:ok, normalize(scope, root, body, purpose, ports)}
+         :ok <- same_subject(body, root.subject),
+         {:ok, read} <- normalize(scope, root, body, purpose, ports) do
+      {:ok, read}
     end
   end
 
@@ -61,11 +62,12 @@ defmodule CommaWeb.ProactiveAnchorRead do
 
   # Lane F reads the root alone. Never spend another source's budget on links.
   defp normalize(scope, root, body, :file, _) do
-    %{
-      "messages" => human_messages(body),
-      "owner_ids" => owner_ids(scope, root.anchor_type),
-      "complete" => body["complete"]
-    }
+    {:ok,
+     %{
+       "messages" => human_messages(body),
+       "owner_ids" => owner_ids(scope, root.anchor_type),
+       "complete" => body["complete"]
+     }}
   end
 
   defp normalize(scope, root, body, purpose, ports) do
@@ -80,56 +82,99 @@ defmodule CommaWeb.ProactiveAnchorRead do
           {:ok, anchor} <- [ProactiveKernel.anchor_from_key(type, key)],
           do: Map.put(anchor, "companion", true)
 
-    {edges, _admitted} =
+    edge_anchors =
       root.anchor_key
       |> ProactiveRootIdentity.edges(
         Enum.map(human, & &1["text"]) ++ link_texts(human),
         companions
       )
-      |> Enum.map_reduce(admitted, &read_edge(&1, root, scope, purpose, ports, &2))
 
-    edges =
-      Enum.reject(
-        edges,
-        &(purpose == :trigger and &1["companion"] == true and &1["read_status"] != "verified")
-      )
+    edge_read =
+      Enum.reduce_while(edge_anchors, {:ok, {[], admitted}}, fn edge_anchor, {:ok, {acc, adm}} ->
+        case check_before_edge_read(ports) do
+          :ok ->
+            {edge, next_adm} = read_edge(edge_anchor, root, scope, purpose, ports, adm)
+            {:cont, {:ok, {[edge | acc], next_adm}}}
 
-    read = %{
-      "root_key" => root.root_key,
-      "anchor_key" => root.anchor_key,
-      "anchor_type" => root.anchor_type,
-      "source_subjects" => source_subjects(scope, root, edges),
-      "title" =>
-        if(is_binary(body["title"]),
-          do: Comma.ProactiveText.clip_utf8_bytes(body["title"], 160),
-          else: body["title"]
-        ),
-      "url" => body["url"],
-      "state" => body["state"],
-      "assignees" => List.wrap(body["assignees"]),
-      "owner_ids" => owner_ids(scope, root.anchor_type),
-      # Whole only when the root's window and every read edge are whole: a
-      # truncated edge may hold the decision.
-      "complete" =>
-        body["complete"] == true and
-          Enum.all?(edges, &(&1["complete"] != false and &1["read_status"] != "transient")),
-      "messages" => human,
-      "edges" => edges,
-      # How long until every refused source has a token again.
-      "retry_after_ms" =>
-        edges
-        |> Enum.map(& &1["retry_after_ms"])
-        |> Enum.reject(&is_nil/1)
-        |> Enum.max(fn -> nil end)
-    }
+          {:error, reason} ->
+            {:halt, {:error, reason}}
+        end
+      end)
 
-    # Missing tokens defer comparison. They must not look like an edit.
-    rev =
-      unless Enum.any?(edges, &(&1["read_status"] == "transient")),
-        do: ProactiveKernel.evidence_rev(read)
+    case edge_read do
+      {:error, reason} ->
+        {:error, reason}
 
-    Map.put(read, "evidence_rev", rev)
+      {:ok, {rev_edges, _admitted}} ->
+        edges =
+          rev_edges
+          |> Enum.reverse()
+          |> Enum.reject(
+            &(purpose == :trigger and &1["companion"] == true and &1["read_status"] != "verified")
+          )
+
+        read =
+          %{
+            "root_key" => root.root_key,
+            "anchor_key" => root.anchor_key,
+            "anchor_type" => root.anchor_type,
+            "source_subjects" => source_subjects(scope, root, edges),
+            "title" =>
+              if(is_binary(body["title"]),
+                do: Comma.ProactiveText.clip_utf8_bytes(body["title"], 160),
+                else: body["title"]
+              ),
+            "url" => body["url"],
+            "state" => body["state"],
+            "assignees" => List.wrap(body["assignees"]),
+            "owner_ids" => owner_ids(scope, root.anchor_type),
+            # Whole only when the root's window and every read edge are whole: a
+            # truncated edge may hold the decision.
+            "complete" =>
+              body["complete"] == true and
+                Enum.all?(edges, &(&1["complete"] != false and &1["read_status"] != "transient")),
+            "messages" => human,
+            "edges" => edges,
+            # How long until every refused source has a token again.
+            "retry_after_ms" =>
+              edges
+              |> Enum.map(& &1["retry_after_ms"])
+              |> Enum.reject(&is_nil/1)
+              |> Enum.max(fn -> nil end)
+          }
+          |> then(
+            &if(is_binary(body["thread_id"]) and body["thread_id"] != "",
+              do: Map.put(&1, "thread_id", body["thread_id"]),
+              else: &1
+            )
+          )
+          |> then(
+            &if(is_binary(body["message_id"]) and body["message_id"] != "",
+              do: Map.put(&1, "message_id", body["message_id"]),
+              else: &1
+            )
+          )
+
+        # Missing tokens defer comparison. They must not look like an edit.
+        rev =
+          unless Enum.any?(edges, &(&1["read_status"] == "transient")),
+            do: ProactiveKernel.evidence_rev(read)
+
+        {:ok, Map.put(read, "evidence_rev", rev)}
+    end
   end
+
+  defp check_before_edge_read(%{before_edge_read: fun}) when is_function(fun, 0) do
+    case fun.() do
+      :ok -> :ok
+      {:ok, _} -> :ok
+      {:skip, reason} -> {:error, reason}
+      {:error, reason} -> {:error, reason}
+      _ -> :ok
+    end
+  end
+
+  defp check_before_edge_read(_ports), do: :ok
 
   defp refs(body) do
     keys =
@@ -388,7 +433,34 @@ defmodule CommaWeb.ProactiveAnchorRead do
             mail["thread_complete"] and Enum.all?(messages, &is_binary(&1["updated_at"])) and
               length(Enum.uniq_by(messages, & &1["id"])) == length(messages)
 
-          discussion(op, grant, messages, complete, mail["url"])
+          case discussion(op, grant, messages, complete, mail["url"]) do
+            {:ok, %{} = body} ->
+              body =
+                body
+                |> then(
+                  &if(is_binary(mail["thread_id"]) and mail["thread_id"] != "",
+                    do: Map.put(&1, "thread_id", mail["thread_id"]),
+                    else: &1
+                  )
+                )
+                |> then(fn b ->
+                  msg_id =
+                    mail["message_id"] ||
+                      case messages do
+                        [%{"id" => first_id} | _] when is_binary(first_id) -> first_id
+                        _ -> nil
+                      end
+
+                  if is_binary(msg_id) and msg_id != "",
+                    do: Map.put(b, "message_id", msg_id),
+                    else: b
+                end)
+
+              {:ok, body}
+
+            other ->
+              other
+          end
         end
       else
         {:error, :unsupported} = error ->

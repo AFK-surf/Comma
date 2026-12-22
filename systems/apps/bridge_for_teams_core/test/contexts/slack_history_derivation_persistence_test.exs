@@ -489,7 +489,8 @@ defmodule BridgeForTeams.SlackHistoryDerivationPersistenceTest do
     refute audit_payload =~ "Peng approved"
   end
 
-  test "published shared context reaches the production project Agent path until rollback", ctx do
+  test "ground_for_project_agent/4 checks the caller capability and honors publication rollback",
+       ctx do
     {preview, derivation, review} = derive_preview(ctx, "project-agent-runtime")
 
     assert {:ok, %{run: committed, publication: publication}} =
@@ -551,25 +552,15 @@ defmodule BridgeForTeams.SlackHistoryDerivationPersistenceTest do
 
     SystemsRuntime.put_env(:bridge_for_teams_core, :sourced_context_features, features)
 
-    previous_provider = SystemsRuntime.get_env(:salix_agent, :project_knowledge_provider_mod)
-
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :project_knowledge_provider_mod,
-      BridgeForTeams.ProjectKnowledge.AgentProvider
-    )
-
-    on_exit(fn ->
-      restore_env(:salix_agent, :project_knowledge_provider_mod, previous_provider)
-    end)
-
     question = "What did Peng decide about Atlas?"
 
+    project_agent_capability = Grounding.project_agent_capability(ctx.agent)
+
     assert {:ok, grounded} =
-             BridgeForTeams.ProjectKnowledge.AgentProvider.retrieve(
-               ctx.agent.salix_agent_id,
+             Grounding.ground_for_project_agent(
+               ctx.agent.id,
                question,
-               %{session_id: "session-project-agent-runtime"}
+               project_agent_capability
              )
 
     assert grounded.status == :resolved
@@ -580,51 +571,20 @@ defmodule BridgeForTeams.SlackHistoryDerivationPersistenceTest do
              &(&1.type == "sourced_context_publication" and &1.ref == publication.id)
            )
 
-    project_agent_capability = Grounding.project_agent_capability(ctx.agent)
-
-    assert {:ok, ^grounded} =
-             Grounding.ground_for_project_agent(
-               ctx.agent.id,
-               question,
-               project_agent_capability
-             )
-
     forged_agent =
       put_in(project_agent_capability, ["caller", "salix_agent_id"], "agt1_forged")
 
     assert {:error, :invalid_grounding_request_capability} =
              Grounding.ground_for_project_agent(ctx.agent.id, question, forged_agent)
 
-    session = %{
-      messages: [
-        %{
-          id: 1,
-          role: "user",
-          content: question,
-          source_message_id: "im_provider:slack:conn-runtime:event-runtime"
-        }
-      ]
-    }
-
-    assert {:messages, [payload]} =
-             SalixAgent.ProjectKnowledgeContext.prepare(
-               ctx.agent.salix_agent_id,
-               "session-project-agent-runtime",
-               session
-             )
-
-    assert payload["runtime_message_type"] == "project_knowledge"
-    assert payload["content"] =~ "Atlas launch is approved"
-    assert Jason.encode!(payload["source_refs"]) =~ publication.id
-
     assert {:ok, disconnected, %{effect: :frozen_snapshot_unchanged}} =
              SlackHistoryImports.source_disconnected(ctx.run.id, committed.generation)
 
     assert {:ok, %{status: :resolved}} =
-             BridgeForTeams.ProjectKnowledge.AgentProvider.retrieve(
-               ctx.agent.salix_agent_id,
+             Grounding.ground_for_project_agent(
+               ctx.agent.id,
                question,
-               %{session_id: "session-after-disconnect"}
+               project_agent_capability
              )
 
     assert {:ok, %{run: %{state: "rolled_back"}}} =
@@ -635,18 +595,11 @@ defmodule BridgeForTeams.SlackHistoryDerivationPersistenceTest do
                reason: "product acceptance rollback"
              })
 
-    assert {:ok, %{status: :unknown, entities: [], facts: []}} =
-             BridgeForTeams.ProjectKnowledge.AgentProvider.retrieve(
-               ctx.agent.salix_agent_id,
-               question,
-               %{session_id: "session-after-rollback"}
-             )
-
     assert :none =
-             SalixAgent.ProjectKnowledgeContext.prepare(
-               ctx.agent.salix_agent_id,
-               "session-after-rollback",
-               session
+             Grounding.ground_for_project_agent(
+               ctx.agent.id,
+               question,
+               project_agent_capability
              )
   end
 

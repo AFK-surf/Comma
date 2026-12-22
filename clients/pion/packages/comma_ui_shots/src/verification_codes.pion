@@ -1,0 +1,53 @@
+// The codes in Home's chat (comma_app verification_code.pion): one a newer of its service replaced, the newer, and one
+// just copied, each beside the link to its mail.
+//
+//   verification-codes-<mode>.png
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "film"
+import "ui"
+import "view"
+
+fn verification_codes_messages() -> Array[comma_app_state::Message] {
+  let at = comma_app_state::fixture_now_ms
+  let reply = fn(n : Int, words : String, code : comma_app_state::MessageCode) -> comma_app_state::Message {
+    comma_app_state::Message::{ id: "code-\{n}", from: "Comma", at_ms: at + n.to_int64() * 60000L, parts: [
+      comma_app_state::Part::Proactive(comma_app_state::ProactiveMark::{ codes: [code], receipt: true }),
+      comma_app_state::Part::Markdown(words + "[原邮件](https://mail.example.com/\{n})"),
+    ] }
+  }
+  let code = fn(digits : String, superseded : Bool) { comma_app_state::MessageCode::{ code: digits, written: [digits], superseded } }
+  [
+    comma_app_state::Message::{ id: "ask", from: "", at_ms: at, parts: [comma_app_state::Part::Said("邮箱里来了验证码就告诉我。")] },
+    reply(2, "Acme Cloud 的登录验证码 482910，10 分钟内有效。", code("482910", true)),
+    reply(3, "Acme Cloud 又发来一个登录验证码 731164，10 分钟内有效。", code("731164", false)),
+    reply(4, "Northwind 的付款验证码 205163，请不要转发给别人。", code("205163", false)),
+  ]
+}
+
+fn verification_code_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  for dark in [false, true] {
+    let name = "verification-codes-" + (if dark { "dark" } else { "light" })
+    if !wanted(name) {
+      continue
+    }
+    comma_app::set_locale(comma_i18n::Locale::ZhCn)
+    comma_ui::set_dark(Some(dark))
+    let path = "\{dir}/\{name}.png"
+    let copy = comma_app::msg("chat_code_copy", args=[("code", "2 0 5 1 6 3")])
+    let ok = film::picture(fn(root : view::View) {
+      comma_app::set_web_views(None)
+      comma_app::app_root(root, comma_app_state::AppModel::new(chat=verification_codes_messages(), tasks=[]))
+    }, path~, w=1100.0, h=720.0, scale=2.0, dark~, script="wait 1500\ntap " + copy + "\nwait 400", theme=comma_ui::ui_theme)
+    comma_app::set_locale(comma_i18n::Locale::En)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok {
+      failed += 1
+    }
+  }
+  failed
+}

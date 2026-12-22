@@ -3,7 +3,7 @@
 
 import "comma_protocol"
 import "crypto"
-import "ooxml_zip"
+import "zip"
 
 let sq_text : String = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<package xmlns=\"http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd\">\n  <metadata>\n    <id>surf.comma.desktop.staging</id>\n    <title>Comma Staging</title>\n    <version>2.0.0-pion.1</version>\n    <channel>staging</channel>\n    <mainExe>comma-staging.exe</mainExe>\n  </metadata>\n</package>\n"
 
@@ -102,7 +102,7 @@ fn nuspec(id : String, version : String, channel : String) -> String {
 }
 
 fn package_bytes(id : String, version : String, channel : String, sq~ : Bool = true, helper~ : String = "updater 1.2.0") -> Bytes {
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   let _ = z.add_file(id + ".nuspec", nuspec(id, version, channel).to_bytes())
   if sq {
     let _ = z.add_file("lib/app/sq.version", nuspec(id, version, channel).to_bytes())
@@ -402,4 +402,20 @@ test "velopack: a package is fetched only into an empty staged file of its own" 
   debug_assert(!staged_is_empty(true, "file:7:42", 3L), "an old file still holding bytes (the folder refused a delete, the write did not take): no fetch")
   debug_assert(!staged_is_empty(false, "file:7:42", 0L), "a refused write: no fetch")
   debug_assert(!staged_is_empty(true, "unknown", -1L), "cannot tell afterwards: no fetch")
+}
+
+test "velopack: early log retains both ends of the Update.exe wait" {
+  for timeout in [false, true] {
+    let early = EarlyLog::new(0L)
+    let lines : Array[String] = []
+    let slept = [false]
+    let st = velo_starting(ledger(VeloState::VeloReady), "start")
+    let result = velo_start_core("2.0.0-pion.1", false, 250, fn(_) { slept[0] = true },
+      fn() { LedgerRead::LedgerAt(st) }, fn(_) { true }, fn() { () },
+      fn() { if timeout || !slept[0] { 1 } else { 0 } }, fn(_) { Err("unexpected") },
+      fn(line) { early.say(line, if slept[0] { 250L } else { 0L }) })
+    debug_assert(result is VeloStart::VeloGoOn && slept[0], "normal start")
+    early.begin(fn(line) { lines.push(line) })
+    debug_assert(lines.length() == 2 && lines[0].contains("waiting for Update.exe") && lines[1].contains(if timeout { "still runs" } else { "exited" }), lines.join("\n"))
+  }
 }

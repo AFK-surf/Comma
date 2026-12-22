@@ -5,8 +5,9 @@ import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
 import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock, type VirtualUiClock } from "@comma/ui/clock/virtual";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { jsonResponse, WebSettings } from "./settingsHarness";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { useChannelsCategory } from "../components/channels/useChannelsCategory";
+import { SettingsCategory } from "./settingsHarness";
 
 const workspaceId = "wsp_line";
 const start = Date.UTC(2026, 10, 10, 12);
@@ -17,17 +18,13 @@ let restoreClock: () => void;
 
 beforeEach(() => {
   installNativeBridgeMock({ platform: "web" });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => jsonResponse({ data: [] }))
-  );
   clock = createVirtualUiClock({ start });
   restoreClock = installUiClock(clock);
 });
 
 afterEach(() => {
   restoreClock();
-  vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 const setting = (id: string) =>
@@ -68,6 +65,14 @@ function value({
   };
 }
 
+function ChannelsPage() {
+  return (
+    <SettingsCategory
+      category={useChannelsCategory({ active: true, personalChannels: true })}
+    />
+  );
+}
+
 /** Settings › Channels over a core whose LINE is `line`. */
 async function channels(line: LineValue) {
   const calls: [string, unknown][] = [];
@@ -94,8 +99,7 @@ async function channels(line: LineValue) {
     },
   });
   const user = userEvent.setup();
-  render(<WebSettings core={core} />);
-  await user.click(await screen.findByRole("button", { name: "Channels" }));
+  render(core.wrap(<ChannelsPage />));
   const named = (name: string) => calls.filter(([n]) => n === name).map(([, p]) => p);
   return { user, named };
 }

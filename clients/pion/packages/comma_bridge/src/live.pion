@@ -37,9 +37,8 @@ fn Bridge::areas_from_model(self : Bridge, route : comma_app_state::Route) -> Un
   if self.workspace_seen == "" {
     return
   }
-  // (the floating Router opened on another page first, or Add device asked the Router for help: its chat opened then,
-  // as Home would)
-  if place != "home" && !self.home_opened && (self.model.router_chat_shown() || self.model.router_ask_pending()) {
+  // Router unread belongs to the workspace, including a cold start on Tasks.
+  if place != "home" && !self.home_opened {
     self.home_opened = true
     send(comma_core::CoreCmd::OpenHomeChat)
   }
@@ -54,6 +53,7 @@ fn Bridge::areas_from_model(self : Bridge, route : comma_app_state::Route) -> Un
       self.home_opened = true
       send(comma_core::CoreCmd::OpenHomeChat)
     }
+    send(comma_core::CoreCmd::AheadLists)
   } else if place == "drive" {
     if self.drive_opened {
       send(comma_core::CoreCmd::RefreshDrive)
@@ -156,7 +156,8 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   let conv = v.conversation_id.unwrap_or("")
   self.model.home_conversation_said(conv)
   let th = if conv == "" || v.chat.is_none() { thread_of(v.chat) } else { self.chat_with_cards(conv, self.home_refs) }
-  if th != self.home_seen {
+  let thread_changed = th != self.home_seen
+  if thread_changed {
     self.home_seen = th
     if conv != "" {
       self.sent_rows_to_model("home", conv)
@@ -176,25 +177,40 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   }
   // (Router Chat in front: the floating window open, else Home with the floating layout off)
   let shown = self.model.router_chat_shown()
+  // WatchRequests is for interactive Agent requests only. OpenHomeChat keeps the conversation SSE alive.
   self.watch_home((if shown && conv != "" { group } else { "" }), (if shown && group != "" { conv } else { "" }))
-  if v.unread_count != self.home_unread_seen {
+  let latest = v.latest_message_id.unwrap_or("")
+  let count_changed = v.unread_count != self.home_unread_seen || latest != self.home_latest_seen
+  if count_changed {
     self.home_unread_seen = v.unread_count
+    self.home_latest_seen = latest
     self.model_do(comma_app_state::AppAction::RouterUnread(v.unread_count))
   }
-  // (Router Chat shown: mark read only on activation or real Router interaction (useMarkHomeRouterRead), never
-  // automatically for newly arriving unread while unattended; after a 503 failure, next interaction retries same id)
+  // A background window never acknowledges a reply. A count by itself does not
+  // establish that the reply reached the conversation on screen.
+  let viewing = shown && ui::window_focused_of(0)
   let interact_rev = signals::untracked(fn() { self.model.ui.router_interact_rev.get() })
-  let newly_shown = shown && !self.home_shown_seen
-  let interacted = shown && interact_rev != self.home_read_focus_req
-  self.home_shown_seen = shown
+  let newly_shown = viewing && !self.home_shown_seen
+  let interacted = viewing && interact_rev != self.home_read_focus_req
+  self.home_shown_seen = viewing
   if interacted {
     self.home_read_focus_req = interact_rev
   }
-  if !shown {
+  if !viewing {
     self.home_read_for = ""
   }
-  let latest = v.latest_message_id.unwrap_or("")
-  if (newly_shown || interacted) && v.unread_count > 0L && (latest != self.home_read_for || v.read_error != None) {
+  if !viewing || v.unread_count == 0L { return }
+  let activated = newly_shown || interacted
+  if latest == self.home_read_for && !(activated && v.read_error != None) { return }
+  // A streaming draft or an outgoing message can follow the committed reply.
+  let mut seen_reply = false
+  if latest != "" && (thread_changed || count_changed) {
+    for row in th {
+      if row.id == latest { seen_reply = true; break }
+    }
+  }
+  if activated || seen_reply {
+    if seen_reply { self.model_do(comma_app_state::AppAction::RouterUnread(0L)) }
     self.home_read_for = latest
     (self.ports.dispatch)(comma_core::CoreCmd::MarkHomeRead)
   }
@@ -395,7 +411,7 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
     None => ()
   }
   let msgs = thread_of(view, review_version~, collab_group~, collab_task~)
-  self.record_task_ref_snapshots(view)
+  self.record_task_ref_snapshots(view, messages=msgs)
   let group = match view {
     Some(v) => v.group_id
     None => ""
@@ -931,6 +947,7 @@ pub fn Bridge::on_open_page(self : Bridge, open : (String) -> Bool) -> Unit {
 }
 
 fn Bridge::open_page(self : Bridge, url : String) -> Bool {
+  if !external_url_ok(url) { return false }
   match self.page_opener {
     Some(open) => open(url)
     None => {
@@ -1400,7 +1417,7 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
   let (spaces, files) = drive_listing(v, self.drive_text)
   self.model_do(comma_app_state::AppAction::DriveLoaded(spaces, files))
   // (whether the listing is still read, why it failed, whether the hosted tree was truncated)
-  self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: v.loading, error: v.error.unwrap_or(""), truncated: v.truncated })))
+  self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: v.loading && v.files.length() == 0, error: v.error.unwrap_or(""), truncated: v.truncated })))
   // Settle any in-flight hosted Drive uploads tracked in SurfaceLink.
   let keep : Array[(String, Int)] = []
   for pair in self.surf.drive_uploads {
@@ -1871,23 +1888,40 @@ fn task_ref_state_of(status : String) -> comma_app_state::TaskState {
   }
 }
 
-fn Bridge::record_task_ref_snapshots(self : Bridge, view : Option[comma_core::ChatView]) -> Unit {
+fn Bridge::record_task_ref_snapshots(self : Bridge, view : Option[comma_core::ChatView], messages~ : Array[comma_app_state::Message] = []) -> Unit {
   let v = match view {
     Some(x) => x
     None => return
   }
+  self.record_task_refs(v.group_id, v.rows, messages)
+}
+
+fn Bridge::record_task_refs(self : Bridge, group : String, rows : Array[comma_core::ChatRow], messages : Array[comma_app_state::Message]) -> Unit {
+  let batches : Map[String, Array[String]] = Map::new()
+  let add = fn(source : String, id : String) {
+    if source == "" || id == "" || id.contains(",") || id.length() > 256 || comma_protocol::is_station_hosted_task_id(id) { return }
+    // Bound the network registry only. Even an unregistered reference can
+    // supply a newer name or status in the message itself.
+    if self.task_ref_groups.contains(id) || self.task_ref_groups.length() >= 1000 { return }
+    self.task_ref_groups.set(id, source)
+    if !self.ports.core.task_summary_requested(source, id) {
+      queue_summary(batches, source, id)
+    }
+  }
   let mut changed = false
-  for row in v.rows {
+  for row in rows {
     match row {
       comma_core::ChatRow::Message(msg) => {
         for p in msg.content {
           match p {
             comma_protocol::ContentPart::Other("conversation_ref", block) => {
-              if block.get_bool("unavailable").unwrap_or(false) {
+              if block.get_bool("unavailable").unwrap_or(false) || block.get_str("kind").unwrap_or("agent_task") != "agent_task" {
                 continue
               }
               match block.get_str("conversation_id") {
                 Some(cid) if cid != "" => {
+                  let explicit = block.get_str("group_id").unwrap_or("").trim().to_string()
+                  add(if explicit == "" { group } else { explicit }, cid)
                   let title = block.get_str("title").unwrap_or("").trim().to_string()
                   let status = block.get_str("status").unwrap_or("")
                   let updated_ms = match block.get_i64("updated_at") {
@@ -1906,7 +1940,7 @@ fn Bridge::record_task_ref_snapshots(self : Bridge, view : Option[comma_core::Ch
                   let should_update = match self.task_ref_snapshots.get(cid) {
                     None => true
                     Some(prev) =>
-                      if candidate == prev {
+                      if candidate == prev || (prev.title != "" && candidate.title == "") {
                         false
                       } else if candidate.updated_ms > prev.updated_ms {
                         true
@@ -1931,14 +1965,83 @@ fn Bridge::record_task_ref_snapshots(self : Bridge, view : Option[comma_core::Ch
       _ => ()
     }
   }
-  if changed {
-    let out : Array[comma_app_state::TaskItem] = []
-    for k in self.task_ref_snapshots.keys() {
-      match self.task_ref_snapshots.get(k) {
-        Some(item) => out.push(item)
-        None => ()
+  // Read explicit group IDs before registering unqualified inline mentions.
+  for msg in messages {
+    for part in msg.parts {
+      match part {
+        comma_app_state::Part::TaskMention(_, id, _) => add(group, id)
+        _ => ()
       }
     }
-    self.fed(comma_app_state::MoreFeed::TaskRefSnapshots(out))
   }
+  self.dispatch_summaries(batches)
+  if changed { self.publish_task_refs() }
+}
+
+fn queue_summary(batches : Map[String, Array[String]], group : String, id : String) -> Unit {
+  match batches.get(group) {
+    Some(ids) => ids.push(id)
+    None => batches.set(group, [id])
+  }
+}
+
+fn Bridge::dispatch_summaries(self : Bridge, batches : Map[String, Array[String]]) -> Unit {
+  for group in batches.keys() {
+    if batches.get(group) is Some(ids) {
+      (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskSummaries(group, ids.to_imm()))
+    }
+  }
+}
+
+fn Bridge::summary_updates(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let version = core.task_summary_version()
+  if self.summary_version == version { return }
+  self.summary_version = version
+  let mut changed = false
+  let misses : Array[String] = []
+  let batches : Map[String, Array[String]] = Map::new()
+  for id in self.task_ref_groups.keys() {
+    let group = self.task_ref_groups.get(id).unwrap_or("")
+    if !core.task_summary_requested(group, id) {
+      // A list reload invalidates even in-flight reads. Previews and threads
+      // need not change for their references to be read again.
+      queue_summary(batches, group, id)
+    } else if core.task_summary(group, id) is Some(t) {
+      if t.title.trim() == "" {
+        match self.task_ref_snapshots.get(id) {
+          Some(old) if old.title != "" => ()
+          _ => misses.push(id)
+        }
+        continue
+      }
+      let item = task_item(t, state_of(t).unwrap_or(comma_app_state::TaskState::Done))
+      match self.task_ref_snapshots.get(id) {
+        Some(old) if old == item || (old.title != "" && (item.title == "" || old.updated_ms > item.updated_ms)) => ()
+        _ => {
+          self.task_ref_snapshots.set(id,item)
+          changed = true
+        }
+      }
+    } else if core.task_summary_answered(group, id) {
+      match self.task_ref_snapshots.get(id) {
+        Some(old) if old.title != "" => ()
+        _ => misses.push(id)
+      }
+    }
+  }
+  self.dispatch_summaries(batches)
+  self.fed(comma_app_state::MoreFeed::TaskRefMisses(misses))
+  if changed { self.publish_task_refs() }
+}
+
+fn Bridge::publish_task_refs(self : Bridge) -> Unit {
+  let out : Array[comma_app_state::TaskItem] = []
+  for k in self.task_ref_snapshots.keys() {
+    match self.task_ref_snapshots.get(k) {
+      Some(item) => out.push(item)
+      None => ()
+    }
+  }
+  self.fed(comma_app_state::MoreFeed::TaskRefSnapshots(out))
 }

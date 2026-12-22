@@ -101,6 +101,83 @@ defmodule SalixStore.SlackGroupTriageTest do
     assert {:ok, [_batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(10_000))
   end
 
+  test "directed_elsewhere persists in messages_json only when true and survives record_outcome" do
+    plain = message("1795080010.000100")
+    directed = Map.put(message("1795080011.000100"), :directed_elsewhere, true)
+
+    assert {:ok, :appended, id} =
+             SlackGroupTriage.append_ambient_message(context(), plain, at(0))
+
+    assert {:ok, :appended, ^id} =
+             SlackGroupTriage.append_ambient_message(context(), directed, at(1_000))
+
+    assert {:ok, [batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(20_000))
+    assert [m1, m2] = batch.messages_json
+    refute Map.has_key?(m1, "directed_elsewhere")
+    assert m2["directed_elsewhere"] == true
+
+    updated_messages =
+      Enum.map(batch.messages_json, &Map.put(&1, "sender_name", "Alice"))
+
+    assert :ok =
+             SlackGroupTriage.complete_batch(
+               batch.id,
+               "w1",
+               %{
+                 state: "applied",
+                 decision_kind: "delegate",
+                 reason_code: "cmft_router",
+                 messages_json: updated_messages
+               },
+               at(21_000)
+             )
+
+    assert [[persisted]] =
+             Repo.query!(
+               "SELECT messages_json FROM slack_group_triage_batches WHERE id = $1",
+               [id]
+             ).rows
+
+    assert [p1, p2] = persisted
+    assert p1["sender_name"] == "Alice"
+    refute Map.has_key?(p1, "directed_elsewhere")
+    assert p2["sender_name"] == "Alice"
+    assert p2["directed_elsewhere"] == true
+  end
+
+  test "concurrent duplicate append_ambient_message keeps a single entry in messages_json" do
+    first = message("1795080020.000100")
+    dup = Map.put(message("1795080021.000100"), :directed_elsewhere, true)
+
+    assert {:ok, :appended, id} =
+             SlackGroupTriage.append_ambient_message(context(), first, at(0))
+
+    tasks =
+      Enum.map(1..2, fn _ ->
+        Task.async(fn ->
+          SlackGroupTriage.append_ambient_message(context(), dup, at(1_000))
+        end)
+      end)
+
+    results = Task.await_many(tasks, :infinity)
+
+    assert Enum.count(results, &match?({:ok, :appended, ^id}, &1)) == 1
+    assert Enum.count(results, &match?({:ok, :duplicate, nil}, &1)) == 1
+
+    assert [[message_ids, messages_json]] =
+             Repo.query!(
+               "SELECT message_ids, messages_json FROM slack_group_triage_batches WHERE id = $1",
+               [id]
+             ).rows
+
+    assert message_ids == ["1795080020.000100", "1795080021.000100"]
+
+    assert Enum.map(messages_json, & &1["message_id"]) == [
+             "1795080020.000100",
+             "1795080021.000100"
+           ]
+  end
+
   test "two connects of a tenant never both watch one Slack Connect channel" do
     {:ok, _source} =
       SlackGroupTriage.upsert_source(%{

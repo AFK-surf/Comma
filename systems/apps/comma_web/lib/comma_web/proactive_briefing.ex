@@ -35,6 +35,10 @@ defmodule CommaWeb.ProactiveBriefing do
   @gather_timeout_ms 6_000
   @slack_timeout_ms 4_000
   @brief_timeout_ms 15_000
+  # With less time than this (`:time_left_ms`) a step does not start and the
+  # screening's message is sent.
+  @min_gather_ms 3_000
+  @min_brief_ms 5_000
   @thread_limit 50
   @thread_max_bytes 6_000
   @max_message_chars 900
@@ -100,17 +104,21 @@ defmodule CommaWeb.ProactiveBriefing do
   Enriches a decided proactive matter's `message` and `evidence` with bounded
   post-decision research and an optional server-grounded reply draft.
 
-  Always returns `{message, evidence}` and falls back cleanly to the input
-  `message` when enrichment is skipped, times out, or fails.
+  Returns `{message, evidence}` (falling back cleanly to the input `message`
+  when enrichment is skipped, times out, or fails), or
+  `{:withdraw, reason, evidence}` when deeper read-only evidence proves the
+  matter is already resolved, taken over, or no longer needs owner action.
   """
-  @spec enrich(map(), map(), map(), map(), String.t(), map(), keyword()) :: {String.t(), map()}
+  @spec enrich(map(), map(), map(), map(), String.t(), map(), keyword()) ::
+          {String.t(), map()} | {:withdraw, String.t(), map()}
   def enrich(workspace, ctx, profile, item, message, evidence, opts \\ []) do
     direct_code? = Keyword.get(opts, :direct_code?, false) == true
     model = Keyword.get(opts, :model)
     brief_fn = Keyword.get(opts, :brief_fn)
 
     if eligible?(item, message, direct_code?) and
-         (is_function(brief_fn, 3) or ModelChoice.value?(model)) do
+         (is_function(brief_fn, 3) or ModelChoice.value?(model)) and
+         time_left_ms(opts) >= @min_gather_ms + @min_brief_ms do
       do_enrich(workspace, ctx, profile, item, message, evidence, opts)
     else
       {message, evidence}
@@ -121,9 +129,31 @@ defmodule CommaWeb.ProactiveBriefing do
       {message, evidence}
   end
 
+  # The caller's remaining time; `:infinity` sorts after every integer.
+  defp time_left_ms(opts) do
+    case Keyword.get(opts, :time_left_ms) do
+      fun when is_function(fun, 0) -> fun.()
+      _ -> :infinity
+    end
+  end
+
+  defp gather_timeout_ms(opts) do
+    limit = Keyword.get(opts, :gather_timeout_ms, @gather_timeout_ms)
+
+    case time_left_ms(opts) do
+      :infinity -> limit
+      left -> limit |> min(left - @min_brief_ms) |> max(1)
+    end
+  end
+
   defp do_enrich(workspace, ctx, profile, item, message, evidence, opts) do
     case gather_material(workspace, ctx, profile, item, evidence, opts) do
       {:ok, %{thread: full_thread, research: fresh_research, thread_urls: thread_urls}} ->
+        fresh_with_matches =
+          fresh_research
+          |> List.wrap()
+          |> Enum.filter(&research_has_matches?/1)
+
         merged_research =
           merge_research(evidence["research"], full_thread, fresh_research, item)
 
@@ -134,37 +164,63 @@ defmodule CommaWeb.ProactiveBriefing do
 
         reply_ok? = reply_eligible?(item)
         continues = resolved_continues(item, opts)
+        prior_target = Keyword.get(opts, :prior_target)
 
         has_context? =
           length(full_thread) >= 2 or
             fresh_research != [] or
             List.wrap(evidence["research"]) != [] or
             List.wrap(item["relatedContext"]) != [] or
-            is_map(continues)
+            is_map(continues) or
+            is_map(prior_target)
 
         if not reply_ok? and not has_context? do
           {message, evidence}
         else
-          input = build_brief_input(item, message, evidence, full_thread, reply_ok?, continues)
+          input =
+            build_brief_input(
+              item,
+              message,
+              evidence,
+              full_thread,
+              reply_ok?,
+              continues,
+              prior_target
+            )
+
+          fresh_evidence? = visible_fresh_evidence?(input, fresh_with_matches)
           now = Keyword.get(opts, :now_at) || SystemsClock.utc_now()
           locale = resolve_locale(profile, opts)
 
-          with {:ok, answer} <- call_brief(workspace, profile, input, locale, now, opts),
-               true <- valid_brief_answer?(answer),
-               {:ok, final_msg, verified_opts, matter} <-
-                 finalize_message(
-                   answer["message"],
-                   item,
-                   evidence,
-                   merged_research,
-                   thread_urls,
-                   opts
-                 ) do
-            evidence =
-              attach_reply_draft(evidence, matter, answer["replyDraft"], verified_opts)
+          case call_brief(workspace, profile, input, locale, now, opts) do
+            {:ok, answer} ->
+              case parse_brief_answer(answer, fresh_evidence?) do
+                {:withdraw, reason, closes_prior?} ->
+                  {:withdraw, reason, Map.put(evidence, "closes_prior", closes_prior?)}
 
-            {final_msg, evidence}
-          else
+                {:notify, raw_msg, reply_draft} ->
+                  case finalize_message(
+                         raw_msg,
+                         item,
+                         evidence,
+                         merged_research,
+                         thread_urls,
+                         opts
+                       ) do
+                    {:ok, final_msg, verified_opts, matter} ->
+                      evidence =
+                        attach_reply_draft(evidence, matter, reply_draft, verified_opts)
+
+                      {final_msg, evidence}
+
+                    :error ->
+                      {message, evidence}
+                  end
+
+                :error ->
+                  {message, evidence}
+              end
+
             _ ->
               {message, evidence}
           end
@@ -175,14 +231,39 @@ defmodule CommaWeb.ProactiveBriefing do
     end
   end
 
+  defp research_has_matches?(%{"matches" => [_ | _]}), do: true
+  defp research_has_matches?(_entry), do: false
+
+  defp visible_fresh_evidence?(input, fresh_with_matches) do
+    full_thread_visible? = is_list(input["fullThread"]) and input["fullThread"] != []
+
+    kept_research = List.wrap(input["research"])
+
+    fresh_research_visible? =
+      Enum.any?(fresh_with_matches, fn fresh ->
+        Enum.any?(kept_research, fn kept ->
+          kept == fresh or
+            (research_has_matches?(kept) and kept["source"] == fresh["source"] and
+               kept["query"] == fresh["query"])
+        end)
+      end)
+
+    full_thread_visible? or fresh_research_visible?
+  end
+
   defp call_brief(workspace, profile, input, locale, now, opts) do
+    left_ms = time_left_ms(opts)
+
     case Keyword.get(opts, :brief_fn) do
+      _any when left_ms < @min_brief_ms ->
+        {:error, :out_of_time}
+
       fun when is_function(fun, 3) ->
         fun.(input, locale, now)
 
       _ ->
         model = Keyword.fetch!(opts, :model)
-        timeout_ms = Keyword.get(opts, :brief_timeout_ms, @brief_timeout_ms)
+        timeout_ms = opts |> Keyword.get(:brief_timeout_ms, @brief_timeout_ms) |> min(left_ms)
 
         RecommendationRenderer.brief_reminder(workspace, model, profile, input, timeout_ms,
           locale: locale,
@@ -255,7 +336,7 @@ defmodule CommaWeb.ProactiveBriefing do
           end
       end
 
-    run_bounded_gather(run_fn, Keyword.get(opts, :gather_timeout_ms, @gather_timeout_ms))
+    run_bounded_gather(run_fn, gather_timeout_ms(opts))
   end
 
   @doc false
@@ -497,7 +578,7 @@ defmodule CommaWeb.ProactiveBriefing do
           []
       end
 
-    ProactiveResearch.merge_findings(existing_list, thread_entry ++ List.wrap(fresh_research))
+    ProactiveResearch.merge_findings(thread_entry ++ List.wrap(fresh_research), existing_list)
   end
 
   defp resolved_continues(item, opts) do
@@ -508,8 +589,22 @@ defmodule CommaWeb.ProactiveBriefing do
     end
   end
 
-  defp build_brief_input(item, screening_message, evidence, full_thread, reply_ok?, continues) do
+  defp build_brief_input(
+         item,
+         screening_message,
+         evidence,
+         full_thread,
+         reply_ok?,
+         continues,
+         prior_target
+       ) do
     facts = item["facts"] || %{}
+
+    prior_reminder =
+      case prior_target do
+        %{summary: %{} = summary} when map_size(summary) > 0 -> summary
+        _ -> nil
+      end
 
     %{
       "matter" =>
@@ -526,6 +621,7 @@ defmodule CommaWeb.ProactiveBriefing do
           "cost" => get_in(item, ["assessment", "cost"]),
           "reason" => item["reason"],
           "continues" => continues,
+          "priorReminder" => prior_reminder,
           "screeningMessage" => screening_message,
           "channel" => facts["channelName"],
           "sender" => facts["sender"] || facts["from"] || facts["author"]
@@ -600,15 +696,104 @@ defmodule CommaWeb.ProactiveBriefing do
     end
   end
 
-  defp valid_brief_answer?(%{"message" => msg} = answer) when is_binary(msg) do
-    case Map.get(answer, "replyDraft") do
-      nil -> true
-      %{"body" => body} when is_binary(body) -> true
-      _ -> false
+  defp parse_brief_answer(answer, fresh_evidence?) when is_map(answer) do
+    case Map.fetch(answer, "withdraw") do
+      {:ok, true} ->
+        parse_withdraw_answer(answer, fresh_evidence?)
+
+      {:ok, false} ->
+        parse_non_withdraw_answer(answer)
+
+      :error ->
+        parse_non_withdraw_answer(answer)
+
+      {:ok, _invalid} ->
+        :error
     end
   end
 
-  defp valid_brief_answer?(_answer), do: false
+  defp parse_brief_answer(_answer, _fresh_evidence?), do: :error
+
+  defp parse_withdraw_answer(answer, true) do
+    msg_blank? =
+      case Map.fetch(answer, "message") do
+        {:ok, msg} when is_binary(msg) -> String.trim(msg) == ""
+        _ -> false
+      end
+
+    draft_nil? = Map.fetch(answer, "replyDraft") == {:ok, nil}
+
+    closes_prior_result =
+      case Map.fetch(answer, "closesPrior") do
+        :error -> {:ok, false}
+        {:ok, val} when is_boolean(val) -> {:ok, val}
+        {:ok, _invalid} -> :error
+      end
+
+    with true <- msg_blank?,
+         true <- draft_nil?,
+         {:ok, closes_prior?} <- closes_prior_result,
+         reason when is_binary(reason) <- withdraw_reason(answer) do
+      {:withdraw, reason, closes_prior?}
+    else
+      _ -> :error
+    end
+  end
+
+  defp parse_withdraw_answer(_answer, _fresh_evidence?), do: :error
+
+  defp parse_non_withdraw_answer(answer) do
+    closes_prior_ok? =
+      case Map.fetch(answer, "closesPrior") do
+        :error -> true
+        {:ok, false} -> true
+        {:ok, _invalid} -> false
+      end
+
+    withdraw_reason_ok? =
+      case Map.fetch(answer, "withdrawReason") do
+        :error -> true
+        {:ok, nil} -> true
+        {:ok, _invalid} -> false
+      end
+
+    reply_draft_result =
+      case Map.fetch(answer, "replyDraft") do
+        {:ok, nil} ->
+          {:ok, nil}
+
+        {:ok, %{"body" => body} = draft} when is_binary(body) ->
+          trimmed = String.trim(body)
+
+          if trimmed != "" and String.length(trimmed) <= 500,
+            do: {:ok, draft},
+            else: :error
+
+        _ ->
+          :error
+      end
+
+    with true <- closes_prior_ok?,
+         true <- withdraw_reason_ok?,
+         {:ok, msg} when is_binary(msg) <- Map.fetch(answer, "message"),
+         {:ok, draft} <- reply_draft_result do
+      {:notify, msg, draft}
+    else
+      _ -> :error
+    end
+  end
+
+  defp withdraw_reason(%{"withdrawReason" => reason}) when is_binary(reason) do
+    trimmed =
+      reason
+      |> String.replace(@comma_marker_re, "")
+      |> String.replace(@control_re, "")
+      |> String.trim()
+
+    if trimmed != "" and String.length(trimmed) <= 300, do: trimmed, else: nil
+  end
+
+  defp withdraw_reason(_answer), do: nil
 
   defp all_urls_verified?(text, matter, verified_opts) when is_binary(text) do
     Regex.scan(@any_url_re, text)
@@ -983,6 +1168,19 @@ defmodule CommaWeb.ProactiveBriefing do
       is_binary(opts[:locale]) and opts[:locale] != "" ->
         opts[:locale]
 
+      is_list(opts[:history]) ->
+        case CommaWeb.ProactiveOwnerContext.effective_locale(opts[:history], nil) do
+          inferred when is_binary(inferred) and inferred != "" -> inferred
+          _ -> fallback_locale(profile)
+        end
+
+      true ->
+        fallback_locale(profile)
+    end
+  end
+
+  defp fallback_locale(profile) do
+    cond do
       is_binary(Map.get(profile, :locale)) and Map.get(profile, :locale) != "" ->
         Map.get(profile, :locale)
 

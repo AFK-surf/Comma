@@ -43,6 +43,9 @@ defmodule CommaWeb.ProactiveCheck do
   # that reasons over a whole batch outlasts the timeout.
   @screen_concurrency 8
   @judge_timeout_ms 45_000
+  @job_timeout_ms 180_000
+  # What the job keeps after the screening to settle and hand over its result.
+  @settle_reserve_ms 30_000
   # Link and full-mail reads before the screening, for the newest matters.
   @evidence_limit 16
   # One check hands over at most this many matters, earliest due first.
@@ -120,7 +123,7 @@ defmodule CommaWeb.ProactiveCheck do
     profile_id
     |> MemberSourceItems.pending_fresh_mail(since, @judged_limit)
     |> Enum.any?(fn item ->
-      ProactiveOtpFastPath.candidate_code(view(item), now_ms) != :none
+      ProactiveOtpFastPath.candidate_code(view(item, now_ms), now_ms) != :none
     end)
   end
 
@@ -313,8 +316,8 @@ defmodule CommaWeb.ProactiveCheck do
   @doc false
   defdelegate merge_full_mail(item, mail), to: Delivery
 
-  @doc "See `CommaWeb.ProactiveCheck.Delivery.view/1`."
-  defdelegate view(record), to: Delivery
+  @doc "See `CommaWeb.ProactiveCheck.Delivery.view/2`."
+  defdelegate view(record, now_ms \\ SystemsClock.system_time(:millisecond)), to: Delivery
 
   @doc false
   defdelegate reconcile_fresh_and_prep(fresh, prep_items), to: Delivery
@@ -324,7 +327,7 @@ defmodule CommaWeb.ProactiveCheck do
   defdelegate run_bounded_recheck(fun, timeout_ms), to: Delivery
 
   @impl Oban.Worker
-  def timeout(_job), do: 180_000
+  def timeout(_job), do: @job_timeout_ms
 
   @impl Oban.Worker
   def backoff(%Oban.Job{attempt: attempt, max_attempts: max_attempts, meta: meta} = job) do
@@ -344,6 +347,7 @@ defmodule CommaWeb.ProactiveCheck do
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"profile_id" => profile_id}, attempt: attempt} = job) do
     Logger.metadata(profile_id: profile_id)
+    job_deadline_ms = job_deadline_ms()
 
     case claim_profile_execution(job, profile_id) do
       :busy ->
@@ -366,14 +370,16 @@ defmodule CommaWeb.ProactiveCheck do
         effective_attempt = effective_attempt(attempt, lock_snoozes)
 
         try do
-          perform_claimed(job, profile_id, effective_attempt)
+          perform_claimed(job, profile_id, effective_attempt, job_deadline_ms)
         after
           release_profile_execution(job.id, job.attempt, claim_token)
         end
     end
   end
 
-  defp perform_claimed(job, profile_id, attempt) do
+  defp job_deadline_ms, do: SystemsClock.monotonic_time(:millisecond) + @job_timeout_ms
+
+  defp perform_claimed(job, profile_id, attempt, job_deadline_ms) do
     with %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
          {:ok, workspace} <-
@@ -393,18 +399,31 @@ defmodule CommaWeb.ProactiveCheck do
         group_id: ctx.group_id
       )
 
-      cooling_down? = billing_cooldown_active?(profile.id)
+      now = SystemsClock.utc_now()
+      billing = billing_cooldown_state(profile.id, now)
+      cooling_down? = billing != :none and billing.remaining_s > 0
       recovered? = cooling_down? and billing_recovered?(workspace)
-      provider_state = provider_cooldown_state(profile.id)
+      history = Cooldowns.provider_history(profile.id, now)
+      provider_state = history.active
       provider_cooling? = provider_state != :none
       provider_recovered? = provider_cooling? and provider_recovered?(workspace, provider_state)
+
+      notify = fn kind, since ->
+        if since, do: maybe_notify_stall(ctx, home, profile, kind, since, SystemsClock.utc_now())
+      end
+
       explicit_otp_only? = match?(%{"otp_only" => true}, job.args)
 
       cond do
         cooling_down? and not recovered? ->
+          notify.("billing", billing.since_at)
           mark_job_skipped(job, :billing_cooldown)
 
         explicit_otp_only? or (provider_cooling? and not provider_recovered?) ->
+          if provider_cooling? and not provider_recovered? do
+            notify.("provider", provider_state.since_at)
+          end
+
           if explicit_otp_only? and provider_recovered? do
             now = SystemsClock.utc_now()
             now_ms = DateTime.to_unix(now, :millisecond)
@@ -420,13 +439,16 @@ defmodule CommaWeb.ProactiveCheck do
             end
           end
 
-          case consume(workspace, ctx, home, profile, otp_only: true) do
+          case consume(workspace, ctx, home, profile,
+                 otp_only: true,
+                 job_deadline_ms: job_deadline_ms
+               ) do
             {:ok, outcome} ->
               now = SystemsClock.utc_now()
               now_ms = DateTime.to_unix(now, :millisecond)
 
               more_otps? =
-                outcome == :routed and
+                outcome in [:routed, :deferred] and
                   has_pending_otp_candidate?(profile.id, now, now_ms)
 
               cond do
@@ -470,7 +492,8 @@ defmodule CommaWeb.ProactiveCheck do
 
           case consume_with_meta(workspace, ctx, home, profile,
                  bypass_billing_cooldown: recovered?,
-                 exclude_fallback_models: exclude_fallback_models
+                 exclude_fallback_models: exclude_fallback_models,
+                 job_deadline_ms: job_deadline_ms
                ) do
             {:ok, outcome} ->
               if is_map(job.meta) and
@@ -490,6 +513,7 @@ defmodule CommaWeb.ProactiveCheck do
                     "provider_cancel_reason" => nil,
                     "provider_cancel_model" => nil,
                     "provider_cancel_at_ms" => nil,
+                    "provider_since_ms" => nil,
                     "provider_primary_reason" => nil,
                     "provider_failed_fallback_model" => nil
                   })
@@ -522,10 +546,10 @@ defmodule CommaWeb.ProactiveCheck do
               handle_mail_operation_pending(profile.id, attempt, recovered?)
 
             {:error, reason} ->
-              handle_consume_error(job, workspace, profile, attempt, reason, nil)
+              handle_consume_error(job, workspace, attempt, reason, nil, history, notify)
 
             {:error, reason, choice_info} ->
-              handle_consume_error(job, workspace, profile, attempt, reason, choice_info)
+              handle_consume_error(job, workspace, attempt, reason, choice_info, history, notify)
           end
       end
     else
@@ -555,6 +579,50 @@ defmodule CommaWeb.ProactiveCheck do
       _ ->
         mark_job_skipped(job, :precheck_ineligible)
     end
+  end
+
+  defp maybe_notify_stall(ctx, home, profile, kind, since, now) do
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    with true <- DateTime.diff(now, since, :second) >= 6 * 3600,
+         {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home),
+         true <- MailInteraction.enabled?(conversation, profile.user_id),
+         nil <-
+           QuietHours.quiet_hours_until_ms(profile.timezone, %{}, "ordinary", now_ms,
+             conversation: conversation,
+             owner_id: profile.user_id
+           ) do
+      text =
+        CommaWeb.ProactiveNotebook.stall_message(kind, Comma.Accounts.locale(profile.user_id))
+
+      day = Date.to_iso8601(DateTime.to_date(now))
+
+      payload = %{
+        "content" => [%{"type" => "text", "text" => text}],
+        "client_request_id" => "proactive_stall:#{profile.id}:#{kind}:#{day}",
+        "delivery_filter" => %{"participant_ids" => []},
+        "metadata" => %{
+          "proactive_direct" => true,
+          "proactive_stall_notice" => true,
+          "proactive_stall_kind" => kind,
+          "proactive_owner" => profile.user_id
+        }
+      }
+
+      case ConversationServer.append_group_conversation_agent_message(
+             ctx.group_id,
+             home,
+             ctx.agent_id,
+             payload
+           ) do
+        {:ok, _} -> :ok
+        {:error, :idempotency_conflict} -> :ok
+        {:error, {:conflict, _}} -> :ok
+        _ -> Logger.warning("proactive stall notice append failed kind=#{kind}")
+      end
+    end
+  catch
+    _, _ -> Logger.warning("proactive stall notice failed kind=#{kind}")
   end
 
   defp mark_job_skipped(job, reason) do
@@ -591,51 +659,43 @@ defmodule CommaWeb.ProactiveCheck do
     job_error_disposition(:mail_operation_pending, attempt, {:error, :mail_operation_pending})
   end
 
-  defp handle_consume_error(job, workspace, profile, attempt, reason, choice_info) do
-    {router_choice, failing_choice, primary_reason} = Cooldowns.split_choice_info(choice_info)
-    error = {:error, reason}
+  defp handle_consume_error(job, workspace, attempt, reason, info, history, notify) do
+    {router, failing, primary} = Cooldowns.split_choice_info(info)
     Logger.warning("proactive_check failed reason=#{inspect(reason, limit: 3)}")
+    disposition = job_error_disposition(reason, attempt, {:error, reason})
+    cancel? = match?({:cancel, _}, disposition)
+    snooze? = match?({:snooze, _}, disposition)
+    profile_id = job.args["profile_id"]
 
-    case job_error_disposition(reason, attempt, error) do
-      {:cancel, cancel_reason} = disposition ->
-        if ProactiveSourceError.billing_denied?(cancel_reason) do
-          record_billing_cancel_streak(job, profile.id)
-        else
-          Cooldowns.record_provider_cancel_meta(
-            job,
-            workspace,
-            router_choice,
-            cancel_reason,
-            primary_reason,
-            failing_choice
-          )
+    if cancel? and ProactiveSourceError.billing_denied?(reason) do
+      notify.("billing", Cooldowns.record_billing_denial(job, profile_id))
+    else
+      cond do
+        cancel? or (snooze? and Cooldowns.provider_cooldown_snooze_reason?(reason, primary)) ->
+          since =
+            Cooldowns.record_provider_cancel_meta(
+              job,
+              workspace,
+              router,
+              reason,
+              primary,
+              failing,
+              history
+            )
 
-          maybe_enqueue_otp_only_on_failure(profile.id)
-        end
+          notify.("provider", since)
 
-        disposition
-
-      {:snooze, _seconds} = disposition ->
-        if Cooldowns.provider_cooldown_snooze_reason?(reason, primary_reason) do
-          Cooldowns.record_provider_cancel_meta(
-            job,
-            workspace,
-            router_choice,
-            reason,
-            primary_reason,
-            failing_choice
-          )
-        else
+        snooze? ->
           Cooldowns.clear_provider_cancel_meta(job)
-        end
 
-        maybe_enqueue_otp_only_on_failure(profile.id)
-        disposition
+        true ->
+          :ok
+      end
 
-      disposition ->
-        maybe_enqueue_otp_only_on_failure(profile.id)
-        disposition
+      maybe_enqueue_otp_only_on_failure(profile_id)
     end
+
+    disposition
   end
 
   defp maybe_enqueue_otp_only_on_failure(profile_id) do
@@ -792,22 +852,24 @@ defmodule CommaWeb.ProactiveCheck do
     otp_only? = Keyword.get(opts, :otp_only, false) == true
     bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
     exclude_fallback_models = Keyword.get(opts, :exclude_fallback_models, [])
+    job_deadline_ms = Keyword.get_lazy(opts, :job_deadline_ms, &job_deadline_ms/0)
 
     with {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
       watched = Delivery.watched_keys(ctx, owner)
 
-      pending_views =
+      pending_items =
         if otp_only? do
           since = DateTime.add(SystemsClock.utc_now(), -@otp_fresh_lookback_s, :second)
 
           profile.id
           |> MemberSourceItems.pending_fresh_mail(since, @judged_limit)
-          |> Enum.map(&view/1)
         else
-          profile.id
-          |> MemberSourceItems.pending(@judged_limit)
-          |> Enum.map(&view/1)
+          MemberSourceItems.pending(profile.id, @judged_limit)
         end
+
+      # Read after the query, so an item that its `due_at` woke is due here too.
+      viewed_at = SystemsClock.system_time(:millisecond)
+      pending_views = Enum.map(pending_items, &view(&1, viewed_at))
 
       cond do
         not MailInteraction.enabled?(conversation, owner) ->
@@ -948,7 +1010,8 @@ defmodule CommaWeb.ProactiveCheck do
                     profile,
                     conversation,
                     matters,
-                    now
+                    now,
+                    job_deadline_ms
                   )
 
                 remaining_handoffs = max(@handoffs_per_check - otp_routed, 0)
@@ -967,7 +1030,8 @@ defmodule CommaWeb.ProactiveCheck do
                            remaining,
                            now,
                            remaining_handoffs,
-                           exclude_fallback_models
+                           exclude_fallback_models,
+                           job_deadline_ms
                          ) do
                       {:ok, rest_outcome} ->
                         if Enum.any?(
@@ -1130,7 +1194,16 @@ defmodule CommaWeb.ProactiveCheck do
     }
   end
 
-  defp route_otp_fast_pass(workspace, ctx, home, profile, conversation, matters, now) do
+  defp route_otp_fast_pass(
+         workspace,
+         ctx,
+         home,
+         profile,
+         conversation,
+         matters,
+         now,
+         job_deadline_ms
+       ) do
     decide_port = fn args, entrypoint, deadline ->
       SalixAgent.Decide.system_call(args, ctx,
         entrypoint: entrypoint,
@@ -1139,10 +1212,19 @@ defmodule CommaWeb.ProactiveCheck do
       )
     end
 
+    otp_locale_fn = fn ->
+      CommaWeb.ProactiveOwnerContext.resolve_home_locale(
+        ctx.group_id,
+        home,
+        [],
+        Comma.Accounts.locale(profile.user_id)
+      )
+    end
+
     {fast_hits, escalates} =
       CommaWeb.ProactiveCheck.Pipeline.run_otp_fast_pass(
         matters,
-        %{locale: Comma.Accounts.locale(profile.user_id)},
+        %{locale: otp_locale_fn},
         %{clock: %{now_ms: now}, decide: decide_port, otp_concurrency: 4}
       )
 
@@ -1158,6 +1240,7 @@ defmodule CommaWeb.ProactiveCheck do
           profile,
           conversation,
           now,
+          job_deadline_ms,
           [],
           0
         )
@@ -1175,6 +1258,7 @@ defmodule CommaWeb.ProactiveCheck do
          _profile,
          conv,
          _now,
+         _job_deadline_ms,
          acc,
          routed_count
        ),
@@ -1188,6 +1272,7 @@ defmodule CommaWeb.ProactiveCheck do
          _profile,
          conv,
          _now,
+         _job_deadline_ms,
          acc,
          routed_count
        )
@@ -1202,10 +1287,14 @@ defmodule CommaWeb.ProactiveCheck do
          profile,
          conv,
          now,
+         job_deadline_ms,
          acc,
          routed_count
        ) do
-    result = Delivery.dispose(workspace, ctx, home, profile, conv, item, message, now, :free)
+    result =
+      Delivery.dispose(workspace, ctx, home, profile, conv, item, message, now, :free,
+        job_deadline_ms: job_deadline_ms
+      )
 
     Logger.info("proactive_check otp_fastpass outcome=#{inspect(elem(result, 1))}")
 
@@ -1243,6 +1332,7 @@ defmodule CommaWeb.ProactiveCheck do
         profile,
         next_conv,
         now,
+        job_deadline_ms,
         next_acc,
         next_routed
       )
@@ -1269,7 +1359,8 @@ defmodule CommaWeb.ProactiveCheck do
          matters,
          now,
          handoff_limit,
-         exclude_fallback_models
+         exclude_fallback_models,
+         job_deadline_ms
        ) do
     at = DateTime.from_unix!(now, :millisecond)
 
@@ -1319,6 +1410,13 @@ defmodule CommaWeb.ProactiveCheck do
           end,
           sources: %{
             with_evidence: &Delivery.with_evidence(workspace, ctx, profile, &1),
+            lookup_prior_advice: fn
+              %{"key" => key, "_entry" => %{} = raw_entry} when is_binary(key) ->
+                Closure.delivered_advice_text(ctx.group_id, home, ctx.agent_id, key, raw_entry)
+
+              _ ->
+                :not_advised
+            end,
             research_env: fn matter ->
               CommaWeb.ProactiveResearch.from_runtime(
                 workspace,
@@ -1335,13 +1433,15 @@ defmodule CommaWeb.ProactiveCheck do
               active_model,
               profile,
               round_input,
-              @judge_timeout_ms,
-              opts
+              opts[:timeout_ms],
+              Keyword.put_new(opts, :locale, pipeline_ctx[:locale])
             )
           end,
           evidence_limit: @evidence_limit,
           screen_concurrency: @screen_concurrency,
           screen_timeout_ms: @judge_timeout_ms * 2 + 18_000,
+          call_timeout_ms: @judge_timeout_ms,
+          batch_deadline_ms: job_deadline_ms - @settle_reserve_ms,
           abort_ref: abort,
           abort_on_error?: &Cooldowns.abort_batch_error?/1
         }
@@ -1370,7 +1470,10 @@ defmodule CommaWeb.ProactiveCheck do
       route_opts = [
         snapshot_tail_seq: snapshot_tail_seq,
         owner_ctx: owner_ctx,
-        now_at: at
+        now_at: at,
+        locale: pipeline_ctx[:locale],
+        history: history,
+        job_deadline_ms: job_deadline_ms
       ]
 
       case screen_batch_with_fallback(
@@ -1436,7 +1539,11 @@ defmodule CommaWeb.ProactiveCheck do
 
     case Cooldowns.pass_batch_fatal(screened) do
       nil ->
-        {:ok, screened, effective_model}
+        # Without time for a single matter the job fails and backs off instead
+        # of checking again at once.
+        if screened != [] and all_aborted?(screened),
+          do: {:fatal, {:error, :screen_budget_exhausted}, effective_model, nil},
+          else: {:ok, screened, effective_model}
 
       {:error, p1_reason} = p1_fatal ->
         indexed = Enum.with_index(screened)
@@ -1481,17 +1588,20 @@ defmodule CommaWeb.ProactiveCheck do
                   Enum.zip(res, Enum.map(failed_entries, &elem(&1, 1)))
                 end
 
-              failed_pairs = Enum.map(failed_retried, &elem(&1, 0))
-
-              failed_fatal =
-                if failed_pairs == [], do: nil, else: Cooldowns.pass_batch_fatal(failed_pairs)
+              # Only the fallback's own account or billing error keeps the
+              # matters that pass 1 did not start from it.
+              account_fatal? =
+                Enum.any?(failed_retried, fn
+                  {{_matter, {:error, reason}}, _idx} -> Cooldowns.account_error?(reason)
+                  _ -> false
+                end)
 
               aborted_retried =
                 cond do
                   aborted_entries == [] ->
                     []
 
-                  failed_fatal != nil ->
+                  account_fatal? ->
                     aborted_entries
 
                   true ->
@@ -1507,17 +1617,26 @@ defmodule CommaWeb.ProactiveCheck do
                     Enum.zip(res, Enum.map(aborted_entries, &elem(&1, 1)))
                 end
 
-              # Evaluate pass 2 and pass-1 kept batch-fatal status independently
-              # (including both select_batch_fatal and batch_permanent_provider_outage?)
-              # so a pass-1 primary success never masks a fallback-wide failure and a
+              # Evaluate pass 2 and pass-1 kept batch-fatal status independently so a
+              # pass-1 primary success never masks a fallback-wide failure and a
               # non-retried primary fatal is never misattributed to the fallback model.
+              # Once the fallback answered a matter, only an account or billing error
+              # among the kept ones is batch-fatal, not their item-level failures.
               p2_indexed = failed_retried ++ aborted_retried
               p2_pairs = Enum.map(p2_indexed, &elem(&1, 0))
-              p2_fatal = failed_fatal || Cooldowns.pass_batch_fatal(p2_pairs)
+              p2_fatal = Cooldowns.pass_batch_fatal(p2_pairs)
               kept_pairs = Enum.map(kept_entries, &elem(&1, 0))
-              kept_fatal = Cooldowns.pass_batch_fatal(kept_pairs)
+
+              kept_fatal =
+                if Enum.any?(p2_pairs, &Cooldowns.provider_succeeded?/1),
+                  do: Cooldowns.select_batch_fatal(kept_pairs, true),
+                  else: Cooldowns.pass_batch_fatal(kept_pairs)
 
               cond do
+                all_aborted?(p2_pairs) ->
+                  # No time was left to ask the fallback model.
+                  {:fatal, p1_fatal, effective_model, preflight_primary_reason}
+
                 p2_fatal != nil ->
                   {:fatal, p2_fatal, fallback_model,
                    preflight_primary_reason || Cooldowns.reason_code(p1_reason)}
@@ -1542,6 +1661,8 @@ defmodule CommaWeb.ProactiveCheck do
         end
     end
   end
+
+  defp all_aborted?(pairs), do: Enum.all?(pairs, &match?({_matter, {:error, :batch_aborted}}, &1))
 
   # The matter's current state before the screening: the full text of a mail
   # whose excerpt was cut off, and its links (`linked`).

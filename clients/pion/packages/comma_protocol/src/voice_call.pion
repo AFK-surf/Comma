@@ -2,6 +2,7 @@
 // Matches `docs/messaging-voice.md`, `clients/packages/core/src/voice-call.ts`, and
 // `clients/packages/app/src/components/voice/captionText.ts`.
 
+import "ecma_string"
 import "json"
 
 pub let VOICE_SUBPROTOCOL : String = "comma.voice.v1"
@@ -288,7 +289,7 @@ fn voice_path_has_ctl(s : String) -> Bool {
 
 fn opt_non_empty(v : json::Json, key : String, max_chars : Int, trim~ : Bool = false) -> Option[String] {
   let raw = v.get_str(key).unwrap_or("")
-  let s = if trim { js_trim(raw) } else { raw }
+  let s = if trim { ecma_string::trim(raw) } else { raw }
   if s == "" { None } else { Some(voice_bound_str(s, max_chars)) }
 }
 

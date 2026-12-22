@@ -24,11 +24,6 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     def resolve(_agent_id), do: {:ok, SystemsRuntime.PersistentTerm.get({__MODULE__, :route})}
   end
 
-  defmodule NoKnowledge do
-    @moduledoc false
-    def retrieve(_agent_id, _question, _context), do: {:ok, []}
-  end
-
   defmodule Metering do
     @moduledoc false
     @behaviour SalixAgent.LLMMetering
@@ -103,7 +98,6 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
       {:salix_agent, :llm_metering_mod},
       {:salix_agent, :llm_resolver},
       {:salix_agent, :event_archive_mod},
-      {:salix_agent, :project_knowledge_provider_mod},
       {:salix_agent, :mcp_provider_mod},
       {:salix_agent, :prompt_cache_keepalive},
       {:salix_agent, :session_titles},
@@ -139,7 +133,6 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, Metering)
     SystemsRuntime.put_env(:salix_agent, :llm_resolver, Resolver)
     SystemsRuntime.put_env(:salix_agent, :event_archive_mod, ArchiveRecorder)
-    SystemsRuntime.put_env(:salix_agent, :project_knowledge_provider_mod, NoKnowledge)
     SystemsRuntime.put_env(:salix_agent, :session_titles, false)
 
     SystemsRuntime.PersistentTerm.put({Metering, :test_pid}, SystemsRuntime.Proc.self())

@@ -139,8 +139,8 @@ test "signed media: station files never mint even on a native host" {
   h.cmd(mx(ChatMoreCmd::LoadMedia(src)))
   h.cmd(mx(ChatMoreCmd::LoadMediaRange(src, 0L, 8L)))
   debug_assert(h.sent.length() == before, "no network")
-  debug_assert(h.core.media(src) is MediaRead::MediaFailed("station_mesh_unavailable"), "whole refused")
-  debug_assert(h.core.media_span_read(src, 0L) is MediaRead::MediaFailed("station_mesh_unavailable"), "span refused")
+  debug_assert(h.core.media(src) is MediaRead::MediaFailed("not_found"), "whole refused")
+  debug_assert(h.core.media_span_read(src, 0L) is MediaRead::MediaFailed("not_found"), "span refused")
 }
 
 test "signed media: storage refusals and transport errors proxy once and cool down" {

@@ -64,7 +64,7 @@ pub enum MiniAppCmd {
 
 // What a Mini Apps request's answer is for.
 enum MiniReq {
-  List(String)
+  List(String, Int, Bool)
   // (workspace, app)
   Detail(String, String)
   LinkRead(String, String)
@@ -155,6 +155,7 @@ pub enum MiniAppLinkStatus {
 }
 
 struct MiniAppsState {
+  mut mutation_seq : Int
   mut workspace : String
   mut open : Bool
   mut apps : Array[comma_protocol::MiniApp]
@@ -195,6 +196,7 @@ struct MiniAppsState {
 
 fn new_mini_apps() -> MiniAppsState {
   MiniAppsState::{
+    mutation_seq: 0,
     workspace: "",
     open: false,
     apps: [],
@@ -562,7 +564,13 @@ fn Core::on_mini_http(self : Core, gen : Int, req : MiniReq, r : HttpResult, tim
   }
   let got = self.mini_answer(r, timed_out, any_status)
   match req {
-    MiniReq::List(ws) => self.on_mini_list(ws, json_of(got))
+    MiniReq::List(ws, seq, replacement) => {
+      if seq == self.mini.mutation_seq { self.on_mini_list(ws, json_of(got)) }
+      // Only a timed-out replacement gets one retry. A newer read changes the sequence.
+      if replacement && timed_out && seq == self.mini.mutation_seq && self.mini.open {
+        let _ = self.set_timer(Timer::MiniListRetry(gen, seq), 1000L)
+      }
+    }
     MiniReq::Detail(ws, app) => self.on_mini_detail(ws, app, json_of(got))
     MiniReq::LinkRead(ws, app) => self.on_mini_link_read(ws, app, json_of(got))
     MiniReq::Open(key) => self.on_mini_open(key, json_of(got))
@@ -724,6 +732,7 @@ fn Core::mini_workspace(self : Core) -> Unit {
   let ws = self.current_workspace.unwrap_or("")
   if ws != self.mini.workspace {
     let s = self.mini
+    s.mutation_seq += 1
     s.workspace = ws
     s.apps = []
     s.loaded = false
@@ -741,7 +750,14 @@ fn Core::request_mini_list(self : Core) -> Unit {
   if s.loading || s.workspace == "" {
     return
   }
-  s.loading = self.mini_json("GET", comma_protocol::mini_apps_path(s.workspace), None, MiniReq::List(s.workspace))
+  if !s.loaded && self.snapshot(snapshot_key(s.workspace, "apps", "")) is Some(v) &&
+    comma_protocol::decode_mini_app_list(v, "$") is Ok(apps) {
+    s.apps = apps
+    s.loaded = true
+  }
+  s.mutation_seq += 1
+  s.loading = self.promote_list("apps", Pending::Mini(self.lease_gen(), MiniReq::List(s.workspace, s.mutation_seq, false))) ||
+    self.mini_json("GET", comma_protocol::mini_apps_path(s.workspace), None, MiniReq::List(s.workspace, s.mutation_seq, false))
 }
 
 fn Core::request_mini_detail(self : Core, app : String) -> Unit {
@@ -789,13 +805,22 @@ fn Core::on_mini_list(self : Core, ws : String, r : Result[json::Json, comma_pro
     Ok(v) =>
     match comma_protocol::decode_mini_app_list(v, "$") {
       Ok(apps) => {
+        self.keep_app_list(ws, apps)
         s.apps = apps
         s.loaded = true
         s.error = None
       }
       Err(_) => s.error = Some("bad_response")
     }
-    Err(e) => s.error = Some(e.code)
+    Err(e) => {
+      if access_lost(e) {
+        self.save_snapshot(snapshot_key(ws, "apps", ""), None)
+        s.apps = []
+        s.details.clear()
+        s.loaded = false
+      }
+      s.error = Some(e.code)
+    }
   }
 }
 
@@ -849,24 +874,50 @@ fn Core::on_mini_link_read(self : Core, ws : String, app : String, r : Result[js
   }
 }
 
+// Replace or remove one row. Only a foreground list can add a newly created app.
+fn changed_apps(rows : Array[comma_protocol::MiniApp], id : String, change : Option[comma_protocol::MiniApp], insert : Bool) -> Array[comma_protocol::MiniApp] {
+  let next : Array[comma_protocol::MiniApp] = []
+  let mut found = false
+  for a in rows {
+    if a.id != id { next.push(a); continue }
+    found = true
+    if change is Some(app) { next.push(app) }
+  }
+  if insert && !found && change is Some(app) { next.insert(0, app) }
+  next
+}
+
+fn Core::commit_app_list(self : Core, app_id : String, change : Option[comma_protocol::MiniApp]) -> Unit {
+  let s = self.mini
+  let was_loading = s.loading
+  s.mutation_seq += 1
+  s.loading = false
+  s.apps = changed_apps(s.apps, app_id, change, true)
+  for id in self.ahead.flights.keys() {
+    if self.pending.get(id) is Some(Pending::AheadList(_, _, _, "apps")) {
+      self.ahead.flights.remove(id)
+      self.cancel_request(id)
+    }
+  }
+  // Replace an invalidated read without restoring the snapshot we just changed.
+  if was_loading {
+    s.loading = self.mini_json("GET", comma_protocol::mini_apps_path(s.workspace), None, MiniReq::List(s.workspace, s.mutation_seq, true))
+  }
+  // A session can open from a task before Apps has ever read the list.
+  let apps = if s.loaded { s.apps } else {
+    let key = snapshot_key(s.workspace, "apps", "")
+    if self.snapshot(key, touch=false) is Some(v) && comma_protocol::decode_mini_app_list(v, "$") is Ok(rows) {
+      changed_apps(rows, app_id, change, false)
+    } else { return }
+  }
+  self.keep_app_list(s.workspace, apps)
+}
+
 // The app as the server answered it: every list and settings page of the Workspace shows it (`#applyApp`).
 fn Core::apply_mini_app(self : Core, ws : String, app : comma_protocol::MiniApp) -> Unit {
   let s = self.mini
-  if ws != s.workspace {
-    return
-  }
-  let mut found = false
-  for a in s.apps {
-    if a.id == app.id {
-      found = true
-    }
-  }
-  // (a new app comes first)
-  let next : Array[comma_protocol::MiniApp] = if found { [] } else { [app] }
-  for a in s.apps {
-    next.push(if a.id == app.id { app } else { a })
-  }
-  s.apps = next
+  if ws != s.workspace { return }
+  self.commit_app_list(app.id, Some(app))
   match s.details.get(app.id) {
     Some(d) => s.details.set(app.id, MiniAppDetail::{ ..d, status: "ready", app: Some(app) })
     None => ()
@@ -876,13 +927,7 @@ fn Core::apply_mini_app(self : Core, ws : String, app : comma_protocol::MiniApp)
 // The app left the Workspace (deleted or removed): `#gone`.
 fn Core::mini_app_gone(self : Core, app : String) -> Unit {
   let s = self.mini
-  let next : Array[comma_protocol::MiniApp] = []
-  for a in s.apps {
-    if a.id != app {
-      next.push(a)
-    }
-  }
-  s.apps = next
+  self.commit_app_list(app, None)
   match s.details.get(app) {
     Some(_) => s.details.set(app, MiniAppDetail::{ status: "missing", app: None, versions: [], link: None, error: None })
     None => ()

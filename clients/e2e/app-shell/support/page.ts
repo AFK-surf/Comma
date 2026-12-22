@@ -45,6 +45,10 @@ import {
 } from "./frames";
 import { beginRecord, endRecord } from "./record";
 import { seedFor, workerSeedParameter } from "./random";
+import {
+  acquireFixtureBrowserReset,
+  releaseFixtureBrowserReset,
+} from "./tester-harness";
 import { worldRequestParameter } from "../../ui-runtime/realm-names";
 import { externalFiles } from "../fixtures/external-files";
 import {
@@ -2060,6 +2064,10 @@ export function useFixture(
   pageServers = typeof options.world === "object" ? options.world.servers : undefined;
   fakeMediaSources = options.media;
   pageInit = options.pageInit;
+  // useFixture()'s beforeEach runs a superset browser reset (resetBrowser);
+  // tell tester-harness to skip its duplicate reset while this suite runs.
+  beforeAll(acquireFixtureBrowserReset);
+  afterAll(releaseFixtureBrowserReset);
   // Before any test, the fixture renders once at each `warmUp` URL (or as its
   // steps drive it) with page time running until nothing loads. The modules
   // it loaded lazily after its mount (a highlighter, a math or diagram

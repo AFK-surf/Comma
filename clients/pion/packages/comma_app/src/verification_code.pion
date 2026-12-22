@@ -1,0 +1,440 @@
+// The verification codes in an agent's words (inline-verification-code/InlineVerificationCode.tsx and its css): each
+// is a word of its sentence on a quiet ground, pressed to copy. The sentence holds a box as wide as the word (a run
+// drawing nothing, whose text is the code: what is selected and copied has no space), and the word is a button over
+// it, so nothing it does lays the sentence out again.
+
+// A message's codes, for the words it holds: the model its presses go to, its id, what it carries.
+struct CodeScope {
+  model : comma_app_state::AppModel
+  id : String
+  mark : comma_app_state::ProactiveMark
+}
+
+let code_scope : ui::Context[Option[CodeScope]] = ui::Context::new(fn() { None })
+
+///|
+/// Tells the words made in `v` what message they are of, where it is a proactive one: its codes are pressed there and
+/// its use has a receipt. Call it before they are made.
+pub fn proactive_scope(v : view::View, model : comma_app_state::AppModel, m : comma_app_state::Message) -> Unit {
+  match m.proactive() {
+    Some(mark) => code_scope.provide_is(v, Some(CodeScope::{ model, id: m.id, mark }))
+    None => ()
+  }
+}
+
+// `m` without what is not drawn of it.
+fn drawn_message(m : comma_app_state::Message) -> comma_app_state::Message {
+  if m.proactive() is None {
+    return m
+  }
+  let parts : Array[comma_app_state::Part] = []
+  for i in 1..<m.parts.length() {
+    parts.push(m.parts[i])
+  }
+  comma_app_state::Message::{ ..m, parts }
+}
+
+// (`isExternalUrl`: an http(s) address; the app has no pages of its own at one)
+fn is_external_url(href : String) -> Bool {
+  let at = ascii_lower(href)
+  at.starts_with("http://") || at.starts_with("https://")
+}
+
+// The link `href` pressed in the words `v`: opened, and told of where they are a proactive message's.
+fn open_message_link(v : view::View, model : Option[comma_app_state::AppModel], href : String) -> Unit {
+  open_link_url(model, href)
+  match (model, code_scope.untracked(v)) {
+    (Some(_), Some(cs)) if cs.mark.receipt && is_external_url(href) =>
+    cs.model.ask_work(comma_app_state::WorkCmd::ProactiveUsed(cs.id, "link_opened"))
+    _ => ()
+  }
+}
+
+// --- the words' runs --------------------------------------------------------------------------------------------------
+
+// (COPIED_MS: how long "Copied" stands in the digits' place)
+let code_copied_ms : Double = 1200.0
+
+// (`.comma-verification-code-second { margin-left: 0.28em }`)
+let code_half_gap_em : Double = 0.28
+
+// (`.comma-verification-code { margin: -1px …; padding: 1px … }`)
+let code_pad_y : Double = 1.0
+
+// (`:active { transform: scale(0.96) }`)
+let code_press_scale : Double = 0.96
+
+// (`:focus-visible { box-shadow: 0 0 0 1.5px }`)
+let code_ring_width : Double = 1.5
+
+// (`DRAG_PX`)
+let code_drag : Double = 5.0
+
+// How far past its edges a code's word is pressed, across and down (`::after { inset: -4px -3px }`, and with
+// `(pointer: coarse)` `-11px -6px`).
+fn code_reach() -> (Double, Double) {
+  match ui::pointing() {
+    ui::Pointing::Mouse => (3.0, 4.0)
+    ui::Pointing::Finger => (6.0, 11.0)
+  }
+}
+
+// A code's place in its words: from where until where in their text, and which.
+struct CodeAt {
+  from : Int
+  to : Int
+  code : comma_app_state::MessageCode
+}
+
+// (6 digits read as 3 + 3 and 8 as 4 + 4; any other whole)
+fn code_halves(code : String) -> Array[String] {
+  let n = code.length()
+  if n == 6 || n == 8 {
+    [code.slice(0, n / 2).to_string(), code.slice(n / 2, n).to_string()]
+  } else {
+    [code]
+  }
+}
+
+// How wide the word of `c` is in words of `size` (its padding in, its margin not): as its digits or as what stands in
+// their place once copied, whichever is wider.
+fn code_width(c : comma_app_state::MessageCode, size : Double) -> Double {
+  let weight = if c.superseded { comma_tokens::weight_regular } else { comma_tokens::weight_medium }
+  let halves = code_halves(c.code)
+  let mut w = code_half_gap_em * size * (halves.length() - 1).to_double()
+  for h in halves {
+    w += ui::measure_text_width(h, size, weight=weight, style_bits=hostapi::style_tabular)
+  }
+  let said = ui::measure_text_width(msg("common_copied"), size, weight~)
+  (2.0 * comma_tokens::space_sm + if said > w { said } else { w }).ceil()
+}
+
+fn ascii_word_at(s : String, i : Int) -> Bool {
+  if i < 0 || i >= s.length() {
+    return false
+  }
+  let c = s.code_unit_at(i).to_int()
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+// The first in `s` from `from` of the ways of writing something in `lists`: where, how long, which list. The longest
+// at a place is it; one within a longer word or number is none.
+fn next_written(s : String, from : Int, lists : Array[Array[String]]) -> Option[(Int, Int, Int)] {
+  let mut found : Option[(Int, Int, Int)] = None
+  for k, forms in lists {
+    for w in forms {
+      let n = w.length()
+      if n == 0 {
+        continue
+      }
+      let mut i = from
+      while i + n <= s.length() {
+        if s.code_unit_at(i) == w.code_unit_at(0) && s.slice(i, i + n) == w.slice(0, n) &&
+        !(ascii_word_at(w, 0) && ascii_word_at(s, i - 1)) && !(ascii_word_at(w, n - 1) && ascii_word_at(s, i + n)) {
+          match found {
+            Some((at, len, _)) if at < i || (at == i && len >= n) => ()
+            _ => found = Some((i, n, k))
+          }
+          break
+        }
+        i += 1
+      }
+    }
+  }
+  found
+}
+
+// `runs` with each code of `codes` in them a box of its word's size, and where they are. A link's words stay its own.
+fn code_runs(runs : Array[text::Run], codes : Array[comma_app_state::MessageCode], size : Double) -> (Array[text::Run], Array[CodeAt]) {
+  let out : Array[text::Run] = []
+  let places : Array[CodeAt] = []
+  let written : Array[Array[String]] = []
+  for c in codes {
+    written.push(c.written)
+  }
+  let mut at = 0
+  let push = fn(r : text::Run) {
+    out.push(r)
+    at += utf16::len(r.text)
+  }
+  for r in runs {
+    if r.link != "" || r.drawing is Some(_) {
+      push(r)
+      continue
+    }
+    let mut from = 0
+    while true {
+      match next_written(r.text, from, written) {
+        None => break
+        Some((i, n, k)) => {
+          if i > from {
+            push(text::Run::{ ..r, text: r.text.slice(from, i).to_string() })
+          }
+          let c = codes[k]
+          let start = at
+          // (as tall as nothing: the line keeps its own height, `margin-block: -1px` over `padding-block: 1px`)
+          let room = text::InlineDrawing::{ width: (code_width(c, size) + comma_tokens::space_xxs) / size, height: 0.0, baseline: 0.0, paths: [], words: [] }
+          push(text::span(c.code, drawing=Some(room)))
+          places.push(CodeAt::{ from: start, to: at, code: c })
+          from = i + n
+        }
+      }
+    }
+    if from == 0 {
+      push(r)
+    } else if from < r.text.length() {
+      push(text::Run::{ ..r, text: r.text.slice(from, r.text.length()).to_string() })
+    }
+  }
+  (out, places)
+}
+
+// How far lower than digits alone the words of `runs`, set as `set`, stand on their line: words with Chinese in them are
+// set by the taller of its font and Inter.
+fn digits_drop(runs : Array[text::Run], set : view::WordsLook) -> Double {
+  for r in runs {
+    let mut i = 0
+    while i < r.text.length() {
+      let (cp, step) = duv_utf8_at(r.text, i)
+      i += step
+      if cp >= 0x2E80 {
+        let m = FixedArray::make(6, -1.0)
+        hostapi::font_metrics(set.size, set.weight, 0, m)
+        let more = fn(a : Double, b : Double) { (if a > b { a } else { b }) / set.size }
+        return ui::line_baseline(set.line, size=set.size, weight=set.weight, em=(more(m[0], m[3]), more(m[1], m[4]))) - ui::line_baseline(set.line, size=set.size, weight=set.weight)
+      }
+    }
+  }
+  0.0
+}
+
+// `cells` as their codes are drawn in words of `size` in `v`: what a column is measured by.
+fn code_cells(v : view::View, cells : Array[Array[text::Run]], size : Double) -> Array[Array[text::Run]] {
+  match code_scope.untracked(v) {
+    Some(cs) if cs.mark.codes.length() > 0 => {
+      let out : Array[Array[text::Run]] = []
+      for runs in cells {
+        out.push(code_runs(runs, cs.mark.codes, size).0)
+      }
+      out
+    }
+    _ => cells
+  }
+}
+
+// --- where a code's word is pressed -----------------------------------------------------------------------------------
+
+// Whether two rects, each by its corners (x0, y0, x1, y1), have a part in common.
+fn corners_meet(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+// `areas` less `hole`.
+fn less_corners(areas : Array[(Double, Double, Double, Double)], hole : (Double, Double, Double, Double)) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for a in areas {
+    if !corners_meet(a, hole) {
+      out.push(a)
+      continue
+    }
+    let top = if hole.1 > a.1 { hole.1 } else { a.1 }
+    let foot = if hole.3 < a.3 { hole.3 } else { a.3 }
+    if top > a.1 {
+      out.push((a.0, a.1, a.2, top))
+    }
+    if hole.0 > a.0 {
+      out.push((a.0, top, hole.0, foot))
+    }
+    if hole.2 < a.2 {
+      out.push((hole.2, top, a.2, foot))
+    }
+    if foot < a.3 {
+      out.push((a.0, foot, a.2, a.3))
+    }
+  }
+  out
+}
+
+// Where the links of `runs` are in their text: from where until where each.
+fn link_spans(runs : Array[text::Run]) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  let mut at = 0
+  let mut last = ""
+  for r in runs {
+    let end = at + utf16::len(r.text)
+    if r.link != "" {
+      if r.link == last && out.length() > 0 {
+        out[out.length() - 1] = (out[out.length() - 1].0, end)
+      } else {
+        out.push((at, end))
+      }
+    }
+    last = r.link
+    at = end
+  }
+  out
+}
+
+// Where the words `words`, laid out as big as `(w, h)` in lines of `line`, draw their text from `from` until `to` within
+// `near`, line by line: what runs over several lines is halved until each half is on one, only as far as it is near.
+fn drawn_near(words : view::View, from : Int, to : Int, w : Double, h : Double, line : Double, near : (Double, Double, Double, Double), out : Array[(Double, Double, Double, Double)]) -> Unit {
+  let (x, y, pw, ph) = match ui::runs_piece(words, from, to)(w, h) { Some(p) => p; None => return }
+  let box = (x, y, x + pw, y + ph)
+  if !corners_meet(box, near) {
+    return
+  }
+  if ph < 1.5 * line || to - from < 2 {
+    out.push(box)
+    return
+  }
+  let mid = (from + to) / 2
+  drawn_near(words, from, mid, w, h, line, near, out)
+  drawn_near(words, mid, to, w, h, line, near, out)
+}
+
+// --- a code's word ----------------------------------------------------------------------------------------------------
+
+// The word of the code at `at` over its place in the words `words`, a child of `parent` as they are, set as `set`.
+// `links`: where theirs are in their text; `drop`: how far lower than digits alone they stand (digits_drop). The
+// button is as big as it is pressed, the word it shows within it.
+fn code_word_node(parent : view::View, words : view::View, at : CodeAt, cs : CodeScope, set : view::WordsLook, links : Array[(Int, Int)], drop : Double) -> Unit {
+  let c = at.code
+  let size = set.size
+  let copied = signals::signal(false)
+  let attempt = signals::ref_new(0)
+  let me : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  // (each letter apart, so that a reader spells it)
+  let letters : Array[String] = []
+  for i in 0..<c.code.length() {
+    letters.push(c.code.slice(i, i + 1).to_string())
+  }
+  let spelled = letters.join(" ")
+  let label = fn() -> String {
+    if copied.get() {
+      msg("common_copied")
+    } else {
+      msg(if c.superseded { "chat_code_copy_old" } else { "chat_code_copy" }, args=[("code", spelled)])
+    }
+  }
+  let copy = fn() {
+    // (let go that far from where it went down, it was dragged over, not pressed; a key or a reader has no such place)
+    if parent.tree.press_by_now() == Some(view::MenuBy::Pointer) {
+      let (x0, y0) = parent.window_down_point()
+      let (x, y) = parent.tree.key_point
+      if (x - x0) * (x - x0) + (y - y0) * (y - y0) >= code_drag * code_drag {
+        return
+      }
+    }
+    attempt.v += 1
+    let n = attempt.v
+    ui::clipboard_set_then(c.code, fn(ok : Bool) {
+      if ok && cs.mark.receipt {
+        cs.model.ask_work(comma_app_state::WorkCmd::ProactiveUsed(cs.id, "copied"))
+      }
+      // (gone meanwhile, or pressed again: the later press answers)
+      let b = match me.v { Some(b) if b.alive() && attempt.v == n => b; _ => return }
+      comma_ui::cause(fn() { copied.set(ok) })
+      if ok {
+        let _ = ui::after(b, code_copied_ms, fn() { if attempt.v == n { copied.set(false) } })
+      } else {
+        cs.model.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("chat_code_copy_failed_retry"), "", comma_app_state::NoticeTone::NoticeFailed)))
+      }
+    })
+  }
+  let piece = ui::runs_piece(words, at.from, at.to)
+  let place = parent.memo_by(fn() {
+    match words.laid_size_told() {
+      Some((w, h)) => piece(w, h)
+      None => None
+    }
+  }, fn(a, b) { a == b })
+  let made = comma_ui::plain_button_node(parent, label, copy, fn(b : view::View) -> Unit {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let said = comma_ui::eased_by(b, fn() { copied.get() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let swap = comma_ui::eased_by(b, fn() { copied.get() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let press = comma_ui::icon_press(b)
+    let ink = fn() {
+      let k = comma_ui::colors()
+      comma_ui::mix(k.utility_success_700, said.shown(b), if c.superseded { k.text_tertiary } else { k.text_primary })
+    }
+    // (as tall as a line of its words)
+    let height = set.line + 2.0 * code_pad_y
+    // (over its place in the line, in the line's middle: where the button starts in what holds the words)
+    let from = fn() {
+      match place() {
+        Some((x, y, _, h)) => {
+          let (rx, ry) = code_reach()
+          Some((x - rx, y + (h - height * b.words_scale()) / 2.0 - ry))
+        }
+        None => None
+      }
+    }
+    let _ = b
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .width(view::Live::By(fn() { Some(code_width(c, size) * b.words_scale() + 2.0 * code_reach().0) }))
+    .height(view::Live::By(fn() { Some(height * b.words_scale() + 2.0 * code_reach().1) }))
+    .padding(view::Live::By(fn() { let (rx, ry) = code_reach(); (rx, ry, rx, ry) }))
+    .offset(view::Live::By(fn() { from().unwrap_or((0.0, 0.0)) }))
+    // (not seen before the line is laid out)
+    .alpha(view::Live::By(fn() { if place() is Some(_) { 1.0 } else { 0.0 } }))
+    // (`.comma-verification-code ~ a { z-index: 1 }`: a link beside it is pressed where it is drawn)
+    .takes(fn(w : Double, h : Double, _at : Double) -> Array[(Double, Double, Double, Double)] {
+      let mut areas : Array[(Double, Double, Double, Double)] = [(0.0, 0.0, w, h)]
+      match from() {
+        Some((x, y)) => {
+          let (_, _, ww, wh) = words.placed_now()
+          let holes : Array[(Double, Double, Double, Double)] = []
+          for l in links {
+            drawn_near(words, l.0, l.1, ww, wh, set.line * b.words_scale(), (x, y, x + w, y + h), holes)
+          }
+          for o in holes {
+            areas = less_corners(areas, (o.0 - x, o.1 - y, o.2 - x, o.3 - y))
+          }
+        }
+        None => ()
+      }
+      areas
+    })
+    let _ = b.box(fn(chip : view::View) -> Unit {
+      let _ = chip
+      .fill()
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .radius(view::Live::Is(comma_tokens::radius_sm))
+      .ring(view::Live::By(fn() { if b.focus_shown() { (code_ring_width, 0.0, comma_ui::colors().text_tertiary) } else { (0.0, 0.0, 0L) } }))
+      .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 - (1.0 - code_press_scale) * press.shown(b) } }))
+      .ground(view::Live::By(fn() {
+        let k = comma_ui::colors()
+        let over = hand.shown(b)
+        let rest = if c.superseded { comma_ui::alpha(k.fg_quinary, over) } else { comma_ui::mix(k.fg_quinary, over, k.fg_senary) }
+        // (`color-mix(in srgb, var(--color-utility-success-200) 60%, transparent)`)
+        comma_ui::mix(comma_ui::alpha(k.utility_success_200, 0.6), said.shown(b), rest)
+      }))
+      let halves = code_halves(c.code)
+      let look = view::WordsLook::{ ..set, weight: if c.superseded { comma_tokens::weight_regular } else { comma_tokens::weight_medium }, wrap: false, tabular: Some(true) }
+      for i, h in halves {
+        let _ = chip.box(fn(w : view::View) -> Unit {
+          let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::Is(h), look~).ink(view::Live::By(ink)).alpha(view::Live::By(fn() { 1.0 - swap.shown(b) })).offset(view::Live::By(fn() { (0.0, drop * b.words_scale()) }))
+          if i > 0 {
+            let _ = w.margin(view::Live::By(fn() { (code_half_gap_em * size * b.words_scale(), 0.0, 0.0, 0.0) }))
+          }
+        })
+      }
+      // ("Copied" in the digits' place, in the same box)
+      chip.show(fn() { copied.get() || swap.shown(b) > 0.0 }, fn(w : view::View) -> Unit {
+        let _ = w
+        .over(view::Live::Is(true))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .points(view::Live::Is(false))
+        .alpha(view::Live::By(fn() { swap.shown(b) }))
+        let _ = w.box(fn(t : view::View) -> Unit {
+          let _ = t.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { msg("common_copied") }), look=view::WordsLook::{ ..look, tabular: None }).ink(view::Live::By(ink))
+        })
+      }, at_once=true)
+    })
+  }, hover_ground=false, rings=false)
+  me.v = Some(made)
+}

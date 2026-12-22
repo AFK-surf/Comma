@@ -1,0 +1,34 @@
+import "comma_ui"
+import "ui"
+
+// Tester measures each Latin glyph at half an em by default. Use the advances
+// of the stream fixture's Inter Variable 450, 13px text. Measured in Chromium
+// with one white-space:pre span per printable ASCII character, tracking off.
+// The text renderer applies tracking and lays out the full string itself.
+fn use_stream_font(t : ui::Tester) -> Unit {
+  let widths : Array[Int] = [
+    4, 3, 6, 8, 8, 13, 9, 4, 5, 4, 7, 9, 4, 6, 3, 5,
+    9, 5, 8, 8, 8, 8, 8, 8, 8, 8, 3, 3, 8, 8, 8, 7,
+    13, 9, 8, 10, 9, 7, 7, 10, 9, 3, 7, 8, 7, 11, 9, 10,
+    8, 10, 8, 8, 9, 9, 9, 13, 9, 9, 9, 5, 5, 4, 6, 6,
+    4, 8, 8, 8, 8, 8, 5, 8, 8, 3, 3, 7, 3, 11, 8, 8,
+    8, 8, 5, 7, 4, 8, 7, 11, 7, 7, 8, 6, 5, 5, 9,
+  ]
+  let em = FixedArray::make(95, 0.0)
+  for i, w in widths { em[i] = w.to_double() / 13.0 }
+  t.latin_advances(em, em)
+}
+
+// The painted markdown bubble enclosing the observed message, in both phases.
+fn bubble_rect(t : ui::Tester, words : String) -> (Double, Double, Double, Double, Bool) {
+  let text = drawn_rect(t, words)
+  if text.4 {
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().markdown_bg_message && d.alpha > 0.05 &&
+        d.x <= text.0 && d.y <= text.1 && d.x + d.w >= text.0 + text.2 && d.y + d.h >= text.1 + text.3 {
+        return (d.x, d.y, d.w, d.h, true)
+      }
+    }
+  }
+  (0.0, 0.0, 0.0, 0.0, false)
+}

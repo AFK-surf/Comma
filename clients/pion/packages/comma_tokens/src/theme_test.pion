@@ -84,3 +84,20 @@ test "retint preserves alpha, clamps lightness, and theme_from handles black/whi
     debug_assert(near(back, rgba), "round trip")
   }
 }
+
+test "dark floating surfaces stand apart from what they open over, at every theme lightness" {
+  for l in [theme_lightness_min, default_theme.l, theme_lightness_max] {
+    let d = colors_for(true, Theme::{ ..default_theme, l })
+    let above = fn(top : Int64, under : Int64, what : String) {
+      let (a, _, _) = rgb_oklch(top)
+      let (b, _, _) = rgb_oklch(under)
+      debug_assert(a > b + 0.012, what)
+    }
+    above(d.bg_popup_primary, d.main_panel_bg, "a popup over the panel")
+    above(d.bg_popup_secondary, d.main_panel_item_bg, "a menu over an item")
+    above(d.tooltip_bg, d.bg_popup_secondary, "a tooltip over a menu")
+    above(d.bg_quaternary, d.bg_popup_secondary, "a menu row's hover")
+    above(d.border_primary, d.bg_popup_secondary, "a menu's edge")
+    above(d.tooltip_border, d.tooltip_bg, "a tooltip's edge")
+  }
+}

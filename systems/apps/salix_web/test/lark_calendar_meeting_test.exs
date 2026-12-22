@@ -672,6 +672,50 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
     end
   end
 
+  defp slack_connect!(ctx) do
+    assert {:ok, _} =
+             CasRecord.create(Keys.ctl_im_connect(ctx.group_id, "slack-" <> ctx.group_id), %{
+               "tenant_id" => ctx.tenant_id,
+               "group_id" => ctx.group_id,
+               "connect_id" => "slack-" <> ctx.group_id,
+               "provider" => "slack",
+               "workspace_id" => "T1",
+               "bot_token" => "xoxb-test",
+               "oauth_completed_at" => 1
+             })
+  end
+
+  # The receiver runs again until every discovered person is served.
+  defp fire_personal!(plan) do
+    payload = Map.take(plan, ~w(group_id meeting_plan_id))
+
+    assert {:ok, :fired} =
+             Enum.reduce_while(1..5, nil, fn _, _ ->
+               case MeetingPersonalPublication.receive(payload,
+                      now: plan["preparation"]["card_at"]
+                    ) do
+                 {:ok, :continue} = result -> {:cont, result}
+                 result -> {:halt, result}
+               end
+             end)
+  end
+
+  # Saves advice for each person, sourced from their own identity.
+  defp advise!(plan, open_ids) do
+    assert {:ok, %{"connect_id" => connect_id}} = SalixMeet.PersonalPreparation.context(plan)
+
+    for open_id <- open_ids do
+      assert {:ok, %{"status" => "saved"}} =
+               SalixMeet.PersonalPreparation.submit(
+                 plan,
+                 connect_id,
+                 open_id,
+                 "Review the pricing page",
+                 %{"sources_label" => ["scope|#{connect_id}|@#{open_id}"]}
+               )
+    end
+  end
+
   test "a team calendar meeting is prepared and each attendee gets a private notice", ctx do
     start = div(SystemsClock.system_time(:millisecond), 1_000) + 3 * 60 * 60
     FakeLark.events([event("uid-standup_0", start)])
@@ -764,18 +808,8 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
                "operation" => "history"
              })
 
-    # The receiver runs again until every discovered person is served.
-    payload = %{"group_id" => ctx.group_id, "meeting_plan_id" => plan["meeting_plan_id"]}
-
-    assert {:ok, :fired} =
-             Enum.reduce_while(1..5, nil, fn _, _ ->
-               case MeetingPersonalPublication.receive(payload,
-                      now: plan["preparation"]["card_at"]
-                    ) do
-                 {:ok, :continue} = result -> {:cont, result}
-                 result -> {:halt, result}
-               end
-             end)
+    advise!(plan, ["ou_ann", "ou_bob"])
+    fire_personal!(plan)
 
     assert {:ok, conversation} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
 
@@ -799,6 +833,7 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
     assert Enum.all?(sent, &(&1.query["receive_id_type"] == "open_id"))
     assert Enum.sort(Enum.map(sent, & &1.body["receive_id"])) == ["ou_ann", "ou_bob"]
     assert Enum.all?(sent, &(&1.body["content"] =~ "Join meeting"))
+    assert Enum.all?(sent, &(&1.body["content"] =~ "Review the pricing page"))
   end
 
   test "without the shared notice no chat is needed and only personal notices go out", ctx do
@@ -835,6 +870,24 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
 
     assert MeetingPlan.system_track?(plan)
     assert plan["channel_notice"] == false
+
+    # A Slack bot too, and a setting saved before the choice between them existed.
+    slack_connect!(ctx)
+
+    Ecto.Adapters.SQL.query!(
+      SalixStore.Repo,
+      "UPDATE meeting_calendar_settings SET configuration = configuration - 'destination_confirmed_at' WHERE group_id = $1",
+      [ctx.group_id]
+    )
+
+    # Nobody has advice, and each attendee still gets the basic reminder. One
+    # of them says that notices can go to Slack.
+    fire_personal!(plan)
+    settle_until(fn -> length(FakeLark.sent()) == 2 end)
+    sent = FakeLark.sent()
+    assert Enum.sort(Enum.map(sent, & &1.body["receive_id"])) == ["ou_ann", "ou_bob"]
+    assert Enum.all?(sent, &(&1.body["content"] =~ "Join meeting"))
+    assert Enum.count(sent, &(&1.body["content"] =~ "can also go to Slack")) == 1
   end
 
   test "a meeting on two selected team calendars is prepared once", ctx do
@@ -905,7 +958,7 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
                  %{"account_id" => "app", "calendar_id" => @team_calendar}
                ],
                "preparation_lead_minutes" => 10,
-               "research_enabled" => false,
+               "research_enabled" => true,
                "personal_preparation" => true,
                "channel_notice" => true
              })
@@ -923,22 +976,29 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
     assert plan["publication_target"]["params"]["receive_id"] == @chat
     assert {:ok, ["ou_ann", "ou_bob"]} = LarkMeetingPersonalPreparation.roster(plan)
 
-    payload = %{"group_id" => ctx.group_id, "meeting_plan_id" => plan["meeting_plan_id"]}
+    # Only the attendee with advice is reminded beside the shared notice.
+    advise!(plan, ["ou_ann"])
+    fire_personal!(plan)
 
-    assert {:ok, :fired} =
-             Enum.reduce_while(1..5, nil, fn _, _ ->
-               case MeetingPersonalPublication.receive(payload,
-                      now: plan["preparation"]["card_at"]
-                    ) do
-                 {:ok, :continue} = result -> {:cont, result}
-                 result -> {:halt, result}
-               end
-             end)
+    settle_until(fn -> FakeLark.sent() != [] end)
+    SystemsClock.settle()
+    assert [sent] = FakeLark.sent()
+    assert sent.query["receive_id_type"] == "open_id"
+    assert sent.body["receive_id"] == "ou_ann"
+    assert sent.body["content"] =~ "Review the pricing page"
 
-    settle_until(fn -> length(FakeLark.sent()) == 2 end)
-    sent = FakeLark.sent()
-    assert Enum.all?(sent, &(&1.query["receive_id_type"] == "open_id"))
-    assert Enum.sort(Enum.map(sent, & &1.body["receive_id"])) == ["ou_ann", "ou_bob"]
+    identity = [
+      ctx.group_id,
+      plan["meeting_plan_id"],
+      plan["preparation"]["dispatch_revision"]
+    ]
+
+    assert %{rows: [["ou_ann", "queued"], ["ou_bob", "skipped"]]} =
+             Ecto.Adapters.SQL.query!(
+               SalixStore.Repo,
+               "SELECT user_id, delivery_status FROM meeting_personal_recipients WHERE group_id = $1 AND meeting_plan_id = $2 AND dispatch_revision = $3 ORDER BY user_id",
+               identity
+             )
   end
 
   test "members' calendars are read with each sign-in and their meetings remind current attendees",
@@ -1072,16 +1132,7 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
 
   test "with a Slack bot too and nobody's choice, the Router asks and one notice says so once",
        ctx do
-    assert {:ok, _} =
-             CasRecord.create(Keys.ctl_im_connect(ctx.group_id, "slack-" <> ctx.group_id), %{
-               "tenant_id" => ctx.tenant_id,
-               "group_id" => ctx.group_id,
-               "connect_id" => "slack-" <> ctx.group_id,
-               "provider" => "slack",
-               "workspace_id" => "T1",
-               "bot_token" => "xoxb-test",
-               "oauth_completed_at" => 1
-             })
+    slack_connect!(ctx)
 
     # A setting saved before the choice existed.
     assert {:ok, _} =

@@ -128,6 +128,7 @@ pub enum ReplyWait {
 }
 
 pub struct ChatView {
+  pub hosted : Bool
   pub conversation_id : String
   pub group_id : String
   pub title : String
@@ -240,6 +241,7 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
         None => ()
       }
       Some(ChatView::{
+        hosted: comma_protocol::is_station_hosted_task_id(c.conversation_id),
         conversation_id: c.conversation_id,
         group_id: c.group_id,
         title: c.title,

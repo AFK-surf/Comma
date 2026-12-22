@@ -45,6 +45,27 @@ defmodule CommaWeb.ProactiveOtpFastPath do
   def threshold_bp, do: @threshold_bp
 
   @doc """
+  Builds the inline `verification_code` payload for a `:direct_code` text block
+  when `item` yields one unambiguous code present in `text`. Returns `nil`
+  (fail closed) otherwise.
+  """
+  def verification_code_payload(item, text) when is_map(item) and is_binary(text) do
+    with {:ok, code} <- extract_unique_code(item),
+         true <- SalixIM.ConversationMessage.contains_verification_code?(text, code) do
+      service = verification_code_service(item, code)
+
+      %{"code" => code}
+      |> then(fn map ->
+        if is_binary(service) and service != "", do: Map.put(map, "service", service), else: map
+      end)
+    else
+      _ -> nil
+    end
+  end
+
+  def verification_code_payload(_item, _text), do: nil
+
+  @doc """
   Classifies a verification-code matter's age against the shared 10-minute
   freshness window (`:fresh`, `:expired`, or `:unknown`).
   """
@@ -249,7 +270,12 @@ defmodule CommaWeb.ProactiveOtpFastPath do
     }
   end
 
-  defp service_label(matter) do
+  @doc false
+  def service_label(matter) do
+    sender_service_label(matter) || clean_title_label(matter["title"])
+  end
+
+  defp sender_service_label(matter) do
     from_quote =
       case matter["record"] do
         %{quote: %{"author" => author}} when is_binary(author) -> clean_sender(author)
@@ -262,7 +288,36 @@ defmodule CommaWeb.ProactiveOtpFastPath do
         _ -> nil
       end
 
-    from_quote || from_facts || sender_from_context(matter) || clean_title_label(matter["title"])
+    from_quote || from_facts || sender_from_context(matter)
+  end
+
+  defp verification_code_service(item, code) do
+    raw =
+      case sender_service_label(item) do
+        nil -> clean_title_label(item["title"])
+        label -> label
+      end
+
+    case raw do
+      label when is_binary(label) ->
+        trimmed = String.trim(label)
+
+        if trimmed == "" or service_leaks_code?(trimmed, code),
+          do: nil,
+          else: trimmed
+
+      _ ->
+        nil
+    end
+  end
+
+  defp service_leaks_code?(label, code) when is_binary(label) and is_binary(code) do
+    norm_code = normalize_code_chars(code)
+    norm_code != "" and String.contains?(normalize_code_chars(label), norm_code)
+  end
+
+  defp normalize_code_chars(value) when is_binary(value) do
+    value |> String.replace(~r/[\s-]+/u, "") |> String.downcase()
   end
 
   defp sender_from_context(matter) do

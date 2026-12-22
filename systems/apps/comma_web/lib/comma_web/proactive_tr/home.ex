@@ -5,7 +5,7 @@ defmodule CommaWeb.ProactiveTr.Home do
   """
   alias Comma.ProactiveDrafts
   alias Comma.Proactivity.Availability
-  alias CommaWeb.{ProactiveAnchorRead, ProactiveDraftReaper, ProactiveLocalDocs}
+  alias CommaWeb.{HomeMail, ProactiveAnchorRead, ProactiveDraftReaper, ProactiveLocalDocs}
   alias CommaWeb.ProactiveTr.Drafts
   alias SalixIM.{ConversationServer, Conversations, MailInteraction, ProactiveScope}
   alias CommaProduct.Telemetry
@@ -17,7 +17,7 @@ defmodule CommaWeb.ProactiveTr.Home do
       |> Enum.uniq()
 
     with [_ | _] <- keys,
-         {:ok, conv} <- Conversations.get_group_conversation_record(scope.group, scope.home) do
+         {:ok, conv} <- conversation(scope) do
       Enum.any?(keys, &MailInteraction.scope_muted_or_brief_only?(conv, scope.owner_id, &1))
     else
       _ -> false
@@ -70,8 +70,12 @@ defmodule CommaWeb.ProactiveTr.Home do
     end
   end
 
+  defp conversation(%{conversation: %{} = conv}), do: {:ok, conv}
+
+  defp conversation(c), do: Conversations.get_group_conversation_record(c.group, c.home)
+
   defp entries(c) do
-    case Conversations.get_group_conversation_record(c.group, c.home) do
+    case conversation(c) do
       {:ok, conv} -> MailInteraction.tr_entries(conv)
       _ -> %{}
     end
@@ -402,32 +406,39 @@ defmodule CommaWeb.ProactiveTr.Home do
     request_id = receipt["delegate_request_id"]
     router = scope.workspace["router_agent_id"]
 
-    case ports.tasks.lookup.(scope.group, request_id) do
-      {:ok, %{"conversation_id" => task_id}} when is_binary(task_id) ->
+    case HomeMail.idempotent_create_task(
+           scope.group,
+           request_id,
+           fn ->
+             with :ok <- Availability.check_lane_tr(scope.owner_id),
+                  {:ok, row} <- if(is_function(recheck, 0), do: recheck.(), else: {:ok, row}),
+                  :ok <- Availability.check_lane_tr(scope.owner_id),
+                  :ok <-
+                    if(receipt["lane"] == "R" and is_nil(row),
+                      do: {:error, :draft_unavailable},
+                      else: :ok
+                    ) do
+               with {:ok, attrs} <- task_attrs(scope, root, value, row, target, request_id, ports),
+                    :ok <- Availability.check_lane_tr(scope.owner_id),
+                    {:ok, %{"conversation_id" => task_id}} when is_binary(task_id) <-
+                      ports.tasks.create.(scope.group, router, attrs, %{
+                        requester_user_id: scope.owner_id
+                      }) do
+                 finish(scope, root, task_id, receipt, recovered?)
+               else
+                 {:error, :proactivity_unavailable} -> {:error, :proactivity_unavailable}
+                 {:error, reason} -> {:error, {:task_unavailable, reason}}
+                 _ -> {:error, {:task_unavailable, :unknown}}
+               end
+             end
+           end,
+           lookup: ports.tasks.lookup
+         ) do
+      {:ok, {:recovered, task_id}} ->
         finish(scope, root, task_id, receipt, true)
 
-      {:ok, %{"disposition" => "not_created"}} ->
-        with :ok <- Availability.check_lane_tr(scope.owner_id),
-             {:ok, row} <- if(is_function(recheck, 0), do: recheck.(), else: {:ok, row}),
-             :ok <- Availability.check_lane_tr(scope.owner_id),
-             :ok <-
-               if(receipt["lane"] == "R" and is_nil(row),
-                 do: {:error, :draft_unavailable},
-                 else: :ok
-               ) do
-          with {:ok, attrs} <- task_attrs(scope, root, value, row, target, request_id, ports),
-               :ok <- Availability.check_lane_tr(scope.owner_id),
-               {:ok, %{"conversation_id" => task_id}} when is_binary(task_id) <-
-                 ports.tasks.create.(scope.group, router, attrs, %{
-                   requester_user_id: scope.owner_id
-                 }) do
-            finish(scope, root, task_id, receipt, recovered?)
-          else
-            {:error, :proactivity_unavailable} -> {:error, :proactivity_unavailable}
-            {:error, reason} -> {:error, {:task_unavailable, reason}}
-            _ -> {:error, {:task_unavailable, :unknown}}
-          end
-        end
+      {:create, result} ->
+        result
 
       _ ->
         {:error, {:task_unavailable, :lookup}}

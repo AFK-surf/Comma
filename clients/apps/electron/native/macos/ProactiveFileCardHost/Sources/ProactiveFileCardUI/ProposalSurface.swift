@@ -213,10 +213,10 @@ struct SurfacePalette {
     )
 
     static let dark = SurfacePalette(
-        dark: true, plate: hex(0x18191B), border: hex(0x333538), hairline: hex(0x26282B),
+        dark: true, plate: hex(0x18191B), border: hex(0x393B3F), hairline: hex(0x26282B),
         ink: hex(0xF6F6F7), sub: hex(0xD0D1D3), faint: hex(0xA3A5A9), quaternary: hex(0xA3A5A9),
         hover: hex(0x26282B), iconHover: hex(0x212326),
-        menuPlate: hex(0x26282B), menuBorder: hex(0x333538), menuHover: hex(0x333538), menuInk: hex(0xD0D1D3),
+        menuPlate: hex(0x2C2E31), menuBorder: hex(0x393B3F), menuHover: hex(0x393B3F), menuInk: hex(0xD0D1D3),
         menuIconHover: hex(0xD0D1D3),
         success: hex(0x17B26A), warning: hex(0xFDB022), error: hex(0xF97066),
         mdText: hex(0xF6F6F7), mdMessage: hex(0x333538), mdTool: hex(0x18191B), mdTable: hex(0x333538),
@@ -225,7 +225,7 @@ struct SurfacePalette {
         primaryEdgeHover: hex(0x092FC0), primaryInk: hex(0xFFFFFF),
         secondaryFill: hex(0x18191B), secondaryFillHover: hex(0x18191B), secondaryEdge: hex(0x333538),
         secondaryInk: hex(0xD0D1D3),
-        tertiaryFillHover: hex(0x26282B), tertiaryInk: hex(0xA3A5A9), tertiaryInkHover: hex(0xECEDEE),
+        tertiaryFillHover: hex(0x2C2E31), tertiaryInk: hex(0xA3A5A9), tertiaryInkHover: hex(0xECEDEE),
         disabledFill: hex(0x26282B), disabledEdge: hex(0x26282B), disabledInk: hex(0x7E8185),
         floating: [
             ShadowSpec(color: rgba(0x0000008F), radius: 20, y: 18), ShadowSpec(color: rgba(0x00000066), radius: 8, y: 6),

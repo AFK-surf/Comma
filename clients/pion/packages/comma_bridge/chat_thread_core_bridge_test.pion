@@ -46,7 +46,7 @@ test "senders: a Task's delegator is its Router, its other agent a Worker, anoth
   ]), "user-lin", false)
   debug_assert(home[0].role == "self" && home[1].role == "router", "Home")
   // (the thread's rows never name the Router by its role)
-  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let msgs = thread_of(Some(v))
   debug_assert(msgs[1].from == comma_app_state::ASSISTANT_BRAND_NAME, "the Router by its name: \{msgs[1].from}")
 }
@@ -57,7 +57,7 @@ test "#9: a question_answer block's summary is never a second bubble; the person
     "{\"message_id\":\"a1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"current\",\"content\":[{\"type\":\"text\",\"text\":\"Ship it now.\"},{\"type\":\"question_answer\",\"question_message_id\":\"q1\",\"choice_ids\":[\"now\"],\"summary\":\"Now\"}]}",
     "{\"message_id\":\"s1\",\"kind\":\"message\",\"actor_type\":\"system\",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"q1\",\"choice_ids\":[\"now\"],\"summary\":\"Now\"}]}",
   ])
-  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let msgs = thread_of(Some(v))
   let mut summaries = 0
   for m in msgs {
@@ -88,7 +88,7 @@ test "#14: a reply rooted at or answering a hidden Task watch message roots and 
   debug_assert(ss.length() == 3, "the watch notices are no one's rows: \{ss.length()}")
   debug_assert(ss[0].message == "r1" && ss[0].root == "r1", "the brief roots its own thread: \{ss[0].root}")
   debug_assert(ss[1].root == "r1" && ss[2].root == "r1", "the reports root at the brief: \{ss[1].root} \{ss[2].root}")
-  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let links = chat_replies_of_view(v)
   debug_assert(links.length() == 2, "the brief answers nothing shown: \{links.length()}")
   debug_assert(links[0].message == "w1" && links[0].reply_to == "r1" && links[0].thread_root == "r1", "w1 answers the brief")
@@ -100,10 +100,10 @@ test "a station-hosted Task's message files are marked its station's, a Comma Ta
     "{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"file\",\"file_name\":\"clip.mp4\",\"mime_type\":\"video/mp4\"}]}",
   ])
   let view_of = fn(conv : String) {
-    comma_core::ChatView::{ conversation_id: conv, group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+    comma_core::ChatView::{ hosted: conv == "station:device1:task1", conversation_id: conv, group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   }
   let station = chat_files_of_view(view_of("station:device1:task1"))
-  debug_assert(station.length() == 1 && station[0].hosted, "the station's: no download on its card")
+  debug_assert(station.length() == 1 && station[0].hosted, "keeps the hosted flag")
   let comma = chat_files_of_view(view_of("t1"))
   debug_assert(comma.length() == 1 && !comma[0].hosted, "Comma's server's")
 }
@@ -124,7 +124,7 @@ test "attachment cards keep an agent file's slot, extensionless MIME and blob si
   let rows = ctb_rows([
     "{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"text\",\"text\":\"Result\"},{\"type\":\"file\",\"file_name\":\"shot\",\"mime_type\":\"image/png\",\"workspace_path\":\"/uploads/shot\",\"size_bytes\":42},{\"type\":\"file\",\"workspace_path\":\"/uploads/large.png\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10000001}}]}",
   ])
-  let v = comma_core::ChatView::{ conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let files = chat_files_of_view(v)
   debug_assert(files.length() == 2 && files[0].name == "shot" && files[0].mime == "image/png" && files[0].size == 42L, "the extensionless image's metadata")
   debug_assert(comma_app_state::chat_file_key(files[0]) == "att:m1:1", "the message slot wins over the path")
@@ -135,7 +135,7 @@ test "an image's title names it, and an ineligible one stays a file card on its 
   let rows = ctb_rows([
     "{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"image\",\"title\":\"chart.png\",\"mime_type\":\"image/png\",\"size\":42},{\"type\":\"image\",\"title\":\"empty.png\",\"mime_type\":\"image/png\",\"size\":0,\"workspace_path\":\"/uploads/empty.png\"},{\"type\":\"image\",\"file_name\":\"blob.png\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":0}},{\"type\":\"image\",\"title\":\"diagram.svg\",\"mime_type\":\"image/svg+xml\",\"workspace_path\":\"/uploads/diagram.png\"}]}",
   ])
-  let v = comma_core::ChatView::{ conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let files = chat_files_of_view(v)
   debug_assert(files.length() == 4, "four attachments: \{files.length()}")
   debug_assert(files[0].name == "chart.png" && comma_app_state::chat_file_previews_as_image(files[0]), "the title names an inline image")
@@ -150,7 +150,7 @@ test "an attachment's name and type come from its last path segment, never a dir
   let rows = ctb_rows([
     "{\"message_id\":\"m2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"image\",\"file_name\":\"/dir/.png\"},{\"type\":\"image\",\"file_name\":\"/dir.png/README\"},{\"type\":\"image\",\"mime_type\":\"image/png\"},{\"type\":\"image\",\"workspace_path\":\"/dir/\",\"mime_type\":\"image/png\"},{\"type\":\"image\",\"mime_type\":\"image/png\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":5}},{\"type\":\"file\",\"file_name\":\"a.png\",\"mime_type\":\"image/png\",\"size\":0,\"size_bytes\":42},{\"type\":\"image\",\"mime_type\":\"image/png\",\"blob_ref\":{}},{\"type\":\"image\",\"mime_type\":\"image/png\",\"blob_ref\":{\"uuid\":\"0123456789ABCDEF0123456789ABCDEF\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":5}}]}",
   ])
-  let v = comma_core::ChatView::{ conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
   let files = chat_files_of_view(v)
   debug_assert(files.length() == 8, "eight attachments: \{files.length()}")
   debug_assert(comma_protocol::infer_mime_from_name("/dir/.png") == "" && comma_protocol::infer_mime_from_name("/dir.png/README") == "", "no type made up from a directory or a dotfile")
@@ -167,7 +167,7 @@ test "optimistic sends keep their own time across a long idle gap" {
   for stamp in [0L, -1L, 1796583600000L, 1796583600L] {
     let rows = ctb_rows(["{\"message_id\":\"old\",\"kind\":\"message\",\"created_at\":1796580000.0,\"actor_type\":\"user\",\"user_id\":\"user-lin\",\"content\":[{\"type\":\"text\",\"text\":\"Earlier\"}]}"])
     rows.push(comma_core::ChatRow::Outgoing(comma_core::PendingSend::{ client_request_id: "pending", text: "Later", status: comma_core::SendStatus::Sending, created_at: stamp, message_type: None }))
-    let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+    let v = comma_core::ChatView::{ hosted: false, conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
     let msgs = thread_of(Some(v))
     debug_assert(msgs.length() == 2 && msgs[0].at_ms == 1796580000000L && msgs[1].id == "pending", "history then pending")
     let want = if stamp <= 0L { 1796580000000L } else { 1796583600000L }

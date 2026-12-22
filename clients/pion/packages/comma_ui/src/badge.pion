@@ -111,7 +111,8 @@ fn badge_metrics(size : BadgeSize) -> (Double, Double, comma_tokens::TypeRole, D
 }
 
 ///|
-/// Comma's badge in `parent`: `label` in `tone`, of `kind` and `size`; `dot` the tone's 6 dot before it. The node.
+/// Comma's badge in `parent`: `label` in `tone`, of `kind` and `size`; `dot` the tone's 6 dot before it, else
+/// `icon` a 12 icon in its words' ink (`size-3`), given to `icon_made` (a loader to turn). The node.
 pub fn badge_node(
   parent : view::View,
   label : () -> String,
@@ -119,6 +120,8 @@ pub fn badge_node(
   kind~ : BadgeKind = BadgeKind::PillColor,
   size~ : BadgeSize = BadgeSize::BadgeSm,
   dot~ : Bool = false,
+  icon? : comma_icons::Icon,
+  icon_made~ : (view::View) -> Unit = fn(_v : view::View) { () },
 ) -> view::View {
   let status = kind == BadgeKind::Status
   let (px, py, role, line) = badge_metrics(size)
@@ -155,6 +158,10 @@ pub fn badge_node(
         .shrink(view::Live::Is(0.0))
         .ground(view::Live::By(fn() { tone.ink(colors()) }))
       })
+    }
+    match icon {
+      Some(i) => if !dot { icon_made(icon_node(b, i, tw(3.0), fn() { look().2 })) }
+      None => ()
     }
     let words_role = if status { comma_tokens::type_small } else { with_line(role, line) }
     let _ = b.box(fn(w : view::View) -> Unit {

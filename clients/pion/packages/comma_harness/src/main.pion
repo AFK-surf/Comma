@@ -60,7 +60,7 @@ fn route_name(r : comma_app_state::Route) -> String {
 }
 
 fn make_signed_in(seed : Int64) -> (comma_bridge::DemoApp, comma_bridge::Bridge) {
-  let app = comma_bridge::DemoApp::new(host_info(seed), fn(_s : comma_core::Settings) { () })
+  let app = comma_bridge::DemoApp::new(host_info(seed), fn(_s : comma_core::Settings) { () }, empty_tasks=true)
   app.router_quiet = true
   let ports = app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false)
   let b = comma_bridge::Bridge::new(ports)
@@ -116,8 +116,8 @@ fn make_direct_model(mode : String, task_id : String, w : Double, h : Double) ->
   } else if mode == "home_settled_task" {
     let m = comma_app_state::AppModel::new(w=w, h=h, route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
     m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{
-      rows: [comma_app_state::TaskItem::{ id: task_id, title: "冒烟任务", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - 60000L, report: "" }],
-      unread: [task_id], has_more: false, loading_more: false, more_error: "", source: "", synced_at: 0L,
+      rows: [comma_app_state::TaskItem::{ id: task_id, title: "冒烟任务", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: now - 60000L, report: "" }],
+      unread: [], has_more: false, loading_more: false, more_error: "", source: "", synced_at: 0L,
     }))
     m
   } else {
@@ -128,13 +128,15 @@ fn make_direct_model(mode : String, task_id : String, w : Double, h : Double) ->
     m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetBinding(Some(comma_app_state::AgentBrowserBinding::{
       workspace_id: "ws_demo", agent_id: "ag_1", session_id: "s_1", conversation_id: task_id, participant_id: "p_1", shared_storage: true,
     }))))
-    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
-      ..m.agent_browser.get(),
-      tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Example", url: "https://example.com" }],
-      tab: "t1", status: comma_app_state::AgentBrowserStatus::Agent, controlling: false, has_frame: true,
-    })))
     m
   }
+}
+
+fn sidebar_conversation_open(t : ui::Tester) -> Bool {
+  for g in t.all(view::Role::Group) {
+    if g.label.starts_with("chat-sidebar-conversation-") { return true }
+  }
+  false
 }
 
 fn rect_json(r : (Double, Double, Double, Double, Bool)) -> String {
@@ -163,12 +165,31 @@ fn run_scenario(spec : json::Json) -> String {
 
   let (app, b) = make_signed_in(seed)
   let m = if use_direct { make_direct_model(mode, task_id, w, h) } else { b.model }
+  if !use_direct {
+    // Discovery goes through the Router stream and the demo server's /browsers response.
+    let _ = app.host.stream_push("/v1/comma/groups/g_demo/conversations/r-demo/events", "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"r-demo\",\"participant_id\":\"p_1\",\"state\":\"active\"}\n\n")
+    b.sync()
+  }
   let fx : Array[comma_app_state::Effect] = []
-  if use_direct { m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) }) }
+  if use_direct {
+    m.on_effect(fn(e : comma_app_state::Effect) {
+      fx.push(e)
+      if e is comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::OpenView(_, _, _)) {
+        m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(),
+          // scenarios.chromium.test.ts sends the default 300 × 150 canvas JPEG after OpenView.
+          frame_width: 300.0, frame_height: 150.0, tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Example", url: "https://example.com" }], tab: "t1", status: comma_app_state::AgentBrowserStatus::Agent, controlling: false, has_frame: true })))
+      } else if e == comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Command("take_control")) {
+        m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+          ..m.agent_browser.get(), controlling: true,
+        })))
+      }
+    })
+  }
 
   let t = ui::Tester::tree(fn(root : view::View) {
     if use_direct { comma_app::app_root(root, m) } else { comma_bridge::render_app(root, b) }
   }, w=w, h=h, dark=dark, theme=comma_ui::ui_theme, platform=0)
+  if mode == "home_stream" { use_stream_font(t) }
   t.set_frame_period(16.0)
   t.check_looks(true)
   t.set_wall(epoch_ms)
@@ -212,25 +233,9 @@ fn run_scenario(spec : json::Json) -> String {
         let rr = drawn_rect(t, "冒烟任务")
         t.right_click(rr.0 + rr.2 * 0.5, rr.1 + rr.3 * 0.5)
       } else if kind == "click" && target == "browser.open" {
-        let before = fx.length()
         t.click(view::Role::Button, label=comma_app::msg("chat_browser_open"))
-        for i in before..<fx.length() {
-          if fx[i] is comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::OpenView(_, _, _)) {
-            m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(), tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Example", url: "https://example.com" }], tab: "t1", status: comma_app_state::AgentBrowserStatus::Agent, controlling: false, has_frame: true })))
-          }
-        }
       } else if kind == "click" && target == "browser.take_control" {
-        let before = fx.length()
         t.click(view::Role::Button, label=comma_app::msg("chat_browser_take_control"))
-        let mut requested = false
-        for i in before..<fx.length() {
-          if fx[i] == comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Command("take_control")) { requested = true }
-        }
-        if requested {
-          m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
-            ..m.agent_browser.get(), controlling: true,
-          })))
-        }
       } else if kind == "browser_click" {
         match t.query(view::Role::Region, label=comma_app::msg("chat_browser_panel")) {
           Some(p) => t.tap(p.rect.0 + p.rect.2 * 0.5, p.rect.1 + p.rect.3 * 0.6)
@@ -267,8 +272,8 @@ fn run_scenario(spec : json::Json) -> String {
       let bpanel = match t.query(view::Role::Region, label=comma_app::msg("chat_browser_panel")) { Some(n) => (n.rect.0, n.rect.1, n.rect.2, n.rect.3, true); None => (0.0, 0.0, 0.0, 0.0, false) }
       let sbar = match t.query(view::Role::Group, label=comma_app::msg("settings_toggle_right_sidebar")) { Some(n) => (n.rect.0, n.rect.1, n.rect.2, n.rect.3, m.right_sidebar_open.get() && n.rect.2 > 0.0); None => (0.0, 0.0, 0.0, 0.0, false) }
       let trow = drawn_rect(t, "冒烟任务")
-      let cdraft = drawn_rect(t, draft_txt)
-      let creply = drawn_rect(t, reply_txt)
+      let cdraft = bubble_rect(t, draft_txt)
+      let creply = bubble_rect(t, reply_txt)
       let mut ab_inputs = 0
       for e in fx {
         match e { comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, _)) => ab_inputs = ab_inputs + 1; _ => () }
@@ -293,6 +298,7 @@ fn run_scenario(spec : json::Json) -> String {
       let ff = t.fanout_faults().length()
       let draft_vis = count_drawn_exact(t, draft_txt) > 0
       let reply_cnt = count_drawn_exact(t, reply_txt)
+      let conversation_open = sidebar_conversation_open(t)
       let rm_ok = if j_bool(spec, "reducedMotionCheck", false) && cp_id == "settled" { run_reduced_motion_check(w, h, epoch_ms) } else { true }
       let l0 = "{\"sendRequests\":" + count_req(app, "POST", "/conversations/r-demo/messages").to_string() +
         ",\"replyCount\":" + reply_cnt.to_string() +
@@ -302,7 +308,7 @@ fn run_scenario(spec : json::Json) -> String {
         ",\"hoverCardVisible\":" + (if hcard.4 { "true" } else { "false" }) +
         ",\"menuOpen\":" + (if menu.4 { "true" } else { "false" }) +
         ",\"route\":" + j_esc(route_name(m.route.get())) +
-        ",\"sidebarConversationOpen\":" + (if m.right_sidebar_open.get() { "true" } else { "false" }) +
+        ",\"sidebarConversationOpen\":" + (if conversation_open { "true" } else { "false" }) +
         ",\"browserInputs\":" + ab_inputs.to_string() +
         ",\"browserControlling\":" + (if m.agent_browser.get().controlling { "true" } else { "false" }) +
         ",\"focusActive\":" + (if focus_active { "true" } else { "false" }) +

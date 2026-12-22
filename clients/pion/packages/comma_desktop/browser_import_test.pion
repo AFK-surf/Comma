@@ -23,6 +23,7 @@ import "film"
 import "hostapi"
 import "json"
 import "signals"
+import "sqlite"
 import "ui"
 import "view"
 
@@ -55,6 +56,7 @@ fn bi_make_temp_root(tag : String) -> String {
 }
 
 fn bi_make_env(
+  w : World,
   os : DesktopOs,
   data_root : String,
   temp_dir : String,
@@ -66,6 +68,7 @@ fn bi_make_env(
   max_tracked_sites~ : Int = default_max_tracked_sites,
 ) -> BrowserImportEnv {
   BrowserImportEnv::{
+    world: w,
     os,
     data_root,
     temp_dir,
@@ -81,6 +84,7 @@ fn bi_make_env(
 }
 
 fn bi_insert_cookie(
+  w : World,
   db_path : String,
   host_key : String,
   name : String,
@@ -99,25 +103,15 @@ fn bi_insert_cookie(
     None => (0L, 0L, 0L)
   }
   let acc_us = bi_chromium_us(last_access_ms)
-  let enc_n = encrypted.length()
-  let buf = if enc_n > 0 {
-    let p = ptr_alloc(enc_n.to_int64())
-    for i in 0..<enc_n {
-      ptr_write_u8(p, i.to_int64(), encrypted[i].to_int())
-    }
-    p
-  } else {
-    ptr_alloc(1L)
-  }
-  let rc = comma_browser_sqlite_insert_test_cookie(
-    db_path.as_cstr(),
-    host_key.as_cstr(),
-    partition.as_cstr(),
-    name.as_cstr(),
-    value.as_cstr(),
-    buf,
-    enc_n.to_int64(),
-    path.as_cstr(),
+  let ok = browser_sqlite_insert_test_cookie(
+    w,
+    db_path,
+    host_key,
+    partition,
+    name,
+    value,
+    encrypted,
+    path,
     exp_us,
     acc_us,
     if secure { 1L } else { 0L },
@@ -126,18 +120,11 @@ fn bi_insert_cookie(
     is_pers,
     samesite,
   )
-  let _ = db_path.length()
-  let _ = host_key.length()
-  let _ = partition.length()
-  let _ = name.length()
-  let _ = value.length()
-  let _ = path.length()
-  ptr_free(buf)
-  debug_assert(rc == 0, "sqlite insert test cookie failed: " + rc.to_string())
+  debug_assert(ok, "sqlite insert test cookie failed")
 }
 
 fn bi_insert_live(
-  handle : Ptr,
+  handle : sqlite::Db,
   host_key : String,
   name : String,
   value : String,
@@ -155,25 +142,14 @@ fn bi_insert_live(
     None => (0L, 0L, 0L)
   }
   let acc_us = bi_chromium_us(last_access_ms)
-  let enc_n = encrypted.length()
-  let buf = if enc_n > 0 {
-    let p = ptr_alloc(enc_n.to_int64())
-    for i in 0..<enc_n {
-      ptr_write_u8(p, i.to_int64(), encrypted[i].to_int())
-    }
-    p
-  } else {
-    ptr_alloc(1L)
-  }
-  let rc = comma_browser_sqlite_insert_live_cookie(
+  let ok = browser_sqlite_insert_live_cookie(
     handle,
-    host_key.as_cstr(),
-    partition.as_cstr(),
-    name.as_cstr(),
-    value.as_cstr(),
-    buf,
-    enc_n.to_int64(),
-    path.as_cstr(),
+    host_key,
+    partition,
+    name,
+    value,
+    encrypted,
+    path,
     exp_us,
     acc_us,
     if secure { 1L } else { 0L },
@@ -182,13 +158,7 @@ fn bi_insert_live(
     is_pers,
     samesite,
   )
-  let _ = host_key.length()
-  let _ = partition.length()
-  let _ = name.length()
-  let _ = value.length()
-  let _ = path.length()
-  ptr_free(buf)
-  debug_assert(rc == 0, "sqlite live insert failed: " + rc.to_string())
+  debug_assert(ok, "sqlite live insert failed")
 }
 
 fn bi_parent_dir(path : String) -> String {
@@ -202,14 +172,13 @@ fn bi_parent_dir(path : String) -> String {
   if slash > 0 { norm.slice(0, slash) } else { "" }
 }
 
-fn bi_init_db(db_path : String, version~ : Int = 24, wal~ : Bool = true) -> Unit {
+fn bi_init_db(w : World, db_path : String, version~ : Int = 24, wal~ : Bool = true) -> Unit {
   let parent = bi_parent_dir(db_path)
   if parent != "" {
     bi_mkdir_all(parent)
   }
-  let rc = comma_browser_sqlite_init_test_db(db_path.as_cstr(), version, if wal { 1 } else { 0 })
-  let _ = db_path.length()
-  debug_assert(rc == 0, "sqlite init test db failed: " + rc.to_string())
+  let ok = browser_sqlite_init_test_db(w, db_path, version, wal)
+  debug_assert(ok, "sqlite init test db failed")
 }
 
 fn bi_write_text(path : String, text : String) -> Unit {
@@ -265,13 +234,11 @@ fn bi_get_stored_cookies(t : ui::Tester, partition : String) -> hostapi::Browser
   }
 }
 
-test "browser import crypto: RFC 6070 PBKDF2-HMAC-SHA1, AES-128-CBC v10 (v23/v24), Windows AES-256-GCM + DPAPI & Secret Service errors" {
-  // RFC 6070 Test Vector 1: P="password", S="salt", c=1, dkLen=20.
-  let v1 = pbkdf2_hmac_sha1("password".to_bytes(), "salt".to_bytes(), 1, 20)
-  debug_assert(base64::hex_encode(v1) == "0c60c80f961f0e71f3a9b524af6012062fe037a6", "RFC 6070 vector 1")
-  // RFC 6070 Test Vector 2: P="password", S="salt", c=2, dkLen=20.
-  let v2 = pbkdf2_hmac_sha1("password".to_bytes(), "salt".to_bytes(), 2, 20)
-  debug_assert(base64::hex_encode(v2) == "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957", "RFC 6070 vector 2")
+test "browser import crypto: PBKDF2-HMAC-SHA1 cookie keys, AES-128-CBC v10 (v23/v24), Windows AES-256-GCM + DPAPI & Secret Service errors" (w : World) {
+  // PBKDF2-HMAC-SHA1 of "peanuts" with Chromium's salt (Python's hashlib.pbkdf2_hmac): Linux's one round, the Mac's 1003.
+  debug_assert(base64::hex_encode(chromium_cookie_key("peanuts", iterations=1)) == "fd621fe5a2b402539dfa147ca9272778", "Linux's v10 key")
+  debug_assert(base64::hex_encode(chromium_cookie_key("peanuts")) == "d9a09d499b4e1b7461f28e67972c6dbd", "1003 rounds")
+  debug_assert(chromium_cookie_key("peanuts", iterations=0).length() == 0, "no rounds, no key")
 
   // macOS AES-128-CBC v10 DB v23 (no hash prefix) & DB v24 (32-byte SHA-256 host_key prefix verified & stripped).
   let mac_key = chromium_cookie_key(bi_test_password, iterations=1003)
@@ -324,7 +291,7 @@ test "browser import crypto: RFC 6070 PBKDF2-HMAC-SHA1, AES-128-CBC v10 (v23/v24
   debug_assert(classify_linux_secret_error("dbus transport error") == KeychainRead::KeyFailed, "Linux transport -> KeyFailed")
 }
 
-test "browser import discovery: 6 Chromium browsers, active_time sort, stale filter, traversal + symlink rejection & exclusive temp dir" {
+test "browser import discovery: 6 Chromium browsers, active_time sort, stale filter, traversal + symlink rejection & exclusive temp dir" (w : World) {
   let root = bi_make_temp_root("disc")
   let temp_iso = join_path(root, "tmp")
   bi_mkdir_all(temp_iso)
@@ -347,12 +314,12 @@ test "browser import discovery: 6 Chromium browsers, active_time sort, stale fil
       "\"SymlinkProf\":{\"name\":\"Symlink\",\"active_time\":998}" +
     "}}}",
   )
-  bi_init_db(join_path(chrome_root, "Default/Cookies"), version=24)
-  bi_init_db(join_path(chrome_root, "Profile 1/Cookies"), version=24)
+  bi_init_db(w, join_path(chrome_root, "Default/Cookies"), version=24)
+  bi_init_db(w, join_path(chrome_root, "Profile 1/Cookies"), version=24)
 
   // P2 #1: outside DB pointed to by symlink inside SymlinkProf/Cookies must be rejected!
   let outside_db = join_path(root, "outside-secret-cookies")
-  bi_init_db(outside_db, version=24)
+  bi_init_db(w, outside_db, version=24)
   bi_mkdir_all(join_path(chrome_root, "SymlinkProf"))
   let sym_path = join_path(chrome_root, "SymlinkProf/Cookies")
   let sym_rc = comma_browser_symlink_test(outside_db.as_cstr(), sym_path.as_cstr())
@@ -369,10 +336,10 @@ test "browser import discovery: 6 Chromium browsers, active_time sort, stale fil
   for s in specs {
     let bdir = join_path(root, s.0)
     bi_write_text(join_path(bdir, "Local State"), "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"" + s.1 + "\",\"active_time\":" + s.2.to_string() + "}}}}")
-    bi_init_db(join_path(bdir, "Default/Cookies"), version=24)
+    bi_init_db(w, join_path(bdir, "Default/Cookies"), version=24)
   }
 
-  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso)
   let found = list_browser_import_profiles(env)
   debug_assert(found.length() == 7, "all 6 browsers (7 real profiles) discovered; stale/traversal/symlink filtered: " + found.length().to_string())
   debug_assert(found[0].source == "chrome" && found[0].profile_directory == "Profile 1" && found[0].user_name == "work@example.com", "most recently active first")
@@ -405,7 +372,7 @@ test "browser import discovery: 6 Chromium browsers, active_time sort, stale fil
   }
 }
 
-test "browser import E2E: LIVE uncheckpointed WAL Online Backup -> per-cookie parsed JSON assertions -> cleanup" {
+test "browser import E2E: LIVE uncheckpointed WAL Online Backup -> per-cookie parsed JSON assertions -> cleanup" (w : World) {
   let root = bi_make_temp_root("live-wal")
   let temp_iso = join_path(root, "iso")
   bi_mkdir_all(temp_iso)
@@ -418,9 +385,10 @@ test "browser import E2E: LIVE uncheckpointed WAL Online Backup -> per-cookie pa
   bi_mkdir_all(join_path(chrome_root, "Default"))
 
   // P1 #6: open LIVE WAL connection with autocheckpoint=0 and KEEP IT OPEN while importing!
-  let h_wal = comma_browser_sqlite_open_live_wal(db_path.as_cstr(), 24)
-  let _ = db_path.length()
-  debug_assert(!ptr_is_null(h_wal), "opened live uncheckpointed WAL DB")
+  let h_wal = match browser_sqlite_open_live_wal(w, db_path, 24) {
+    Some(db) => db
+    None => abort("opened live uncheckpointed WAL DB")
+  }
 
   let key = chromium_cookie_key(bi_test_password, iterations=1003)
   let future_ms = bi_test_now_ms + 86400L * 1000L
@@ -433,7 +401,7 @@ test "browser import E2E: LIVE uncheckpointed WAL Online Backup -> per-cookie pa
   // Verify the -wal file actually exists on disk (confirming uncommitted-to-main-file live WAL state!).
   debug_assert(native_probe_file_under(chrome_root, "Default/Cookies-wal") == 0, "live -wal file exists while writer handle is open")
 
-  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso)
   let rig = browser_rig()
   // Confirm personal/standard workspace identity before importing (P1 #2).
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
@@ -456,7 +424,7 @@ test "browser import E2E: LIVE uncheckpointed WAL Online Backup -> per-cookie pa
   rig.t.frame(ms=16.0)
 
   // Close live WAL writer ONLY AFTER snapshot + import completed!
-  comma_browser_sqlite_close_live_wal(h_wal)
+  browser_sqlite_close_live_wal(h_wal)
 
   debug_assert(got_res.length() == 1, "import completed after async receipt")
   let res = got_res[0]
@@ -497,18 +465,18 @@ test "browser import E2E: LIVE uncheckpointed WAL Online Backup -> per-cookie pa
   bi_cleanup_db_files(db_path)
 }
 
-test "browser import P1 #2 & P1 #5 & P2 #3 & P2 #4: workspace fail-closed, clear_browser_logins invalidation, coalesced discovery & tab partition binding" {
+test "browser import P1 #2 & P1 #5 & P2 #3 & P2 #4: workspace fail-closed, clear_browser_logins invalidation, coalesced discovery & tab partition binding" (w : World) {
   let root = bi_make_temp_root("host-guards")
   let temp_iso = join_path(root, "iso")
   bi_mkdir_all(temp_iso)
   let chrome_root = join_path(root, "Google/Chrome")
   bi_write_text(join_path(chrome_root, "Local State"), "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Person 1\"}}}}")
   let db = join_path(chrome_root, "Default/Cookies")
-  bi_init_db(db, version=24)
+  bi_init_db(w, db, version=24)
   let key = chromium_cookie_key(bi_test_password, iterations=1003)
-  bi_insert_cookie(db, "acme.example", "sid", "", encrypt_chromium_cbc_cookie("team-token", key, "acme.example", 24))
+  bi_insert_cookie(w, db, "acme.example", "sid", "", encrypt_chromium_cbc_cookie("team-token", key, "acme.example", 24))
 
-  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso)
   let rig = browser_rig(bridge=bh_signed_in_bridge([bh_ws("w_personal", "Personal", "standard"), bh_ws("w_team_a", "Team A", "team")]))
   let (calls, commit_spy) = bi_spy_commit_batch()
   let worker_list_runs : Array[Int] = [0]
@@ -622,7 +590,7 @@ test "browser import P1 #2 & P1 #5 & P2 #3 & P2 #4: workspace fail-closed, clear
   bi_cleanup_db_files(db)
 }
 
-test "browser import multi-profile, Windows v20 APPB vs empty DB, Linux v10+v11, truncation & per-item commit outcomes" {
+test "browser import multi-profile, Windows v20 APPB vs empty DB, Linux v10+v11, truncation & per-item commit outcomes" (w : World) {
   let root = bi_make_temp_root("multi")
   let temp_iso = join_path(root, "iso")
   bi_mkdir_all(temp_iso)
@@ -632,20 +600,21 @@ test "browser import multi-profile, Windows v20 APPB vs empty DB, Linux v10+v11,
   bi_write_text(chrome_root + "/Local State", "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"P1\"},\"Profile 1\":{\"name\":\"P2\"}}}}")
   let db1 = join_path(chrome_root, "Default/Cookies")
   let db2 = join_path(chrome_root, "Profile 1/Cookies")
-  bi_init_db(db1, version=24)
-  bi_init_db(db2, version=24)
+  bi_init_db(w, db1, version=24)
+  bi_init_db(w, db2, version=24)
   let key = chromium_cookie_key(bi_test_password, iterations=1003)
-  bi_insert_cookie(db1, "shared.example.com", "sid", "", encrypt_chromium_cbc_cookie("from-p1", key, "shared.example.com", 24), last_access_ms=bi_test_now_ms - 50000L)
-  bi_insert_cookie(db2, "shared.example.com", "sid", "", encrypt_chromium_cbc_cookie("from-p2-newer", key, "shared.example.com", 24), last_access_ms=bi_test_now_ms - 1000L)
-  bi_insert_cookie(db1, "only-p1.example", "tok", "", encrypt_chromium_cbc_cookie("p1-tok", key, "only-p1.example", 24))
+  bi_insert_cookie(w, db1, "shared.example.com", "sid", "", encrypt_chromium_cbc_cookie("from-p1", key, "shared.example.com", 24), last_access_ms=bi_test_now_ms - 50000L)
+  bi_insert_cookie(w, db2, "shared.example.com", "sid", "", encrypt_chromium_cbc_cookie("from-p2-newer", key, "shared.example.com", 24), last_access_ms=bi_test_now_ms - 1000L)
+  bi_insert_cookie(w, db1, "only-p1.example", "tok", "", encrypt_chromium_cbc_cookie("p1-tok", key, "only-p1.example", 24))
 
   let arc_root = join_path(root, "Arc/User Data")
   bi_write_text(arc_root + "/Local State", "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Arc\"}}}}")
   let db_arc = join_path(arc_root, "Default/Cookies")
-  bi_init_db(db_arc, version=24)
+  bi_init_db(w, db_arc, version=24)
 
   let kc_calls : Array[String] = []
   let mac_env = bi_make_env(
+    w,
     DesktopOs::MacOS,
     root,
     temp_iso,
@@ -687,12 +656,12 @@ test "browser import multi-profile, Windows v20 APPB vs empty DB, Linux v10+v11,
 
   // P2 #5: Explicit truncation flag when DB exceeds max_rows_per_profile!
   let db_trunc = join_path(chrome_root, "TruncProf/Cookies")
-  bi_init_db(db_trunc, version=24)
+  bi_init_db(w, db_trunc, version=24)
   for k in 0..<5 {
     let host = "site" + k.to_string() + ".example"
-    bi_insert_cookie(db_trunc, host, "c", "", encrypt_chromium_cbc_cookie("v" + k.to_string(), key, host, 24))
+    bi_insert_cookie(w, db_trunc, host, "c", "", encrypt_chromium_cbc_cookie("v" + k.to_string(), key, host, 24))
   }
-  let trunc_env = bi_make_env(DesktopOs::MacOS, root, temp_iso, max_rows_per_profile=2)
+  let trunc_env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso, max_rows_per_profile=2)
   let trunc_prep = prepare_browser_cookie_import(trunc_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "TruncProf" }])
   debug_assert(trunc_prep.status == "imported" && trunc_prep.truncated == true && trunc_prep.cookies.length() == 2, "row limit reports truncated=true explicitly")
 
@@ -722,19 +691,20 @@ test "browser import multi-profile, Windows v20 APPB vs empty DB, Linux v10+v11,
   let edge_root = join_path(win_root, "Microsoft/Edge/User Data")
   bi_write_text(join_path(edge_root, "Local State"), "{\"os_crypt\":{\"encrypted_key\":\"" + base64::encode(dpapi_wrapped) + "\"},\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Edge\"},\"AppBound\":{\"name\":\"APPB\"},\"Empty\":{\"name\":\"Empty\"}}}}")
   let edge_db = join_path(edge_root, "Default/Network/Cookies")
-  bi_init_db(edge_db, version=24)
-  bi_insert_cookie(edge_db, "edge.example.com", "e_sid", "", encrypt_chromium_gcm_cookie("win-secret", master, nonce, "edge.example.com", 24, prefix="v10"), secure=true, samesite=2L)
+  bi_init_db(w, edge_db, version=24)
+  bi_insert_cookie(w, edge_db, "edge.example.com", "e_sid", "", encrypt_chromium_gcm_cookie("win-secret", master, nonce, "edge.example.com", 24, prefix="v10"), secure=true, samesite=2L)
   // Profile where legacy DPAPI key exists in Local State, yet all rows use unsupported `v20` App-Bound Encryption!
   let appb_db = join_path(edge_root, "AppBound/Network/Cookies")
-  bi_init_db(appb_db, version=24)
+  bi_init_db(w, appb_db, version=24)
   let v20_ct = Bytes::new(35)
   v20_ct[0] = 0x76.to_byte(); v20_ct[1] = 0x32.to_byte(); v20_ct[2] = 0x30.to_byte() // "v20"
-  bi_insert_cookie(appb_db, "bank.example", "b_sid", "", v20_ct)
+  bi_insert_cookie(w, appb_db, "bank.example", "b_sid", "", v20_ct)
   // Truly empty profile DB (0 rows).
   let empty_db = join_path(edge_root, "Empty/Network/Cookies")
-  bi_init_db(empty_db, version=24)
+  bi_init_db(w, empty_db, version=24)
 
   let win_env = bi_make_env(
+    w,
     DesktopOs::Windows,
     win_root,
     temp_iso,
@@ -752,12 +722,12 @@ test "browser import multi-profile, Windows v20 APPB vs empty DB, Linux v10+v11,
   let l_chrome = join_path(linux_root, "google-chrome")
   bi_write_text(join_path(l_chrome, "Local State"), "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Linux\"}}}}")
   let l_db = join_path(l_chrome, "Default/Cookies")
-  bi_init_db(l_db, version=24)
+  bi_init_db(w, l_db, version=24)
   let k_peanuts = chromium_cookie_key("peanuts", iterations=1)
   let k_secret = chromium_cookie_key("gnome-keyring-pw", iterations=1)
-  bi_insert_cookie(l_db, "linux10.example", "c10", "", encrypt_chromium_cbc_cookie("from-peanuts", k_peanuts, "linux10.example", 24, prefix="v10"))
-  bi_insert_cookie(l_db, "linux11.example", "c11", "", encrypt_chromium_cbc_cookie("from-keyring", k_secret, "linux11.example", 24, prefix="v11"))
-  let linux_env = bi_make_env(DesktopOs::Linux, linux_root, temp_iso, read_linux_secret=fn(_a) { KeychainRead::KeyFound("gnome-keyring-pw") })
+  bi_insert_cookie(w, l_db, "linux10.example", "c10", "", encrypt_chromium_cbc_cookie("from-peanuts", k_peanuts, "linux10.example", 24, prefix="v10"))
+  bi_insert_cookie(w, l_db, "linux11.example", "c11", "", encrypt_chromium_cbc_cookie("from-keyring", k_secret, "linux11.example", 24, prefix="v11"))
+  let linux_env = bi_make_env(w, DesktopOs::Linux, linux_root, temp_iso, read_linux_secret=fn(_a) { KeychainRead::KeyFound("gnome-keyring-pw") })
   let linux_prep = prepare_browser_cookie_import(linux_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }])
   debug_assert(linux_prep.status == "imported" && linux_prep.cookies.length() == 2, "Linux v10 peanuts + v11 Secret Service E2E")
 
@@ -775,7 +745,7 @@ test "browser import multi-profile, Windows v20 APPB vs empty DB, Linux v10+v11,
   native_unlink(bad_db)
 }
 
-test "browser import P1 #1/#3/#4: native skip_existing protects existing account across restarts, post-delete re-import, async receipt & partial/full failure without replay" {
+test "browser import P1 #1/#3/#4: native skip_existing protects existing account across restarts, post-delete re-import, async receipt & partial/full failure without replay" (w : World) {
   // 1. Unit-test `map_cookie_set_result` fail-closed mapping (mixed, store failure, truncated items).
   let mixed_raw = hostapi::BrowserCookieSetResult::{
     id: 7,
@@ -828,13 +798,13 @@ test "browser import P1 #1/#3/#4: native skip_existing protects existing account
   let chrome_root = join_path(root, "Google/Chrome")
   bi_write_text(chrome_root + "/Local State", "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Person 1\"}}}}")
   let db = join_path(chrome_root, "Default/Cookies")
-  bi_init_db(db, version=24)
+  bi_init_db(w, db, version=24)
   let key = chromium_cookie_key(bi_test_password, iterations=1003)
   // Chrome has a DIFFERENT account cookie for `.github.com` plus a brand-new site `linear.example`.
-  bi_insert_cookie(db, ".github.com", "user_session", "", encrypt_chromium_cbc_cookie("chrome-other-account", key, ".github.com", 24), secure=true, http_only=true)
-  bi_insert_cookie(db, "linear.example", "lin_sid", "", encrypt_chromium_cbc_cookie("linear-chrome-token", key, "linear.example", 24), secure=true, http_only=true)
+  bi_insert_cookie(w, db, ".github.com", "user_session", "", encrypt_chromium_cbc_cookie("chrome-other-account", key, ".github.com", 24), secure=true, http_only=true)
+  bi_insert_cookie(w, db, "linear.example", "lin_sid", "", encrypt_chromium_cbc_cookie("linear-chrome-token", key, "linear.example", 24), secure=true, http_only=true)
 
-  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso)
   let rig = browser_rig()
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
     comma_app_state::WorkspaceRef::{ id: "ws-p1", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
@@ -926,19 +896,19 @@ test "browser import P1 #1/#3/#4: native skip_existing protects existing account
 
   // 3. Deferred async partial failure & multi-batch store error WITHOUT replay, plus mid-flight clear cancellation!
   let db_big = join_path(chrome_root, "BigProf/Cookies")
-  bi_init_db(db_big, version=24)
+  bi_init_db(w, db_big, version=24)
   for i in 0..<70 {
     let host = "s" + i.to_string() + ".example"
-    bi_insert_cookie(db_big, host, "c", "", encrypt_chromium_cbc_cookie("v" + i.to_string(), key, host, 24))
+    bi_insert_cookie(w, db_big, host, "c", "", encrypt_chromium_cbc_cookie("v" + i.to_string(), key, host, 24))
   }
   let big_refs = [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "BigProf" }]
 
   // 3a. Mixed [Written, Skipped, Failed] in 1 batch: never replayed (commit called exactly once)!
   let db_three = join_path(chrome_root, "ThreeProf/Cookies")
-  bi_init_db(db_three, version=24)
-  bi_insert_cookie(db_three, "w.example", "cw", "", encrypt_chromium_cbc_cookie("vw", key, "w.example", 24))
-  bi_insert_cookie(db_three, "s.example", "cs", "", encrypt_chromium_cbc_cookie("vs", key, "s.example", 24))
-  bi_insert_cookie(db_three, "f.example", "cf", "", encrypt_chromium_cbc_cookie("vf", key, "f.example", 24))
+  bi_init_db(w, db_three, version=24)
+  bi_insert_cookie(w, db_three, "w.example", "cw", "", encrypt_chromium_cbc_cookie("vw", key, "w.example", 24))
+  bi_insert_cookie(w, db_three, "s.example", "cs", "", encrypt_chromium_cbc_cookie("vs", key, "s.example", 24))
+  bi_insert_cookie(w, db_three, "f.example", "cf", "", encrypt_chromium_cbc_cookie("vf", key, "f.example", 24))
   let three_refs = [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "ThreeProf" }]
 
   let deferred_cbs : Array[(CookieBatchCommitResult) -> Unit] = []
@@ -1008,7 +978,7 @@ test "browser import P1 #1/#3/#4: native skip_existing protects existing account
   bi_cleanup_db_files(db_three)
 }
 
-test "browser import R3: pre-write task partition registration (4-step cancel->clear), pre-filter site ownership, POSIX stderr secret-tool, and invalid originating tab fail-closed" {
+test "browser import R3: pre-write task partition registration (4-step cancel->clear), pre-filter site ownership, POSIX stderr secret-tool, and invalid originating tab fail-closed" (w : World) {
   let root = bi_make_temp_root("r3-reg")
   let temp_iso = join_path(root, "iso")
   bi_mkdir_all(temp_iso)
@@ -1025,9 +995,10 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
   // In BOTH `[Recent, Old]` and `[Old, Recent]` request orderings, `acct.example` MUST NOT be imported from `Old`!
   let db_recent = join_path(chrome_root, "Recent/Cookies")
   let db_old = join_path(chrome_root, "Old/Cookies")
-  bi_init_db(db_recent, version=24)
-  bi_init_db(db_old, version=24)
+  bi_init_db(w, db_recent, version=24)
+  bi_init_db(w, db_old, version=24)
   bi_insert_cookie(
+    w,
     db_recent,
     "acct.example",
     "sid",
@@ -1037,6 +1008,7 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
     last_access_ms=bi_test_now_ms - 10000L,
   )
   bi_insert_cookie(
+    w,
     db_recent,
     "live.example",
     "sid",
@@ -1046,6 +1018,7 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
     last_access_ms=bi_test_now_ms - 10000L,
   )
   bi_insert_cookie(
+    w,
     db_old,
     "acct.example",
     "sid",
@@ -1055,6 +1028,7 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
     last_access_ms=bi_test_now_ms - 1000000L,
   )
   bi_insert_cookie(
+    w,
     db_old,
     "live.example",
     "sid",
@@ -1064,6 +1038,7 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
     last_access_ms=bi_test_now_ms - 1000000L,
   )
   bi_insert_cookie(
+    w,
     db_old,
     "only-old.example",
     "tok",
@@ -1072,7 +1047,7 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
     expires_ms=Some(bi_test_now_ms + 86400000L),
     last_access_ms=bi_test_now_ms - 1000000L,
   )
-  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso)
   let ref_recent = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Recent" }
   let ref_old = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Old" }
   for order in [[ref_recent, ref_old], [ref_old, ref_recent]] {
@@ -1093,12 +1068,12 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
 
   // 2. P2 #5: Global cookie cap truncates cleanly without retaining empty site entries.
   let db_70 = join_path(chrome_root, "Big70/Cookies")
-  bi_init_db(db_70, version=24)
+  bi_init_db(w, db_70, version=24)
   for i in 0..<70 {
     let host = "cap" + i.to_string() + ".example"
-    bi_insert_cookie(db_70, host, "c", "", encrypt_chromium_cbc_cookie("v" + i.to_string(), key, host, 24))
+    bi_insert_cookie(w, db_70, host, "c", "", encrypt_chromium_cbc_cookie("v" + i.to_string(), key, host, 24))
   }
-  let cap_env = bi_make_env(DesktopOs::MacOS, root, temp_iso, max_total_cookies=2)
+  let cap_env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso, max_total_cookies=2)
   let cap_prep = prepare_browser_cookie_import(cap_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Big70" }])
   debug_assert(cap_prep.status == "imported" && cap_prep.truncated && cap_prep.cookies.length() == 2, "P2 #5: global cookie cap enforces exact count and sets truncated=true")
 
@@ -1258,7 +1233,7 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
   bi_cleanup_db_files(db_70)
 }
 
-test "browser import R4: whole-profile decrypt failure & truncation ownership, 64-partition no-evict & LRU, POSIX pipe CLOEXEC" {
+test "browser import R4: whole-profile decrypt failure & truncation ownership, 64-partition no-evict & LRU, POSIX pipe CLOEXEC" (w : World) {
   let root = bi_make_temp_root("r4")
   let temp_iso = join_path(root, "iso")
   bi_mkdir_all(temp_iso)
@@ -1279,9 +1254,10 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
   //     MUST STILL own `acct.example` from its read `last_access_utc` and block `OldValid` in BOTH orderings!
   let db_allfail = join_path(chrome_root, "AllFail/Cookies")
   let db_oldvalid = join_path(chrome_root, "OldValid/Cookies")
-  bi_init_db(db_allfail, version=24)
-  bi_init_db(db_oldvalid, version=24)
+  bi_init_db(w, db_allfail, version=24)
+  bi_init_db(w, db_oldvalid, version=24)
   bi_insert_cookie(
+    w,
     db_allfail,
     "acct.example",
     "sid",
@@ -1291,6 +1267,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     last_access_ms=bi_test_now_ms - 10000L,
   )
   bi_insert_cookie(
+    w,
     db_oldvalid,
     "acct.example",
     "sid",
@@ -1300,6 +1277,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     last_access_ms=bi_test_now_ms - 1000000L,
   )
   bi_insert_cookie(
+    w,
     db_oldvalid,
     "old-only.example",
     "tok",
@@ -1309,7 +1287,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     last_access_ms=bi_test_now_ms - 1000000L,
   )
 
-  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso)
   let ref_allfail = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "AllFail" }
   let ref_oldvalid = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "OldValid" }
   for order in [[ref_allfail, ref_oldvalid], [ref_oldvalid, ref_allfail]] {
@@ -1332,9 +1310,10 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
   //     In BOTH request orderings, stale `acct.example` MUST have ZERO writes (fail-closed on uncertain ownership)!
   let db_tr_recent = join_path(chrome_root, "TruncRecent/Cookies")
   let db_tr_old = join_path(chrome_root, "TruncOld/Cookies")
-  bi_init_db(db_tr_recent, version=24)
-  bi_init_db(db_tr_old, version=24)
+  bi_init_db(w, db_tr_recent, version=24)
+  bi_init_db(w, db_tr_old, version=24)
   bi_insert_cookie(
+    w,
     db_tr_recent,
     "s1.example",
     "sid",
@@ -1344,6 +1323,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     last_access_ms=bi_test_now_ms - 10000L,
   )
   bi_insert_cookie(
+    w,
     db_tr_recent,
     "s2.example",
     "sid",
@@ -1353,6 +1333,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     last_access_ms=bi_test_now_ms - 10000L,
   )
   bi_insert_cookie(
+    w,
     db_tr_recent,
     "acct.example",
     "sid",
@@ -1362,6 +1343,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     last_access_ms=bi_test_now_ms - 10000L,
   )
   bi_insert_cookie(
+    w,
     db_tr_old,
     "acct.example",
     "sid",
@@ -1371,6 +1353,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     last_access_ms=bi_test_now_ms - 1000000L,
   )
   bi_insert_cookie(
+    w,
     db_tr_old,
     "super-fresh.example",
     "sid",
@@ -1379,7 +1362,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
     expires_ms=Some(bi_test_now_ms + 86400000L),
     last_access_ms=bi_test_now_ms - 1000L,
   )
-  let trunc_env = bi_make_env(DesktopOs::MacOS, root, temp_iso, max_tracked_sites=2)
+  let trunc_env = bi_make_env(w, DesktopOs::MacOS, root, temp_iso, max_tracked_sites=2)
   let ref_tr_recent = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "TruncRecent" }
   let ref_tr_old = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "TruncOld" }
   for order in [[ref_tr_recent, ref_tr_old], [ref_tr_old, ref_tr_recent]] {
@@ -1529,7 +1512,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
   bi_cleanup_db_files(db_tr_old)
 }
 
-test "browser import shots: render 2x light and dark offscreen PNGs with real production vector icons when SHOTS_DIR is set" {
+test "browser import shots: render 2x light and dark offscreen PNGs with real production vector icons when SHOTS_DIR is set" (w : World) {
   let out_dir = ui::env("COMMA_BROWSER_IMPORT_SHOTS_DIR")
   if out_dir == "" {
     return

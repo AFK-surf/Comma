@@ -1,0 +1,93 @@
+// LabelColorPicker.tsx: keep hue even when saturation or brightness reaches zero.
+fn label_hsb(hex : String) -> color::Hsva {
+  color::srgba_to_hsva(color::unpack_rgba8(hex_color(hex)))
+}
+
+fn label_rgba(c : color::Hsva) -> Int64 {
+  color::pack_rgba8(color::hsva_to_srgba(c))
+}
+
+fn label_point(c : color::Hsva, hue : Bool, x : Double, y : Double) -> color::Hsva {
+  if hue {
+    color::Hsva::{ ..c, h: if x <= 0.0 { 0.0 } else if x >= 1.0 { 360.0 } else { x * 360.0 } }
+  } else {
+    // Keep the right red endpoint while the constructor clamps saturation and value.
+    color::Hsva::{ ..color::Hsva::new(c.h, x, 1.0 - y), h: c.h }
+  }
+}
+
+// The host API exposes no screen eyedropper. The hue track fills its space.
+fn label_track(parent : view::View, draft : signals::Signal[color::Hsva], hue : Bool, commit : (color::Hsva) -> Unit) -> Unit {
+  let _ = parent.box(fn(track : view::View) -> Unit {
+    let height = if hue { comma_tokens::space_lg } else { comma_tokens::space_11xl + comma_tokens::space_6xl }
+    let radius = if hue { comma_tokens::radius_full } else { comma_tokens::radius_xs }
+    let step = fn(dx : Double, dy : Double) {
+      let c = draft.get()
+      if hue { commit(label_point(c, true, (c.h + dx - dy) / 360.0, 0.0)) }
+      else { commit(label_point(c, false, c.s + dx / 100.0, 1.0 - c.v + dy / 100.0)) }
+    }
+    let _ = track.height(height).shrink(0.0).cursor(Some(view::Cursor::Crosshair)).focusable(true)
+      .says(view::Live::By(fn() {
+        let name = msg("settings_labels_custom_color")
+        let c = draft.get()
+        if hue {
+          Some(view::said(view::Role::Slider, label=name, value=c.h.round().to_int().to_string(), range=(0.0, c.h, 360.0), actions=[view::Action::Increment, view::Action::Decrement]))
+        } else { Some(view::said(view::Role::Region, label=name, value=hex_of(label_rgba(c)))) }
+      }))
+      .on_step(fn(by : Int) { step(by.to_double(), 0.0) })
+      .on_focused_key(fn(k : view::Key) -> Bool {
+        if (k.mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_cmd)) != 0 { return false }
+        if k.code == ui::key_code_left { step(-1.0, 0.0) }
+        else if k.code == ui::key_code_right { step(1.0, 0.0) }
+        else if k.code == ui::key_code_up { step(0.0, -1.0) }
+        else if k.code == ui::key_code_down { step(0.0, 1.0) }
+        else { return false }
+        true
+      })
+      .on_drag(fn(d : view::Drag) {
+        if d.kind == view::DragIs::Down { let _ = track.ask_focus() }
+        match d.kind {
+          view::DragIs::Down | view::DragIs::Moved => if d.w > 0.0 && d.h > 0.0 {
+            commit(label_point(draft.get(), hue, d.x / d.w, d.y / d.h))
+          }
+          _ => ()
+        }
+      }, captures=true)
+    let _ = track.box(fn(bg : view::View) -> Unit {
+      let _ = bg.over(true).radius(radius).clips(true).points(false)
+      if hue {
+        let _ = bg.row(true)
+        for i in 0..<6 {
+          let start = i.to_double() * 60.0
+          let _ = bg.box(fn(part : view::View) -> Unit {
+            let _ = part.grow(1.0).basis(0.0).gradient(Some(paint::linear_gradient(
+              from=label_rgba(color::Hsva::new(start, 1.0, 1.0)),
+              to=label_rgba(color::Hsva::new(start + 60.0, 1.0, 1.0)), angle=90.0)))
+          })
+        }
+      } else {
+        let _ = bg.gradient(view::Live::By(fn() {
+          Some(paint::linear_gradient(from=0xFFFFFFFFL, to=label_rgba(color::Hsva::new(draft.get().h, 1.0, 1.0)), angle=90.0))
+        }))
+        let _ = bg.box(fn(shade : view::View) -> Unit {
+          let _ = shade.over(true).gradient(Some(paint::linear_gradient(from=0L, to=0xFFL, angle=180.0)))
+        })
+      }
+    })
+    let _ = track.box(fn(thumb : view::View) -> Unit {
+      let size = comma_tokens::space_xl
+      let _ = thumb.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
+        .width(size).height(size).radius(comma_tokens::radius_full)
+        .offset(view::Live::By(fn() {
+          let (w, h) = track.laid_size_told().unwrap_or((0.0, height))
+          let c = draft.get()
+          let x = if hue { c.h / 360.0 } else { c.s }
+          let y = if hue { 0.5 } else { 1.0 - c.v }
+          (x * w - size / 2.0, y * h - size / 2.0)
+        }))
+        .ground(view::Live::By(fn() { label_rgba(draft.get()) }))
+        .edge((comma_tokens::space_xxs, comma_tokens::palette_base_white))
+        .ring((comma_tokens::border_width_default, 0.0, comma_tokens::palette_alpha_black20))
+    })
+  })
+}

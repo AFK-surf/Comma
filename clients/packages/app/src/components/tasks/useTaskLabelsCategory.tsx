@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { SettingsCategoryDefinition } from "@comma/ui/components/settings";
-import { useNavigate } from "@tanstack/react-router";
+import { useRouter } from "@tanstack/react-router";
 import { useCall, useTopic } from "@comma/core-client";
 import { useProductInboxProjection } from "../../product-inbox";
 import { useActiveWorkspaceId } from "../activeWorkspace";
@@ -17,7 +17,7 @@ import { TaskLabelsPage, type TaskLabelDraft } from "./TaskLabelsSettings";
  */
 export function useTaskLabelsCategory(enabled: boolean) {
   const messages = useCommaMessages();
-  const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const locale = useCommaLocale();
   const workspaceId = useActiveWorkspaceId();
   const { result } = useProductInboxProjection({
@@ -92,9 +92,9 @@ export function useTaskLabelsCategory(enabled: boolean) {
   );
   const onViewTasks = useCallback(
     (labelId: string) => {
-      void navigate({ search: { label: labelId }, to: "/tasks" });
+      void router?.navigate({ search: { label: labelId }, to: "/tasks" });
     },
-    [navigate]
+    [router]
   );
   const onResolveProposal = useCallback(
     (proposalId: string, decision: "approve" | "reject") => {
@@ -168,7 +168,7 @@ export function useTaskLabelsCategory(enabled: boolean) {
         onViewTasks={onViewTasks}
         onViewProposalTask={(conversationId) => {
           if (!workspace?.id || !groupId) return;
-          void navigate({
+          void router?.navigate({
             to: "/tasks/$workspaceId/$groupId/$conversationId",
             params: { workspaceId: workspace.id, groupId, conversationId },
           });

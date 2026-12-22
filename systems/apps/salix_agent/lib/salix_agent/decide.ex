@@ -192,11 +192,16 @@ defmodule SalixAgent.Decide do
     )
   end
 
-  @doc false
+  @doc """
+  Miniskill selection before Agent dispatch, finished by `deadline`
+  (monotonic ms). Recorded with `settlement: "record"`: the platform bears the
+  call, which stays attributed in metering without charging the Group's credits.
+  """
   def miniskill_call(args, ctx, deadline) do
     run(args, ctx, deadline,
       entrypoint: "miniskill",
       actor_type: "system",
+      settlement: "record",
       profile: :miniskill,
       deadline: deadline
     )

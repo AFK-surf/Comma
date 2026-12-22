@@ -681,10 +681,10 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
         let (glyph, label, value, items, chosen, choose) = x
         let sub_open : signals::Signal[Bool] = signals::signal(false)
         subs.push(sub_open)
-        let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::cause(fn() { sub_open.set(v) }) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+        let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::set_submenu_open(subs, sub_open, v) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
         let trigger = menu.sub_trigger(p, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit { drive_filter_row_look(r, it, glyph, label, value) })
         let sh = f.layer.holder(trigger)
-        sh.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(sp : view::View) -> Unit {
+        comma_ui::show_submenu(sh, subs, sub_open, fn(sp : view::View) -> Unit {
           let se = comma_ui::opening(sp, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
           let _ = sp.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=0.0)
           // (FilterOptionsPanel's default `w-56`)

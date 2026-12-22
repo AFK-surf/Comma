@@ -614,13 +614,34 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   end
 
   defp generate_draft("image", scope, read, ports, locale),
-    do: ProactiveImage.generate(scope, read, fn -> image_cfg(scope, ports) end, ports, locale)
+    do:
+      ProactiveImage.generate(
+        scope,
+        attach_owner_background(read, scope, ports),
+        fn -> image_cfg(scope, ports) end,
+        ports,
+        locale
+      )
 
   defp generate_draft("demo", scope, read, ports, locale),
-    do: ProactiveDemo.generate(scope, read, fn -> demo_cfg(scope) end, ports, locale)
+    do:
+      ProactiveDemo.generate(
+        scope,
+        attach_owner_background(read, scope, ports),
+        fn -> demo_cfg(scope) end,
+        ports,
+        locale
+      )
 
-  defp generate_draft("prd", _scope, read, ports, locale),
-    do: ProactivePrd.generate(read, ports.llm, locale)
+  defp generate_draft("prd", scope, read, ports, locale),
+    do: ProactivePrd.generate(attach_owner_background(read, scope, ports), ports.llm, locale)
+
+  defp attach_owner_background(read, scope, ports) when is_map(read) do
+    case ProactiveTr.owner_background(scope, ports) do
+      bg when is_map(bg) and map_size(bg) > 0 -> Map.put(read, "owner_background", bg)
+      _ -> read
+    end
+  end
 
   def image_cfg(scope, ports) do
     with :ok <- Availability.check_lane_tr(scope.owner_id) do

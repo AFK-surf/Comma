@@ -123,7 +123,7 @@ test("the guests of a host share snapshots through its store", async () => {
     assert.equal((await restore()).outputs["cache-hit"], "true");
     assert.equal(readFileSync(join(guest, "native", "helper"), "utf8"), "binary");
     assert.ok(statSync(join(guest, "native", "helper")).mode & 0o100);
-    const archive = join(store, `Darwin-${(await run("uname", ["-m"])).stdout.trim()}`, helperFamily, helpers.KEY + ".tar");
+    const archive = join(store, `${(await run("uname", ["-s"])).stdout.trim()}-${(await run("uname", ["-m"])).stdout.trim()}`, helperFamily, helpers.KEY + ".tar");
     assert.equal(statSync(archive).mode & 0o777, 0o644);
     const legacy = join(root, "legacy");
     mkdirSync(legacy);
@@ -268,7 +268,7 @@ exec /usr/bin/touch "$@"
       join(wrappers, "stat"),
       `#!/bin/sh
 /usr/bin/stat "$@" || exit $?
-if [ "$1" = -f ] && [ "$2" = "%i %m %z %N" ] && [ -f "$EVICT_ARCHIVE" ]; then
+if { { [ "$1" = -f ] && [ "$2" = "%i %m %z %N" ]; } || { [ "$1" = -c ] && [ "$2" = "%i %Y %s %n" ]; }; } && [ -f "$EVICT_ARCHIVE" ]; then
   rm "$EVICT_ARCHIVE"
 fi
 `,

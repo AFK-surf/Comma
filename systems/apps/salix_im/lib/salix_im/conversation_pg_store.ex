@@ -1892,6 +1892,96 @@ defmodule SalixIM.ConversationPGStore do
   def message_by_request_identity(%__MODULE__{} = scope, identity),
     do: visible_message(message(scope, "request_identity = $3", normalize_identity(identity)))
 
+  def messages_by_request_identities(%__MODULE__{} = scope, identities)
+      when is_list(identities) do
+    normalized =
+      identities
+      |> Enum.map(&normalize_identity/1)
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+      |> Enum.take(64)
+
+    if normalized == [] do
+      {:ok, []}
+    else
+      with {:ok, snapshots} <-
+             message_snapshots(
+               scope,
+               "m.request_identity = ANY($3::text[]) AND m.seq IS NOT NULL AND NOT m.tombstone ORDER BY m.seq",
+               [normalized]
+             ) do
+        ConversationArchive.hydrate_many(snapshots)
+      end
+    end
+  end
+
+  @doc """
+  Bounded read-only lookup of the hydrated Home message window (including
+  archived messages and original question cards) starting from the earliest
+  matching target message ID (up to 100 targets, up to 500 messages).
+
+  Returns `{:ok, %{messages: [map()], covered_target_ids: MapSet.t()}}`, where
+  `covered_target_ids` contains only targets whose full post-target reply window
+  was loaded without truncation (targets beyond the 100-target cap, missing from
+  live storage, or older than the 500-message truncation floor are excluded).
+  """
+  def reply_window_for_targets(%__MODULE__{} = scope, target_message_ids)
+      when is_list(target_message_ids) do
+    targets =
+      target_message_ids
+      |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+      |> Enum.map(&String.trim/1)
+      |> Enum.uniq()
+      |> Enum.take(100)
+
+    if targets == [] do
+      {:ok, %{messages: [], covered_target_ids: MapSet.new()}}
+    else
+      case query(
+             """
+             SELECT m.message_id, m.seq
+             FROM salix_conversation_messages m
+             JOIN salix_conversations c USING (group_id, conversation_id)
+             WHERE m.group_id = $1 AND m.conversation_id = $2
+               AND c.revision > 0 AND c.deleted_at IS NULL
+               AND m.seq IS NOT NULL AND NOT m.tombstone
+               AND m.message_id = ANY($3::text[])
+             """,
+             [scope.group_id, scope.conversation_id, targets]
+           ) do
+        {:ok, %{rows: []}} ->
+          {:ok, %{messages: [], covered_target_ids: MapSet.new()}}
+
+        {:ok, %{rows: rows}} ->
+          target_seq_by_id = Map.new(rows, fn [id, seq] -> {id, seq} end)
+          min_seq = target_seq_by_id |> Map.values() |> Enum.min()
+
+          with {:ok, snapshots} <-
+                 message_snapshots(
+                   scope,
+                   "m.seq >= $3 AND NOT m.tombstone ORDER BY m.seq DESC LIMIT 500",
+                   [min_seq]
+                 ),
+               {:ok, messages} <- ConversationArchive.hydrate_many(snapshots) do
+            hydrated_ids =
+              messages
+              |> Enum.map(& &1["message_id"])
+              |> Enum.filter(&is_binary/1)
+              |> MapSet.new()
+
+            covered_target_ids = MapSet.intersection(MapSet.new(targets), hydrated_ids)
+            {:ok, %{messages: messages, covered_target_ids: covered_target_ids}}
+          end
+
+        error ->
+          error
+      end
+    end
+  end
+
+  def reply_window_for_targets(%__MODULE__{}, _target_message_ids),
+    do: {:ok, %{messages: [], covered_target_ids: MapSet.new()}}
+
   def identity_by_id(%__MODULE__{} = scope, id), do: read_identity(scope, "message_id = $3", id)
 
   def identity_by_request_identity(%__MODULE__{} = scope, identity),

@@ -123,7 +123,8 @@ defmodule CommaWeb.ProactiveDelivery do
       %{
         "connect_id" => id,
         "ready" =>
-          is_binary(connect["latest_context_token"]) and connect["latest_context_token"] != ""
+          SalixIM.Provider.Util.ensure_connected(connect) == :ok and
+            SalixIM.Provider.Util.str(connect["latest_context_token"]) != ""
       }
     else
       _ -> nil

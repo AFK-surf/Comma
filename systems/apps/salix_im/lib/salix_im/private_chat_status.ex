@@ -27,12 +27,25 @@ defmodule SalixIM.PrivateChatStatus do
   defp private_source?(%{"provider" => "wechat", "wechat_id" => peer}),
     do: is_binary(peer) and peer != ""
 
-  defp private_source?(%{"provider" => "imessage", "message_transport" => "sms"}), do: false
+  defp private_source?(%{"provider" => "imessage"} = metadata),
+    do:
+      metadata["chat_type"] == "private" and
+        imessage_transport?(metadata["message_transport"])
 
   defp private_source?(metadata),
     do:
-      metadata["provider"] in ["telegram", "signal", "imessage", "line"] and
+      metadata["provider"] in ["telegram", "signal", "line"] and
         metadata["chat_type"] == "private"
+
+  defp imessage_transport?(transport) when is_binary(transport) do
+    case transport |> String.trim() |> String.downcase() do
+      "" -> true
+      "imessage" -> true
+      _other -> false
+    end
+  end
+
+  defp imessage_transport?(_transport), do: true
 
   defp start_projection(group_id, metadata, source_id, agent_id, session_id) do
     with {:ok, connect} <-

@@ -18,12 +18,14 @@ import "comma_protocol"
 import "json"
 
 /// Where this device's endpoint key is kept (device storage: the same device whoever is signed in).
-let STATION_KEY_DOC : String = "stations.endpointKey"
+pub let STATION_KEY_DOC : String = "stations.endpointKey"
 
 enum StationPurpose {
+  FileRead(StationFileRead)
+  Upload(StationUpload)
   Profiles(String, String)
   // A new Task's chat: its key, its first message, its Group.
-  NewTaskMade(String, String, String)
+  NewTaskMade(String, String, String, Array[json::Json], Array[String])
   // A station chat's read (station_chat.pion): its conversation, the opening that asked, what is read.
   ChatRead(String, Int, StationChatRead)
   // A message sent to a station chat: its conversation, its client request id.
@@ -43,6 +45,7 @@ enum StationPurpose {
 }
 
 struct StationCall {
+  file : Option[FileSlice]
   ws : String
   station : String
   method : String
@@ -86,6 +89,9 @@ pub struct StationsState {
   // links whose station refused a credential issued afresh
   refusing : Map[String, Bool]
   queue : Array[StationCall]
+  uploads : Map[String, StationUpload]
+  upload_queue : Array[String]
+  saves : Map[Int, StationFileRead]
   asked : Map[Int, StationCall]
   profiles : Map[String, StationProfilesView]
   // A runtime's update asked from a Task's failed turn (runtime_update.pion), by the key it was asked under.
@@ -139,7 +145,7 @@ pub struct StationsState {
 }
 
 pub fn new_stations_state() -> StationsState {
-  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], asked: Map::new(), profiles: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0, vias: Map::new(), mesh_epoch: 0 }
+  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], uploads: Map::new(), upload_queue: [], saves: Map::new(), asked: Map::new(), profiles: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0, vias: Map::new(), mesh_epoch: 0 }
 }
 
 pub enum StationsReq {
@@ -187,6 +193,9 @@ fn Core::stations_forget(self : Core) -> Unit {
   }
   self.forget_station_activity()
   self.duplex_forget()
+  st.uploads.clear()
+  st.upload_queue.clear()
+  st.saves.clear()
   st.asked.clear()
   for conv in st.open.keys() {
     match st.open.get(conv) {
@@ -244,10 +253,10 @@ pub fn Core::station_profiles(self : Core, ws : String, station : String) -> Opt
   // occupies the in-flight map, so it cannot suppress the actual mesh request.
   match self.kept_json("task_profiles:" + k) {
     Some(v) =>
-      match comma_protocol::decode_station_profiles(v, "$") {
-        Ok(profiles) => Some(StationProfilesView::{ loading: true, failed: "", profiles })
-        Err(_) => None
-      }
+    match comma_protocol::decode_station_profiles(v, "$") {
+      Ok(profiles) => Some(StationProfilesView::{ loading: true, failed: "", profiles })
+      Err(_) => None
+    }
     None => None
   }
 }
@@ -268,7 +277,7 @@ fn Core::read_station_profiles(self : Core, ws : String, station : String) -> Un
 }
 
 /// A new Task on `station` of `ws` with its first message `text` (`stations.newTask`), its start kept under `key`.
-fn Core::start_station_task(self : Core, key : String, ws : String, text : String, station : String, runtime : String, profile : String, model : String, effort : String, title~ : String = "") -> Unit {
+fn Core::start_station_task(self : Core, key : String, ws : String, text : String, station : String, runtime : String, profile : String, model : String, effort : String, title~ : String = "", files~ : Array[json::Json] = [], upload_keys~ : Array[String] = []) -> Unit {
   let group = match self.workspace(ws) {
     Some(w) => w.group_id
     None => {
@@ -283,7 +292,7 @@ fn Core::start_station_task(self : Core, key : String, ws : String, text : Strin
     return
   }
   let body = comma_protocol::station_new_task_body(runtime, profile, model, effort, title, key)
-  self.station_ask(ws, station, "POST", "/sessions", Some(comma_protocol::encode(body)), "task:" + key, StationPurpose::NewTaskMade(key, text, group))
+  self.station_ask(ws, station, "POST", "/sessions", Some(comma_protocol::encode(body)), "task:" + key, StationPurpose::NewTaskMade(key, text, group, files, upload_keys))
   self.live.starts.set(key, StartState::Starting)
   self.bump_starts()
 }
@@ -297,12 +306,13 @@ fn Core::station_ask(
   body : Option[String],
   once_key : String,
   purpose : StationPurpose,
+  file~ : Option[FileSlice] = None,
   stream~ : Bool = false,
   duplex~ : Bool = false,
   headers~ : Array[(String, String)] = [],
   timeout_ms~ : Int = comma_protocol::STATION_TIMEOUT_MS,
 ) -> Unit {
-  self.stations.queue.push(StationCall::{ ws, station, method, path, body, once_key, purpose, issued: false, again: false, sent_with: "", stream, opened: false, duplex, headers, timeout_ms })
+  self.stations.queue.push(StationCall::{ file, ws, station, method, path, body, once_key, purpose, issued: false, again: false, sent_with: "", stream, opened: false, duplex, headers, timeout_ms })
   self.stations_pump()
 }
 
@@ -382,9 +392,10 @@ fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma
   // (a two-way stream goes with its own headers only, as `duplex` sends them)
   let headers : Array[(String, String)] = if call.duplex { call.headers.copy() } else { [("accept", if call.stream { "text/event-stream" } else { "application/json" })] }
   if !call.duplex {
-    match call.body {
-      Some(_) => headers.push(("content-type", "application/json"))
-      None => ()
+    if call.purpose is StationPurpose::Upload(_) {
+      headers.push(("content-type", "application/octet-stream"))
+    } else if call.body.is_some() {
+      headers.push(("content-type", "application/json"))
     }
     if call.method != "GET" {
       headers.push(("idempotency-key", if call.once_key != "" { call.once_key } else { self.random_id("once") }))
@@ -401,7 +412,7 @@ fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma
   let id = self.fresh_id()
   call.sent_with = cred
   self.stations.asked.set(id, call)
-  let req = MeshAskRequest::{ link: comma_protocol::station_link(call.ws, call.station), station: call.station, relays, ips, credential: cred, method: call.method, path: call.path, headers, body: call.body }
+  let req = MeshAskRequest::{ file: call.file, link: comma_protocol::station_link(call.ws, call.station), station: call.station, relays, ips, credential: cred, method: call.method, path: call.path, headers, body: call.body }
   self.emit(if call.duplex { Effect::MeshDuplex(id, req, call.timeout_ms) } else if call.stream { Effect::MeshStream(id, req, call.timeout_ms) } else { Effect::MeshAsk(id, req, call.timeout_ms) })
   match call.purpose {
     StationPurpose::Duplex(key) => self.duplex_dispatched(key, id)
@@ -525,6 +536,10 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
   match r {
     MeshResult::MeshAnswered(status, _headers, body) => {
       st.refusing.remove(link)
+      if call.purpose is StationPurpose::FileRead(q) {
+        if status == 200 { return self.station_file_received(q, _headers, body) }
+        return self.station_file_fail(q, "http_" + status.to_string())
+      }
       let value = comma_protocol::parse_body(body)
       if status >= 200 && status < 300 {
         self.station_answered(call, Ok(value.unwrap_or(json::Json::Null)))
@@ -595,6 +610,11 @@ fn Core::call_resendable(self : Core, call : StationCall) -> Bool {
 /// A station's answer (its JSON) to `call`, or why there is none.
 fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json, (String, String)]) -> Unit {
   match call.purpose {
+    StationPurpose::Upload(u) => self.station_upload_answer(u, r)
+    StationPurpose::FileRead(q) => match r {
+      Err((why, _)) => self.station_file_fail(q, why)
+      Ok(_) => self.station_file_fail(q, "bad_response")
+    }
     StationPurpose::ChatRead(conv, id, read) => self.station_chat_answered(conv, id, read, r)
     StationPurpose::ChatSend(conv, crid) => self.station_chat_sent(conv, crid, r)
     // (a stream that could not open: its pass is over)
@@ -638,7 +658,7 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
       self.stations.profiles.set(k, view)
       self.stations.ver = self.stations.ver + 1
     }
-    StationPurpose::NewTaskMade(key, text, group) =>
+    StationPurpose::NewTaskMade(key, text, group, files, upload_keys) =>
     match r {
       Ok(v) =>
       match comma_protocol::decode_station_made(v, "$") {
@@ -646,7 +666,8 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
           // (its first message goes through its chat's outbox, once by its key: `chats.post`)
           let conv = comma_protocol::station_hosted_id(call.station, made.thread.to_string())
           let c = self.chat(group, conv)
-          if self.station_chat_post(c, text.trim(), "first:" + key) {
+          if self.station_chat_post(c, text.trim(), "first:" + key, files) {
+            self.consume_station_uploads(upload_keys)
             let outbox = self.station_outbox(conv)
             self.stations.firsts.set(outbox[outbox.length() - 1].id, key)
           } else {
@@ -681,7 +702,7 @@ fn Core::station_start_failed(self : Core, key : String, code : String, message 
   self.bump_starts()
 }
 
-fn Core::start_station_task_cmd(self : Core, key : String, workspace : String, text : String, station : String, runtime : String, profile : String, model : String, effort : String, title~ : String = "") -> Unit {
+fn Core::start_station_task_cmd(self : Core, key : String, workspace : String, text : String, station : String, runtime : String, profile : String, model : String, effort : String, title~ : String = "", files~ : Array[json::Json] = [], upload_keys~ : Array[String] = []) -> Unit {
   if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
     return
   }
@@ -689,7 +710,7 @@ fn Core::start_station_task_cmd(self : Core, key : String, workspace : String, t
     Some(StartState::Starting) | Some(StartState::Started(_, _)) => return
     _ => ()
   }
-  if text.trim() == "" || station == "" {
+  if (text.trim() == "" && files.length() == 0) || station == "" {
     self.station_start_failed(key, "invalid", "")
     return
   }
@@ -698,7 +719,7 @@ fn Core::start_station_task_cmd(self : Core, key : String, workspace : String, t
     self.station_start_failed(key, "no_workspace", "")
     return
   }
-  self.start_station_task(key, ws, text, station, runtime, profile, model, effort, title~)
+  self.start_station_task(key, ws, text, station, runtime, profile, model, effort, title~, files~, upload_keys~)
 }
 
 ///|

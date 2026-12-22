@@ -64,6 +64,7 @@ pub fn task_feed_data(v : comma_core::TaskFeedView) -> comma_app_state::TaskFeed
     more_loading: v.more_loading,
     more_failed: v.more_failed,
     last_seen_ms: v.last_seen_ms,
+    accept_versions: v.accept_versions,
     accepts: v.accepts,
     replies: v.replies,
   }

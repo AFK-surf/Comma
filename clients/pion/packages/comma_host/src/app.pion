@@ -22,6 +22,7 @@ pub struct NetApp {
   // The host's wall clock (ms) at a monotonic moment (µs): the core's time without a `World` on this thread.
   mut wall0 : Int64
   mut mono0 : Int64
+  mut applying_update : Bool
   pub mut steps : Int
   mut seen_settings : Int
   // Entries the core starts with beside the kept ones (`add_start_entry`).
@@ -42,7 +43,10 @@ pub fn NetApp::new(
   open_url : (String) -> Unit,
   on_settings : (comma_core::Settings) -> Unit,
 ) -> NetApp {
-  let core = comma_core::Core::new(info)
+  NetApp::from_core(comma_core::Core::new(info), calls, api_base, open_url, on_settings)
+}
+
+pub fn NetApp::from_core(core : comma_core::Core, calls : Channel[comma_net::NetEvent], api_base : String, open_url : (String) -> Unit, on_settings : (comma_core::Settings) -> Unit) -> NetApp {
   NetApp::{
     core,
     signals: comma_core::CoreSignals::new(core),
@@ -53,6 +57,7 @@ pub fn NetApp::new(
     wall0: 0L,
     mono0: 0L,
     steps: 0,
+    applying_update: false,
     seen_settings: -1,
     after_step: fn() { () },
     return_to_app: fn() { () },
@@ -136,6 +141,9 @@ fn NetApp::step(self : NetApp, input : comma_core::Input) -> Unit {
       self.calls.send(comma_net::NetEvent::Call(comma_net::host_call(base, e)))
     }
   }
+  // Native installers may terminate without a quit callback. Commit new
+  // edits on the worker before returning control to the native event loop.
+  if self.applying_update { let _ = self.flush_drafts() }
   let _ = self.signals.apply(self.core)
   if self.core.version_settings() != self.seen_settings {
     self.seen_settings = self.core.version_settings()
@@ -150,8 +158,28 @@ pub fn NetApp::wipe_store(self : NetApp) -> Unit {
   self.calls.send(comma_net::NetEvent::Call(comma_net::HostCall::StoreDeletePrefix("")))
 }
 
+pub fn NetApp::set_applying_update(self : NetApp, applying : Bool) -> Bool {
+  self.applying_update = applying
+  !applying || self.flush_drafts()
+}
+
+pub fn NetApp::applying_update(self : NetApp) -> Bool {
+  self.applying_update
+}
+
+// The worker answers directly after the transaction. Waiting for a frame here
+// would deadlock on the window thread. A late reply always fits in the channel.
+pub fn NetApp::flush_drafts(self : NetApp, timeout_ms~ : Int64 = 1500L) -> Bool {
+  let ops = self.core.take_draft_writes()
+  if ops.length() == 0 { return true }
+  let done : Channel[Bool] = Channel::new(1)
+  self.calls.send(comma_net::NetEvent::CommitDrafts(ops.to_imm(), done))
+  done.recv_timeout(timeout_ms) is Ok(Some(true))
+}
+
 // Ends the worker (its streams' sockets shut down at once).
 pub fn NetApp::quit(self : NetApp) -> Unit {
+  let _ = self.flush_drafts()
   self.calls.send(comma_net::NetEvent::Quit)
 }
 

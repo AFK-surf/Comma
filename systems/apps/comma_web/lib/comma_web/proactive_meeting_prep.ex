@@ -31,11 +31,8 @@ defmodule CommaWeb.ProactiveMeetingPrep do
   def candidates(profile_id, now_ms, opts \\ [])
       when is_binary(profile_id) and is_integer(now_ms) do
     entries =
-      for %{collected: true, items: items} <- MemberSourceItems.current(profile_id),
-          %MemberSourceItem{toolkit: toolkit, facts: facts} = item <- items,
-          toolkit in ~w(googlecalendar outlook),
-          is_map(facts),
-          Map.has_key?(facts, "start") and Map.has_key?(facts, "end") do
+      for %MemberSourceItem{facts: facts} = item <-
+            MemberSourceItems.current_events(profile_id, ~w(googlecalendar outlook)) do
         context = if is_map(item.context), do: item.context, else: %{}
 
         event =

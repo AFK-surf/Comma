@@ -9,7 +9,7 @@
 //
 // Bounds: the package at most 10 MB (Drive's preview read), each part inflated to at most 16 MB; a sheet's first
 // `sheet_rows_max` rows and `sheet_cols_max` columns, streamed (`xml::Reader`) and neither inflated nor read further
-// (`part_start`, office_inflate.pion), and only the shared strings they show kept; at most `slides_max` slides.
+// (`part_start`), and only the shared strings they show kept; at most `slides_max` slides.
 //
 // A document is read off the render thread where the host has one to read it on (`set_office_reader`: the desktop's files
 // worker); the view shows the loading glyph meanwhile, and one let go of before it is read is not read on. Elsewhere (the
@@ -18,7 +18,7 @@
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
-import "ooxml_zip"
+import "zip"
 import "signals"
 import "ui"
 import "view"
@@ -79,7 +79,7 @@ pub let slides_max : Int = 200
 let part_max : Int = 16000000
 
 // (a part of the package as text; None when it is not there or cannot be read)
-fn part(z : ooxml_zip::ZipReader, name : String) -> Option[String] {
+fn part(z : zip::ZipReader, name : String) -> Option[String] {
   match z.find_index(name) {
     None => None
     Some(i) =>
@@ -103,15 +103,12 @@ fn never() -> Bool {
   false
 }
 
-// The part `name` of the package `data` as far as `read` goes: handed more and more of its start (and whether that is all
+// The part `name` of the package `z` as far as `read` goes: handed more and more of its start (and whether that is all
 // of it) till it answers true, or there is no more of it (`part_max` at most). A part of a step or less, or needed whole, is made by the package's own
 // reader, its checksum held.
-fn part_start(z : ooxml_zip::ZipReader, data : Bytes, name : String, read : (String, Bool) -> Bool, gone : () -> Bool) -> Unit {
-  let e = match z.find_index(name) {
-    Some(i) => match z.entry_at(i) { Some(e) => e; None => return }
-    None => return
-  }
-  let whole = e.uncompressed_size
+fn part_start(z : zip::ZipReader, name : String, read : (String, Bool) -> Bool, gone : () -> Bool) -> Unit {
+  let i = match z.find_index(name) { Some(i) => i; None => return }
+  let whole = match z.entry_at(i) { Some(e) => e.uncompressed_size; None => return }
   let mut most = part_step
   while !gone() {
     if whole <= most.to_int64() {
@@ -121,37 +118,14 @@ fn part_start(z : ooxml_zip::ZipReader, data : Bytes, name : String, read : (Str
       }
       return
     }
-    let src = match entry_start(data, e, most) {
-      Some(b) => b.to_string()
-      None => return
+    let src = match z.read_entry_prefix(i, most) {
+      Ok(p) => p.data.to_string()
+      Err(_) => return
     }
     if read(src, false) || most >= part_max {
       return
     }
     most = if most * 4 < part_max { most * 4 } else { part_max }
-  }
-}
-
-// The first `most` bytes of entry `e`; None where it is not read (encrypted, another method, damaged).
-fn entry_start(data : Bytes, e : ooxml_zip::ZipEntry, most : Int) -> Option[Bytes] {
-  let at = e.local_header_offset
-  if (e.flags & ooxml_zip::flag_encrypted) != 0U || at < 0L || at + 30L > data.length().to_int64() {
-    return None
-  }
-  let h = at.to_int()
-  let two = fn(i : Int) -> Int { data[h + i].to_int() | (data[h + i + 1].to_int() << 8) }
-  let from = at + 30L + two(26).to_int64() + two(28).to_int64()
-  let end = from + e.compressed_size
-  if two(0) != 0x4B50 || two(2) != 0x0403 || e.compressed_size < 0L || end > data.length().to_int64() {
-    return None
-  }
-  let (from, end) = (from.to_int(), end.to_int())
-  if e.method == ooxml_zip::method_store() {
-    Some(data.slice(from, if from + most < end { from + most } else { end }))
-  } else if e.method == ooxml_zip::method_deflate() {
-    inflate_start(data, from, end, most)
-  } else {
-    None
   }
 }
 
@@ -242,7 +216,7 @@ fn office_read(name : String, data : Bytes, gone : () -> Bool) -> Result[OfficeD
   if l.ends_with(".doc") || l.ends_with(".xls") || l.ends_with(".ppt") {
     return Err(true)
   }
-  let z = match ooxml_zip::ZipReader::open(data) {
+  let z = match zip::ZipReader::open(data) {
     Ok(z) => z
     Err(_) => return Err(false)
   }
@@ -251,7 +225,7 @@ fn office_read(name : String, data : Bytes, gone : () -> Bool) -> Result[OfficeD
   } else if z.find_index("word/document.xml") != None {
     read_word(z)
   } else if z.find_index("xl/workbook.xml") != None {
-    read_workbook(z, data, gone)
+    read_workbook(z, gone)
   } else if z.find_index("ppt/presentation.xml") != None {
     read_slides(z, gone)
   } else {
@@ -488,7 +462,7 @@ fn word_table(tbl : xml::Node) -> Array[Array[String]] {
   rows
 }
 
-fn read_word(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
+fn read_word(z : zip::ZipReader) -> Option[OfficeDoc] {
   let d = parse(part(z, "word/document.xml")?)?
   let body = child(d.root_element(), "body")?
   let blocks : Array[WordBlock] = []
@@ -522,7 +496,7 @@ fn read_word(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
 // ---- Excel
 
 // (a package's relationships: id to target, the target made a path from `base`)
-fn rels(z : ooxml_zip::ZipReader, path : String, base : String) -> Array[(String, String)] {
+fn rels(z : zip::ZipReader, path : String, base : String) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
   let d = match part(z, path) { Some(s) => match parse(s) { Some(d) => d; None => return out }; None => return out }
   for r in children_named(d.root_element(), "Relationship") {
@@ -780,7 +754,7 @@ fn sheet_grid(src : String, name : String, refs : Array[(Int, Int, Int)]) -> (Sh
   (SheetGrid::{ name, rows, cut }, ended)
 }
 
-fn read_workbook(z : ooxml_zip::ZipReader, data : Bytes, gone : () -> Bool) -> Option[OfficeDoc] {
+fn read_workbook(z : zip::ZipReader, gone : () -> Bool) -> Option[OfficeDoc] {
   let d = parse(part(z, "xl/workbook.xml")?)?
   let links = rels(z, "xl/_rels/workbook.xml.rels", "xl/")
   let sheets : Array[SheetGrid] = []
@@ -800,7 +774,7 @@ fn read_workbook(z : ooxml_zip::ZipReader, data : Bytes, gone : () -> Bool) -> O
           let named = attr(s, "name")
           let mut grid = SheetGrid::{ name: named, rows: [], cut: false }
           let mut mine : Array[(Int, Int, Int)] = []
-          part_start(z, data, path, fn(src : String, whole : Bool) -> Bool {
+          part_start(z, path, fn(src : String, whole : Bool) -> Bool {
             mine = []
             let (g, ended) = sheet_grid(src, named, mine)
             // (rows past the most of it that is read)
@@ -826,7 +800,7 @@ fn read_workbook(z : ooxml_zip::ZipReader, data : Bytes, gone : () -> Bool) -> O
     }
   }
   if last >= 0 {
-    part_start(z, data, "xl/sharedStrings.xml", fn(src : String, _whole : Bool) -> Bool { shared_strings(src, wanted, last) }, gone)
+    part_start(z, "xl/sharedStrings.xml", fn(src : String, _whole : Bool) -> Bool { shared_strings(src, wanted, last) }, gone)
   }
   for i, mine in refs {
     let rows = sheets[i].rows
@@ -842,7 +816,7 @@ fn read_workbook(z : ooxml_zip::ZipReader, data : Bytes, gone : () -> Bool) -> O
 
 // ---- PowerPoint
 
-fn slide_text(z : ooxml_zip::ZipReader, path : String) -> SlideText {
+fn slide_text(z : zip::ZipReader, path : String) -> SlideText {
   let mut title = ""
   let lines : Array[String] = []
   let d = match part(z, path) { Some(s) => parse(s); None => None }
@@ -878,7 +852,7 @@ fn slide_text(z : ooxml_zip::ZipReader, path : String) -> SlideText {
   SlideText::{ title, lines }
 }
 
-fn read_slides(z : ooxml_zip::ZipReader, gone : () -> Bool) -> Option[OfficeDoc] {
+fn read_slides(z : zip::ZipReader, gone : () -> Bool) -> Option[OfficeDoc] {
   let d = parse(part(z, "ppt/presentation.xml")?)?
   let links = rels(z, "ppt/_rels/presentation.xml.rels", "ppt/")
   let slides : Array[SlideText] = []

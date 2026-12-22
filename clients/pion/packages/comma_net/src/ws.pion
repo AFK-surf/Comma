@@ -1,11 +1,12 @@
 // Single authoritative RFC 6455 WebSocket implementation for `comma_net`: URL parsing, handshake request/validation,
-// strict bidirectional frame codec & incremental parser (shared by Quick Chat live dictation and Router voice calls),
+// the client's frames and the incremental parser (shared by Quick Chat live dictation and Router voice calls),
 // and synchronous `WsConn` client over `comma_tls` with end-to-end active deadline watchdogs through HTTP 101.
 
 import "base64"
 import "comma_protocol"
 import "comma_tls"
 import "crypto"
+import "websocket"
 
 ///|
 /// One event received from an open WebSocket connection.
@@ -64,15 +65,9 @@ pub fn parse_ws_url(url : String) -> Result[WsEndpoint, String] {
 let WS_GUID : String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 ///|
-/// SHA-1 digest (20 bytes), used exclusively for RFC 6455 `Sec-WebSocket-Accept`.
-pub fn ws_sha1(data : Bytes) -> Bytes {
-  crypto::sha1(data)
-}
-
-///|
 /// Computes the expected RFC 6455 `Sec-WebSocket-Accept` header value for a client key.
 pub fn ws_accept_key(client_key : String) -> String {
-  base64::encode(ws_sha1((client_key + WS_GUID).to_bytes()))
+  base64::encode(crypto::sha1((client_key + WS_GUID).to_bytes()))
 }
 
 ///|
@@ -86,31 +81,16 @@ pub fn ws_random_key() -> String {
 ///|
 /// Encodes a single masked client-to-server WebSocket frame (`opcode`: 1 text, 2 binary, 8 close, 9 ping, 10 pong).
 pub fn ws_encode_client_frame(opcode : Int, payload : Bytes, mask : Bytes) -> Bytes {
-  let len = payload.length()
-  let hdr_len = if len < 126 { 2 } else if len < 65536 { 4 } else { 10 }
-  let out = Bytes::new(hdr_len + 4 + len)
-  out[0] = (0x80 | (opcode & 0x0F)).to_byte()
-  if len < 126 {
-    out[1] = (0x80 | len).to_byte()
-  } else if len < 65536 {
-    out[1] = (0x80 | 126).to_byte()
-    out[2] = ((len >> 8) & 0xFF).to_byte()
-    out[3] = (len & 0xFF).to_byte()
-  } else {
-    out[1] = (0x80 | 127).to_byte()
-    let l64 = len.to_int64()
-    for i in 0..<8 {
-      out[2 + i] = ((l64 >> ((7 - i) * 8)) & 0xFFL).to_int().to_byte()
-    }
+  let op = match websocket::opcode_from_int(opcode) {
+    Some(o) => o
+    None => panic("no WebSocket opcode: " + opcode.to_string())
   }
+  // (the package takes the mask as a big-endian number; a byte the caller lacks is zero)
+  let mut key = 0U
   for i in 0..<4 {
-    out[hdr_len + i] = if i < mask.length() { mask[i] } else { 0.to_byte() }
+    key = (key << 8) | (if i < mask.length() { mask[i].to_int().to_uint() } else { 0U })
   }
-  for i in 0..<len {
-    let m = out[hdr_len + (i % 4)].to_int()
-    out[hdr_len + 4 + i] = (payload[i].to_int() ^ m).to_byte()
-  }
-  out
+  websocket::encode_frame(websocket::Frame::new(true, op, Some(key), payload))
 }
 
 ///|
@@ -130,7 +110,7 @@ pub fn ws_close_payload(code : Option[Int]) -> Bytes {
   match code {
     None => Bytes::new(0)
     Some(c) =>
-      if !ws_is_valid_close_code(c) {
+      if !websocket::is_valid_close_code(c) {
         Bytes::new(0)
       } else {
         let b = Bytes::new(2)
@@ -156,101 +136,6 @@ pub enum WsParseStep {
   Frame(WsFrame)
   Ping(Bytes)
   Pong(Bytes)
-}
-
-///|
-/// Strict RFC 3629 UTF-8 validator for RFC 6455 Text frames and Close reasons (rejects overlong encodings,
-/// UTF-16 surrogates U+D800..U+DFFF, codepoints > U+10FFFF, stray continuations, and truncated sequences).
-pub fn ws_is_valid_utf8(data : Bytes) -> Bool {
-  let n = data.length()
-  let mut i = 0
-  while i < n {
-    let b0 = data[i].to_int()
-    if b0 <= 0x7F {
-      i = i + 1
-    } else if b0 >= 0xC2 && b0 <= 0xDF {
-      if i + 1 >= n {
-        return false
-      }
-      let b1 = data[i + 1].to_int()
-      if b1 < 0x80 || b1 > 0xBF {
-        return false
-      }
-      i = i + 2
-    } else if b0 == 0xE0 {
-      if i + 2 >= n {
-        return false
-      }
-      let b1 = data[i + 1].to_int()
-      let b2 = data[i + 2].to_int()
-      if b1 < 0xA0 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF {
-        return false
-      }
-      i = i + 3
-    } else if (b0 >= 0xE1 && b0 <= 0xEC) || b0 == 0xEE || b0 == 0xEF {
-      if i + 2 >= n {
-        return false
-      }
-      let b1 = data[i + 1].to_int()
-      let b2 = data[i + 2].to_int()
-      if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF {
-        return false
-      }
-      i = i + 3
-    } else if b0 == 0xED {
-      if i + 2 >= n {
-        return false
-      }
-      let b1 = data[i + 1].to_int()
-      let b2 = data[i + 2].to_int()
-      if b1 < 0x80 || b1 > 0x9F || b2 < 0x80 || b2 > 0xBF {
-        return false
-      }
-      i = i + 3
-    } else if b0 == 0xF0 {
-      if i + 3 >= n {
-        return false
-      }
-      let b1 = data[i + 1].to_int()
-      let b2 = data[i + 2].to_int()
-      let b3 = data[i + 3].to_int()
-      if b1 < 0x90 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
-        return false
-      }
-      i = i + 4
-    } else if b0 >= 0xF1 && b0 <= 0xF3 {
-      if i + 3 >= n {
-        return false
-      }
-      let b1 = data[i + 1].to_int()
-      let b2 = data[i + 2].to_int()
-      let b3 = data[i + 3].to_int()
-      if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
-        return false
-      }
-      i = i + 4
-    } else if b0 == 0xF4 {
-      if i + 3 >= n {
-        return false
-      }
-      let b1 = data[i + 1].to_int()
-      let b2 = data[i + 2].to_int()
-      let b3 = data[i + 3].to_int()
-      if b1 < 0x80 || b1 > 0x8F || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
-        return false
-      }
-      i = i + 4
-    } else {
-      return false
-    }
-  }
-  true
-}
-
-///|
-/// Whether `code` is a valid wire status code for an RFC 6455 Close frame (§7.4.1 + IANA 1012-1014).
-pub fn ws_is_valid_close_code(code : Int) -> Bool {
-  (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
 }
 
 ///|
@@ -425,12 +310,12 @@ pub fn WsParser::step(self : WsParser) -> Result[WsParseStep, (Int, String)] {
     }
     // RFC 6455 §7.1.5: an empty Close frame carries no status code on the wire; surface local code 1005 (No Status Rcvd).
     let code = if payload.length() >= 2 { (payload[0].to_int() << 8) | payload[1].to_int() } else { 1005 }
-    if payload.length() >= 2 && !ws_is_valid_close_code(code) {
+    if payload.length() >= 2 && !websocket::is_valid_close_code(code) {
       return Err((1002, "websocket invalid close status code"))
     }
     let reason = if payload.length() > 2 {
       let rb = payload.slice(2, payload.length())
-      if !ws_is_valid_utf8(rb) {
+      if !websocket::validate_utf8(rb) {
         return Err((1007, "websocket invalid UTF-8 in close reason"))
       }
       rb.to_string()
@@ -463,7 +348,7 @@ pub fn WsParser::step(self : WsParser) -> Result[WsParseStep, (Int, String)] {
   self.frag_op = 0
   self.frag_buf = Bytes::new(0)
   if effective_op == 1 {
-    if !ws_is_valid_utf8(whole) {
+    if !websocket::validate_utf8(whole) {
       return Err((1007, "websocket invalid UTF-8 in text frame"))
     }
     Ok(WsParseStep::Frame(WsFrame::Text(whole.to_string())))
@@ -634,7 +519,7 @@ pub fn WsConn::close(self : WsConn, w : World, code~ : Int = 1000) -> Unit {
     return
   }
   self.closed = true
-  let body = if ws_is_valid_close_code(code) {
+  let body = if websocket::is_valid_close_code(code) {
     let b = Bytes::new(2)
     b[0] = ((code >> 8) & 0xFF).to_byte()
     b[1] = (code & 0xFF).to_byte()

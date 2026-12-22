@@ -380,6 +380,7 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
       // (offline and on its own: the mesh library is this test's fixture, never R2's or the machine's)
       COMMA_MESH_FETCH: "0",
       COMMA_MESH_LIB: "",
+      COMMA_SKYDIVE_FETCH: "0",
     };
     const meshLib = join(root, "mesh", process.platform === "darwin" ? "libcomma_mesh.dylib" : "libcomma_mesh.so");
     writeFile(meshLib, "mesh");
@@ -464,14 +465,6 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
     ]) {
       const outDir = join(root, `out-full-${channel}`);
       const env = { ...baseEnv, COMMA_MESH_LIB: meshLib };
-      if (process.platform === "darwin" && channel === "staging") {
-        // A cache hit provides just the RTC library. Build the host with no Cargo on PATH.
-        env.COMMA_SKYDIVE_HOST = "";
-        symlinkSync(process.execPath, join(root, "node"));
-        env.PATH = `${root}:/usr/bin:/bin:/usr/sbin:/sbin`;
-        env.PIONC = join(root, "pionc");
-        writeFile(env.PIONC, '#!/bin/sh\ncp /usr/bin/true "$5"\n', { exec: true });
-      }
       const ok = spawnSync(
         "bash",
         [
@@ -620,6 +613,7 @@ test("package.sh --identity: build.json's identity is the program's, an inheriti
       COMMA_OPENDROPKIT: "",
       COMMA_SLEEP_GUARD_DAEMON: "",
       COMMA_SLEEP_GUARD_PLIST: "",
+      COMMA_SKYDIVE_FETCH: "0",
       COMMA_SKYDIVE_HOST: "",
       COMMA_SKYDIVE_RTC: rtc,
       APPLE_SIGN_IDENTITY: "",

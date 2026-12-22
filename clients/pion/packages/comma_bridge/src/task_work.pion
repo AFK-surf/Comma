@@ -177,6 +177,7 @@ fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit
     }
     comma_app_state::WorkCmd::LeaveTask(_, membership) => go(comma_core::TaskWorkCmd::LeaveTask(membership))
     comma_app_state::WorkCmd::StoreFile(id, t, message, index) => go(comma_core::TaskWorkCmd::StoreFile(id.to_string(), t, message, index))
+    comma_app_state::WorkCmd::ProactiveUsed(message, action) => go(comma_core::TaskWorkCmd::ProactiveUsed(message, action))
     comma_app_state::WorkCmd::ReadLink(href, source, again) => go(comma_core::TaskWorkCmd::ReadLink(href, source, again))
   }
 }
@@ -371,6 +372,14 @@ fn Bridge::people_of_task(self : Bridge, task : String) -> Option[comma_app_stat
     }
     None => ()
   }
+  if self.outside_candidate(task) {
+    let (ws, _) = self.ws_group()
+    match core.roster(ws, task) {
+      Some(r) if r.members.length() == 0 =>
+        return Some(comma_app_state::TaskPeople::{ task, role: "outside", membership: "", people: [], open: false, limit: 0, count: 0 })
+      _ => ()
+    }
+  }
   if core.together_role(task) != "host" {
     return None
   }
@@ -512,7 +521,7 @@ fn Bridge::task_work_from_core(self : Bridge) -> Unit {
     let people : Array[comma_app_state::TaskPeople] = []
     let (ws, _) = self.ws_group()
     for i, t in shown {
-      if core.together_role(t) == "host" && core.roster(ws, t) is None && !w.roster_asked.contains(t) {
+      if (core.together_role(t) == "host" || self.outside_candidate(t)) && core.roster(ws, t) is None && !w.roster_asked.contains(t) {
         w.roster_asked.push(t)
         (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::ReadMembers(ws, t)))
       }
@@ -701,7 +710,12 @@ fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
   }
   // (opened once the route's chat, where it was the route's a moment ago, is closed: it closes as its own)
   if want != "" && want != self.open_conv && !core.chat_open(want) {
-    (self.ports.dispatch)(comma_core::CoreCmd::OpenTask(want))
+    // A sign-in task may not have appeared in the workspace list yet.
+    match m.sidebar_view().panel {
+      comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::Task(t))) if t.group != "" =>
+        (self.ports.dispatch)(comma_core::CoreCmd::OpenTaskIn(t.group, want))
+      _ => (self.ports.dispatch)(comma_core::CoreCmd::OpenTask(want))
+    }
   }
   // (its Agent's requests followed, as the route's are)
   let group = if want == "" { "" } else { match core.chat_view(want) { Some(v) => v.group_id; None => "" } }
@@ -760,4 +774,19 @@ fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
     w.side_marks = marks
     self.model_do(comma_app_state::AppAction::CardsLoaded(marks))
   }
+}
+
+// ConversationRoute: an unknown roster is not evidence of removal. The workspace's own
+// group and isolated groups of its listed Tasks always belong here.
+fn Bridge::outside_candidate(self : Bridge, task : String) -> Bool {
+  let core = self.ports.core
+  let (ws, own) = self.ws_group()
+  let (_, group) = self.task_location(task)
+  if ws == "" || own == "" || group == "" || group == own || core.memberships() is None || core.membership_of(task) is Some(_) {
+    return false
+  }
+  for t in self.tasks_seen {
+    if t.group_id == group { return false }
+  }
+  true
 }

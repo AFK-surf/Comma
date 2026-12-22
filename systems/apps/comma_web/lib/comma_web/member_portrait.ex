@@ -82,11 +82,23 @@ defmodule CommaWeb.MemberPortrait do
   @calendar_signal_bytes 2_400
   @feedback_signal_limit 12
   @feedback_signal_bytes 2_400
+  @delivery_engagement_limit 12
+  @delivery_engagement_bytes 2_000
+  @engagement_window_ms 14 * 24 * 60 * 60 * 1000
+  @reflection_cooldown_ms 30 * 24 * 60 * 60 * 1000
   @ignored_automatic_ms 48 * 60 * 60 * 1000
   @feedback_repeat_min 2
   @ignored_repeat_min 3
+  @high_freq_zero_engagement_min 4
+  @borderline_noise_min 3
+  @soft_protected_links ~w(assigned authored review_requested account)
   @feedback_noise_threshold_bp 7_000
   @feedback_jev_limit 4
+  @raw_slack_id_re ~r/(?<![A-Za-z0-9_])(?:<[#@][CGDWU][A-Z0-9]{7,}(?:\|[^>]+)?>|[#@][CGDWU][A-Z0-9]{7,}|[CDGWU](?=[A-Z0-9]*\d)[A-Z0-9]{7,})(?![A-Za-z0-9_])/
+  @raw_feishu_id_re ~r/(?<![A-Za-z0-9_])(?:oc|ou|om|omt)_[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_])/i
+  @slack_dm_url_re ~r{/archives/D[A-Z0-9]+(?:/|\?|$)}i
+  @url_re ~r/https?:\/\/\S+/iu
+  @comma_marker_re ~r/\{comma:[^}]*(?:\}|$)/iu
   # Not the Router's notifications: Task and station stops, and desktop T/R
   # proposals (whose dismissal is no feedback on the Router).
   @agent_feedback_accounts ~w(task station_task proactive_root)
@@ -247,22 +259,45 @@ defmodule CommaWeb.MemberPortrait do
            profile.id
            |> Comma.MemberSourceItems.current()
            |> Enum.flat_map(&(&1.items || [])),
-         mail_interactions = home_mail_interactions(ctx.group_id, home, profile.user_id),
+         now_ms = SystemsClock.system_time(:millisecond),
+         %{entries: mail_interactions, interaction_receipts: interaction_receipts} =
+           home_mail_interactions(ctx.group_id, home, profile.user_id, now_ms),
+         engagement_opts =
+           portrait_reply_lookup_opts(
+             ctx.group_id,
+             home,
+             profile.user_id,
+             mail_interactions,
+             now_ms
+           ),
+         verified_feedback =
+           feedback_signals(
+             profile,
+             pool_items,
+             mail_interactions,
+             history_with_questions,
+             now_ms,
+             Keyword.put(engagement_opts, :interaction_receipts, interaction_receipts)
+           )
+           |> filter_feedback_signals_with_jev(ctx),
+         engagement =
+           delivery_engagement(
+             profile,
+             pool_items,
+             mail_interactions,
+             interaction_receipts,
+             history_with_questions,
+             now_ms,
+             engagement_opts
+           ),
          extra = %{
            "memory" => memory_notes(agent),
            "tasks" => recent_tasks(ctx.group_id, profile.user_id, workspace),
            "personalSignals" => personal_signals_from_items(pool_items),
            "calendar" => calendar_signals_from_items(pool_items),
            "sentMail" => sent_mail(workspace, profile),
-           "feedbackSignals" =>
-             feedback_signals(
-               profile,
-               pool_items,
-               mail_interactions,
-               history_with_questions,
-               SystemsClock.system_time(:millisecond)
-             )
-             |> filter_feedback_signals_with_jev(ctx)
+           "deliveryEngagement" => engagement,
+           "feedbackSignals" => verified_feedback
          },
          input =
            input(
@@ -319,6 +354,7 @@ defmodule CommaWeb.MemberPortrait do
     Enum.any?(@portrait_evidence_keys, fn key ->
       case Map.get(input, key) do
         [_ | _] -> true
+        %{} = map -> map_size(map) > 0
         _ -> false
       end
     end)
@@ -409,18 +445,23 @@ defmodule CommaWeb.MemberPortrait do
 
   def preload_missing_questions(_group_id, _home, _history), do: []
 
-  defp home_mail_interactions(group_id, home, owner_id) do
+  defp home_mail_interactions(group_id, home, owner_id, now_ms) do
     case Conversations.get_group_conversation_record(group_id, home) do
       {:ok, conversation} when is_binary(owner_id) and owner_id != "" ->
-        conversation
-        |> MailInteraction.entries()
-        |> Map.filter(fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
+        entries =
+          conversation
+          |> MailInteraction.entries()
+          |> Map.filter(fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
 
-      {:ok, _conversation} ->
-        %{}
+        %{
+          entries: entries,
+          interaction_receipts:
+            MailInteraction.interaction_receipts(conversation, owner_id, now_ms),
+          scope_rules: MailInteraction.scope_rules(conversation, owner_id)
+        }
 
       _ ->
-        %{}
+        %{entries: %{}, interaction_receipts: [], scope_rules: %{}}
     end
   end
 
@@ -1095,6 +1136,8 @@ defmodule CommaWeb.MemberPortrait do
       |> Enum.take(@feedback_signal_limit)
       |> bound_entries(@feedback_signal_bytes)
 
+    engagement = bound_delivery_engagement(Map.get(extra, "deliveryEngagement"))
+
     %{
       "member" => handle,
       "ownMessages" => own,
@@ -1104,6 +1147,7 @@ defmodule CommaWeb.MemberPortrait do
       "ownWork" => Enum.take(own_work, @own_work_limit),
       "personalSignals" => personal,
       "feedbackSignals" => feedback,
+      "deliveryEngagement" => engagement,
       "memory" => memory,
       "tasks" => tasks,
       "conversation" => member_home_conversation(home_messages),
@@ -1113,37 +1157,417 @@ defmodule CommaWeb.MemberPortrait do
         |> entries()
         |> Enum.map(&Map.take(&1, ~w(kind text seen watch)))
     }
-    |> Map.reject(fn {_key, value} -> value in [nil, []] end)
+    |> Map.reject(fn {_key, value} -> value in [nil, [], %{}] end)
   end
+
+  defp bound_delivery_engagement(%{} = engagement) when map_size(engagement) > 0 do
+    buckets =
+      engagement
+      |> Map.get("buckets", [])
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+      |> Enum.take(@delivery_engagement_limit)
+      |> bound_entries(@delivery_engagement_bytes)
+
+    otp =
+      case Map.get(engagement, "otp") do
+        %{"sent" => sent, "copied" => copied}
+        when is_integer(sent) and sent > 0 and is_integer(copied) and copied >= 0 ->
+          %{"sent" => sent, "copied" => copied}
+
+        _ ->
+          nil
+      end
+
+    %{}
+    |> then(&if(buckets != [], do: Map.put(&1, "buckets", buckets), else: &1))
+    |> then(&if(is_map(otp), do: Map.put(&1, "otp", otp), else: &1))
+  end
+
+  defp bound_delivery_engagement(_other), do: %{}
+
+  @doc """
+  Computes 14-day automatic notification delivery and strong-engagement counts
+  from local Home state (zero extra DB queries or provider reads).
+
+  Verification codes (`pool == "code"` or `assessment["code"] == true`) are
+  tracked separately under `"otp" => %{"sent" => n, "copied" => m}` and never
+  enter regular noise buckets. Regular automatic notifications aggregate by
+  `feedback_bucket/2` with `sent`, `engaged`, `dismissed`, and `unengaged`
+  (`>= 48h` active without any strong positive interaction, excluding hard-
+  protected items).
+  """
+  def delivery_engagement(
+        profile,
+        pool_items,
+        mail_interactions,
+        interaction_receipts,
+        home_messages,
+        now_ms,
+        opts \\ []
+      )
+
+  def delivery_engagement(
+        profile,
+        pool_items,
+        mail_interactions,
+        interaction_receipts,
+        home_messages,
+        now_ms,
+        opts
+      )
+      when is_list(pool_items) and is_map(mail_interactions) and is_list(interaction_receipts) and
+             is_list(home_messages) and is_integer(now_ms) and is_list(opts) do
+    owner_id = profile_owner_id(profile)
+    scoped_interactions = scope_interactions_for_owner(mail_interactions, owner_id)
+    pool_by_url = pool_items_by_url(pool_items)
+    cutoff = now_ms - @engagement_window_ms
+
+    replied_home_ids =
+      home_messages
+      |> effective_home_messages(opts)
+      |> owner_replied_home_ids(owner_id)
+
+    covered_home_ids = Keyword.get(opts, :covered_home_ids)
+    receipt_index = index_interaction_receipts(interaction_receipts, cutoff)
+
+    {bucket_acc, otp_sent, otp_copied} =
+      Enum.reduce(scoped_interactions, {%{}, 0, 0}, fn {_entry_key, entry},
+                                                       {acc, o_sent, o_cop} ->
+        delivered_at = delivered_at_ms(entry)
+
+        cond do
+          not confirmed_automatic_delivery?(entry, cutoff, now_ms) ->
+            {acc, o_sent, o_cop}
+
+          otp_interaction?(entry) ->
+            copied? = otp_engaged?(entry, receipt_index)
+            {acc, o_sent + 1, o_cop + if(copied?, do: 1, else: 0)}
+
+          feedback_eligible_interaction?(entry) ->
+            case feedback_bucket(entry, pool_by_url) do
+              bucket when is_binary(bucket) and bucket != "" ->
+                dismissed? = dismissed_interaction?(entry)
+
+                engaged? =
+                  regular_interaction_engaged?(
+                    entry,
+                    dismissed?,
+                    receipt_index,
+                    replied_home_ids
+                  )
+
+                unengaged_48h? =
+                  has_home_message_id?(entry) and
+                    covered_home_message?(entry["home_message_id"], covered_home_ids) and
+                    not hard_protected_interaction?(entry) and
+                    entry["state"] == "active" and
+                    now_ms - delivered_at >= @ignored_automatic_ms and
+                    not engaged?
+
+                channel = format_feedback_channel(entry["channel"])
+
+                next_acc =
+                  Map.update(
+                    acc,
+                    bucket,
+                    %{
+                      bucket: bucket,
+                      channel: channel,
+                      sent: 1,
+                      engaged: if(engaged?, do: 1, else: 0),
+                      dismissed: if(dismissed?, do: 1, else: 0),
+                      unengaged: if(unengaged_48h?, do: 1, else: 0),
+                      newest: delivered_at
+                    },
+                    fn prev ->
+                      %{
+                        prev
+                        | channel: prev.channel || channel,
+                          sent: prev.sent + 1,
+                          engaged: prev.engaged + if(engaged?, do: 1, else: 0),
+                          dismissed: prev.dismissed + if(dismissed?, do: 1, else: 0),
+                          unengaged: prev.unengaged + if(unengaged_48h?, do: 1, else: 0),
+                          newest: max(prev.newest, delivered_at)
+                      }
+                    end
+                  )
+
+                {next_acc, o_sent, o_cop}
+
+              _ ->
+                {acc, o_sent, o_cop}
+            end
+
+          true ->
+            {acc, o_sent, o_cop}
+        end
+      end)
+
+    buckets =
+      bucket_acc
+      |> Map.values()
+      |> Enum.sort_by(fn row -> {-row.unengaged, -row.sent, -row.newest, row.bucket} end)
+      |> Enum.map(fn row ->
+        %{
+          "bucket" => row.bucket,
+          "channel" => row.channel,
+          "sent" => row.sent,
+          "engaged" => row.engaged,
+          "dismissed" => row.dismissed,
+          "unengaged" => row.unengaged
+        }
+        |> Map.reject(fn {_k, v} -> is_nil(v) or v == "" end)
+      end)
+      |> Enum.take(@delivery_engagement_limit)
+      |> bound_entries(@delivery_engagement_bytes)
+
+    %{}
+    |> then(&if(buckets != [], do: Map.put(&1, "buckets", buckets), else: &1))
+    |> then(
+      &if(otp_sent > 0,
+        do: Map.put(&1, "otp", %{"sent" => otp_sent, "copied" => otp_copied}),
+        else: &1
+      )
+    )
+  end
+
+  def delivery_engagement(
+        _profile,
+        _pool_items,
+        _mail_interactions,
+        _interaction_receipts,
+        _home_messages,
+        _now_ms,
+        _opts
+      ),
+      do: %{}
+
+  @doc """
+  Returns at most one uncovered borderline noise bucket from the past 14 days
+  for a lightweight morning-brief check-in: `sent >= 3`, `unengaged >= 3`,
+  `engaged == 0`, excluding OTP, hard-protected human/DM/named/irreversible/due
+  items, buckets already covered by `scope_rules` (or active prompt cooldown),
+  and buckets already asked in a Home morning brief within the last 30 days.
+  """
+  def borderline_noise_candidates(
+        conversation,
+        owner_id,
+        pool_items,
+        home_messages,
+        now_ms,
+        opts \\ []
+      )
+
+  def borderline_noise_candidates(
+        conversation,
+        owner_id,
+        pool_items,
+        home_messages,
+        now_ms,
+        opts
+      )
+      when is_map(conversation) and is_binary(owner_id) and owner_id != "" and
+             is_list(pool_items) and is_list(home_messages) and is_integer(now_ms) and
+             is_list(opts) do
+    enabled_set =
+      case Keyword.get(opts, :enabled_source_ids) do
+        %MapSet{} = set -> set
+        ids when is_list(ids) -> MapSet.new(ids)
+        _ -> nil
+      end
+
+    recent_reflection_messages =
+      opts
+      |> Keyword.get(:recent_reflection_messages, [])
+      |> List.wrap()
+
+    scoped_interactions =
+      conversation
+      |> MailInteraction.entries()
+      |> scope_interactions_for_owner(owner_id)
+
+    receipts = MailInteraction.interaction_receipts(conversation, owner_id, now_ms)
+    scope_rules = MailInteraction.scope_rules(conversation, owner_id)
+
+    recently_asked =
+      recently_reflected_buckets(recent_reflection_messages ++ home_messages, owner_id, now_ms)
+
+    pool_by_url = pool_items_by_url(pool_items)
+    cutoff = now_ms - @engagement_window_ms
+
+    replied_home_ids =
+      home_messages
+      |> effective_home_messages(opts)
+      |> owner_replied_home_ids(owner_id)
+
+    covered_home_ids = Keyword.get(opts, :covered_home_ids)
+    receipt_index = index_interaction_receipts(receipts, cutoff)
+
+    scoped_interactions
+    |> Enum.reduce(%{}, fn {_entry_key, entry}, acc ->
+      delivered_at = delivered_at_ms(entry)
+      source_id = is_map(entry) && entry["account_id"]
+
+      source_allowed? =
+        is_nil(enabled_set) or (is_binary(source_id) and MapSet.member?(enabled_set, source_id))
+
+      if confirmed_automatic_delivery?(entry, cutoff, now_ms) and
+           source_allowed? and
+           not otp_interaction?(entry) do
+        bucket = feedback_bucket(entry, pool_by_url)
+        scope_key = canonical_entry_scope_key(entry, pool_by_url)
+
+        if is_binary(bucket) and bucket != "" do
+          group_key = {source_id, scope_key || bucket}
+          subject = clean_text(entry["subject"], 120)
+
+          hard_protected? =
+            hard_protected_interaction?(entry) or
+              (subject != "" and Regex.match?(@personal_signal_sensitive_re, subject))
+
+          dismissed? = dismissed_interaction?(entry)
+
+          engaged? =
+            regular_interaction_engaged?(
+              entry,
+              dismissed?,
+              receipt_index,
+              replied_home_ids
+            )
+
+          unengaged_48h? =
+            has_home_message_id?(entry) and
+              covered_home_message?(entry["home_message_id"], covered_home_ids) and
+              not hard_protected? and
+              entry["state"] == "active" and
+              now_ms - delivered_at >= @ignored_automatic_ms and
+              not engaged?
+
+          raw_label =
+            get_in(entry, ["scope", "label"]) ||
+              format_feedback_channel(entry["channel"]) ||
+              raw_bucket_label(bucket)
+
+          Map.update(
+            acc,
+            group_key,
+            %{
+              bucket: bucket,
+              scope_key: scope_key,
+              raw_label: raw_label,
+              sent: 1,
+              engaged: if(engaged?, do: 1, else: 0),
+              unengaged: if(unengaged_48h?, do: 1, else: 0),
+              newest: delivered_at,
+              hard_protected?: hard_protected?,
+              source_ids:
+                if(is_binary(source_id) and source_id != "",
+                  do: MapSet.new([source_id]),
+                  else: MapSet.new()
+                )
+            },
+            fn prev ->
+              %{
+                prev
+                | sent: prev.sent + 1,
+                  engaged: prev.engaged + if(engaged?, do: 1, else: 0),
+                  unengaged: prev.unengaged + if(unengaged_48h?, do: 1, else: 0),
+                  newest: max(prev.newest, delivered_at),
+                  hard_protected?: prev.hard_protected? or hard_protected?,
+                  raw_label: prev.raw_label || raw_label,
+                  source_ids:
+                    if(is_binary(source_id) and source_id != "",
+                      do: MapSet.put(prev.source_ids, source_id),
+                      else: prev.source_ids
+                    )
+              }
+            end
+          )
+        else
+          acc
+        end
+      else
+        acc
+      end
+    end)
+    |> Map.values()
+    |> Enum.flat_map(fn row ->
+      canonical_key = row.scope_key || row.bucket
+      dedupe_token = reflection_dedupe_token(canonical_key)
+      label = clean_reflection_label(row.raw_label)
+
+      if not row.hard_protected? and
+           row.sent >= @borderline_noise_min and
+           row.unengaged >= @borderline_noise_min and
+           row.engaged == 0 and
+           is_binary(label) and
+           not covered_by_scope_rules?(row.bucket, row.scope_key, scope_rules, now_ms) and
+           not MapSet.member?(recently_asked, dedupe_token) and
+           not MapSet.member?(recently_asked, String.downcase(canonical_key)) and
+           not MapSet.member?(recently_asked, String.downcase(row.bucket)) do
+        [
+          %{
+            bucket: dedupe_token,
+            label: label,
+            sent: row.sent,
+            unengaged: row.unengaged,
+            newest: row.newest,
+            source_ids: row.source_ids |> MapSet.to_list() |> Enum.sort()
+          }
+        ]
+      else
+        []
+      end
+    end)
+    |> Enum.sort_by(fn row -> {-row.unengaged, -row.sent, -row.newest, row.bucket} end)
+    |> Enum.take(1)
+    |> Enum.map(&Map.delete(&1, :newest))
+  end
+
+  def borderline_noise_candidates(
+        _conversation,
+        _owner_id,
+        _pool_items,
+        _home_messages,
+        _now_ms,
+        _opts
+      ),
+      do: []
 
   @doc """
   Bounded negative feedback patterns derived from local state (zero provider
   reads): explicit Routine dismissals matching current pool items, explicitly
   dismissed Home proactive question cards, recurring (`>= 2`) Router `quiet`
-  overrides, and recurring (`>= 3`) long-ignored (`>= 48h`) automatic reminders
-  (excluding irreversible, dated-deadline, and direct human items, and bucketing
+  overrides, and recurring long-ignored (`>= 48h`) automatic reminders
+  (excluding OTP, irreversible, dated-deadline, `named`, and direct human items;
+  requiring high-frequency zero-engagement `unengaged >= 4` and `engaged == 0`
+  for `authored`/`assigned`/`review_requested`/`account` buckets, and bucketing
   webmail by resolved sender rather than host). May ground `exclusion` or
   `preference` portrait entries only.
   """
-  def feedback_signals(profile, pool_items, mail_interactions, home_messages, now_ms)
-      when is_list(pool_items) and is_map(mail_interactions) and is_list(home_messages) and
-             is_integer(now_ms) do
-    owner_id =
-      case profile do
-        %RecommendationProfile{user_id: uid} when is_binary(uid) and uid != "" -> uid
-        _ -> nil
-      end
+  def feedback_signals(profile, pool_items, mail_interactions, home_messages, now_ms, opts \\ [])
 
-    scoped_interactions =
-      if is_binary(owner_id) do
-        Map.filter(mail_interactions, fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
-      else
-        mail_interactions
-      end
+  def feedback_signals(profile, pool_items, mail_interactions, home_messages, now_ms, opts)
+      when is_list(pool_items) and is_map(mail_interactions) and is_list(home_messages) and
+             is_integer(now_ms) and is_list(opts) do
+    owner_id = profile_owner_id(profile)
+    scoped_interactions = scope_interactions_for_owner(mail_interactions, owner_id)
+    interaction_receipts = Keyword.get(opts, :interaction_receipts, [])
 
     dismissed = dismissed_pool_signals(profile, pool_items)
     dismissed_cards = dismissed_card_signals(owner_id, scoped_interactions, home_messages)
-    recurring = recurring_interaction_signals(scoped_interactions, pool_items, now_ms)
+
+    recurring =
+      recurring_interaction_signals(
+        scoped_interactions,
+        pool_items,
+        home_messages,
+        interaction_receipts,
+        owner_id,
+        now_ms,
+        opts
+      )
 
     (dismissed ++ dismissed_cards ++ recurring)
     |> Enum.uniq()
@@ -1151,7 +1575,8 @@ defmodule CommaWeb.MemberPortrait do
     |> bound_entries(@feedback_signal_bytes)
   end
 
-  def feedback_signals(_profile, _pool_items, _mail_interactions, _home_messages, _now_ms), do: []
+  def feedback_signals(_profile, _pool_items, _mail_interactions, _home_messages, _now_ms, _opts),
+    do: []
 
   @doc false
   def feedback_noise_threshold_bp, do: @feedback_noise_threshold_bp
@@ -1159,7 +1584,7 @@ defmodule CommaWeb.MemberPortrait do
   @doc false
   def feedback_noise_request(signal) when is_map(signal) do
     %{
-      "state" => Map.take(signal, ~w(signal bucket channel count samples)),
+      "state" => Map.take(signal, ~w(signal bucket channel count sent engaged samples)),
       "questions" => %{
         "category" => %{
           "type" => "choice",
@@ -1330,99 +1755,625 @@ defmodule CommaWeb.MemberPortrait do
     end
   end
 
-  defp recurring_interaction_signals(mail_interactions, pool_items, now_ms) do
-    pool_by_url =
-      for item <- pool_items,
-          is_binary(item.url) and item.url != "",
-          into: %{},
-          do: {item.url, item}
+  defp recurring_interaction_signals(
+         mail_interactions,
+         pool_items,
+         home_messages,
+         interaction_receipts,
+         owner_id,
+         now_ms,
+         opts
+       ) do
+    pool_by_url = pool_items_by_url(pool_items)
+    cutoff = now_ms - @engagement_window_ms
+
+    replied_home_ids =
+      home_messages
+      |> effective_home_messages(opts)
+      |> owner_replied_home_ids(owner_id)
+
+    covered_home_ids = Keyword.get(opts, :covered_home_ids)
+    receipt_index = index_interaction_receipts(interaction_receipts, cutoff)
+
+    bucket_engagement =
+      Enum.reduce(mail_interactions, %{}, fn {_entry_key, entry}, acc ->
+        if feedback_eligible_interaction?(entry) and
+             confirmed_automatic_delivery?(entry, cutoff, now_ms) do
+          case feedback_bucket(entry, pool_by_url) do
+            bucket when is_binary(bucket) and bucket != "" ->
+              dismissed? = dismissed_interaction?(entry)
+
+              engaged? =
+                regular_interaction_engaged?(
+                  entry,
+                  dismissed?,
+                  receipt_index,
+                  replied_home_ids
+                )
+
+              Map.update(
+                acc,
+                bucket,
+                %{sent: 1, engaged: if(engaged?, do: 1, else: 0)},
+                fn prev ->
+                  %{
+                    sent: prev.sent + 1,
+                    engaged: prev.engaged + if(engaged?, do: 1, else: 0)
+                  }
+                end
+              )
+
+            _ ->
+              acc
+          end
+        else
+          acc
+        end
+      end)
 
     mail_interactions
-    |> Map.values()
-    |> Enum.flat_map(fn entry ->
+    |> Enum.flat_map(fn {_entry_key, entry} ->
       with true <- feedback_eligible_interaction?(entry),
-           signal when is_binary(signal) <- classify_negative_interaction(entry, now_ms),
+           signal when is_binary(signal) <-
+             classify_negative_interaction(
+               entry,
+               receipt_index,
+               replied_home_ids,
+               now_ms,
+               cutoff,
+               covered_home_ids
+             ),
            subject = clean_text(entry["subject"], 100),
            true <- subject != "" and not Regex.match?(@personal_signal_sensitive_re, subject),
            bucket when is_binary(bucket) and bucket != "" <- feedback_bucket(entry, pool_by_url) do
+        link = get_in(entry, ["assessment", "link"])
+
         [
-          {signal, bucket, format_feedback_channel(entry["channel"]), subject,
-           entry["changed_at"] || 0}
+          %{
+            signal: signal,
+            bucket: bucket,
+            channel: format_feedback_channel(entry["channel"]),
+            subject: subject,
+            at: delivered_at_ms(entry) || entry["changed_at"] || 0,
+            soft_protected?: link in @soft_protected_links
+          }
         ]
       else
         _ -> []
       end
     end)
-    |> Enum.group_by(fn {signal, bucket, _channel, _subject, _at} -> {signal, bucket} end)
-    |> Enum.filter(fn {{signal, _bucket}, rows} ->
-      min_count =
-        if signal == "ignored_automatic", do: @ignored_repeat_min, else: @feedback_repeat_min
+    |> Enum.group_by(fn row -> {row.signal, row.bucket} end)
+    |> Enum.flat_map(fn {{signal, bucket}, rows} ->
+      if signal == "ignored_automatic" do
+        stats = Map.get(bucket_engagement, bucket, %{sent: length(rows), engaged: 0})
+        allow_soft? = stats.engaged == 0 and length(rows) >= @high_freq_zero_engagement_min
+        eligible_rows = if allow_soft?, do: rows, else: Enum.reject(rows, & &1.soft_protected?)
+        min_needed = if allow_soft?, do: @high_freq_zero_engagement_min, else: @ignored_repeat_min
 
-      length(rows) >= min_count
+        if length(eligible_rows) >= min_needed,
+          do: [{{signal, bucket}, eligible_rows}],
+          else: []
+      else
+        if length(rows) >= @feedback_repeat_min,
+          do: [{{signal, bucket}, rows}],
+          else: []
+      end
     end)
     |> Enum.sort_by(
       fn {_key, rows} ->
-        newest = rows |> Enum.map(&elem(&1, 4)) |> Enum.max(fn -> 0 end)
+        newest = rows |> Enum.map(& &1.at) |> Enum.max(fn -> 0 end)
         {length(rows), newest}
       end,
       :desc
     )
     |> Enum.map(fn {{signal, bucket}, rows} ->
-      channel = Enum.find_value(rows, &elem(&1, 2))
+      channel = Enum.find_value(rows, & &1.channel)
 
       samples =
         rows
-        |> Enum.sort_by(&elem(&1, 4), :desc)
-        |> Enum.map(&elem(&1, 3))
+        |> Enum.sort_by(& &1.at, :desc)
+        |> Enum.map(& &1.subject)
         |> Enum.uniq()
         |> Enum.take(3)
 
-      %{
+      base = %{
         "signal" => signal,
         "bucket" => bucket,
         "channel" => channel,
         "count" => length(rows),
         "samples" => samples
       }
-      |> Map.reject(fn {_k, v} -> v in [nil, "", []] end)
+
+      base =
+        if signal == "ignored_automatic" do
+          stats = Map.get(bucket_engagement, bucket, %{sent: length(rows), engaged: 0})
+
+          base
+          |> Map.put("sent", stats.sent)
+          |> Map.put("engaged", stats.engaged)
+        else
+          base
+        end
+
+      Map.reject(base, fn {_k, v} -> v in [nil, "", []] end)
     end)
   end
+
+  defp delivered_at_ms(entry) when is_map(entry) do
+    get_in(entry, ["decision", "decided_at"]) || entry["changed_at"]
+  end
+
+  defp delivered_at_ms(_entry), do: nil
+
+  defp profile_owner_id(%RecommendationProfile{user_id: uid})
+       when is_binary(uid) and uid != "",
+       do: uid
+
+  defp profile_owner_id(_profile), do: nil
+
+  defp scope_interactions_for_owner(mail_interactions, owner_id)
+       when is_binary(owner_id) and owner_id != "" do
+    Map.filter(mail_interactions, fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
+  end
+
+  defp scope_interactions_for_owner(mail_interactions, _owner_id), do: mail_interactions
+
+  defp pool_items_by_url(pool_items) do
+    Enum.reduce(pool_items, %{}, fn item, acc ->
+      if is_binary(item.url) and item.url != "" do
+        acc
+        |> Map.put({item.source_id, item.url}, item)
+        |> Map.put_new(item.url, item)
+      else
+        acc
+      end
+    end)
+  end
+
+  defp lookup_pool_item(pool_by_url, entry) do
+    url = entry["source_url"]
+    source_id = entry["account_id"]
+
+    cond do
+      not is_binary(url) or url == "" ->
+        nil
+
+      is_binary(source_id) and source_id != "" ->
+        Map.get(pool_by_url, {source_id, url})
+
+      true ->
+        Map.get(pool_by_url, url)
+    end
+  end
+
+  defp confirmed_automatic_delivery?(entry, cutoff, now_ms) when is_map(entry) do
+    delivered_at = delivered_at_ms(entry)
+
+    entry["automatic"] == true and
+      is_nil(entry["pending"]) and
+      entry["account_id"] not in @agent_feedback_accounts and
+      entry["state"] != "quiet" and
+      get_in(entry, ["decision", "decision"]) == "notify" and
+      is_integer(delivered_at) and delivered_at >= cutoff and delivered_at <= now_ms
+  end
+
+  defp confirmed_automatic_delivery?(_entry, _cutoff, _now_ms), do: false
+
+  defp has_home_message_id?(entry) when is_map(entry) do
+    is_binary(entry["home_message_id"]) and String.trim(entry["home_message_id"]) != ""
+  end
+
+  defp covered_home_message?(_home_id, nil), do: true
+
+  defp covered_home_message?(home_id, %MapSet{} = covered_home_ids) when is_binary(home_id) do
+    MapSet.member?(covered_home_ids, String.trim(home_id))
+  end
+
+  defp covered_home_message?(_home_id, _covered_home_ids), do: false
+
+  defp effective_home_messages(home_messages, opts) do
+    extra = opts |> Keyword.get(:extra_home_messages, []) |> List.wrap()
+
+    if extra == [] do
+      home_messages
+    else
+      (home_messages ++ extra)
+      |> Enum.uniq_by(fn
+        %{} = msg -> msg["message_id"] || msg["id"] || make_ref()
+        other -> other
+      end)
+    end
+  end
+
+  defp portrait_reply_lookup_opts(group_id, home, owner_id, mail_interactions, now_ms) do
+    cutoff = now_ms - @engagement_window_ms
+
+    target_ids =
+      mail_interactions
+      |> scope_interactions_for_owner(owner_id)
+      |> Enum.flat_map(fn {_k, entry} ->
+        if confirmed_automatic_delivery?(entry, cutoff, now_ms) and has_home_message_id?(entry) do
+          [String.trim(entry["home_message_id"])]
+        else
+          []
+        end
+      end)
+      |> Enum.uniq()
+
+    if target_ids == [] do
+      [covered_home_ids: MapSet.new()]
+    else
+      pg_scope = SalixIM.ConversationPGStore.new(group_id, home)
+
+      case SalixIM.ConversationPGStore.reply_window_for_targets(pg_scope, target_ids) do
+        {:ok, %{messages: messages, covered_target_ids: %MapSet{} = covered_ids}} ->
+          [extra_home_messages: messages, covered_home_ids: covered_ids]
+
+        _ ->
+          [covered_home_ids: MapSet.new()]
+      end
+    end
+  rescue
+    _ ->
+      [covered_home_ids: MapSet.new()]
+  end
+
+  defp otp_interaction?(entry) when is_map(entry) do
+    entry["pool"] == "code" or get_in(entry, ["assessment", "code"]) == true
+  end
+
+  defp dismissed_interaction?(entry) when is_map(entry) do
+    entry["state"] == "handled" and MailInteraction.dismissed_resolution?(entry["resolution"])
+  end
+
+  defp index_interaction_receipts(receipts, cutoff) when is_list(receipts) do
+    Enum.reduce(
+      receipts,
+      %{copied: %{}, link_opened: %{}},
+      fn
+        %{"action" => action, "message_id" => msg_id, "first_at" => first_at} = receipt, acc
+        when is_binary(msg_id) and msg_id != "" and is_integer(first_at) and first_at >= cutoff ->
+          pool = receipt["pool"]
+
+          case action do
+            "copied" ->
+              Map.update!(acc, :copied, &put_receipt_pool(&1, msg_id, pool))
+
+            "link_opened" ->
+              Map.update!(acc, :link_opened, &put_receipt_pool(&1, msg_id, pool))
+
+            _ ->
+              acc
+          end
+
+        _other, acc ->
+          acc
+      end
+    )
+  end
+
+  defp put_receipt_pool(map, msg_id, pool) do
+    norm_pool = if is_binary(pool) and String.trim(pool) != "", do: String.trim(pool), else: nil
+    Map.update(map, msg_id, MapSet.new([norm_pool]), &MapSet.put(&1, norm_pool))
+  end
+
+  defp receipt_matches_message?(receipt_map, home_id, entry_pool)
+       when is_binary(home_id) and home_id != "" do
+    case Map.get(receipt_map, home_id) do
+      %MapSet{} = pools ->
+        MapSet.member?(pools, nil) or
+          is_nil(entry_pool) or
+          entry_pool == "" or
+          MapSet.member?(pools, entry_pool)
+
+      _ ->
+        false
+    end
+  end
+
+  defp receipt_matches_message?(_receipt_map, _home_id, _entry_pool), do: false
+
+  defp owner_replied_home_ids(home_messages, owner_id) when is_list(home_messages) do
+    question_meta = question_meta_by_msg_id(home_messages)
+
+    Enum.reduce(home_messages, MapSet.new(), fn msg, acc ->
+      owner_ok? =
+        if is_binary(owner_id) and owner_id != "" do
+          msg["user_id"] == owner_id
+        else
+          true
+        end
+
+      if substantive_member_home_message?(msg) and owner_ok? and
+           not non_substantive_card_reply?(msg, question_meta) do
+        answer = SalixIM.ConversationQuestion.answer_block(msg["content"])
+
+        target_id =
+          (is_map(answer) and answer["question_message_id"]) ||
+            msg["reply_to_message_id"] ||
+            get_in(msg, ["metadata", "reply_to_message_id"])
+
+        if is_binary(target_id) and target_id != "",
+          do: MapSet.put(acc, target_id),
+          else: acc
+      else
+        acc
+      end
+    end)
+  end
+
+  defp otp_engaged?(entry, receipt_index) do
+    home_id = entry["home_message_id"]
+    pool = entry["pool"] || "code"
+    receipt_matches_message?(receipt_index.copied, home_id, pool)
+  end
+
+  defp regular_interaction_engaged?(entry, dismissed?, receipt_index, replied_home_ids) do
+    home_id = entry["home_message_id"]
+
+    (entry["state"] == "handled" and not dismissed?) or
+      not is_nil(entry["task_id"]) or
+      not is_nil(entry["schedule_id"]) or
+      (is_binary(home_id) and home_id != "" and
+         (MapSet.member?(replied_home_ids, home_id) or
+            receipt_matches_message?(receipt_index.link_opened, home_id, entry["pool"])))
+  end
+
+  defp hard_protected_interaction?(entry) when is_map(entry) do
+    assessment = entry["assessment"] || %{}
+    has_due? = is_binary(assessment["due"]) and String.trim(assessment["due"]) != ""
+    url = entry["source_url"]
+
+    otp_interaction?(entry) or
+      assessment["reversible"] == false or
+      assessment["link"] == "named" or
+      has_due? or
+      entry["direct_message"] == true or
+      direct_human_channel?(entry["channel"]) or
+      (is_binary(url) and Regex.match?(@slack_dm_url_re, url))
+  end
+
+  defp canonical_entry_scope_key(entry, pool_by_url) do
+    key = SalixIM.ProactiveScope.key_from_entry(entry) || entry_scope_key(entry, pool_by_url)
+    if SalixIM.ProactiveScope.valid_key?(key), do: key, else: nil
+  end
+
+  defp entry_scope_key(entry, pool_by_url) do
+    pool_item = lookup_pool_item(pool_by_url, entry)
+
+    facts =
+      if pool_item && is_map(pool_item.facts),
+        do: pool_item.facts,
+        else: %{}
+
+    facts =
+      if is_binary(entry["channel"]) and entry["channel"] != "" and is_nil(facts["channelName"]),
+        do: Map.put(facts, "channelName", entry["channel"]),
+        else: facts
+
+    facts =
+      if is_binary(entry["sender"]) and entry["sender"] != "" and is_nil(facts["from"]),
+        do: Map.put(facts, "from", entry["sender"]),
+        else: facts
+
+    SalixIM.ProactiveScope.key_from_item(%{
+      "url" => entry["source_url"],
+      "facts" => facts,
+      "toolkit" => pool_item && pool_item.toolkit
+    })
+  end
+
+  defp covered_by_scope_rules?(bucket, scope_key, scope_rules, now_ms) when is_map(scope_rules) do
+    active_rules =
+      Enum.filter(scope_rules, fn {_key, rule} ->
+        is_map(rule) and
+          (rule["mode"] in ~w(muted brief_only keep) or
+             (is_integer(rule["prompted_until_ms"]) and rule["prompted_until_ms"] > now_ms))
+      end)
+
+    covered_keys = MapSet.new(active_rules, fn {key, _rule} -> String.downcase(key) end)
+
+    if is_binary(scope_key) and scope_key != "" do
+      MapSet.member?(covered_keys, String.downcase(scope_key))
+    else
+      covered_labels =
+        for {_key, rule} <- active_rules,
+            label = rule["label"],
+            is_binary(label) and String.trim(label) != "",
+            into: MapSet.new() do
+          label |> String.trim() |> String.downcase()
+        end
+
+      direct_key =
+        case bucket do
+          "repo:" <> repo -> "github_repo:" <> String.downcase(repo)
+          "sender:" <> email -> "mail_sender:" <> String.downcase(email)
+          "#" <> _ -> nil
+          host -> "site_host:" <> String.downcase(host)
+        end
+
+      down_bucket = String.downcase(bucket)
+
+      (is_binary(direct_key) and MapSet.member?(covered_keys, direct_key)) or
+        MapSet.member?(covered_labels, down_bucket) or
+        (String.starts_with?(down_bucket, "#") and
+           MapSet.member?(covered_labels, String.trim_leading(down_bucket, "#")))
+    end
+  end
+
+  defp recently_reflected_buckets(home_messages, owner_id, now_ms) when is_list(home_messages) do
+    cutoff = now_ms - @reflection_cooldown_ms
+
+    Enum.reduce(home_messages, MapSet.new(), fn msg, acc ->
+      meta = is_map(msg) && msg["metadata"]
+      msg_owner = is_map(meta) && meta["proactive_owner"]
+
+      owner_ok? =
+        is_nil(owner_id) or is_nil(msg_owner) or msg_owner == owner_id
+
+      if is_map(msg) and msg["actor_type"] == "agent" and
+           is_map(meta) and meta["proactive_morning_brief"] == true and owner_ok? do
+        ts_ms = home_message_timestamp_ms(msg, meta, now_ms)
+
+        if is_nil(ts_ms) or ts_ms >= cutoff do
+          [
+            meta["proactive_reflection_bucket"],
+            get_in(meta, ["proactive_router_context", "reflection_checkin", "bucket"])
+          ]
+          |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+          |> Enum.reduce(acc, fn b, set ->
+            MapSet.put(set, b |> String.trim() |> String.downcase())
+          end)
+        else
+          acc
+        end
+      else
+        acc
+      end
+    end)
+  end
+
+  defp home_message_timestamp_ms(msg, meta, now_ms) do
+    parse_ts(msg["created_at"], now_ms) ||
+      parse_ts(msg["inserted_at"], now_ms) ||
+      parse_brief_date_ms(is_map(meta) && meta["proactive_brief_date"])
+  end
+
+  defp parse_ts(ts, now_ms) when is_integer(ts) and ts > 0 do
+    if ts < 10_000_000_000 and now_ms >= 100_000_000_000, do: ts * 1000, else: ts
+  end
+
+  defp parse_ts(ts, _now_ms) when is_binary(ts) do
+    case DateTime.from_iso8601(ts) do
+      {:ok, dt, _} -> DateTime.to_unix(dt, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp parse_ts(_ts, _now_ms), do: nil
+
+  defp parse_brief_date_ms(date_str) when is_binary(date_str) do
+    case Date.from_iso8601(date_str) do
+      {:ok, date} ->
+        DateTime.new!(date, ~T[00:00:00], "Etc/UTC") |> DateTime.to_unix(:millisecond)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_brief_date_ms(_other), do: nil
+
+  defp raw_bucket_label("repo:" <> repo), do: repo
+  defp raw_bucket_label("sender:" <> email), do: email
+  defp raw_bucket_label(other), do: other
+
+  @doc false
+  def reflection_dedupe_token(canonical_key) when is_binary(canonical_key) do
+    digest =
+      canonical_key
+      |> String.trim()
+      |> String.downcase()
+      |> then(&:crypto.hash(:sha256, &1))
+      |> Base.encode16(case: :lower)
+      |> binary_part(0, 16)
+
+    "scope:" <> digest
+  end
+
+  @doc false
+  def safe_reflection_label?(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    trimmed != "" and
+      not Regex.match?(@comma_marker_re, trimmed) and
+      not Regex.match?(@raw_slack_id_re, trimmed) and
+      not Regex.match?(@raw_feishu_id_re, trimmed) and
+      not Regex.match?(@url_re, trimmed) and
+      not Regex.match?(@personal_signal_sensitive_re, trimmed) and
+      not Regex.match?(
+        ~r/(?:\b(?:password|secret|api[-_ ]?key|verification\s+code|verify\s+code|login\s+code|sign[- ]?in\s+code|security\s+code|authentication\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|2fa|mfa|otp)\b|验证码|校验码|动态码|登录码|安全码|一次性密码)/iu,
+        trimmed
+      )
+  end
+
+  def safe_reflection_label?(_other), do: false
+
+  defp clean_reflection_label(raw_label) when is_binary(raw_label) do
+    if safe_reflection_label?(raw_label) do
+      cleaned =
+        raw_label
+        |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
+        |> String.replace(~r/\s+/u, " ")
+        |> String.trim()
+        |> String.slice(0, 48)
+
+      if cleaned != "" and safe_reflection_label?(cleaned), do: cleaned, else: nil
+    else
+      nil
+    end
+  end
+
+  defp clean_reflection_label(_raw_label), do: nil
 
   defp feedback_eligible_interaction?(entry) when is_map(entry) do
     assessment = entry["assessment"] || %{}
 
     entry["automatic"] == true and
+      is_nil(entry["pending"]) and
       entry["account_id"] not in @agent_feedback_accounts and
-      assessment["code"] != true and
+      not otp_interaction?(entry) and
       assessment["reversible"] != false
   end
 
   defp feedback_eligible_interaction?(_entry), do: false
 
-  defp classify_negative_interaction(%{"state" => "quiet"}, _now_ms), do: "router_quiet"
+  defp classify_negative_interaction(
+         %{"state" => "quiet"} = entry,
+         _receipt_index,
+         _replied_home_ids,
+         _now_ms,
+         _cutoff,
+         _covered_home_ids
+       ) do
+    if is_nil(entry["pending"]), do: "router_quiet"
+  end
 
   defp classify_negative_interaction(
          %{
            "state" => "active",
-           "decision" => %{"decision" => "notify"},
-           "changed_at" => changed_at
+           "decision" => %{"decision" => "notify"}
          } = entry,
-         now_ms
-       )
-       when is_integer(changed_at) and now_ms - changed_at >= @ignored_automatic_ms do
-    assessment = entry["assessment"] || %{}
-    has_due? = is_binary(assessment["due"]) and String.trim(assessment["due"]) != ""
+         receipt_index,
+         replied_home_ids,
+         now_ms,
+         cutoff,
+         covered_home_ids
+       ) do
+    delivered_at = delivered_at_ms(entry)
 
-    protected_link? =
-      assessment["link"] in ~w(named assigned authored review_requested account) or
-        direct_human_channel?(entry["channel"])
+    if is_nil(entry["pending"]) and
+         has_home_message_id?(entry) and
+         covered_home_message?(entry["home_message_id"], covered_home_ids) and
+         is_integer(delivered_at) and delivered_at >= cutoff and delivered_at <= now_ms and
+         now_ms - delivered_at >= @ignored_automatic_ms do
+      engaged? =
+        regular_interaction_engaged?(entry, false, receipt_index, replied_home_ids)
 
-    if is_nil(entry["task_id"]) and is_nil(entry["schedule_id"]) and not has_due? and
-         not protected_link?,
-       do: "ignored_automatic"
+      if not engaged? and not hard_protected_interaction?(entry),
+        do: "ignored_automatic"
+    end
   end
 
-  defp classify_negative_interaction(_entry, _now_ms), do: nil
+  defp classify_negative_interaction(
+         _entry,
+         _receipt_index,
+         _replied_home_ids,
+         _now_ms,
+         _cutoff,
+         _covered_home_ids
+       ),
+       do: nil
 
   defp direct_human_channel?(channel) when is_binary(channel) do
     down = channel |> String.trim() |> String.downcase()
@@ -1460,26 +2411,32 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   defp resolve_webmail_sender_bucket(entry, pool_by_url) do
-    pool_item = Map.get(pool_by_url, entry["source_url"])
-
-    raw_sender =
-      [
-        entry["sender"],
-        pool_item && is_map(pool_item.facts) &&
-          (pool_item.facts["from"] || pool_item.facts["sender"]),
-        pool_item && is_map(pool_item.quote) && pool_item.quote["author"]
-      ]
-      |> Enum.find(&(is_binary(&1) and String.trim(&1) != ""))
-
-    case raw_sender do
-      text when is_binary(text) ->
-        case Regex.run(@sender_email_re, text) do
-          [email] -> "sender:" <> String.downcase(email)
-          _ -> nil
-        end
+    case SalixIM.ProactiveScope.key_from_entry(entry) do
+      "mail_sender:" <> email when email != "" ->
+        "sender:" <> String.downcase(email)
 
       _ ->
-        nil
+        pool_item = lookup_pool_item(pool_by_url, entry)
+
+        raw_sender =
+          [
+            entry["sender"],
+            pool_item && is_map(pool_item.facts) &&
+              (pool_item.facts["from"] || pool_item.facts["sender"]),
+            pool_item && is_map(pool_item.quote) && pool_item.quote["author"]
+          ]
+          |> Enum.find(&(is_binary(&1) and String.trim(&1) != ""))
+
+        case raw_sender do
+          text when is_binary(text) ->
+            case Regex.run(@sender_email_re, text) do
+              [email] -> "sender:" <> String.downcase(email)
+              _ -> nil
+            end
+
+          _ ->
+            nil
+        end
     end
   end
 
@@ -1704,49 +2661,150 @@ defmodule CommaWeb.MemberPortrait do
 
     interest_allowed = MapSet.union(active_allowed, passive_allowed)
     guard_allowed = MapSet.union(active_allowed, feedback_allowed)
+    feedback_signals = List.wrap(input["feedbackSignals"])
+    feedback_bucket_idents = feedback_signal_bucket_idents(feedback_signals)
 
     {:ok,
      Enum.flat_map(entries, fn
        %{"kind" => kind, "text" => text, "evidence" => evidence} = entry
        when is_binary(text) and text != "" and is_list(evidence) ->
-         text = normalize_entry_text(text)
+         if "deliveryEngagement" in evidence do
+           []
+         else
+           text = normalize_entry_text(text)
 
-         allowed =
-           case kind do
-             "interest" -> interest_allowed
-             kind when kind in ~w(exclusion preference) -> guard_allowed
-             _ -> active_allowed
-           end
+           allowed =
+             case kind do
+               "interest" -> interest_allowed
+               kind when kind in ~w(exclusion preference) -> guard_allowed
+               _ -> active_allowed
+             end
 
-         prev_seen = Map.get(seen, {kind, text})
-         date = entry_date(evidence, allowed, prev_seen, today)
-         raw_watch = if is_list(entry["watch"]), do: entry["watch"], else: []
+           prev_seen = Map.get(seen, {kind, text})
+           date = entry_date(evidence, allowed, prev_seen, today)
+           raw_watch = if is_list(entry["watch"]), do: entry["watch"], else: []
 
-         watch_corpus =
-           watch_corpus_for_entry(
-             kind,
-             evidence,
-             allowed,
-             evidence_texts,
-             active_base_corpus,
-             prev_seen != nil,
-             Map.get(prev_watches, {kind, text}, [])
-           )
+           watch_corpus =
+             watch_corpus_for_entry(
+               kind,
+               evidence,
+               allowed,
+               evidence_texts,
+               active_base_corpus,
+               prev_seen != nil,
+               Map.get(prev_watches, {kind, text}, [])
+             )
 
-         if text != "" and kind in RecommendationRenderer.portrait_kinds() and date != nil and
-              fresh_entry?(kind, date, today),
-            do: [
-              %{"kind" => kind, "text" => text, "seen" => date}
-              |> Map.put("watch", watch(raw_watch, watch_corpus, kind))
-              |> Map.reject(fn {_key, value} -> value == [] end)
-            ],
-            else: []
+           exact_feedback_idents =
+             if kind in ~w(exclusion preference) and "feedbackSignals" in evidence,
+               do: feedback_bucket_idents,
+               else: MapSet.new()
+
+           filtered_watch = watch(raw_watch, watch_corpus, kind, exact_feedback_idents)
+
+           guard_ok? =
+             if kind in ~w(exclusion preference) and "feedbackSignals" in evidence and
+                  MapSet.size(feedback_bucket_idents) > 0 do
+               normalized_raw_watches =
+                 Enum.filter(raw_watch, &(is_binary(&1) and String.trim(&1) != ""))
+
+               watches_ok? = normalized_raw_watches == [] or filtered_watch != []
+
+               channels_ok? =
+                 text
+                 |> mentioned_channels()
+                 |> Enum.all?(
+                   &feedback_channel_authorized?(&1, exact_feedback_idents, watch_corpus)
+                 )
+
+               watches_ok? and channels_ok?
+             else
+               true
+             end
+
+           if guard_ok? and text != "" and kind in RecommendationRenderer.portrait_kinds() and
+                date != nil and fresh_entry?(kind, date, today),
+              do: [
+                %{"kind" => kind, "text" => text, "seen" => date}
+                |> Map.put("watch", filtered_watch)
+                |> Map.reject(fn {_key, value} -> value == [] end)
+              ],
+              else: []
+         end
 
        _ ->
          []
      end)
      |> dedup_and_prioritize()}
   end
+
+  defp structured_feedback_signal?(f) when is_map(f) do
+    f["signal"] in ~w(ignored_automatic router_quiet) or
+      (is_binary(f["bucket"]) and String.trim(f["bucket"]) != "")
+  end
+
+  defp structured_feedback_signal?(_f), do: false
+
+  defp feedback_signal_bucket_idents(signals) when is_list(signals) do
+    Enum.reduce(signals, MapSet.new(), fn signal, acc ->
+      raw_terms =
+        if structured_feedback_signal?(signal) do
+          [signal["bucket"], signal["channel"]]
+          |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+          |> Enum.flat_map(fn term ->
+            down = term |> String.trim() |> String.downcase()
+
+            case down do
+              "repo:" <> rest when rest != "" -> [down, rest]
+              "sender:" <> rest when rest != "" -> [down, rest]
+              _ -> [down]
+            end
+          end)
+        else
+          []
+        end
+
+      Enum.reduce(raw_terms, acc, &MapSet.put(&2, &1))
+    end)
+  end
+
+  @explicit_channel_mention_re ~r/(?<![A-Za-z0-9_#-])#[a-z0-9][a-z0-9._-]*(?![A-Za-z0-9_#-])/iu
+
+  defp mentioned_channels(text) when is_binary(text) do
+    @explicit_channel_mention_re
+    |> Regex.scan(text)
+    |> Enum.map(fn [ch] -> ch end)
+  end
+
+  defp feedback_channel_authorized?(raw_ch, exact_idents, corpus) do
+    down = String.downcase(raw_ch)
+    trimmed = String.trim_trailing(down, ".")
+    candidates = if trimmed != down and trimmed != "#", do: [down, trimmed], else: [down]
+
+    Enum.any?(candidates, fn cand ->
+      MapSet.member?(exact_idents, cand) or channel_in_corpus?(cand, corpus)
+    end)
+  end
+
+  defp channel_in_corpus?(cand, corpus)
+       when is_binary(cand) and cand != "" and is_binary(corpus) and corpus != "" do
+    Regex.match?(
+      ~r/(?<![a-z0-9_#-])#{Regex.escape(cand)}(?![a-z0-9_-]|\.[a-z0-9_-])/u,
+      corpus
+    )
+  end
+
+  defp channel_in_corpus?(_cand, _corpus), do: false
+
+  defp repo_in_corpus?(down_repo, corpus)
+       when is_binary(down_repo) and down_repo != "" and is_binary(corpus) and corpus != "" do
+    Regex.match?(
+      ~r/(?<![a-z0-9_.-])#{Regex.escape(down_repo)}(?![a-z0-9_-]|\.[a-z0-9_-])/u,
+      corpus
+    )
+  end
+
+  defp repo_in_corpus?(_down_repo, _corpus), do: false
 
   defp fresh_entry?(kind, _date, _today) when kind in ~w(exclusion preference interest), do: true
   defp fresh_entry?("ongoing", date, today), do: Date.diff(today, date) <= @ongoing_expire_days
@@ -1829,8 +2887,14 @@ defmodule CommaWeb.MemberPortrait do
     capped_interests = interests |> sort_newest_first() |> Enum.take(@max_interest_entries)
     {primary_aliases, extra_aliases} = Enum.split(sort_newest_first(aliases), @max_alias_entries)
 
-    {primary_work, extra_work} =
-      Enum.split(sort_newest_first(duties) ++ sort_newest_first(ongoing), 7)
+    {top_ongoing, extra_ongoing} =
+      ongoing
+      |> Enum.sort_by(fn {_e, idx} -> idx end)
+      |> Enum.split(5)
+
+    {primary_duties, extra_duties} = Enum.split(sort_newest_first(duties), 7)
+    primary_work = top_ongoing ++ primary_duties
+    extra_work = extra_ongoing ++ extra_duties
 
     {primary_interests, extra_interests} = Enum.split(capped_interests, 3)
 
@@ -1955,7 +3019,10 @@ defmodule CommaWeb.MemberPortrait do
       end)
     end)
     |> then(fn acc ->
-      Enum.reduce(input["feedbackSignals"] || [], acc, fn f, map ->
+      input["feedbackSignals"]
+      |> List.wrap()
+      |> Enum.reject(&structured_feedback_signal?/1)
+      |> Enum.reduce(acc, fn f, map ->
         add.(map, f["url"], feedback_parts.(f))
       end)
     end)
@@ -1999,13 +3066,16 @@ defmodule CommaWeb.MemberPortrait do
         Enum.flat_map(input["personalSignals"] || [], fn p -> [p["title"], p["excerpt"]] end)
       )
     )
-    |> then(
-      &add.(
-        &1,
+    |> then(fn acc ->
+      add.(
+        acc,
         "feedbackSignals",
-        Enum.flat_map(input["feedbackSignals"] || [], feedback_parts)
+        input["feedbackSignals"]
+        |> List.wrap()
+        |> Enum.reject(&structured_feedback_signal?/1)
+        |> Enum.flat_map(feedback_parts)
       )
-    )
+    end)
   end
 
   # First-party active corpus (excludes passive `personalSignals`,
@@ -2097,7 +3167,7 @@ defmodule CommaWeb.MemberPortrait do
   # At most four targets an entry: "#channel", "repo:owner/name", and a
   # distinctive proper name "term:<name>", each named by the input.
   # `interest` entries persist `term:` targets only (never `#channel`/`repo:`).
-  defp watch(targets, corpus, kind) do
+  defp watch(targets, corpus, kind, exact_idents) do
     targets
     |> Enum.filter(&is_binary/1)
     |> Enum.map(&String.trim/1)
@@ -2105,15 +3175,19 @@ defmodule CommaWeb.MemberPortrait do
       case target do
         "#" <> name when kind != "interest" ->
           down = String.downcase(name)
+          cand = "#" <> down
 
           if Regex.match?(~r/^[a-z0-9][a-z0-9._-]{0,79}$/, down) and
-               String.contains?(corpus, "#" <> down),
-             do: ["#" <> down],
+               (MapSet.member?(exact_idents, cand) or channel_in_corpus?(cand, corpus)),
+             do: [cand],
              else: []
 
         "repo:" <> repo when kind != "interest" ->
+          down_repo = String.downcase(repo)
+
           if Regex.match?(~r/^[\w.-]+\/[\w.-]+$/, repo) and
-               String.contains?(corpus, String.downcase(repo)),
+               (MapSet.member?(exact_idents, "repo:" <> down_repo) or
+                  repo_in_corpus?(down_repo, corpus)),
              do: ["repo:" <> repo],
              else: []
 
@@ -2211,8 +3285,12 @@ defmodule CommaWeb.MemberPortrait do
         end
       end)
 
-    work = sort_newest_first(groups[:duty] || []) ++ sort_newest_first(groups[:ongoing] || [])
-    {primary_work, extra_work} = Enum.split(work, 8)
+    sorted_ongoing = groups[:ongoing] |> List.wrap() |> Enum.sort_by(&elem(&1, 1))
+    {top_ongoing, extra_ongoing} = Enum.split(sorted_ongoing, 5)
+    sorted_duties = sort_newest_first(groups[:duty] || [])
+    {primary_duties, extra_duties} = Enum.split(sorted_duties, max(0, 8 - length(top_ongoing)))
+    primary_work = top_ongoing ++ primary_duties
+    extra_work = extra_ongoing ++ extra_duties
 
     {primary_interests, extra_interests} =
       Enum.split(sort_newest_first(groups[:interest] || []), 3)
@@ -2248,14 +3326,18 @@ defmodule CommaWeb.MemberPortrait do
     end)
   end
 
+  @max_work_terms 50
+  @max_interest_terms 10
+
   @doc """
   What the collection reads for the owner, from the portrait lines: Slack
   channels (at most 8), GitHub repositories (at most 8), primary terms
-  (`work_terms`, at most 5, for Slack watched-channel ranking), and combined
-  terms (`terms`, primary terms first followed by up to 3 `interest:` terms
-  within the 5-term cap, for Gmail promotions rescue and `ProactiveCheck` term
-  matching). `interest:` entries never contribute `#channel` or `repo:` targets,
-  and a target an exclusion names is left out.
+  (`work_terms`, deduplicated and bounded at #{@max_work_terms}, for Slack
+  watched-channel ranking), and combined terms (`terms`, all `work_terms`
+  followed by `interest:` terms without displacing `work_terms`, for Gmail
+  promotions rescue and `ProactiveCheck` term matching). `interest:` entries
+  never contribute `#channel` or `repo:` targets, and a target an exclusion
+  names is left out.
   """
   def targets(statements) do
     parsed = entries(statements)
@@ -2265,7 +3347,7 @@ defmodule CommaWeb.MemberPortrait do
     work_terms =
       for("term:" <> name <- work_watched, do: name)
       |> Enum.uniq_by(&String.downcase/1)
-      |> Enum.take(5)
+      |> Enum.take(@max_work_terms)
 
     interest_terms =
       for %{"kind" => "interest"} = e <- parsed,
@@ -2277,20 +3359,17 @@ defmodule CommaWeb.MemberPortrait do
         name
       end
       |> Enum.uniq_by(&String.downcase/1)
-      |> Enum.take(3)
-
-    reserved_interest = Enum.take(interest_terms, 2)
-    work_slots = max(5 - length(reserved_interest), 0)
+      |> Enum.take(@max_interest_terms)
 
     combined_terms =
-      (Enum.take(work_terms, work_slots) ++ reserved_interest ++ work_terms ++ interest_terms)
+      (work_terms ++ interest_terms)
       |> Enum.uniq_by(&String.downcase/1)
-      |> Enum.take(5)
 
     %{
       "channels" => for("#" <> name <- work_watched, do: name) |> Enum.take(8),
       "repos" => for("repo:" <> repo <- work_watched, do: repo) |> Enum.take(8),
       "work_terms" => work_terms,
+      "interest_terms" => interest_terms,
       "terms" => combined_terms
     }
   end
@@ -2328,10 +3407,9 @@ defmodule CommaWeb.MemberPortrait do
   defp normalize_watch_target(_other), do: nil
 
   @doc """
-  A collection's source with the owner's targets for its app, during the first
-  quarter of each hour only: targets are read hourly, direct relationships
-  every collection. Slack receives work terms only; Gmail receives work terms
-  first plus interest terms within the 5-term cap.
+  A collection's source with the owner's targets for its app. Slack receives
+  work terms only; Gmail receives work terms and interest terms (packed within
+  the Gmail promotions query budget without a 5-term cap).
   """
   def with_targets(%{"appId" => app} = source, targets, _now)
       when app in ~w(slack github gmail) do
@@ -2359,7 +3437,10 @@ defmodule CommaWeb.MemberPortrait do
     do: targets |> Map.take(~w(repos)) |> Map.reject(fn {_k, v} -> v == [] end)
 
   defp targets_for("gmail", targets),
-    do: targets |> Map.take(~w(terms)) |> Map.reject(fn {_k, v} -> v == [] end)
+    do:
+      targets
+      |> Map.take(~w(terms work_terms interest_terms))
+      |> Map.reject(fn {_k, v} -> v == [] end)
 
   # New evidence dates an entry today; a previous entry copied unchanged keeps
   # the date it was last confirmed.

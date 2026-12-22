@@ -213,12 +213,28 @@ fn section(parent : view::View, label : String, rows : (view::View) -> Unit, not
   })
 }
 
+// (SettingsStatusBadge: wash pill badge, 12px CircleCheckIcon for Success, spinning 12px LoadingCircleIcon while loading)
+fn status_badge_node(
+  parent : view::View,
+  label : () -> String,
+  tone~ : comma_ui::Tone = comma_ui::Tone::Gray,
+  loading~ : Bool = false,
+) -> view::View {
+  if loading {
+    comma_ui::badge_node(parent, label, tone~, icon=ic("LoadingCircleIcon"), icon_made=spins)
+  } else if tone == comma_ui::Tone::Success {
+    comma_ui::badge_node(parent, label, tone~, icon=ic("CircleCheckIcon"))
+  } else {
+    comma_ui::badge_node(parent, label, tone~)
+  }
+}
+
 // (a row: `min-h-[calc(7xl+lg)] items-center gap-xl px-xl py-xl`, a 0.5px border-primary rule under all but the last;
 // its title text-primary and description `line-clamp-2 text-quaternary` on the text-sm line; optional leading mark; its control at its end)
 // (`dense`: SettingsPanel's `density: "dense"` row, `items-center gap-xl px-xl py-md` with no least height)
 // (`whole`: the panel's `wholeDescription` row, its description shown whole however long it is)
-fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "") -> Unit {
-  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading, error_text~)
+fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, title_status? : (view::View) -> Unit) -> Unit {
+  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading, error_text~, warning_by?=warning_by, title_status?=title_status)
 }
 
 // (a stacked row (SettingsPanel's `layout: "stack"`): `flex-col items-stretch gap-md px-lg py-lg`, its control the
@@ -239,12 +255,13 @@ fn stack_row(card : view::View, title : String, control : (view::View) -> Unit, 
   })
 }
 
-// (a row whose description changes: shown while it says something)
-fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false, whole~ : Bool = false, error_by? : () -> String) -> Unit {
-  row_with(card, title, Some(description), control, last~, dim=false, live=true, whole~, error_by?=error_by)
+// (a row whose description changes: shown while it says something; `title_status`: SettingsPanel's `statusPlacement:
+// "title"`, its state beside its title, `gap-md`)
+fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false, whole~ : Bool = false, error_by? : () -> String, title_status? : (view::View) -> Unit) -> Unit {
+  row_with(card, title, Some(description), control, last~, dim=false, live=true, whole~, error_by?=error_by, title_status?=title_status)
 }
 
-fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", error_by? : () -> String) -> Unit {
+fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, error_by? : () -> String, title_status? : (view::View) -> Unit) -> Unit {
   let _ = card.box(fn(r : view::View) -> Unit {
     // (the row a search result jumps to takes the focus, read out by its title: SettingsPanel's `data-setting-id`
     // row, `tabIndex={-1}`)
@@ -270,7 +287,18 @@ fn row_with(card : view::View, title : String, description : Option[() -> String
     }
     let _ = r.box(fn(copy : view::View) -> Unit {
       let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-      let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+      match title_status {
+        Some(draw) => {
+          let _ = copy.box(fn(line : view::View) -> Unit {
+            let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+            let _ = words_node(line, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+            draw(line)
+          })
+        }
+        None => {
+          let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+        }
+      }
       match description {
         Some(d) =>
         if live {
@@ -291,6 +319,13 @@ fn row_with(card : view::View, title : String, description : Option[() -> String
           if error_text != "" {
             let _ = words_node(copy, fn() { error_text }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
           }
+      }
+      // Update only the warning. Rebuilding the row would close the open account picker.
+      match warning_by {
+        Some(warning) => copy.show(fn() { warning() != "" }, fn(w : view::View) -> Unit {
+          let _ = words_node(w, warning, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+        })
+        None => ()
       }
     })
     let _ = r.box(fn(c : view::View) -> Unit {
@@ -505,6 +540,7 @@ fn desktop_app_prompt_dialog(host : view::View, layer : comma_ui::Layer, m : com
           let feat = feature.get()
           let feat_label = match feat {
             "launch-at-login" => msg("desktop_app_feature_launch_at_login")
+            "notifications" => msg("desktop_app_feature_notifications")
             "menu-bar" => msg("desktop_app_feature_menu_bar")
             "dock" => msg("desktop_app_feature_dock")
             "keep-awake" => msg("settings_keep_awake_lid_closed")
@@ -1208,15 +1244,7 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
         }
       }
     }
-    let serving = fn(id : String) -> Array[comma_app_state::ProfileRow] {
-      let out : Array[comma_app_state::ProfileRow] = []
-      for pm in all {
-        if pm.id == id {
-          for p in profiles { if pm.serving.contains(p.id) { out.push(p) } }
-        }
-      }
-      out
-    }
+    let serving = fn(id : String) { model_serving(all, profiles, id) }
     let accounts = fn(id : String) -> Array[comma_ui::PickerAccount] {
       let out : Array[comma_ui::PickerAccount] = []
       let c = signals::untracked(chosen)
@@ -1306,6 +1334,37 @@ fn models_category(c : view::View, f : Frame) -> Unit {
   })
 }
 
+fn model_serving(models : Array[comma_app_state::PickModel], profiles : Array[comma_app_state::ProfileRow], id : String) -> Array[comma_app_state::ProfileRow] {
+  let out : Array[comma_app_state::ProfileRow] = []
+  for pm in models {
+    if pm.id == id {
+      for p in profiles { if pm.serving.contains(p.id) { out.push(p) } }
+      break
+    }
+  }
+  out
+}
+
+// useModelsCategory.runWarning checks a pinned account before auto selection and paid consent.
+fn model_run_warning(mv : Option[comma_app_state::ModelsView], router : Bool) -> String {
+  guard mv is Some(v) else { return "" }
+  let (model, pinned, _, paid) = if router { v.router } else { v.task }
+  if model == "" { return "" }
+  let serving = model_serving(v.models, v.profiles, model)
+  if pinned != "" {
+    for p in serving { if p.id == pinned { return "" } }
+    return msg("settings_providers_pinned_unavailable")
+  }
+  if serving.length() == 0 { return msg("settings_providers_no_profile") }
+  if paid { return "" }
+  let names : Array[String] = []
+  for p in serving {
+    if p.subscription { return "" }
+    names.push(p.name)
+  }
+  msg("settings_providers_allow_paid_none", args=[("names", names.join(", "))])
+}
+
 fn models_page(c : view::View, f : Frame) -> Unit {
   let m = f.model
   // (the page's one read of the feed, kept apart from it: a change of the feed wakes this one effect, and the page's
@@ -1345,8 +1404,8 @@ fn models_page(c : view::View, f : Frame) -> Unit {
             comma_ui::menu_node(f.layer, more, more_open, fn() { [comma_ui::menu_item(msg("settings_providers_rename"), fn() { open_dialog(m, comma_app_state::SettingsDialog::RenameAgent) })] }, label=msg("settings_providers_actions", args=[("name", rname)]), width=comma_ui::tw(48.0), ground_first=true)
           })
           agent_picker(x, f, mv, "router", rname)
-        })
-        row(card, msg("settings_providers_worker"), msg("settings_providers_worker_role"), fn(x : view::View) { agent_picker(x, f, mv, "task", msg("settings_providers_worker")) })
+        }, warning_by=fn() { model_run_warning(mv.get(), true) })
+        row(card, msg("settings_providers_worker"), msg("settings_providers_worker_role"), fn(x : view::View) { agent_picker(x, f, mv, "task", msg("settings_providers_worker")) }, warning_by=fn() { model_run_warning(mv.get(), false) })
         row(card, msg("settings_task_place"), msg("settings_task_place_hint"), fn(x : view::View) {
           let _ = choice(x, f.layer, msg("settings_task_place"), fn() {
             let out = [("salix", msg("task_panel_run_place_comma"))]
@@ -1919,21 +1978,66 @@ pub fn settings_modal(f : Frame) -> Unit {
   let studio_open = signals::signal(false)
   // (the page trail (#6546): Settings opened starts one at its category; a category chosen after is a step ahead, one
   // the trail itself showed (a step back or forward) no step)
-  let was_open = [false]
-  f.layer.node().reacts(fn() { (m.settings.get(), m.ui.workspace_id.get(), m.account.get().workspace) }, fn(st : (Option[comma_app_state::SettingsTab], String, String)) {
-    settings_clear_subpages()
+  // Keep typed subpages local to this opening of Settings. Trail positions, not serialized
+  // copies of requests, identify snapshots. A new branch overwrites its forward positions.
+  let pages : Map[Int, SettingsSnapshot] = Map::new()
+  let trail_workspace = signals::ref_new(("", ""))
+  let was_open = signals::ref_new(false)
+  let root = f.layer.node()
+  root.reacts(fn() { (m.settings.get(), m.ui.workspace_id.get(), m.account.get().workspace) }, fn(st : (Option[comma_app_state::SettingsTab], String, String)) {
+    let reset = !was_open.v || st.0 == None || trail_workspace.v != (st.1, st.2)
+    trail_workspace.v = (st.1, st.2)
+    was_open.v = st.0 != None
+    if reset { pages.clear() }
     match st.0 {
       Some(tab) => {
         let tr = signals::untracked(fn() { trail.get() })
-        let next = if was_open[0] { tr.open_category(tab.id(), false) } else { comma_app_state::SettingsTrail::new(tab.id()) }
-        if next != tr {
-          trail.set(next)
+        if reset || tr.shown().category != tab.id() {
+          settings_clear_subpages()
+          if signals::untracked(compute_sandbox_open) { set_compute_sandbox_open(false); compute_recovery_forget() }
+          trail.set(if reset { comma_app_state::SettingsTrail::new(tab.id()) } else { tr.open_category(tab.id(), false) })
         }
-        was_open[0] = true
       }
-      None => was_open[0] = false
+      None => {
+        settings_clear_subpages()
+        if signals::untracked(compute_sandbox_open) { set_compute_sandbox_open(false); compute_recovery_forget() }
+      }
     }
   })
+  root.reacts(fn() { (m.settings.get(), settings_snapshot()) }, fn(state : (Option[comma_app_state::SettingsTab], SettingsSnapshot)) {
+    guard state.0 is Some(tab) else { return }
+    let tr = signals::untracked(fn() { trail.get() })
+    if tr.shown().category != tab.id() { return }
+    let page = state.1
+    if page.stack.length() > 0 && page.stack[0].0 != tab { return }
+    if tr.shown().page != "" && pages.get(tr.at) == Some(page) { return }
+    if tr.shown().page == "" && page.stack.length() == 0 { return }
+    let previous = tr.at > 0 && tr.entries[tr.at - 1].page != "" && pages.get(tr.at - 1) == Some(page)
+    let id = if page.stack.length() == 0 { "" } else if previous { tr.entries[tr.at - 1].page } else { (tr.at + 1).to_string() }
+    let next = tr.report("settings", tab.id(), id, "")
+    if id != "" { pages.set(next.at, page) }
+    trail.set(next)
+  })
+  let step = fn(by : Int) {
+    guard signals::untracked(fn() { trail.get() }).step(by) is Some(next) else { return }
+    let tab = comma_app_state::settings_tab_of(next.shown().category)
+    let page = if next.shown().page == "" { None } else {
+      match pages.get(next.at) {
+        Some(p) if p.recovery && m.settings.get() != Some(tab) => {
+          // Devices forgets Recovery on mount. Record the sandbox here so the mount keeps Forward.
+          let sandbox = SettingsSnapshot::{ ..p, recovery: false }
+          pages.set(next.at, sandbox)
+          Some(sandbox)
+        }
+        other => other
+      }
+    }
+    comma_ui::cause(fn() {
+      trail.set(next)
+      if m.settings.get() != Some(tab) { m.act(comma_app_state::AppAction::OpenSettings(tab)) }
+      settings_restore(m, page)
+    })
+  }
   // (a Team Workspace's directory read while its Settings show: the organization's group is named after it)
   follow_updates(f)
   f.layer.node().reacts(fn() { m.settings.get() != None && m.settings_feed.get().team }, fn(read : Bool) {
@@ -2017,21 +2121,17 @@ pub fn settings_modal(f : Frame) -> Unit {
             // (leaving: its keys are no longer its own)
             false
           } else if k.code == ui::key_escape {
-            if settings_pop_subpage() || models_step_back(m) {
+            if settings_detail_back() || models_step_back(m) {
               true
             } else {
               m.act(comma_app_state::AppAction::CloseSettings)
               true
             }
           } else if (primary && k.code == ui::key_of_char('[')) || (alt && k.code == ui::key_code_left) {
-            if settings_pop_subpage() || models_step_back(m) {
-              true
-            } else {
-              let _ = settings_step(m, trail, -1)
-              true
-            }
+            if !models_step_back(m) { step(-1) }
+            true
           } else if (primary && k.code == ui::key_of_char(']')) || (alt && k.code == ui::key_code_right) {
-            let _ = settings_step(m, trail, 1)
+            step(1)
             true
           } else {
             false
@@ -2182,18 +2282,51 @@ pub fn settings_head_clearance(card_w : Double, wide : Bool) -> Double {
   if end_in >= clear { 0.0 } else { clear - end_in }
 }
 
-///|
-/// A step back (-1) or forward (+1) through Settings' page trail: the category it lands on shown; false at the trail's
-/// end.
-pub fn settings_step(m : comma_app_state::AppModel, trail : signals::Signal[comma_app_state::SettingsTrail], by : Int) -> Bool {
-  match signals::untracked(fn() { trail.get() }).step(by) {
-    Some(t) => {
-      trail.set(t)
-      m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::settings_tab_of(t.shown().category)))
-      true
+#derive(Eq)
+struct SettingsSnapshot {
+  stack : Array[(comma_app_state::SettingsTab, SettingsSubpage)]
+  sandbox : Bool
+  recovery : Bool
+}
+
+fn settings_snapshot() -> SettingsSnapshot {
+  let stack = settings_subpage_stack.get()
+  let sandbox = stack.length() > 0 && stack[stack.length() - 1].0 == comma_app_state::SettingsTab::Devices && compute_sandbox_open()
+  SettingsSnapshot::{ stack, sandbox, recovery: sandbox && compute_recovery_screen.get() }
+}
+
+fn settings_detail_back() -> Bool {
+  if signals::untracked(compute_sandbox_open) {
+    compute_recovery_forget()
+    set_compute_sandbox_open(false)
+    true
+  } else { settings_pop_subpage() }
+}
+
+fn settings_restore(m : comma_app_state::AppModel, page : Option[SettingsSnapshot]) -> Unit {
+  if compute_recovery_screen.get() { compute_recovery_forget() }
+  settings_subpage_stack.set(match page { Some(p) => p.stack; None => [] })
+  let sandbox = match page {
+    Some(p) if p.sandbox && compute_on_local_page(m) => match compute_port() {
+      Some(raw) if !raw.hidden.get() => {
+        if p.recovery {
+          let port = compute_port_here(m, raw)
+          match compute_recovery_port() {
+            Some(r) => {
+              compute_recovery_ws.v = port.workspace_id
+              compute_recovery_screen.set(true)
+              (r.discover)(port.workspace_id, "")
+            }
+            None => ()
+          }
+        }
+        true
+      }
+      _ => false
     }
-    None => false
+    _ => false
   }
+  set_compute_sandbox_open(sandbox)
 }
 
 ///|

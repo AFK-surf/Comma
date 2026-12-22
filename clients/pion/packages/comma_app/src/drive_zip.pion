@@ -3,7 +3,7 @@
 // needs it) and the archive's fixed date, so the same files give the same bytes. A path given twice gets ` (1)`,
 // ` (2)`… before its extension.
 
-import "ooxml_zip"
+import "zip"
 
 // (a path not yet in `seen`, taken: `dir/name (n).ext` for the first `n` free)
 fn zip_path_free(path : String, seen : Map[String, Bool]) -> String {
@@ -38,7 +38,7 @@ fn zip_path_free(path : String, seen : Map[String, Bool]) -> String {
 /// The archive of `entries` (each its path in the archive, `/` between folders, and its bytes), in their order; None
 /// where it could not be made.
 pub fn drive_zip(entries : Array[(String, Bytes)]) -> Option[Bytes] {
-  let z = ooxml_zip::ZipWriter::new()
+  let z = zip::ZipWriter::new()
   let seen : Map[String, Bool] = Map::new()
   for e in entries {
     let (path, bytes) = e

@@ -1033,12 +1033,14 @@ defmodule CommaWeb.ProactiveTrTest do
       {value, get_in(conversation, ["metadata", "proactive", owner, "notified_at"])}
     end
 
-    # @t0 is 22:40 in Tokyo: judged, observed, not shown.
+    # @t0 is 22:40 in Tokyo: gated at entry with zero reads, zero evals, and no Home observation.
     assert %{body: %{"ok" => false, "skipped_reason" => "quiet_hours"}} = trigger(ctx)
-    assert {value, nil} = state.()
-    refute value["tr"]["delivered"]
+    {:ok, quiet_conv} = Conversations.get_group_conversation_record(ctx.group, home)
+    assert MailInteraction.tr_entries(quiet_conv) == %{}
+    assert Fake.calls(:read) == []
+    assert Fake.calls(:decide) == []
 
-    # 09:05 in Tokyo: the same judgment reaches the owner without writing legacy spend arrays.
+    # 09:05 in Tokyo: once awake, the trigger reads, evaluates, and reaches the owner.
     advance(10 * 3_600_000 + 25 * 60_000)
     assert %{body: %{"ok" => true, "lane" => "T"}} = trigger(ctx)
     assert {value, nil} = state.()
@@ -2375,13 +2377,18 @@ defmodule CommaWeb.ProactiveTrTest do
     assert reads.("ca_github") == 4 and reads.("ca_slack") == 2
   end
 
-  test "only the off-and-on reset fences a draft; a notification level change does not", ctx do
+  test "only the off-and-on reset fences a draft; an unrelated scope rule change does not", ctx do
     assert %{body: %{"ok" => true, "lane" => "R"}} = trigger(ctx)
     [%{args: job}] = Fake.calls(:enqueue)
 
     Fake.put(:during_llm, fn ->
-      {:ok, _} =
-        CommaWeb.Proactive.set_stillfail_notification_level(ctx.user, %{}, ctx.group, "all")
+      assert %{status: 200, body: %{"ok" => true}} =
+               post(ctx, "/v1/comma/proactive/scopes/mute", %{
+                 "workspace_id" => ctx.workspace.id,
+                 "scope_key" => "site_host:unrelated.example.com",
+                 "mode" => "muted",
+                 "label" => "Unrelated"
+               })
     end)
 
     assert {:ok, row} = CommaWeb.ProactiveTr.draft(job)

@@ -336,4 +336,113 @@ defmodule CommaWeb.RecommendationLarkMemberSourceTest do
     assert match["text"] == "@me please review PR"
     assert match["memberRelation"] == "mentioned_you"
   end
+
+  for provider <- ~w(feishu lark) do
+    @provider provider
+
+    test "#{provider}: emits verified chatType for group/topic/p2p and omits when unknown" do
+      RecommendationLarkMemberSource.clear_cache()
+      now = ~U[2026-12-22 06:00:00Z]
+
+      request = fn
+        :get, "/authen/v1/user_info", _opts ->
+          {:ok, %{"open_id" => "ou_me"}}
+
+        :post, "/im/v1/messages/search", opts ->
+          case get_in(Keyword.fetch!(opts, :json), ["filter"]) do
+            %{"is_at_me" => true} ->
+              {:ok,
+               %{
+                 "items" => [
+                   %{"meta_data" => %{"message_id" => "om_grp"}},
+                   %{"meta_data" => %{"message_id" => "om_topic"}},
+                   %{"meta_data" => %{"message_id" => "om_p2p_at"}},
+                   %{"meta_data" => %{"message_id" => "om_unknown"}}
+                 ]
+               }}
+
+            %{"chat_type" => "p2p"} ->
+              {:ok, %{"items" => [%{"meta_data" => %{"message_id" => "om_dm"}}]}}
+          end
+
+        :get, "/im/v1/messages/mget", opts ->
+          ids = Keyword.get_values(Keyword.fetch!(opts, :params), :message_ids)
+
+          all = %{
+            "om_grp" => %{
+              "message_id" => "om_grp",
+              "chat_id" => "oc_grp1",
+              "msg_type" => "text",
+              "create_time" => "1797919000000",
+              "sender" => %{"id" => "ou_peer"},
+              "body" => %{"content" => Jason.encode!(%{"text" => "group ping"})}
+            },
+            "om_topic" => %{
+              "message_id" => "om_topic",
+              "chat_id" => "oc_topic1",
+              "msg_type" => "text",
+              "create_time" => "1797919001000",
+              "sender" => %{"id" => "ou_peer"},
+              "body" => %{"content" => Jason.encode!(%{"text" => "topic ping"})}
+            },
+            "om_p2p_at" => %{
+              "message_id" => "om_p2p_at",
+              "chat_id" => "oc_p2pat1",
+              "msg_type" => "text",
+              "create_time" => "1797919002000",
+              "sender" => %{"id" => "ou_peer"},
+              "body" => %{"content" => Jason.encode!(%{"text" => "dm mention"})}
+            },
+            "om_unknown" => %{
+              "message_id" => "om_unknown",
+              "chat_id" => "oc_unk1",
+              "msg_type" => "text",
+              "create_time" => "1797919003000",
+              "sender" => %{"id" => "ou_peer"},
+              "body" => %{"content" => Jason.encode!(%{"text" => "unknown mode"})}
+            },
+            "om_dm" => %{
+              "message_id" => "om_dm",
+              "chat_id" => "oc_dm1",
+              "msg_type" => "text",
+              "create_time" => "1797919004000",
+              "sender" => %{"id" => "ou_peer"},
+              "body" => %{"content" => Jason.encode!(%{"text" => "direct ping"})}
+            }
+          }
+
+          {:ok, %{"items" => Enum.flat_map(ids, &List.wrap(all[&1]))}}
+
+        :post, "/im/v1/chats/batch_query", _opts ->
+          {:ok,
+           %{
+             "items" => [
+               %{"chat_id" => "oc_grp1", "name" => "Eng", "chat_mode" => "group"},
+               %{"chat_id" => "oc_topic1", "name" => "Releases", "chat_mode" => "topic"},
+               %{"chat_id" => "oc_p2pat1", "name" => "Alex", "chat_mode" => "p2p"},
+               %{"chat_id" => "oc_unk1", "name" => "Mystery"},
+               %{"chat_id" => "oc_dm1", "name" => "Sam"}
+             ]
+           }}
+
+        :get, "/calendar/v4/calendars/primary/events/instance_view", _opts ->
+          {:ok, %{"items" => []}}
+      end
+
+      assert {:ok, %{"messages" => %{"matches" => matches}}} =
+               RecommendationLarkMemberSource.read(
+                 @provider,
+                 request,
+                 now,
+                 %{"provider_user_id" => "ou_me"}
+               )
+
+      by_text = Map.new(matches, &{&1["text"], &1})
+      assert by_text["group ping"]["chatType"] == "group"
+      assert by_text["topic ping"]["chatType"] == "group"
+      assert by_text["dm mention"]["chatType"] == "p2p"
+      assert by_text["direct ping"]["chatType"] == "p2p"
+      refute Map.has_key?(by_text["unknown mode"], "chatType")
+    end
+  end
 end

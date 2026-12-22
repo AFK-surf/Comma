@@ -59,7 +59,6 @@ import {
   sleepGuardDistPath,
   skydiveHostDistPath,
   skydiveRtcDistPath,
-  skydiveRtcLibraryName,
   synchBinaryName,
   synchBinaryPath,
 } from "./native-paths";
@@ -108,8 +107,10 @@ const proactiveFileCardPackageDir = resolve(
   "native/macos/ProactiveFileCardHost"
 );
 const windowsQuickChatCrateDir = resolve(appDir, "native/windows/QuickChatHost");
-const skydiveRtcCrateDir = resolve(appDir, "native/skydive-rtc");
-const pionWorkspaceDir = resolve(repoRoot, "clients/pion");
+const fetchSkydiveScript = resolve(
+  repoRoot,
+  "clients/scripts/fetch-skydive-release.mjs"
+);
 const skydiveHostOutput = skydiveHostDistPath(appDir, platform, arch);
 const skydiveRtcOutput = skydiveRtcDistPath(appDir, platform, arch);
 const skydiveHostOnly = process.argv.includes("--skydive-host-only");
@@ -365,65 +366,24 @@ async function buildWindowsQuickChat() {
   say(`Native QuickChatHost built (${configuration}).`);
 }
 
-function resolvePionCompiler(): string | undefined {
-  const explicit = process.env.PIONC?.trim();
-  if (explicit && existsSync(explicit)) return explicit;
-  // CI prebuilt toolchain location (fetched for PION_SHA via .github/scripts/fetch-prebuilt-pion.sh).
-  const ciBundled = resolve(
-    repoRoot,
-    ".pion/out",
-    platform === "win32" ? "pionc2.exe" : "pionc2"
-  );
-  if (existsSync(ciBundled)) return ciBundled;
-  const probe = spawnSync(platform === "win32" ? "where" : "which", ["pionc"], {
-    encoding: "utf8",
-  });
-  if (probe.status === 0) {
-    const found = probe.stdout.trim().split(/\r?\n/)[0]?.trim();
-    if (found) return found;
-  }
-  return undefined;
-}
-
 /**
- * Shared SkydiveHost (Pion + thin C/ObjC) and its minimal Rust WebRTC/OpenH264/Opus library (`skydive-rtc`).
- * Skips gracefully in local Electron dev when `pionc` is not installed unless `--skydive-host-only`
- * or `COMMA_REQUIRE_SKYDIVE_HOST=1` is set.
+ * Fetches the pinned prebuilt SkydiveHost + skydive_rtc release artifacts (or copies
+ * `COMMA_SKYDIVE_HOST` / `COMMA_SKYDIVE_RTC` overrides) via the unified fail-closed script.
  */
-function skydiveCompiler() {
-  const pionc = resolvePionCompiler();
-  if (!pionc) {
-    const msg =
-      "pionc not found (checked PIONC, .pion/out/pionc2 for PION_SHA, and PATH). " +
-      "Run .github/scripts/fetch-prebuilt-pion.sh or set PIONC to build SkydiveHost.";
-    if (
-      skydiveHostOnly ||
-      process.env.NODE_ENV === "production" ||
-      process.env.COMMA_REQUIRE_SKYDIVE_HOST === "1"
-    ) {
-      throw new Error(msg);
-    }
-    say(`Skipping SkydiveHost build: ${msg}`);
-  }
-  return pionc;
-}
-
-async function buildSkydiveHost(pionc: string | undefined) {
-  if (!pionc) return;
-
+async function fetchSkydive() {
+  const required =
+    skydiveHostOnly ||
+    process.env.NODE_ENV === "production" ||
+    process.env.COMMA_REQUIRE_SKYDIVE_HOST === "1";
+  const hostOverride = process.env.COMMA_SKYDIVE_HOST?.trim() ?? "";
+  const rtcOverride = process.env.COMMA_SKYDIVE_RTC?.trim() ?? "";
   const cache = installCache(
     "skydive-host",
     {
-      pionc,
-      rtc: snapshotPaths([
-        resolve(skydiveRtcCrateDir, "Cargo.toml"),
-        resolve(skydiveRtcCrateDir, "src/lib.rs"),
-      ]),
-      pion: snapshotPaths([
-        resolve(pionWorkspaceDir, "pion.toml"),
-        resolve(pionWorkspaceDir, "packages/comma_skydive"),
-        resolve(pionWorkspaceDir, "packages/comma_skydive_host"),
-      ]),
+      fetcher: snapshotPaths([fetchSkydiveScript]),
+      ...(hostOverride && rtcOverride
+        ? { override: snapshotPaths([hostOverride, rtcOverride]) }
+        : { platform, arch }),
     },
     [skydiveHostOutput, skydiveRtcOutput]
   );
@@ -431,47 +391,30 @@ async function buildSkydiveHost(pionc: string | undefined) {
     say("Native SkydiveHost unchanged.");
     return;
   }
-
-  await run(
-    "cargo",
-    [
-      "build",
-      "--locked",
-      ...(configuration === "release" ? ["--release"] : []),
-      // The library is read from here below: an inherited CARGO_TARGET_DIR (station-native's) would put it elsewhere.
-      "--target-dir",
-      resolve(skydiveRtcCrateDir, "target"),
-    ],
-    skydiveRtcCrateDir,
-    windowsMsvcCargoEnv()
-  );
-  mkdirSync(platformOutputDir, { recursive: true });
-  copyNativeFile(
-    resolve(
-      skydiveRtcCrateDir,
-      "target",
-      configuration,
-      skydiveRtcLibraryName(platform)
-    ),
-    skydiveRtcOutput,
-    incremental
-  );
+  const args = [
+    fetchSkydiveScript,
+    "--platform",
+    platform,
+    "--arch",
+    arch,
+    "--out-dir",
+    platformOutputDir,
+  ];
+  if (hostOverride) args.push("--host", hostOverride);
+  if (rtcOverride) args.push("--rtc", rtcOverride);
+  try {
+    await run(process.execPath, args, repoRoot);
+  } catch (error) {
+    if (required) throw error;
+    say(
+      `Skipping SkydiveHost fetch: ${error instanceof Error ? error.message : String(error)}`
+    );
+    return;
+  }
   assertFile(skydiveRtcOutput, "Native skydive_rtc library");
-
-  await run(
-    pionc,
-    [
-      "build",
-      ...(configuration === "release" ? ["--release"] : []),
-      "packages/comma_skydive_host",
-      "-o",
-      skydiveHostOutput,
-    ],
-    pionWorkspaceDir
-  );
   assertFile(skydiveHostOutput, "Native SkydiveHost");
   cache.save();
-  say(`Native SkydiveHost built (${configuration}).`);
+  say(`Native SkydiveHost ready for ${platform}/${arch}.`);
 }
 
 /** The privileged lid-sleep daemon and the addon Main talks to it through. */
@@ -1123,16 +1066,21 @@ async function buildNative() {
 
   if (skydiveHostOnly) {
     mkdirSync(platformOutputDir, { recursive: true });
-    await buildSkydiveHost(skydiveCompiler());
+    await fetchSkydive();
     return;
   }
 
   if (!incremental) rmSync(nativeDistRoot(appDir), { force: true, recursive: true });
-  // Resolve once before a cache hit can bypass a required Skydive build.
-  const pionc = platform === "darwin" ? skydiveCompiler() : undefined;
+  const includeSkydive =
+    platform === "darwin" &&
+    (process.env.NODE_ENV === "production" ||
+      process.env.COMMA_REQUIRE_SKYDIVE_HOST === "1" ||
+      Boolean(
+        process.env.COMMA_SKYDIVE_HOST?.trim() && process.env.COMMA_SKYDIVE_RTC?.trim()
+      ));
   const snapshot =
     platform === "darwin" && !incremental && !process.argv.includes("--force")
-      ? restoreHelpers(repoRoot, nativeDistRoot(appDir), pionc)
+      ? restoreHelpers(repoRoot, nativeDistRoot(appDir), includeSkydive)
       : undefined;
   mkdirSync(platformOutputDir, { recursive: true });
   if (platform !== "darwin") {
@@ -1141,14 +1089,14 @@ async function buildNative() {
     if (platform === "win32") await fetchWindowsComputerUse();
 
     if (platform === "win32") await buildWindowsQuickChat();
-    if (platform === "win32") await buildSkydiveHost(skydiveCompiler());
+    if (platform === "win32") await fetchSkydive();
 
     say("Skipping macOS native build on non-macOS host.");
     return;
   }
 
   mkdirSync(outputDir, { recursive: true });
-  await buildMacOSNative(snapshot?.hit === true, pionc);
+  await buildMacOSNative(snapshot?.hit === true, includeSkydive);
   verifyNativeOutputs();
   snapshot?.stage?.();
 }
@@ -1186,7 +1134,7 @@ async function buildMacOSNodeAddons() {
  * build at the same time (native-build-pool.ts). The expected times are from
  * a 4-core CI Mac and only set the order.
  */
-async function buildMacOSNative(restored: boolean, pionc: string | undefined) {
+async function buildMacOSNative(restored: boolean, includeSkydive: boolean) {
   const jobs = nativeBuildJobs();
   const task = (
     name: string,
@@ -1209,7 +1157,7 @@ async function buildMacOSNative(restored: boolean, pionc: string | undefined) {
         task("QuickChatHost", 13, buildQuickChatHost),
         task("MicCaptureHost", 11, buildMicCaptureHost),
         task("SleepGuard", 6, buildSleepGuard),
-        task("SkydiveHost", 15, () => buildSkydiveHost(pionc)),
+        ...(includeSkydive ? [task("SkydiveHost", 5, fetchSkydive)] : []),
       ];
   const finished = await runNativeBuildPool(
     [

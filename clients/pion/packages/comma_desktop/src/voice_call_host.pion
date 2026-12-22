@@ -45,14 +45,16 @@ extern "C" fn comma_audio_out_devices(len : Ptr) -> Ptr
 pub let VOICE_OUT_RATE : Int = 24000
 pub let VOICE_FRAME_SAMPLES : Int = 480
 pub let VOICE_FRAME_BYTES : Int = 960
+let voice_ramp : Int = 120 // 5 ms at 24 kHz
 pub let VOICE_FADE_SAMPLES : Int = 240
 pub let VOICE_MIN_BUFFER_SAMPLES : Int = 1920
 pub let VOICE_MAX_BUFFER_SAMPLES : Int = 5760
 pub let VOICE_HARD_CAP_SAMPLES : Int = 48000
-// Audio kept written ahead of the device's play position (80 ms): the pump tops the device up to it each tick in one
-// write, so the device never waits on the next tick, and a device whose own buffer is longer than one 20 ms tick
-// (Bluetooth, AirPods) is never left empty. Below the macOS queue's 12 x 20 ms buffers (`audio_mac.c`).
+// The initial jitter target stays at 80 ms. On macOS a nominal 20 ms wait can
+// take 170 ms even at interactive QoS. Give AudioQueue up to ten of its twelve
+// 20 ms buffers of already available PCM without waiting to fill them.
 pub let VOICE_DEVICE_LEAD_SAMPLES : Int = 1920
+let mac_voice_lead : Int = 4800
 
 ///|
 /// Output device names reported by the native audio backend (empty: default only).
@@ -230,6 +232,7 @@ pub struct StagedFrame {
   pub frames : Int
   pub real_samples : Int
   pub is_fade : Bool
+  ramp_down : Bool
   pub level : Double
 }
 
@@ -250,7 +253,7 @@ pub struct VoiceSpeakerOps {
 ///   so short unmarked utterances never stay stuck silent.
 /// - Emits `output.played` ONLY when `advance_completed(device_completed_frames)` reaches a mark's sample position.
 /// - On `clear()`, flushes queued samples, drops pending marks, resets cursors to 0 (matching `comma_audio_out_clear`),
-///   and queues a 10 ms fade-out tail from `last_sample`.
+///   and queues the next 10 ms of the device waveform, faded to zero.
 pub struct VoicePlayoutQueue {
   samples : Array[Int]
   mut head : Int
@@ -278,15 +281,22 @@ pub struct VoicePlayoutQueue {
   mut primed : Bool
   mut wait_samples : Int
   mut target_samples : Int
-  mut steady_frames : Int
+  mut steady_samples : Int
+  mut dry_ms : Int64
+  mut gain : Int
+  device_lead : Int
+  // Keep the next device samples for an interruption, never a repeated DC value.
+  flight : Bytes
+  tail : Array[Int]
   mut fade_left : Int
-  mut last_sample : Int
   mut underruns : Int
+  mut last_chunk_samples : Int
   mut last_arrival_ms : Int64
   mut jitter_ms : Double
 }
 
-pub fn VoicePlayoutQueue::new() -> VoicePlayoutQueue {
+pub fn VoicePlayoutQueue::new(mac~ : Bool = false) -> VoicePlayoutQueue {
+  let device_lead = if mac { mac_voice_lead } else { VOICE_DEVICE_LEAD_SAMPLES }
   VoicePlayoutQueue::{
     samples: [],
     head: 0,
@@ -301,10 +311,15 @@ pub fn VoicePlayoutQueue::new() -> VoicePlayoutQueue {
     primed: false,
     wait_samples: 0,
     target_samples: VOICE_MIN_BUFFER_SAMPLES,
-    steady_frames: 0,
+    steady_samples: 0,
+    dry_ms: -1L,
+    gain: 0,
+    device_lead,
+    flight: Bytes::new(2 * (device_lead + VOICE_FRAME_SAMPLES)),
+    tail: [],
     fade_left: 0,
-    last_sample: 0,
     underruns: 0,
+    last_chunk_samples: 0,
     last_arrival_ms: -1L,
     jitter_ms: 0.0,
   }
@@ -346,13 +361,23 @@ pub fn VoicePlayoutQueue::enqueue(self : VoicePlayoutQueue, pcm : Bytes, now_ms 
   if n_samples <= 0 {
     return
   }
+  if self.dry_ms >= 0L {
+    if now_ms >= self.dry_ms && now_ms - self.dry_ms < 300L {
+      self.underruns += 1
+      self.steady_samples = 0
+      let wider = self.target_samples + 2 * VOICE_FRAME_SAMPLES
+      self.target_samples = if wider > VOICE_MAX_BUFFER_SAMPLES { VOICE_MAX_BUFFER_SAMPLES } else { wider }
+    }
+    self.dry_ms = -1L
+  }
   if self.last_arrival_ms >= 0L && now_ms >= self.last_arrival_ms {
-    let expected_ms = n_samples.to_double() * 1000.0 / VOICE_OUT_RATE.to_double()
+    let expected_ms = self.last_chunk_samples.to_double() * 1000.0 / VOICE_OUT_RATE.to_double()
     let delta = (now_ms - self.last_arrival_ms).to_double()
     let diff = (delta - expected_ms).abs()
     self.jitter_ms = self.jitter_ms + (diff - self.jitter_ms) / 16.0
   }
   self.last_arrival_ms = now_ms
+  self.last_chunk_samples = n_samples
   let mut i = 0
   while i + 1 < pcm.length() {
     let u = pcm[i].to_int() + pcm[i + 1].to_int() * 256
@@ -468,6 +493,18 @@ pub fn VoicePlayoutQueue::mark(self : VoicePlayoutQueue, name : String) -> Unit 
 /// Low-latency barge-in interrupt (`output.clear`): flushes queued audio, invalidates all pending AND in-flight
 /// uncompleted marks, resets stream and device cursors to 0 (matching `comma_audio_out_clear`), and schedules a 10 ms fade.
 pub fn VoicePlayoutQueue::clear(self : VoicePlayoutQueue) -> Unit {
+  let ahead = (self.device_written - self.completed_cursor).to_int()
+  if ahead > 0 {
+    self.tail.clear()
+    let n = if ahead < VOICE_FADE_SAMPLES { ahead } else { VOICE_FADE_SAMPLES }
+    for i in 0..<n {
+      let j = ((self.completed_cursor + i.to_int64()) % (self.flight.length() / 2).to_int64()).to_int() * 2
+      let u = self.flight[j].to_int() + self.flight[j + 1].to_int() * 256
+      let v = if u >= 32768 { u - 65536 } else { u }
+      self.tail.push(v * (n - i) / n)
+    }
+    self.fade_left = n
+  }
   self.samples.clear()
   self.head = 0
   self.write_cursor = 0L
@@ -480,8 +517,9 @@ pub fn VoicePlayoutQueue::clear(self : VoicePlayoutQueue) -> Unit {
   self.marks.clear()
   self.primed = false
   self.wait_samples = 0
-  self.steady_frames = 0
-  self.fade_left = if self.last_sample != 0 { VOICE_FADE_SAMPLES } else { 0 }
+  self.gain = 0
+  self.dry_ms = -1L
+  self.last_arrival_ms = -1L
 }
 
 ///|
@@ -501,45 +539,39 @@ pub fn VoicePlayoutQueue::on_device_reopened(self : VoicePlayoutQueue) -> Unit {
 ///|
 /// Stages the next 20 ms frame WITHOUT advancing `head`, `enqueued_cursor`, or firing any marks.
 /// Call `commit_accepted(written, staged)` with the actual frame count accepted by the output device.
-pub fn VoicePlayoutQueue::stage_frame(self : VoicePlayoutQueue) -> StagedFrame {
-  self.stage_samples(VOICE_FRAME_SAMPLES, 0L)
+pub fn VoicePlayoutQueue::stage_frame(self : VoicePlayoutQueue, now_ms~ : Int64 = 0L) -> StagedFrame {
+  self.stage_burst(1, now_ms)
 }
 
 ///|
 /// Stages up to `max_frames` 20 ms frames as ONE write (or the fade tail alone), WITHOUT advancing `head`,
-/// `enqueued_cursor`, or firing any marks: the pump's top-up of the device to `VOICE_DEVICE_LEAD_SAMPLES`.
+/// `enqueued_cursor`, or firing any marks: the pump's top-up of the device to the device lead.
 /// An empty queue while the device still holds audio written earlier is no underrun: it waits for more audio, primed.
 /// Call `commit_accepted(written, staged)` with the actual frame count accepted by the output device.
-fn VoicePlayoutQueue::stage_burst(self : VoicePlayoutQueue, max_frames : Int) -> StagedFrame {
+fn VoicePlayoutQueue::stage_burst(self : VoicePlayoutQueue, max_frames : Int, now_ms : Int64) -> StagedFrame {
   let n = if max_frames < 1 { 1 } else { max_frames }
-  self.stage_samples(n * VOICE_FRAME_SAMPLES, self.device_written - self.completed_cursor)
+  self.stage_samples(n * VOICE_FRAME_SAMPLES, self.device_written - self.completed_cursor, now_ms)
 }
 
-fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int, device_ahead : Int64) -> StagedFrame {
+fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int, device_ahead : Int64, now_ms : Int64) -> StagedFrame {
   if self.fade_left > 0 {
-    let out = Bytes::new(VOICE_FRAME_BYTES)
+    let out = Bytes::new(self.fade_left * 2)
     let mut sum_sq = 0.0
-    let mut fl = self.fade_left
-    for i in 0..<VOICE_FRAME_SAMPLES {
-      let s = if fl > 0 {
-        let gain = fl.to_double() / VOICE_FADE_SAMPLES.to_double()
-        fl = fl - 1
-        (self.last_sample.to_double() * gain).to_int()
-      } else {
-        0
-      }
+    for i in 0..<self.fade_left {
+      let s = self.tail[self.tail.length() - self.fade_left + i]
       let nf = s.to_double() / 32768.0
       sum_sq = sum_sq + nf * nf
       let u = if s < 0 { s + 65536 } else { s }
       out[i * 2] = (u % 256).to_byte()
       out[i * 2 + 1] = (u / 256).to_byte()
     }
-    let rms = (sum_sq / VOICE_FRAME_SAMPLES.to_double()).sqrt()
+    let rms = (sum_sq / self.fade_left.to_double()).sqrt()
     return StagedFrame::{
       pcm: out,
-      frames: VOICE_FRAME_SAMPLES,
+      frames: self.fade_left,
       real_samples: 0,
       is_fade: true,
+      ramp_down: false,
       level: if rms > 1.0 { 1.0 } else { rms },
     }
   }
@@ -549,7 +581,7 @@ fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int,
     if avail > 0 {
       self.wait_samples = self.wait_samples + VOICE_FRAME_SAMPLES
       // Start once target jitter depth is reached, OR max start-wait ceiling reached (`callAudioWorklet.ts:227-230`),
-      // OR a trailing mark indicates the utterance already completed.
+      // OR a pacing mark lets us start a complete batch immediately.
       let mut has_pending_mark = false
       for m in self.marks {
         if m.1 > self.enqueued_cursor {
@@ -557,52 +589,71 @@ fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int,
         }
       }
       if avail >= self.target_samples || self.wait_samples >= self.target_samples || has_pending_mark {
+        if self.steady_samples >= 10 * VOICE_OUT_RATE && self.target_samples > VOICE_MIN_BUFFER_SAMPLES {
+          self.target_samples -= 2 * VOICE_FRAME_SAMPLES
+          self.steady_samples = 0
+        }
         self.primed = true
         self.wait_samples = 0
       } else {
-        return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+        return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
       }
     } else {
       self.wait_samples = 0
-      return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+      return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
     }
   }
 
   if avail <= 0 && device_ahead > 0L {
     // The device still plays audio written earlier: the next chunk may yet arrive in time.
-    return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+    return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
   }
   if avail <= 0 {
-    // Underrun while primed: widen target jitter buffer by 20 ms up to 240 ms and re-prime.
-    self.underruns = self.underruns + 1
+    // Only a packet arriving within 300 ms distinguishes starvation from a pause.
+    self.dry_ms = now_ms
     self.primed = false
     self.wait_samples = 0
-    self.steady_frames = 0
-    let wider = self.target_samples + VOICE_FRAME_SAMPLES
-    self.target_samples = if wider > VOICE_MAX_BUFFER_SAMPLES { VOICE_MAX_BUFFER_SAMPLES } else { wider }
-    self.last_sample = 0
-    return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+    self.gain = 0
+    return StagedFrame::{ pcm: Bytes::new(0), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
   }
 
-  let take = if avail < max_samples { avail } else { max_samples }
-  // Keep the same RMS window as stage_frame. Only the real samples are submitted.
-  let frames_span = (take + VOICE_FRAME_SAMPLES - 1) / VOICE_FRAME_SAMPLES * VOICE_FRAME_SAMPLES
-  let out = Bytes::new(frames_span * 2)
+  // Keep the last frame (including any remainder) editable until the next
+  // packet, a pacing mark or the final device tick. Never fade a packet
+  // boundary just because the pump looked ahead into the next 200 ms.
+  let marked = self.marks.length() > 0 && self.marks[self.marks.length() - 1].1 == self.write_cursor
+  let reserve = !marked && (device_ahead > VOICE_FRAME_SAMPLES.to_int64() || avail >= 2 * VOICE_FRAME_SAMPLES)
+  let whole = avail / VOICE_FRAME_SAMPLES * VOICE_FRAME_SAMPLES
+  let available = if reserve || (!marked && whole == 0 && device_ahead > 0L) {
+    if whole > 0 { whole - VOICE_FRAME_SAMPLES } else { 0 }
+  } else if !marked && whole > 0 && avail > whole {
+    whole
+  } else {
+    avail
+  }
+  let take = if available < max_samples { available } else { max_samples }
+  if take <= 0 {
+    return StagedFrame::{ pcm: Bytes::new(0), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
+  }
+  // Salix marks every batch for playback credit, even in the middle of a word.
+  let ramp_down = !marked && take == avail
+  let out = Bytes::new(take * 2)
   let mut sum_sq = 0.0
   for i in 0..<take {
-    let s = self.samples[self.head + i]
+    let gain = self.gain_at(i + 1, avail, ramp_down)
+    let s = self.samples[self.head + i] * gain / voice_ramp
     let nf = s.to_double() / 32768.0
     sum_sq = sum_sq + nf * nf
     let u = if s < 0 { s + 65536 } else { s }
     out[i * 2] = (u % 256).to_byte()
     out[i * 2 + 1] = (u / 256).to_byte()
   }
-  let rms = (sum_sq / frames_span.to_double()).sqrt()
+  let rms = (sum_sq / take.to_double()).sqrt()
   StagedFrame::{
     pcm: out,
     frames: take,
     real_samples: take,
     is_fade: false,
+    ramp_down,
     level: if rms > 1.0 { 1.0 } else { rms },
   }
 }
@@ -615,14 +666,14 @@ pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : In
     return
   }
   let accepted = if written < staged.frames { written } else { staged.frames }
-  self.device_written = self.device_written + accepted.to_int64()
+  for i in 0..<accepted {
+    let j = ((self.device_written + i.to_int64()) % (self.flight.length() / 2).to_int64()).to_int() * 2
+    self.flight[j] = staged.pcm[i * 2]
+    self.flight[j + 1] = staged.pcm[i * 2 + 1]
+  }
+  self.device_written += accepted.to_int64()
   if staged.is_fade {
-    if accepted >= self.fade_left {
-      self.fade_left = 0
-      self.last_sample = 0
-    } else {
-      self.fade_left = self.fade_left - accepted
-    }
+    self.fade_left -= accepted
     return
   }
   let real_consumed = if accepted < staged.real_samples { accepted } else { staged.real_samples }
@@ -632,7 +683,7 @@ pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : In
     let d_start = d_end - rc64
     let s_start = self.enqueued_cursor
     let s_end = s_start + rc64
-    self.last_sample = self.samples[self.head + real_consumed - 1]
+    self.gain = self.gain_at(real_consumed, self.buffered_samples(), staged.ramp_down)
     self.head = self.head + real_consumed
     self.enqueued_cursor = s_end
     // Coalesce contiguous device+stream segments so `dev_chunks` stays O(1) even if device completion stalls.
@@ -649,25 +700,21 @@ pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : In
     }
     self.compact()
   }
-  // A frame cut short with nothing behind it: the stream ran dry (or the utterance ended) mid-frame.
-  if self.buffered_samples() == 0 && (real_consumed < VOICE_FRAME_SAMPLES || real_consumed % VOICE_FRAME_SAMPLES != 0) {
-    if self.marks.length() == 0 {
-      self.underruns = self.underruns + 1
-      let wider = self.target_samples + VOICE_FRAME_SAMPLES
-      self.target_samples = if wider > VOICE_MAX_BUFFER_SAMPLES { VOICE_MAX_BUFFER_SAMPLES } else { wider }
-    }
-    self.primed = false
-    self.wait_samples = 0
-    self.steady_frames = 0
-    self.last_sample = 0
-  } else if real_consumed >= VOICE_FRAME_SAMPLES {
-    self.steady_frames = self.steady_frames + real_consumed / VOICE_FRAME_SAMPLES
-    if self.steady_frames >= 250 && self.target_samples > VOICE_MIN_BUFFER_SAMPLES {
-      self.steady_frames = 0
-      let tighter = self.target_samples - VOICE_FRAME_SAMPLES
-      self.target_samples = if tighter < VOICE_MIN_BUFFER_SAMPLES { VOICE_MIN_BUFFER_SAMPLES } else { tighter }
-    }
+  if self.steady_samples < 10 * VOICE_OUT_RATE { self.steady_samples += real_consumed }
+}
+
+// One-based index into a staged write. A short write commits only its own
+// gain, so retrying the remaining samples cannot restart either ramp.
+fn VoicePlayoutQueue::gain_at(self : VoicePlayoutQueue, n : Int, avail : Int, fading : Bool) -> Int {
+  // A sub-5 ms residue can be all that remains at the last device tick.
+  // Continue from the committed gain rather than stepping to e.g. 32/120.
+  if fading && avail < voice_ramp && self.gain > avail {
+    return self.gain * (avail - n + 1) / (avail + 1)
   }
+  let rising = self.gain + n
+  let peak = if rising < voice_ramp { rising } else { voice_ramp }
+  let left = avail - n + 1
+  if fading && left < peak { left } else { peak }
 }
 
 fn VoicePlayoutQueue::update_completed_cursor(self : VoicePlayoutQueue, device_completed : Int64) -> Unit {
@@ -741,13 +788,14 @@ pub fn VoicePlayoutQueue::advance_completed(self : VoicePlayoutQueue, device_com
 
 ///|
 /// Executes one playout pump step against `speaker` (shared by production thread and fake-device unit tests): settles
-/// the device's completion, then tops the audio written ahead of its play position up to `VOICE_DEVICE_LEAD_SAMPLES`
-/// in one write (the first write of a start is the whole primed lead), then settles completion again.
+/// the device's completion, then tops the audio written ahead of its play position up to the device lead
+/// in one write, then settles completion again.
 /// Returns `Ok(rms_level)` or `Err(reason)` if the speaker device errored (never emitting `output.played` on error).
 pub fn playout_pump_step(
   queue : VoicePlayoutQueue,
   speaker : Option[VoiceSpeakerOps],
   on_played : (String) -> Unit,
+  now_ms~ : Int64 = 0L,
 ) -> Result[Double, String] {
   match speaker {
     None => Err("speaker_unavailable")
@@ -760,9 +808,9 @@ pub fn playout_pump_step(
       // Account for playback now, but keep marks pending until the write and both position reads succeed.
       queue.update_completed_cursor(before)
       let ahead = queue.device_written - queue.completed_cursor
-      if ahead < VOICE_DEVICE_LEAD_SAMPLES.to_int64() {
-        let need = VOICE_DEVICE_LEAD_SAMPLES - ahead.to_int()
-        let staged = queue.stage_burst((need + VOICE_FRAME_SAMPLES - 1) / VOICE_FRAME_SAMPLES)
+      if ahead < queue.device_lead.to_int64() {
+        let need = queue.device_lead - ahead.to_int()
+        let staged = queue.stage_burst((need + VOICE_FRAME_SAMPLES - 1) / VOICE_FRAME_SAMPLES, now_ms)
         if staged.frames > 0 {
           let written = (spk.write)(staged.pcm, staged.frames)
           if written < 0 {
@@ -1418,7 +1466,7 @@ fn run_voice_playout(
     events.emit(VoiceHostEv::SpeakerError(gen))
     ui::wake_now()
   }
-  let queue = VoicePlayoutQueue::new()
+  let queue = VoicePlayoutQueue::new(mac=desktop_os() == DesktopOs::MacOS)
   events.emit(VoiceHostEv::Devices(gen, input_devices().to_imm(), output_devices().to_imm()))
   ui::wake_now()
   let mut last_level_us = clock_monotonic_us()
@@ -1433,6 +1481,7 @@ fn run_voice_playout(
           queue.enqueue(imm_pcm.to_bytes(), clock_monotonic_us() / 1000L)
         VoiceOutMsg::Mark(name) => queue.mark(name)
         VoiceOutMsg::Clear => {
+          if h >= 0 { queue.update_completed_cursor(comma_audio_out_completed(h)) }
           queue.clear()
           if h >= 0 {
             if comma_audio_out_clear(h) < 0 {
@@ -1489,7 +1538,7 @@ fn run_voice_playout(
 
     let mut level = 0.0
     if h >= 0 {
-      match playout_pump_step(queue, native_speaker_ops(h), fn(name : String) { let _ = media.send_played(name) }) {
+      match playout_pump_step(queue, native_speaker_ops(h), fn(name : String) { let _ = media.send_played(name) }, now_ms=now_us / 1000L) {
         Ok(lvl) => level = lvl
         Err(_) => {
           // Device lost during playout: NEVER emit `output.played`, close broken handle, and surface error visibly.
@@ -2276,5 +2325,257 @@ test "voice call 2x light and dark offscreen screenshots when COMMA_VOICE_SHOTS_
       theme=comma_ui::ui_theme,
     )
     debug_assert(ok2, "expanded screenshot rendered")
+  }
+}
+
+test "voice irregular PCM blocks never re-prime while samples are in flight" {
+  for n in [512, 1024, 2048, 600] {
+    let q = VoicePlayoutQueue::new()
+    let mut done = 0L
+    let spk = VoiceSpeakerOps::{
+      write: fn(_b : Bytes, frames : Int) -> Int { frames },
+      completed: fn() -> Int64 { done },
+      clear: fn() -> Int { 0 },
+    }
+    for i in 0..<8 {
+      q.enqueue(Bytes::new(n * 2), i.to_int64() * 20L)
+      let _ = playout_pump_step(q, Some(spk), fn(_s : String) { () })
+      if q.device_written > done + 480L { done = done + 480L }
+      debug_assert(q.underruns == 0, "device still has audio")
+    }
+  }
+}
+
+test "voice carrier 16 KiB residue stays buffered while the device has 60 ms" {
+  let q = VoicePlayoutQueue::new()
+  let mut done = 0L
+  let spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int { frames },
+    completed: fn() -> Int64 { done },
+    clear: fn() -> Int { 0 },
+  }
+  for tick in 0..<51 {
+    if tick % 17 == 0 { q.enqueue(Bytes::new(16384), tick.to_int64() * 20L) }
+    done = tick.to_int64() * 480L
+    let _ = playout_pump_step(q, Some(spk), fn(_s : String) { () })
+    debug_assert(q.primed && q.underruns == 0, "false underrun with hardware ahead at tick \{tick}")
+    debug_assert(q.device_written % 480L == 0L, "sub-frame write at tick \{tick}")
+  }
+}
+
+test "voice unmarked full burst keeps the last frame editable until the next packet" {
+  let q = VoicePlayoutQueue::new()
+  q.enqueue(Bytes::new(3840), 0L)
+  let burst = q.stage_burst(4, 0L)
+  q.commit_accepted(burst.frames, burst)
+  debug_assert(burst.frames == 1440 && q.buffered_samples() == 480, "reserve one frame")
+  q.enqueue(Bytes::new(960), 20L)
+  debug_assert(q.stage_frame().frames == 480, "release the reserved frame on refill")
+}
+
+// Salix writes a pacing mark after each batch, including batches within a word.
+test "voice pacing marks preserve full amplitude across every batch" {
+  let mut failures = ""
+  for mac in [true, false] {
+    for timing in [(40, 40), (40, 30), (100, 60), (200, 100)] {
+      let q = VoicePlayoutQueue::new(mac~)
+      let n = timing.0 * 24
+      // A twentieth 200/100 batch would exceed the 2 s backlog cap on the 80 ms device.
+      let batches = if timing.0 == 200 { 19 } else { 20 }
+      let pcm = Bytes::new(n * 2)
+      for i in 0..<n {
+        pcm[2 * i] = 224.to_byte()
+        pcm[2 * i + 1] = 46.to_byte() // 12000, PCM16LE
+      }
+      let mut written = 0
+      let mut done = 0
+      let mut sent = 0
+      let mut fired = 0
+      let mut dips = 0
+      let mut low = false
+      let spk = VoiceSpeakerOps::{
+        completed: fn() { done.to_int64() },
+        clear: fn() { 0 },
+        write: fn(b : Bytes, frames : Int) {
+          for i in 0..<frames {
+            let sample = b[2 * i].to_int() + b[2 * i + 1].to_int() * 256
+            let attenuated = written + i >= 120 && sample != 12000
+            if attenuated && !low { dips += 1 }
+            low = attenuated
+          }
+          written += frames
+          frames
+        },
+      }
+      for tick in 0..<220 {
+        let now = tick * 20
+        while sent < batches && sent * timing.1 <= now {
+          q.enqueue(pcm, (sent * timing.1).to_int64())
+          q.mark("pace:\{sent}")
+          sent += 1
+        }
+        if written > 0 && written < n * batches { debug_assert(written - done >= 480, "device dry") }
+        done = if done + 480 > written { written } else { done + 480 }
+        let _ = playout_pump_step(q, Some(spk), fn(name : String) {
+          debug_assert(name == "pace:\{fired}", "mark order")
+          fired += 1
+        }, now_ms=now.to_int64())
+        debug_assert(fired == done / n, "mark at device completion")
+      }
+      debug_assert(done == n * batches && fired == batches && q.underruns == 0, "continuous stream")
+      if dips != 0 { failures = failures + " mac=\{mac} \{timing.0}/\{timing.1}: \{dips}" }
+    }
+  }
+  debug_assert(failures == "", "attenuated batches:\{failures}")
+}
+
+test "voice downlink: irregular WS chunks preserve both sine phases through speaker completion" {
+  for hz in [440, 1000] {
+    let q = VoicePlayoutQueue::new()
+    let stream = comma_net::VoicePcmStream::new()
+    let sizes = [1024, 2048, 4096, 1200, 1025, 2047, 20001, 1199, 16384]
+    let mut total = 0
+    for n in sizes { total += n }
+    let count = total / 2
+    let wave = fn(i : Int) -> Int {
+      (30000.0 * (6.283185307179586 * hz.to_double() * i.to_double() / 24000.0).sin()).to_int()
+    }
+    let mut sent = 0
+    let mut written = 0
+    let mut completed = 0
+    let mut prev = 0
+    let mut fired = 0
+    let spk = VoiceSpeakerOps::{
+      completed: fn() { completed.to_int64() },
+      clear: fn() { 0 },
+      write: fn(pcm : Bytes, frames : Int) {
+        for j in 0..<frames {
+          let i = written + j
+          let u = pcm[j * 2].to_int() + 256 * pcm[j * 2 + 1].to_int()
+          let sample = if u >= 32768 { u - 65536 } else { u }
+          let gain = if i < 120 { i + 1 } else { 120 }
+          debug_assert(sample == wave(i) * gain / 120, "PCM phase or gain at \{i}")
+          let slope = 30000.0 * 6.283185307179586 * hz.to_double() / 24000.0
+          debug_assert((sample - prev).to_double().abs() <= slope + 252.0, "discontinuity")
+          prev = sample
+        }
+        written += frames
+        frames
+      },
+    }
+    let mut arrival = 0
+    let intervals = [10, 35, 15, 25, 30, 20, 10, 35, 20]
+    let mut packet = 0
+    for tick in 0..<80 {
+      let now = tick * 20
+      while packet < sizes.length() && arrival <= now {
+        let n = sizes[packet]
+        let wire = Bytes::new(n + 4)
+        wire[0] = 0x82.to_byte()
+        wire[1] = 126.to_byte()
+        wire[2] = (n / 256).to_byte()
+        wire[3] = (n % 256).to_byte()
+        for j in 0..<n {
+          let offset = sent + j
+          let u = wave(offset / 2) & 65535
+          wire[j + 4] = (if offset % 2 == 0 { u % 256 } else { u / 256 }).to_byte()
+        }
+        match comma_net::voice_ws_client_parser(wire).next_event() {
+          Ok(Some(comma_net::WsParseStep::Frame(comma_net::WsFrame::Binary(b)))) =>
+            q.enqueue(stream.push(b), arrival.to_int64())
+          _ => abort("PCM rejected")
+        }
+        sent += n
+        arrival += intervals[packet]
+        packet += 1
+        if packet == sizes.length() { q.mark("sine") }
+      }
+      if written > 0 && written < count {
+        debug_assert(written - completed >= 480, "speaker starvation")
+      }
+      completed = if completed + 480 > written { written } else { completed + 480 }
+      let result = playout_pump_step(q, Some(spk), fn(name : String) {
+        debug_assert(name == "sine" && completed == count, "early output.played")
+        fired += 1
+      })
+      debug_assert(result.is_ok() && q.underruns == 0, "spurious underrun")
+      debug_assert(fired == (if completed == count { 1 } else { 0 }), "late or duplicate mark")
+    }
+    debug_assert(written == count && completed == count && fired == 1, "entire wave delivered")
+  }
+}
+
+test "voice dry only widens on a return before 300 ms, and clear forgets the gap" {
+  for gap in [299, 300, 900] {
+    let q = VoicePlayoutQueue::new()
+    q.enqueue(Bytes::new(960), 0L)
+    q.mark("end")
+    let frame = q.stage_frame()
+    q.commit_accepted(frame.frames, frame)
+    let _ = q.advance_completed(480L)
+    let _ = q.stage_frame(now_ms=20L)
+    debug_assert(q.underruns == 0 && q.dry_ms >= 0L, "a pause alone is not an underrun")
+    q.enqueue(Bytes::new(960), 20L + gap.to_int64())
+    let gaps = if gap < 300 { 1 } else { 0 }
+    debug_assert(q.underruns == gaps && q.target_samples == 1920 + gaps * 960, "late interval")
+    q.clear()
+    debug_assert(q.dry_ms < 0L, "new run")
+  }
+}
+
+test "voice macOS: a 170 ms late tick has audio, a clear uses the next 10 ms without delaying marks" {
+  let q = VoicePlayoutQueue::new(mac=true)
+  let mut done = 0L
+  let mut played = 0
+  let spk = VoiceSpeakerOps::{
+    completed: fn() { done },
+    write: fn(_b : Bytes, n : Int) { n },
+    clear: fn() { 0 },
+  }
+  let pump = fn() { let _ = playout_pump_step(q, Some(spk), fn(_s : String) { played += 1 }) }
+  let block = Bytes::new(16384)
+  for i in 0..<8192 {
+    block[i * 2 + 1] = (if i % 2 == 0 { 0x80 } else { 0x7f }).to_byte()
+    block[i * 2] = (if i % 2 == 0 { 0 } else { 0xff }).to_byte()
+  }
+  q.enqueue(block, 0L)
+  q.mark("first")
+  pump()
+  debug_assert(q.device_written == 4800L && played == 0, "200 ms available without an early mark")
+  done = 4080L
+  q.enqueue(block, 170L)
+  pump()
+  debug_assert(q.device_written >= 8880L && played == 0, "late wake topped up")
+  done = 8192L
+  pump()
+  debug_assert(played == 1, "hardware reached first mark")
+  q.clear()
+  let tail = q.stage_frame()
+  debug_assert(tail.is_fade && tail.frames == 240, "10 ms tail")
+  for i in 0..<240 {
+    let u = tail.pcm[i * 2].to_int() + tail.pcm[i * 2 + 1].to_int() * 256
+    let original = if i % 2 == 0 { -32768 } else { 32767 }
+    debug_assert((if u >= 32768 { u - 65536 } else { u }) == original * (240 - i) / 240, "clear follows PCM")
+  }
+}
+
+test "voice unmarked dry fades through the last 5 ms and resumes a short write at the same gain" {
+  let q = VoicePlayoutQueue::new()
+  let pcm = Bytes::new(960)
+  for i in 0..<480 { pcm[i * 2 + 1] = 120.to_byte() }
+  q.enqueue(pcm, 0L)
+  for i in 0..<3 { debug_assert(q.stage_frame(now_ms=i.to_int64() * 20L).frames == 0, "priming") }
+  let frame = q.stage_frame(now_ms=60L)
+  debug_assert(frame.frames == 480, "unmarked short phrase")
+  for i in 0..<120 {
+    debug_assert(frame.pcm[2 * i + 1].to_int() == i + 1, "5 ms attack")
+    debug_assert(frame.pcm[2 * (360 + i) + 1].to_int() == 120 - i, "5 ms release")
+  }
+  q.commit_accepted(400, frame)
+  let _ = q.advance_completed(400L)
+  let rest = q.stage_frame(now_ms=80L)
+  debug_assert(rest.frames == 80, "unwritten samples retained")
+  for i in 0..<80 {
+    debug_assert(rest.pcm[2 * i + 1] == frame.pcm[2 * (400 + i) + 1], "no gain discontinuity")
   }
 }

@@ -270,12 +270,35 @@ fn Core::stop_home(self : Core) -> Unit {
   self.bump_home()
 }
 
+// The server owns the count, including thread scopes and reads on other devices.
+// A burst while a GET is pending costs at most one trailing read.
+fn Core::router_reply_arrived(self : Core, c : ChatState) -> Unit {
+  let h = self.live.home
+  if h.group != c.group_id || self.home_conversation() != Some(c.conversation_id) { return }
+  h.reply_since_read = true
+  if h.unread_loading { h.unread_dirty = true } else { self.request_router_unread() }
+}
+
+// Only one GET can be pending. A successful dispatch of /read invalidates that GET.
+// The server reports the last remaining unread position, which can move back to zero.
+fn Core::finish_router_unread(self : Core, group : String, generation : Int) -> Bool {
+  let h = self.live.home
+  if h.group != group { return false }
+  let current = generation == h.read_generation
+  h.unread_loading = false
+  if !current || h.unread_dirty {
+    h.unread_dirty = false
+    self.request_router_unread()
+  }
+  current
+}
+
 fn Core::request_router_unread(self : Core) -> Unit {
   let h = self.live.home
   if h.group == "" || h.unread_loading {
     return
   }
-  if self.live_request("GET", comma_protocol::router_unread_path(h.group), None, LiveReq::RouterUnread(h.group)) {
+  if self.live_request("GET", comma_protocol::router_unread_path(h.group), None, LiveReq::RouterUnread(h.group, h.read_generation)) {
     h.unread_loading = true
   }
 }
@@ -311,18 +334,25 @@ fn Core::mark_home_read(self : Core) -> Unit {
         Some(c) => match self.chats.get(c) { Some(chat) => match chat.message_scope { Some(sc) => Some(sc.as_str()); None => None }; None => None }
         None => None
       }
-      let _ = self.live_request("POST", comma_protocol::router_read_path(h.group), Some(comma_protocol::router_read_body(m, thread_scope=read_scope)), LiveReq::RouterRead(h.group))
+      if self.live_request("POST", comma_protocol::router_read_path(h.group), Some(comma_protocol::router_read_body(m, thread_scope=read_scope)), LiveReq::RouterRead(h.group)) {
+        h.reply_since_read = false
+        h.read_generation = h.read_generation + 1
+      }
     }
     None => ()
   }
 }
 
-fn Core::on_router_unread(self : Core, group : String, v : json::Json, read : Bool) -> Unit {
+fn Core::on_router_unread(self : Core, group : String, v : json::Json, read : Bool, generation~ : Int = 0) -> Unit {
   let h = self.live.home
-  if !read {
-    h.unread_loading = false
-  }
-  if group != h.group {
+  if group != h.group { return }
+  if !read && !self.finish_router_unread(group, generation) { return }
+  // A reply arrived after dispatch. The read receipt may predate that reply.
+  if read && h.reply_since_read {
+    h.reply_since_read = false
+    h.read_error = None
+    if h.unread_loading { h.unread_dirty = true } else { self.request_router_unread() }
+    self.bump_home()
     return
   }
   match comma_protocol::decode_router_unread(v, "$") {
@@ -335,11 +365,9 @@ fn Core::on_router_unread(self : Core, group : String, v : json::Json, read : Bo
   self.bump_home()
 }
 
-fn Core::on_router_unread_error(self : Core, group : String, e : comma_protocol::ApiError, read : Bool) -> Unit {
+fn Core::on_router_unread_error(self : Core, group : String, e : comma_protocol::ApiError, read : Bool, generation~ : Int = 0) -> Unit {
+  if !read && !self.finish_router_unread(group, generation) { return }
   let h = self.live.home
-  if !read {
-    h.unread_loading = false
-  }
   if group == h.group {
     h.read_error = Some(e.code)
     self.bump_home()

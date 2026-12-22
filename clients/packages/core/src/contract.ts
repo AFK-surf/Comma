@@ -8833,6 +8833,19 @@ export interface Calls {
     };
     result: ChatMessage[];
   };
+  /**
+   * A receipt that the person used a proactive message in Home (`ChatMessage.proactiveReceiptEligible`): they copied
+   * its code or opened its link. It carries neither. Answers null whether or not the server took it.
+   */
+  "chat.recordProactiveInteraction": {
+    params: {
+      groupId: string;
+      conversationId: string;
+      messageId: string;
+      action: "copied" | "link_opened";
+    };
+    result: null;
+  };
   /** A workspace image's preview, drawn by the host from the server's verified bytes. */
   "chat.readGroupImage": { params: ChatReadGroupImageInput; result: Uint8Array };
   /**

@@ -41,10 +41,7 @@ defmodule Mix.Tasks.Comma.Proactive.Replay do
     judge = judge(opts)
     runs = opts[:runs] || 1
 
-    reports =
-      for path <- paths, kase = ProactiveReplay.load!(path), run <- 1..runs do
-        %{"case" => kase["name"], "run" => run, "scenarios" => ProactiveReplay.run(kase, judge)}
-      end
+    reports = run_cases(paths, judge, runs)
 
     baseline = if opts[:baseline], do: opts[:baseline] |> File.read!() |> Jason.decode!()
     Enum.each(reports, &print(&1, baseline))
@@ -63,7 +60,19 @@ defmodule Mix.Tasks.Comma.Proactive.Replay do
     Mix.shell().info("\n#{length(failed)} failed check(s)")
   end
 
-  defp default_cases do
+  @doc false
+  def run_cases(paths, judge, runs \\ 1) when is_list(paths) do
+    for path <- paths, kase = ProactiveReplay.load!(path), run <- 1..runs do
+      %{
+        "case" => kase["name"] || kase["suite"] || Path.basename(path, ".json"),
+        "run" => run,
+        "scenarios" => ProactiveReplay.run(kase, judge)
+      }
+    end
+  end
+
+  @doc false
+  def default_cases do
     Path.wildcard(Path.join(app_dir(), "test/fixtures/proactive_replay/*.json")) |> Enum.sort()
   end
 

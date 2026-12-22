@@ -8,6 +8,8 @@
 //   their lifecycle.pion machines stepped here; each step's work for the host is an `Effect::More`.
 // Signed out, everything here goes; a workspace switched, all but this device's own (the reset, the recorder).
 
+import "ecma_string"
+
 ///|
 /// A channel as Settings › Channels shows it: not read yet, not set up on the server, off, waiting for the person (a
 /// code, a sign-in), something for them to do (a failure, a connection that no longer works), or linked.
@@ -163,6 +165,7 @@ pub enum LinkState {
   LinkNone
   // the URL, how many messages it shows, the Task went on after it
   LinkShared(String, Int, Bool)
+  LinkDocument(String, String, Int)
   LinkRefused(String)
 }
 
@@ -366,6 +369,7 @@ pub struct TeamFeed {
   pub write_failed : Array[(String, String)]
   pub write_notes : Array[(String, String)]
   pub busy : Array[String]
+  pub slug_failed : String
   pub slug_check : Option[(String, Bool, String)]
   pub created : Option[(String, String)]
   pub failed : String
@@ -417,6 +421,7 @@ pub let team_none : TeamFeed = TeamFeed::{
   write_failed: [],
   write_notes: [],
   busy: [],
+  slug_failed: "",
   slug_check: None,
   created: None,
   failed: "",
@@ -1121,6 +1126,17 @@ pub fn same_sender(a : ChatSender, b : ChatSender) -> Bool {
 /// The media key of a message's file (the key `MoreCmd::LoadMedia` and `MediaState` go by):
 /// structured message content attachments (`index >= 0`, including Worker VFS `file` blocks) always use
 /// `att:<message>:<index>`; workspace files parsed from user message text (`index < 0`) use `file:<path>`.
+pub fn is_thumbnail(key : String) -> Bool { key.starts_with("thumb:att:") }
+
+pub fn picture_key(f : ChatFile) -> String {
+  let key = chat_file_key(f)
+  if f.hosted && f.index >= 0 { "thumb:" + key } else { key }
+}
+
+pub fn original_key(key : String) -> String {
+  if is_thumbnail(key) { key.slice(6, key.length()).to_string() } else { key }
+}
+
 pub fn chat_file_key(f : ChatFile) -> String {
   if f.index >= 0 {
     "att:" + f.message + ":" + f.index.to_string()
@@ -1442,6 +1458,7 @@ pub enum MoreFeed {
   TaskMeta(Array[TaskMeta])
   // Snapshots carried on `conversation_ref` message blocks, used when a referenced Task is not in `tasks`.
   TaskRefSnapshots(Array[TaskItem])
+  TaskRefMisses(Array[String])
   // Each followed running Task's Worker's latest step, in words, by Task (TaskSteps, taskSteps.tsx).
   TaskSteps(Array[(String, String)])
   // Task ids whose bound Worker is actively working now (`task_participant_statuses`: `bound_worker` active).
@@ -1449,6 +1466,8 @@ pub enum MoreFeed {
   // The Task list's read: loading, failed, its next page failed.
   TasksLoad(TasksLoad)
   // The open Task's details beyond its listed self (None: no Task open).
+  RequestRuns(NewTaskComputerRuns)
+  TaskReview(Option[(String, String, Int64)])
   TaskDetail(Option[TaskDetail])
   // The Task Feed the core holds for the workspace (task_feed.pion).
   TaskFeed(TaskFeedData)
@@ -1474,16 +1493,20 @@ pub struct TaskRunView {
 }
 
 ///|
-/// A Worker session of a Task several work on (WorkerSessionsRoster.tsx): its label, model and runtime ("" not said),
-/// whether it is the primary one, its state and what it does now.
+/// A Worker session of a Task several work on (WorkerSessionsRoster.tsx): its participant, its mention handle, its
+/// label, model and runtime ("" not said), whether it is the primary one, its state, what it does now, and whether it
+/// has been live (one only set up shows no state).
 #derive(Eq)
 pub struct TaskWorkerRow {
+  pub participant : String
+  pub slot : String
   pub label : String
   pub model : String
   pub runtime : String
   pub primary : Bool
   pub state : String
   pub status : String
+  pub live : Bool
 }
 
 ///|
@@ -1771,6 +1794,8 @@ pub struct ParticipantStatusFeed {
   pub issue : String
   pub trigger : String
   pub source : String
+  pub profile_id : String
+  pub credits : Bool
   pub profile_name : String
   pub reset_at_ms : Int64
   pub updated_ms : Int64
@@ -1882,6 +1907,7 @@ pub enum MoreCmd {
   // --- Links, Team Workspaces, sandboxes, System Files (TeamCmd) ---
   ReadShare(String, String)
   PublishShare(String, String)
+  PublishDocument(String, String, String, Int)
   ResetShare(String, String)
   RevokeShare(String, String)
   // Settings › Shared tasks' Documents: the Group's document links read again from the first page (false) or the next
@@ -1951,6 +1977,7 @@ pub enum MoreCmd {
   // The messages around one a thread does not hold (thread, message id), so it is shown in place
   // (useReplyHistory.ts `loadReplyTarget`, `chat.messageContext`).
   MessageContext(String, String)
+  CancelStationPreview(String)
   LoadMedia(String)
   // A part of a file for a player that streams it (media key, offset, length at most `media_part_max`); the part let go
   // of once the player took it (media key, offset).
@@ -2128,6 +2155,7 @@ pub enum MoreCmd {
   CloseCollaboration(String, Bool)
   SetTaskLabels(String, Array[String])
   SetTaskRun(String, TaskRunPick)
+  RequestStationRuns(String)
   ReadTaskRunChoices
   // The Task Feed (useTaskFeed.ts): shown (only what needs a person, or all), no longer shown, read again, its next
   // page, the reader caught up to a time (epoch ms), an entry's review accepted (group, conversation, review version),
@@ -2265,6 +2293,7 @@ pub struct MoreState {
   // How many times the connection came back (`MoreFeed::ConnectionBack`): faces whose read failed read again on it.
   connection_back : signals::Signal[Int]
   chat_files : signals::Signal[Array[ChatFile]]
+  workspace_generation : signals::Signal[Int]
   chat_replies : signals::Signal[Array[ReplyLink]]
   chat_senders : signals::Signal[Array[ChatSender]]
   // What has no thread root from the owner yet, by the message it answers (`MoreFeed::ChatReplyJoins`).
@@ -2370,11 +2399,14 @@ pub struct MoreState {
   task_previews : signals::Signal[Array[(String, TaskPreviewState)]]
   task_orders : signals::Signal[Array[(String, Array[String])]]
   task_meta : signals::Signal[Array[TaskMeta]]
+  task_ref_misses : signals::Signal[Array[String]]
   task_ref_snapshots : signals::Signal[Array[TaskItem]]
   task_steps : signals::Signal[Array[(String, String)]]
   active_workers : signals::Signal[Array[String]]
   tasks_load : signals::Signal[TasksLoad]
   task_detail : signals::Signal[Option[TaskDetail]]
+  request_runs : signals::Signal[NewTaskComputerRuns]
+  task_review : signals::Signal[Option[(String, String, Int64)]]
   task_feed : signals::Signal[TaskFeedData]
   // A Task's work beside its conversation (task_work.pion).
   work : TaskWork
@@ -2530,7 +2562,7 @@ pub fn screen_link_of(device : String, screen : String) -> String {
 /// The message's line for a screen whose frame was held at `at_ms` (screenShare.ts `sharedScreenLine`): its link,
 /// labelled with its name ("" none) and the time, `[`, `]` and line breaks in the label made spaces.
 pub fn shared_screen_line(device : String, screen : String, name : String, at_ms : Int64) -> String {
-  let n = js_trim(name)
+  let n = ecma_string::trim(name)
   let label = (if n != "" { n + " · " } else { "" }) + clock_hms(at_ms)
   let src = label.to_bytes()
   let b = Bytes::new(src.length())
@@ -2648,7 +2680,7 @@ fn element_lines(lines : Array[String], el : DraftElement, picture : String, cou
     let least = if most < element_share_least { most } else { element_share_least }
     if most / count > least { most / count } else { least }
   }
-  let title = js_trim(e.title)
+  let title = ecma_string::trim(e.title)
   if title != "" {
     lines.push("Page title: " + title)
   }
@@ -2677,13 +2709,13 @@ fn element_lines(lines : Array[String], el : DraftElement, picture : String, cou
   if picture != "" {
     lines.push("Screenshot: attached as " + picture)
   }
-  let text = js_trim(e.text)
+  let text = ecma_string::trim(e.text)
   if text != "" {
     lines.push("")
     lines.push("Element text:")
     lines.push(clipped_to(text, share(element_text_most)))
   }
-  let html = js_trim(e.html)
+  let html = ecma_string::trim(e.html)
   if html != "" {
     lines.push("")
     lines.push("Element HTML excerpt:")
@@ -2705,11 +2737,11 @@ pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote])
   }
   let said : Array[String] = []
   for i, x in notes {
-    let n = clipped_to(js_trim(x.note), screen_note_most)
+    let n = clipped_to(ecma_string::trim(x.note), screen_note_most)
     said.push(if notes.length() == 1 { n } else { (i + 1).to_string() + ". " + n })
   }
   let parts : Array[String] = []
-  let typed = js_trim(words)
+  let typed = ecma_string::trim(words)
   if typed != "" {
     parts.push(typed)
   }
@@ -2978,6 +3010,7 @@ pub fn MoreState::new() -> MoreState {
     media_asked: [],
     connection_back: signals::signal(0),
     chat_files: signals::signal([]),
+    workspace_generation: signals::signal(0),
     chat_replies: signals::signal([]),
     chat_senders: signals::signal([]),
     chat_reply_joins: signals::signal([]),
@@ -3056,11 +3089,14 @@ pub fn MoreState::new() -> MoreState {
     task_previews: signals::signal([]),
     task_orders: signals::signal([]),
     task_meta: signals::signal([]),
+    task_ref_misses: signals::signal([]),
     task_ref_snapshots: signals::signal([]),
     task_steps: signals::signal([]),
     active_workers: signals::signal([]),
     tasks_load: signals::signal(tasks_load_none),
     task_detail: signals::signal(None),
+    request_runs: signals::signal(new_task_computer_none),
+    task_review: signals::signal(None),
     task_feed: signals::signal(task_feed_none),
     work: TaskWork::new(),
     serial: 0,
@@ -3098,6 +3134,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.preview_names.set([])
   self.media.set([])
   self.chat_downloads.set([])
+  self.workspace_generation.set(self.workspace_generation.untracked() + 1)
   self.chat_files.set([])
   self.chat_replies.set([])
   self.chat_senders.set([])
@@ -3140,10 +3177,13 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.task_orders.set([])
   self.task_meta.set([])
   self.task_ref_snapshots.set([])
+  self.task_ref_misses.set([])
   self.task_steps.set([])
   self.active_workers.set([])
   self.tasks_load.set(tasks_load_none)
   self.task_detail.set(None)
+  self.request_runs.set(new_task_computer_none)
+  self.task_review.set(None)
   self.task_feed.set(task_feed_none)
   self.work.forget()
   if all {
@@ -3220,7 +3260,7 @@ pub fn more_busy_key(c : MoreCmd) -> Option[String] {
     MoreCmd::StartWeChat | MoreCmd::VerifyWeChat(_) | MoreCmd::CancelWeChat | MoreCmd::DisconnectWeChat => Some("channel:wechat")
     MoreCmd::CreateKey(_) => Some("key:new")
     MoreCmd::RenameKey(id, _) | MoreCmd::SetKeyActive(id, _) | MoreCmd::DeleteKey(id) => Some("key:" + id)
-    MoreCmd::PublishShare(t, f) | MoreCmd::ResetShare(t, f) | MoreCmd::RevokeShare(t, f) => Some("share:" + t + ":" + f)
+    MoreCmd::PublishDocument(t, f, _, _) | MoreCmd::PublishShare(t, f) | MoreCmd::ResetShare(t, f) | MoreCmd::RevokeShare(t, f) => Some("share:" + t + ":" + f)
     MoreCmd::SetKeepalive(t, _) | MoreCmd::EndKeepalive(t) => Some("keepalive:" + t)
     MoreCmd::ReleaseWorkspaceKeepalive => Some("keepalive:ws")
     MoreCmd::CreateTeam(_, _) => Some("team:create")
@@ -3785,10 +3825,13 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::TaskPreviews(tp) => s.task_previews.set(tp)
     MoreFeed::TaskOrders(to) => s.task_orders.set(to)
     MoreFeed::TaskMeta(ms) => if signals::untracked(fn() { s.task_meta.get() }) != ms { s.task_meta.set(ms) }
+    MoreFeed::TaskRefMisses(ids) => if signals::untracked(fn() { s.task_ref_misses.get() }) != ids { s.task_ref_misses.set(ids) }
     MoreFeed::TaskRefSnapshots(ss) => if signals::untracked(fn() { s.task_ref_snapshots.get() }) != ss { s.task_ref_snapshots.set(ss) }
     MoreFeed::TaskSteps(ss) => if signals::untracked(fn() { s.task_steps.get() }) != ss { s.task_steps.set(ss) }
     MoreFeed::ActiveWorkers(ws) => if signals::untracked(fn() { s.active_workers.get() }) != ws { s.active_workers.set(ws) }
     MoreFeed::TasksLoad(l) => if signals::untracked(fn() { s.tasks_load.get() }) != l { s.tasks_load.set(l) }
+    MoreFeed::RequestRuns(v) => s.request_runs.set(v)
+    MoreFeed::TaskReview(v) => if s.task_review.untracked() != v { s.task_review.set(v) }
     MoreFeed::TaskDetail(d) => if signals::untracked(fn() { s.task_detail.get() }) != d { s.task_detail.set(d) }
     MoreFeed::TaskFeed(d) => if signals::untracked(fn() { s.task_feed.get() }) != d { s.task_feed.set(d) }
     MoreFeed::Work(w) => return self.work_fed(w)
@@ -3885,6 +3928,13 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       s.media_spans.set(with_span(signals::untracked(fn() { s.media_spans.get() }), key, offset, None))
       return []
     }
+    MoreCmd::CancelStationPreview(key) => {
+      let keep : Array[(String, MediaState)] = []
+      for m in signals::untracked(fn() { s.media.get() }) {
+        if m.0 != key || m.1 != MediaState::MediaAsked { keep.push(m) }
+      }
+      s.media.set(keep)
+    }
     MoreCmd::LoadMedia(key) =>
       match signals::untracked(fn() { self.media_of(key) }) {
         // (an avatar's failed read is never kept as its answer: asked again, it is read anew (useProfileAvatarUrl.ts))
@@ -3898,7 +3948,7 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       if signals::untracked(fn() { self.share_of(t, file=f) }) == None {
         let _ = self.more_fed(MoreFeed::Share(ShareRow::{ task: t, file: f, state: LinkState::LinkReading, busy: false }))
       }
-    MoreCmd::PublishShare(t, f) | MoreCmd::ResetShare(t, f) | MoreCmd::RevokeShare(t, f) => {
+    MoreCmd::PublishDocument(t, f, _, _) | MoreCmd::PublishShare(t, f) | MoreCmd::ResetShare(t, f) | MoreCmd::RevokeShare(t, f) => {
       let now = match signals::untracked(fn() { self.share_of(t, file=f) }) {
         Some(r) => r.state
         None => LinkState::LinkReading
@@ -4590,6 +4640,7 @@ fn AppModel::apply_more(self : AppModel, a : MoreAct) -> Array[Effect] {
     MoreAct::Do(c) => {
       let fx = self.more_do(c)
       match c {
+        MoreCmd::RequestStationRuns(station) => self.more.request_runs.set(NewTaskComputerRuns::{ ..new_task_computer_none, station, loading: station != "" })
         MoreCmd::DiscardSend(thread, _) => {
           for e in self.doc_carry_undone(thread) {
             fx.push(e)
@@ -4618,8 +4669,14 @@ fn AppModel::more_thread_left(self : AppModel) -> Unit {
     s.search.set(None)
   }
   s.search_reveal.set("")
-  if !signals::untracked(fn() { s.chat_files.get() }).is_empty() {
-    s.chat_files.set([])
+  // The bridge feeds Home and the open task together. Only the task is leaving.
+  let cur = s.chat_files.untracked()
+  if !cur.is_empty() {
+    let home : Map[String, Bool] = Map::new()
+    for msg in self.chat.untracked() { home.set(msg.id, true) }
+    let kept : Array[ChatFile] = []
+    for f in cur { if home.contains(f.message) { kept.push(f) } }
+    if kept.length() != cur.length() { s.chat_files.set(kept) }
   }
   if !signals::untracked(fn() { s.roster.get() }).is_empty() {
     s.roster.set([])

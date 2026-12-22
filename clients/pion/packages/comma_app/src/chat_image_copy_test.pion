@@ -188,3 +188,21 @@ test "Chat: a picture's Copy said in the preview ends on time though the preview
   t.dispose()
   debug_assert(fresh, "the preview opened again still says an ended copy")
 }
+
+test "station pictures: the grid holds only the thumbnail, opening requests the original and closing cancels it" {
+  let (m, fx, t) = task_with([agent_msg("station:lab:7:1", "Chart")])
+  let f = comma_app_state::ChatFile::{ message: "station:lab:7:1", index: 0, name: "plot.png", mime: "image/png", kind: "image", path: "", size: 2048L, local: false, hosted: true }
+  let key = comma_app_state::chat_file_key(f)
+  let thumb = comma_app_state::picture_key(f)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([f]))
+  more_fed(m, comma_app_state::MoreFeed::Media(thumb, comma_app_state::MediaState::MediaHere(png_of(4, 3, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))
+  t.run_shown(500.0)
+  debug_assert(comma_app_state::is_thumbnail(thumb) && m.media_of(key) is None, "not the original")
+  t.click(view::Role::Button, label="plot.png")
+  t.run_shown(500.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::LoadMedia(key)), "ask original")
+  t.key(ui::key_escape)
+  t.run_shown(500.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CancelStationPreview(key)), "closed")
+  t.dispose()
+}

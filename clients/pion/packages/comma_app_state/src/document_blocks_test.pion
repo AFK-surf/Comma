@@ -120,3 +120,16 @@ test "CH1 R2 multiline YAML collections, quotes and quoted keys stay in front ma
     debug_assert(document_parts(md) == ("", md), "incomplete YAML remains visible")
   }
 }
+
+test "P-327 moves keep the header first and carry alignment with every column" {
+  let (_, blocks) = document_blocks("| A | B | C |\n| --- | ---: | :---: |\n| a | b | c |\n| d | e | f |\n")
+  let b = blocks[0]
+  for act in [TableAct::MoveRow(0, 2), TableAct::MoveRow(1, 0), TableAct::MoveRow(1, 3), TableAct::MoveColumn(-1, 0)] {
+    debug_assert(doc_table_act(b, act) == Some(b), "invalid move leaves table intact")
+  }
+  let r = doc_table_act(b, TableAct::MoveRow(2, 1)).unwrap_or(b)
+  debug_assert(r.cells == [b.cells[0], b.cells[2], b.cells[1]], "move up")
+  let c = doc_table_act(r, TableAct::MoveColumn(0, 2)).unwrap_or(r)
+  debug_assert(c.cells == [["B", "C", "A"], ["e", "f", "d"], ["b", "c", "a"]] && c.aligns == ["right", "center", ""], "column rotates through every row")
+  debug_assert(doc_table_act(c, TableAct::MoveColumn(2, 0)) == Some(r), "reverse restores table")
+}

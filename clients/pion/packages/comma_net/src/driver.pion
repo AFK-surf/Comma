@@ -54,6 +54,7 @@ pub enum HostCall {
   // (`Effect::HttpFile`)
   HttpFile(Int, WireRequest, String, Int64, Int, Int64)
   // id, request, the file's name (`Effect::Download`)
+  SaveStationPart(Int, String, Int64, Int64, String)
   Download(Int, WireRequest, String)
   // id, a picture's web address, the most bytes kept (`Effect::WebGet`)
   WebGet(Int, String, Int)
@@ -82,7 +83,7 @@ pub enum HostCall {
   MeshOpen(Int, String, ImmArray[String], String)
   // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout, a stream
   // (`Effect::MeshAsk`, `Effect::MeshStream`)
-  MeshAsk(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int, Bool)
+  MeshAsk(Int, Option[comma_core::FileSlice], String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int, Bool)
   // A two-way stream (`Effect::MeshDuplex`): id, link, station, relays, ips, credential, method, path, headers,
   // timeout; what is written on it, and its writing side finished.
   MeshDuplex(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], Int)
@@ -120,6 +121,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::OpenStream(id, r) => HostCall::Http(id, wire(base, r), true)
     comma_core::Effect::HttpFile(id, r, f, _) => HostCall::HttpFile(id, wire(base, r), f.path, f.offset, f.length, f.size)
     comma_core::Effect::Abort(id) => HostCall::Cancel(id)
+    comma_core::Effect::SaveStationPart(id, name, offset, total, data) => HostCall::SaveStationPart(id, name, offset, total, data)
     comma_core::Effect::Download(id, r, name) => HostCall::Download(id, wire(base, r), name)
     comma_core::Effect::MediaGet(id, url, range, max) => HostCall::MediaGet(id, url, range, max)
     comma_core::Effect::WebGet(id, url, max) => HostCall::WebGet(id, url, max)
@@ -138,7 +140,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::StoreBatch(ops) => HostCall::StoreBatch(ops)
     comma_core::Effect::StoreKeep(id, ops) => HostCall::StoreKeep(id, ops)
     comma_core::Effect::VoiceCallOpen(id, gen, url, key, first, text_only) =>
-      HostCall::VoiceCallOpen(id, gen, url, key, first, text_only)
+    HostCall::VoiceCallOpen(id, gen, url, key, first, text_only)
     comma_core::Effect::VoiceCallSend(id, text) => HostCall::VoiceCallSend(id, text)
     comma_core::Effect::VoiceCallClose(id, graceful) => HostCall::VoiceCallClose(id, graceful)
     comma_core::Effect::LiveControlOpen(id, gen, url, key, first) => HostCall::LiveControlOpen(id, gen, url, key, first)
@@ -147,9 +149,9 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::LiveControlClose(id) => HostCall::LiveControlClose(id)
     comma_core::Effect::MeshOpen(id, key, relays, policy) => HostCall::MeshOpen(id, key, relays.to_imm(), policy)
     comma_core::Effect::MeshAsk(id, r, timeout) =>
-    HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, false)
+    HostCall::MeshAsk(id, r.file, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, false)
     comma_core::Effect::MeshStream(id, r, timeout) =>
-    HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, true)
+    HostCall::MeshAsk(id, None, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, true)
     comma_core::Effect::MeshDuplex(id, r, timeout) =>
     HostCall::MeshDuplex(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), timeout)
     comma_core::Effect::MeshWrite(id, bytes) => HostCall::MeshWrite(id, bytes.to_imm())
@@ -295,6 +297,7 @@ pub enum NetEvent {
   // A Bluetooth setup call refused: id, why.
   DeviceSetupDone(Int, String)
   ReturnToApp
+  CommitDrafts(ImmArray[comma_core::StoreOp], Channel[Bool])
   Quit
 }
 
@@ -358,6 +361,9 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
 pub struct NetHost {
   vault : CredentialVault
   store : dyn comma_store::KvStore
+  cache_log : (String) -> Unit
+  mut cache_write_failing : Bool
+  mut cold_read : Option[Result[Array[(String, String)], String]]
   events : Channel[NetEvent]
   cancels : Map[Int, comma_tls::Interrupt]
   // Google sign-ins waiting for `GoogleDone`: grant -> held browser connection and its page's language.
@@ -372,6 +378,7 @@ pub struct NetHost {
   clock : Channel[ClockOp]
   // Where downloads go ("": this host keeps none).
   mut downloads : String
+  station_parts : Map[Int, String]
   // Desktop voice call WebSocket (`comma.voice.v1`, voice_ws.pion).
   voice_ws : VoiceSocketManager
   live_control_ws : VoiceSocketManager
@@ -402,10 +409,13 @@ pub struct NetHost {
 }
 
 // `events` is the host's one inbox: the calls sent to it and the results its threads post.
-pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store : dyn comma_store::KvStore) -> NetHost {
+pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store : dyn comma_store::KvStore, cache_log~ : (String) -> Unit = fn(_line : String) { () }, cold_read~ : Option[Result[Array[(String, String)], String]] = None) -> NetHost {
   NetHost::{
     vault: CredentialVault::open(secrets),
     store,
+    cache_log,
+    cache_write_failing: false,
+    cold_read,
     events,
     cancels: Map::new(),
     held: Map::new(),
@@ -413,7 +423,7 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     google_listeners: Map::new(),
     auth_requests: Map::new(),
     clock: Channel::new(256),
-    downloads: "",
+    downloads: "", station_parts: Map::new(),
     voice_ws: VoiceSocketManager::new(),
     live_control_ws: VoiceSocketManager::new(),
     mesh_lib: "",
@@ -513,7 +523,12 @@ pub fn NetHost::run(self : NetHost, w : World, deliver : (NetEvent) -> Bool) -> 
 fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> Bool) -> Unit {
   let events = self.events
   // (a store that does not read whole starts the core with nothing of it, and says so: never a part for all)
-  let kept = match self.store.entries() {
+  let read = match self.cold_read {
+    Some(result) => result
+    None => self.store.entries()
+  }
+  self.cold_read = None
+  let kept = match read {
     Ok(es) => es
     Err(_) => [(comma_core::STORE_UNREAD_ENTRY, "1")]
   }
@@ -528,6 +543,7 @@ fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> 
     match events.recv() {
       None => break
       Some(NetEvent::Quit) => break
+      Some(NetEvent::CommitDrafts(ops, done)) => self.apply_store_call(HostCall::StoreBatch(ops), reply=done)
       Some(NetEvent::Call(c)) => self.call(w, s, c)
       Some(ev) => if !deliver(self.receive(ev)) { break }
     }
@@ -537,6 +553,7 @@ fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> 
 
 // Ends what is under way: every request and stream (its socket shut down now), every Google sign-in.
 fn NetHost::shut(self : NetHost, w : World) -> Unit {
+  for id in self.station_parts.keys() { self.discard_station_part(w, id) }
   let _ = self.clock.send(ClockOp::Stop)
   // (usage analytics: nothing waiting or under way is sent, or tried again, once the host ends)
   self.analytics.stop(ANALYTICS_ENDED)
@@ -626,7 +643,8 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::Download(id, req, name) => self.start_download(w, s, id, req, name)
     HostCall::WebGet(id, url, max) => self.start_web_get(w, s, id, url, max, None)
     HostCall::MediaGet(id, url, range, max) => self.start_web_get(w, s, id, url, max, Some(range))
-    HostCall::Cancel(id) => self.cancel(id)
+    HostCall::SaveStationPart(id, name, offset, total, data) => self.save_station_part(w, id, name, offset, total, data)
+    HostCall::Cancel(id) => { self.discard_station_part(w, id); self.cancel(id) }
     HostCall::SetTimer(id, at) => { let _ = self.clock.send(ClockOp::Set(id, at)) }
     HostCall::CancelTimer(id) => { let _ = self.clock.send(ClockOp::Cancel(id)) }
     HostCall::ReadVault(id) => events.send(NetEvent::VaultRead(id, reply_of_vault(self.vault.read())))
@@ -645,17 +663,25 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::StorePut(_, _) | HostCall::StoreDelete(_) | HostCall::StoreDeletePrefix(_) | HostCall::StoreBatch(_) | HostCall::StoreKeep(_, _) =>
     self.apply_store_call(c)
     HostCall::VoiceCallOpen(id, gen, url, key, first, text_only) =>
-      self.voice_ws.open(w, s, events, id, gen, url, key, first, text_only~)
+    self.voice_ws.open(w, s, events, id, gen, url, key, first, text_only~)
     HostCall::VoiceCallSend(id, text) => self.voice_ws.send_text(id, text)
     HostCall::VoiceCallClose(_, graceful) => self.voice_ws.close_call(graceful)
     HostCall::LiveControlOpen(id, gen, url, key, first) =>
-      self.live_control_ws.open(w, s, events, id, gen, url, key, first, text_only=true, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL)
+    self.live_control_ws.open(w, s, events, id, gen, url, key, first, text_only=true, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL)
     HostCall::LiveControlSend(id, text) => self.live_control_ws.send_text(id, text)
     HostCall::LiveControlSendBinary(id, data) => self.live_control_ws.send_binary(id, data)
     HostCall::LiveControlClose(_) => self.live_control_ws.close_call(true)
     HostCall::MeshOpen(id, key, relays, policy) => send_mesh_job(self.mesh_jobs(s), MeshJob::Open(id, key, relays, policy))
-    HostCall::MeshAsk(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream) =>
-    send_mesh_job(self.mesh_jobs(s), MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream))
+    HostCall::MeshAsk(id, file, link, station, relays, ips, cred, method, path, hs, body, timeout, stream) => {
+      let bytes = match file {
+        Some(f) => match fs_read_range_nofollow(w, f.path, f.offset, f.length, f.size) {
+          Ok(b) if b.length() == f.length => b.to_string()
+          _ => { let _ = events.send(NetEvent::MeshDone(id, 2, 0, [].to_imm(), "", "local_read", "")); return }
+        }
+        None => body
+      }
+      send_mesh_job(self.mesh_jobs(s), MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, bytes, timeout, stream))
+    }
     HostCall::MeshDuplex(id, link, station, relays, ips, cred, method, path, hs, timeout) =>
     send_mesh_job(self.mesh_jobs(s), MeshJob::Duplex(id, link, station, relays, ips, cred, method, path, hs, timeout))
     HostCall::MeshWrite(id, bytes) =>
@@ -706,20 +732,29 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
   }
 }
 
-fn NetHost::apply_store_call(self : NetHost, call : HostCall) -> Unit {
-  match call {
-    HostCall::StorePut(k, v) => { let _ = self.store.put(k, v) }
-    HostCall::StoreDelete(k) => { let _ = self.store.delete(k) }
-    HostCall::StoreDeletePrefix(p) => { let _ = self.store.delete_prefix(p) }
-    HostCall::StoreBatch(ops) => { let _ = self.store.batch(store_writes(ops)) }
-    // (this batch alone, answered by its id: kept only if the store wrote it on the device)
-    // (kept only where the store writes on the device: one in memory alone, as a native host given no disk, keeps
-    // the batch for this run and answers no)
+fn NetHost::apply_store_call(self : NetHost, call : HostCall, reply? : Channel[Bool]) -> Unit {
+  let result = match call {
+    HostCall::StorePut(k, v) => self.store.put(k, v)
+    HostCall::StoreDelete(k) => self.store.delete(k)
+    HostCall::StoreDeletePrefix(p) => self.store.delete_prefix(p)
+    HostCall::StoreBatch(ops) => self.store.batch(store_writes(ops))
     HostCall::StoreKeep(id, ops) => {
-      let written = self.store.batch(store_writes(ops)) is Ok(_)
-      self.events.send(NetEvent::StoreKept(id, written && self.store.on_device()))
+      let written = self.store.batch(store_writes(ops))
+      self.events.send(NetEvent::StoreKept(id, written.is_ok() && self.store.on_device()))
+      written
     }
-    _ => ()
+    _ => return
+  }
+  if reply is Some(ch) { let _ = ch.send(result.is_ok() && self.store.on_device()) }
+  match result {
+    Err(why) => if !self.cache_write_failing {
+      self.cache_write_failing = true
+      (self.cache_log)("cache: write failed: " + why)
+    }
+    Ok(_) => if self.cache_write_failing {
+      self.cache_write_failing = false
+      (self.cache_log)("cache: writes recovered")
+    }
   }
 }
 
@@ -1077,7 +1112,7 @@ pub fn web_host_refused(o : Origin) -> Bool {
   }
   let h = comma_protocol::ascii_lower(o.host)
   if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || h == "home.arpa" ||
-    h.ends_with(".home.arpa") || h.contains(":") {
+  h.ends_with(".home.arpa") || h.contains(":") {
     return true
   }
   // (a dotted or bare number: an IPv4 address in any of its spellings)
@@ -1479,4 +1514,50 @@ pub fn NetDriver::run(
       }
     })
   })
+}
+
+// The net worker owns each partial file. A progress event acknowledges a completed write and permits one more part.
+fn NetHost::discard_station_part(self : NetHost, w : World, id : Int) -> Unit {
+  if self.station_parts.get(id) is Some(part) {
+    self.station_parts.remove(id)
+    let _ = fs_remove(w, part)
+  }
+}
+
+fn NetHost::save_station_part(self : NetHost, w : World, id : Int, name : String, offset : Int64, total : Int64, data : String) -> Unit {
+  let dir = self.downloads
+  let sep = if on_windows() { "\\" } else { "/" }
+  let file = download_file_name(name)
+  let fail = fn() -> Unit {
+    self.discard_station_part(w, id)
+    self.events.send(NetEvent::DownloadFailed(id, "write_failed"))
+  }
+  if dir == "" { return fail() }
+  if offset == 0L {
+    let _ = fs_mkdir_p(w, dir)
+    let tmp = dir + sep + "." + file + "." + clock_monotonic_us().to_string() + "." + id.to_string() + ".part"
+    if fs_exists(w, tmp) { return fail() }
+    self.station_parts.set(id, tmp)
+  }
+  let part = match self.station_parts.get(id) {
+    Some(p) => p
+    None => return fail()
+  }
+  if offset > 0L && fs_size(w, part) != offset { return fail() }
+  if fs_append(w, part, data) is Err(_) { return fail() }
+  let end = offset + data.length().to_int64()
+  if fs_size(w, part) != end || end > total { return fail() }
+  if end < total {
+    self.events.send(NetEvent::DownloadProgress(id, end, total))
+    return
+  }
+  let mut target = dir + sep + file
+  let mut n = 1
+  while fs_exists(w, target) && n < 1000 {
+    target = dir + sep + download_other_name(file, n)
+    n = n + 1
+  }
+  if fs_exists(w, target) || !fs_rename(w, part, target) { return fail() }
+  self.station_parts.remove(id)
+  self.events.send(NetEvent::Downloaded(id, target, end))
 }

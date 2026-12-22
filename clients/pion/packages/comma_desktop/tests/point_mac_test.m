@@ -2,7 +2,9 @@
 // Use real CF types, without reading the desktop or any application's accessibility tree.
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
+#import <objc/runtime.h>
 #include <assert.h>
+#include <stdatomic.h>
 static BOOL unlocked, secret;
 static AXError parent, optErr, childrenErr, batchErrOnChild;
 static int visits, chainLimit, secretAt, secretRoleAt;
@@ -15,11 +17,52 @@ static int enables, restores, manualReads;
 static BOOL failEnable, cancelOnEnable;
 static NSArray *customWindows;
 static BOOL useFakeGetWindow;
-static AXError fakeGetWindowErr;
+static AXError fakeGetWindowErr, fakeFocusedAttrErr;
 static CGWindowID fakeFocusedWid, fakeMainWid;
 static AXUIElementRef fakeFocusedWinEl, fakeMainWinEl;
+static BOOL useFillBackSim;
+enum { SimTargetPid = 999980, SimFieldAPid = 999981, SimFieldBPid = 999982, SimWinPid = 999983, SimWinId = 4242 };
+static _Atomic int simFocusPid = SimFieldAPid;
+static _Atomic int simPostedState = 0;
+static _Atomic int simPastedFieldPid = 0;
+static _Atomic int simActivations = 0;
+static _Atomic int simALoc = 0, simALen = 0, simBLoc = 0, simBLen = 0;
+static int simScenario = 0, simFocWinReads = 0, simFocElReads = 0;
+static NSPasteboard *simPB = nil;
+static NSString *simConsumedText = nil;
+@interface SimPanel : NSObject
+@property(nonatomic) BOOL visible;
+@property(nonatomic) NSWindowAnimationBehavior animationBehavior;
+@property(nonatomic) int outs, fronts;
+@end
+static NSArray<SimPanel *> *simPanels = nil;
+static SimPanel *simKeyPanel = nil;  // unretained: simPanels owns every panel
+@implementation SimPanel
+- (BOOL)isVisible { return _visible; }
+- (BOOL)isKeyWindow { return self == simKeyPanel; }
+- (NSWindowStyleMask)styleMask { return NSWindowStyleMaskNonactivatingPanel; }
+// As AppKit may: the next visible panel becomes key when the key panel is ordered out.
+- (void)orderOut:(id)sender {
+  (void)sender;
+  _visible = NO; _outs++;
+  if (simKeyPanel != self) return;
+  simKeyPanel = nil;
+  for (SimPanel *p in simPanels) if (p.visible) { simKeyPanel = p; break; }
+}
+- (void)orderFrontRegardless { _visible = YES; _fronts++; }
+@end
 void comma_point_end_session(void);
+void comma_point_generation(int gen);
+static pid_t simPidOf(AXUIElementRef el) {
+  pid_t p = 0;
+  if (el) AXUIElementGetPid(el, &p);
+  return p;
+}
 static AXError setAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef value) {
+  if (useFillBackSim && CFEqual(key, kAXFocusedAttribute)) {
+    atomic_store(&simFocusPid, simPidOf(el));
+    return kAXErrorSuccess;
+  }
   BOOL isEnhanced = CFEqual(key,CFSTR("AXEnhancedUserInterface"));
   assert(CFEqual(key,CFSTR("AXManualAccessibility")) || isEnhanced);
   if (value == kCFBooleanTrue) {
@@ -38,6 +81,58 @@ static CFDictionaryRef session(void) {
   return unlocked ? CFRetain((__bridge CFDictionaryRef)@{}) : NULL;
 }
 static AXError fakeAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *out) {
+  if (useFillBackSim) {
+    pid_t p = simPidOf(el);
+    *out = NULL;
+    if (CFEqual(key, kAXFocusedWindowAttribute)) {
+      simFocWinReads++;
+      if (simScenario == 7 && simFocWinReads == 1) return kAXErrorCannotComplete;
+      *out = AXUIElementCreateApplication(SimWinPid);
+      return kAXErrorSuccess;
+    }
+    if (CFEqual(key, kAXMainWindowAttribute)) {
+      *out = AXUIElementCreateApplication(SimWinPid);
+      return kAXErrorSuccess;
+    }
+    if (CFEqual(key, kAXFocusedUIElementAttribute)) {
+      simFocElReads++;
+      // Scenario 1: external app is already frontmost, but focus element returns NoValue until reactivated + 3 polls.
+      if (simScenario == 1 && (simKeyPanel != nil || atomic_load(&simActivations) == 0 || simFocElReads < 4)) return kAXErrorNoValue;
+      // Scenario 5: converged on Field A, then intra-window focus jumps to Field B right before Cmd+V.
+      if (simScenario == 5 && simFocElReads >= 2) atomic_store(&simFocusPid, SimFieldBPid);
+      // Scenario 3: selection settles between convergence and final pre-paste snapshot.
+      if (simScenario == 3 && simFocElReads >= 2) atomic_store(&simALoc, 3);
+      *out = AXUIElementCreateApplication(atomic_load(&simFocusPid));
+      return kAXErrorSuccess;
+    }
+    if (CFEqual(key, kAXRoleAttribute)) {
+      *out = CFRetain(p == SimWinPid ? kAXWindowRole : kAXTextFieldRole);
+      return kAXErrorSuccess;
+    }
+    if (CFEqual(key, kAXParentAttribute)) {
+      if (p == SimWinPid) return kAXErrorNoValue;
+      *out = AXUIElementCreateApplication(SimWinPid);
+      return kAXErrorSuccess;
+    }
+    if (CFEqual(key, kAXPositionAttribute)) {
+      CGPoint q = CGPointMake(120, p == SimFieldBPid ? 160 : 120);
+      *out = AXValueCreate(kAXValueTypeCGPoint, &q);
+      return kAXErrorSuccess;
+    }
+    if (CFEqual(key, kAXSizeAttribute)) {
+      CGSize s = CGSizeMake(200, 22);
+      *out = AXValueCreate(kAXValueTypeCGSize, &s);
+      return kAXErrorSuccess;
+    }
+    if (CFEqual(key, kAXSelectedTextRangeAttribute)) {
+      CFRange r = (p == SimFieldBPid)
+                      ? CFRangeMake(atomic_load(&simBLoc), atomic_load(&simBLen))
+                      : CFRangeMake(atomic_load(&simALoc), atomic_load(&simALen));
+      *out = AXValueCreate(kAXValueTypeCFRange, &r);
+      return kAXErrorSuccess;
+    }
+    return kAXErrorAttributeUnsupported;
+  }
   if (CFEqual(key,CFSTR("AXManualAccessibility"))) {
     manualReads++;
     if (!manual) return kAXErrorCannotComplete;
@@ -87,8 +182,10 @@ static AXError fakeAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *out)
     } else {
       return kAXErrorAttributeUnsupported;
     }
-  } else if (CFEqual(key,kAXFocusedWindowAttribute) && fakeFocusedWinEl) {
-    *out = CFRetain(fakeFocusedWinEl);
+  } else if (CFEqual(key,kAXFocusedWindowAttribute)) {
+    if (fakeFocusedAttrErr != kAXErrorSuccess) return fakeFocusedAttrErr;
+    if (fakeFocusedWinEl) *out = CFRetain(fakeFocusedWinEl);
+    else return kAXErrorNoValue;
   } else if (CFEqual(key,kAXMainWindowAttribute) && fakeMainWinEl) {
     *out = CFRetain(fakeMainWinEl);
   } else if (CFEqual(key,kAXFocusedUIElementAttribute) && fakeFocusedWinEl) {
@@ -97,6 +194,18 @@ static AXError fakeAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *out)
   return kAXErrorSuccess;
 }
 static CFArrayRef windows(CGWindowListOption options, CGWindowID wid) {
+  if (useFillBackSim) {
+    CFDictionaryRef b = CGRectCreateDictionaryRepresentation(CGRectMake(100, 100, 800, 600));
+    NSDictionary *w = @{
+      (__bridge NSString *)kCGWindowOwnerName: @"SimEditor",
+      (__bridge NSString *)kCGWindowOwnerPID: @(SimTargetPid),
+      (__bridge NSString *)kCGWindowNumber: @(SimWinId),
+      (__bridge NSString *)kCGWindowLayer: @0,
+      (__bridge NSString *)kCGWindowBounds: (__bridge NSDictionary *)b,
+    };
+    CFRelease(b);
+    return CFRetain((__bridge CFArrayRef)@[w]);
+  }
   if (customWindows) return CFRetain((__bridge CFArrayRef)customWindows);
   CFDictionaryRef b = CGRectCreateDictionaryRepresentation(CGRectMake(10,20,300,200));
   NSDictionary *window = @{(__bridge NSString *)kCGWindowOwnerName:@"Chrome", (__bridge NSString *)kCGWindowOwnerPID:@999999, (__bridge NSString *)kCGWindowNumber:@42,
@@ -117,7 +226,60 @@ static AXError fakeBatch(AXUIElementRef el, CFArrayRef keys, AXCopyMultipleAttri
   }
   *out = results; return kAXErrorSuccess;
 }
+static AXError fakeSettable(AXUIElementRef el, CFStringRef attr, Boolean *settable) {
+  if (useFillBackSim) { *settable = true; return kAXErrorSuccess; }
+  return AXUIElementIsAttributeSettable(el, attr, settable);
+}
+static AXError fakePerformAction(AXUIElementRef el, CFStringRef action) {
+  if (useFillBackSim) return kAXErrorSuccess;
+  return AXUIElementPerformAction(el, action);
+}
+static Boolean fakeIsTrusted(void) {
+  if (useFillBackSim) return true;
+  return AXIsProcessTrusted();
+}
+static void fakePostToPid(pid_t pid, CGEventRef ev) {
+  if (!useFillBackSim) { CGEventPostToPid(pid, ev); return; }
+  if (CGEventGetType(ev) != kCGEventKeyDown) return;
+  int f = atomic_load(&simFocusPid);
+  atomic_store(&simPastedFieldPid, f);
+  atomic_store(&simPostedState, 1);
+  int scen = simScenario;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @autoreleasepool {
+      if (scen == 2) {
+        usleep(20000);
+        comma_point_generation(99);
+        comma_point_end_session();
+        usleep(160000);
+      } else if (scen == 3) {
+        usleep(220000);
+      } else {
+        usleep(90000);
+      }
+      NSString *readText = [[simPB stringForType:NSPasteboardTypeString] copy];
+      @synchronized (simPB) {
+#if !__has_feature(objc_arc)
+        [simConsumedText release];
+#endif
+        simConsumedText = readText;
+      }
+      if (f == SimFieldBPid) {
+        atomic_store(&simBLoc, 9);
+        atomic_store(&simBLen, 0);
+      } else {
+        atomic_store(&simALoc, 9);
+        atomic_store(&simALen, 0);
+      }
+      atomic_store(&simPostedState, 2);
+    }
+  });
+}
 #define AXUIElementCopyMultipleAttributeValues fakeBatch
+#define AXUIElementIsAttributeSettable fakeSettable
+#define AXUIElementPerformAction fakePerformAction
+#define AXIsProcessTrusted fakeIsTrusted
+#define CGEventPostToPid fakePostToPid
 #define CGSessionCopyCurrentDictionary session
 #define CGWindowListCopyWindowInfo windows
 #define AXUIElementCopyElementAtPosition miss
@@ -126,6 +288,7 @@ static AXError fakeBatch(AXUIElementRef el, CFArrayRef keys, AXCopyMultipleAttri
 #define _AXUIElementGetWindow fakeGetWindow
 #include "../native/point_mac.m"
 AXError fakeGetWindow(AXUIElementRef el, CGWindowID *out) {
+  if (useFillBackSim) { *out = SimWinId; return kAXErrorSuccess; }
   if (!useFakeGetWindow) return kAXErrorCannotComplete;
   if (fakeGetWindowErr != kAXErrorSuccess) return fakeGetWindowErr;
   if (el == fakeFocusedWinEl) { *out = fakeFocusedWid; return kAXErrorSuccess; }
@@ -381,6 +544,8 @@ static void checkBoundsAndRegion(void) {
     assert(!pt_refocused_selection_safe(1, 1, 5, 10, 1, 0, 48));
     assert(!pt_refocused_selection_safe(1, 1, 5, 10, 1, 6, 10));
     assert(!pt_refocused_selection_safe(0, 1, 12, 0, 0, 0, 0));
+    assert(pt_refocused_selection_safe(0, 0, 0, 0, 0, 0, 0));
+    assert(!pt_refocused_selection_safe(1, 0, 0, 0, 0, 0, 0));
     assert(!pt_refocused_selection_safe(1, 0, 0, 0, 1, 5, 10));
   }
 
@@ -728,34 +893,193 @@ static void checkManualAccessibility(void) {
   assert(restores == 1 && enhancedAx == kCFBooleanFalse);
   enhancedAx = NULL;
 
-  // FocusedWindowMatches keeps strict kAXFocusedWindow precedence (no fallback to kAXMainWindow when focused mismatches);
-  // only falls back to kAXMainWindow when kAXFocusedWindow is absent. VerifyFocusedEditable fails closed on _AXUIElementGetWindow error.
+  // FocusedWindowMatches keeps strict kAXFocusedWindow precedence (no fallback to kAXMainWindow when focused
+  // mismatches or is unresolvable); only falls back to kAXMainWindow when kAXFocusedWindow is cleanly absent.
   {
+    assert(pt_should_yield_self_key_window_for_external_fill(1, 1, 1));
+    assert(!pt_should_yield_self_key_window_for_external_fill(1, 1, 0));
+    assert(!pt_should_yield_self_key_window_for_external_fill(1, 0, 1));
+    assert(!pt_should_yield_self_key_window_for_external_fill(0, 1, 1));
+
+    assert(pt_classify_ax_window_attr(0, 1, 1, 0) == PtAxWinAttrResolved);
+    assert(pt_classify_ax_window_attr(0, 1, 1, -25204) == PtAxWinAttrUnresolvable);
+    assert(pt_classify_ax_window_attr(0, 0, 1, 0) == PtAxWinAttrUnresolvable);
+    assert(pt_classify_ax_window_attr(0, 1, 0, 0) == PtAxWinAttrUnresolvable);
+    assert(pt_classify_ax_window_attr(-25212, 0, 1, 0) == PtAxWinAttrAbsent);
+    assert(pt_classify_ax_window_attr(-25205, 0, 1, 0) == PtAxWinAttrAbsent);
+    assert(pt_classify_ax_window_attr(-25208, 0, 1, 0) == PtAxWinAttrAbsent);
+    assert(pt_classify_ax_window_attr(-25204, 0, 1, 0) == PtAxWinAttrUnresolvable);
+    assert(pt_classify_ax_window_attr(-25211, 0, 1, 0) == PtAxWinAttrUnresolvable);
+
+    assert(pt_classify_focused_window(PtAxWinAttrResolved, 100, PtAxWinAttrResolved, 100, 100) == PtFocusedWinMatches);
+    assert(pt_classify_focused_window(PtAxWinAttrResolved, 900, PtAxWinAttrResolved, 100, 100) == PtFocusedWinMismatch);
+    assert(pt_classify_focused_window(PtAxWinAttrUnresolvable, 0, PtAxWinAttrResolved, 100, 100) == PtFocusedWinUnresolvable);
+    assert(pt_classify_focused_window(PtAxWinAttrAbsent, 0, PtAxWinAttrResolved, 100, 100) == PtFocusedWinMainNeedsKey);
+    assert(pt_classify_focused_window(PtAxWinAttrAbsent, 0, PtAxWinAttrResolved, 200, 100) == PtFocusedWinMismatch);
+    assert(pt_classify_focused_window(PtAxWinAttrAbsent, 0, PtAxWinAttrAbsent, 0, 100) == PtFocusedWinPending);
+    assert(pt_classify_focused_window(PtAxWinAttrAbsent, 0, PtAxWinAttrUnresolvable, 0, 100) == PtFocusedWinUnresolvable);
+    assert(pt_classify_focused_window(PtAxWinAttrResolved, 0, PtAxWinAttrResolved, 0, 0) == PtFocusedWinMismatch);
+
+    assert(pt_is_focused_window_ready_for_paste(PtFocusedWinMatches));
+    assert(pt_is_focused_window_ready_for_paste(PtFocusedWinMainNeedsKey));
+    assert(!pt_is_focused_window_ready_for_paste(PtFocusedWinPending));
+    assert(!pt_is_focused_window_ready_for_paste(PtFocusedWinUnresolvable));
+    assert(!pt_is_focused_window_ready_for_paste(PtFocusedWinMismatch));
+    assert(pt_is_focused_window_transient(PtFocusedWinPending));
+    assert(pt_is_focused_window_transient(PtFocusedWinUnresolvable));
+    assert(!pt_is_focused_window_transient(PtFocusedWinMismatch));
+    assert(!pt_is_focused_window_transient(PtFocusedWinMatches));
+
+    // Main-thread direct, off-main pumped completion, and timeout CAS cancellation checks.
+    assert(pt_run_on_main_with_timeout(^BOOL { return YES; }, 50));
+    assert(!pt_run_on_main_with_timeout(^BOOL { return NO; }, 50));
+    {
+      __block _Atomic int ranOnMain = 0;
+      __block _Atomic int workerDone = 0;
+      __block _Atomic int workerRes = 0;
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = pt_run_on_main_with_timeout(^BOOL {
+          atomic_store(&ranOnMain, [NSThread isMainThread] ? 1 : -1);
+          return YES;
+        }, 500);
+        atomic_store(&workerRes, ok ? 1 : 0);
+        atomic_store(&workerDone, 1);
+      });
+      uint64_t waitDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1000000000ULL;
+      while (!atomic_load(&workerDone) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < waitDeadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+      }
+      assert(atomic_load(&workerDone) == 1);
+      assert(atomic_load(&workerRes) == 1);
+      assert(atomic_load(&ranOnMain) == 1);
+    }
+    {
+      // When the main queue is stalled past the timeout, CAS transitions Pending -> TimedOut
+      // so the queued closure MUST NOT execute when the main runloop later drains.
+      __block _Atomic int lateRan = 0;
+      __block _Atomic int timeoutDone = 0;
+      __block _Atomic int timeoutRes = 1;
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = pt_run_on_main_with_timeout(^BOOL {
+          atomic_store(&lateRan, 1);
+          return YES;
+        }, 30);
+        atomic_store(&timeoutRes, ok ? 1 : 0);
+        atomic_store(&timeoutDone, 1);
+      });
+      uint64_t stallDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 500000000ULL;
+      while (!atomic_load(&timeoutDone) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < stallDeadline) {
+        usleep(5000);
+      }
+      assert(atomic_load(&timeoutDone) == 1);
+      assert(atomic_load(&timeoutRes) == 0);
+      // Now drain the main queue so the timed-out block executes its guard and exits cleanly.
+      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+      assert(atomic_load(&lateRan) == 0);
+    }
+    {
+      // Claimed-past-grace branch: main claims Pending -> Claimed, then blocks until worker exits
+      // past timeout + 50ms grace. Worker returns NO cleanly without UAF or leak while main finishes.
+      __block _Atomic int claimedEntered = 0;
+      __block _Atomic int claimedFinished = 0;
+      __block _Atomic int workerDone = 0;
+      __block _Atomic int workerRes = 1;
+      dispatch_semaphore_t releaseMain = dispatch_semaphore_create(0);
+#if !__has_feature(objc_arc)
+      dispatch_retain(releaseMain);
+#endif
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = pt_run_on_main_with_timeout(^BOOL {
+          atomic_store(&claimedEntered, 1);
+          dispatch_semaphore_wait(releaseMain, dispatch_time(DISPATCH_TIME_NOW, 1000 * NSEC_PER_MSEC));
+          atomic_store(&claimedFinished, 1);
+          return YES;
+        }, 80);
+        atomic_store(&workerRes, ok ? 1 : 0);
+        atomic_store(&workerDone, 1);
+        dispatch_semaphore_signal(releaseMain);
+#if !__has_feature(objc_arc)
+        dispatch_release(releaseMain);
+#endif
+      });
+      uint64_t pumpDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ULL;
+      while ((!atomic_load(&workerDone) || !atomic_load(&claimedFinished)) &&
+             clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < pumpDeadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+      }
+      assert(atomic_load(&claimedEntered) == 1);
+      assert(atomic_load(&claimedFinished) == 1);
+      assert(atomic_load(&workerDone) == 1);
+      assert(atomic_load(&workerRes) == 0);
+#if !__has_feature(objc_arc)
+      dispatch_release(releaseMain);
+#endif
+    }
+
     AXUIElementRef app = AXUIElementCreateApplication(999990);
     fakeFocusedWinEl = AXUIElementCreateApplication(999991);
     fakeMainWinEl = AXUIElementCreateApplication(999992);
     useFakeGetWindow = YES;
     fakeGetWindowErr = kAXErrorSuccess;
+    fakeFocusedAttrErr = kAXErrorSuccess;
     fakeFocusedWid = 900;
     fakeMainWid = 100;
+    AXUIElementRef mainOut = NULL;
+    assert(pt_inspect_focused_window(app, 900, &mainOut) == PtFocusedWinMatches && mainOut == NULL);
+    assert(pt_inspect_focused_window(app, 100, &mainOut) == PtFocusedWinMismatch && mainOut == NULL);
     assert(pt_focused_window_matches(app, 900));
     assert(!pt_focused_window_matches(app, 100));
     assert(!pt_focused_window_matches(app, 200));
 
+    // Regression: when kAXFocusedWindow returns an element whose _AXUIElementGetWindow fails,
+    // NEVER fall back to kAXMainWindow — returns Unresolvable (transient, NOT paste-ready).
+    fakeGetWindowErr = kAXErrorCannotComplete;
+    assert(pt_inspect_focused_window(app, 100, &mainOut) == PtFocusedWinUnresolvable && mainOut == NULL);
+    assert(!pt_focused_window_matches(app, 100));
+    fakeGetWindowErr = kAXErrorSuccess;
+
+    // Regression: when kAXFocusedWindow returns a hard AX error (e.g. kAXErrorCannotComplete),
+    // NEVER fall back to kAXMainWindow — returns Unresolvable (transient, NOT paste-ready).
+    fakeFocusedAttrErr = kAXErrorCannotComplete;
+    assert(pt_inspect_focused_window(app, 100, &mainOut) == PtFocusedWinUnresolvable && mainOut == NULL);
+    assert(!pt_focused_window_matches(app, 100));
+    fakeFocusedAttrErr = kAXErrorSuccess;
+
+    // When kAXFocusedWindow is cleanly absent (kAXErrorNoValue) and kAXMainWindow matches expectedWid -> MainNeedsKey.
     AXUIElementRef savedFocused = fakeFocusedWinEl;
     fakeFocusedWinEl = NULL;
+    assert(pt_inspect_focused_window(app, 100, &mainOut) == PtFocusedWinMainNeedsKey && mainOut == fakeMainWinEl);
+    if (mainOut) { CFRelease(mainOut); mainOut = NULL; }
+    assert(pt_inspect_focused_window(app, 900, &mainOut) == PtFocusedWinMismatch && mainOut == NULL);
     assert(pt_focused_window_matches(app, 100));
     assert(!pt_focused_window_matches(app, 900));
+
+    // When both kAXFocusedWindow and kAXMainWindow are cleanly absent -> Pending (NOT paste-ready).
+    AXUIElementRef savedMain = fakeMainWinEl;
+    fakeMainWinEl = NULL;
+    assert(pt_inspect_focused_window(app, 100, &mainOut) == PtFocusedWinPending && mainOut == NULL);
+    assert(!pt_focused_window_matches(app, 100));
+    fakeMainWinEl = savedMain;
     fakeFocusedWinEl = savedFocused;
 
     fakeGetWindowErr = kAXErrorCannotComplete;
     const char *errOut = NULL;
     AXUIElementRef edOut = NULL;
-    assert(!pt_verify_focused_element_editable(app, 100, CGRectMake(0, 0, 100, 40), "com.apple.Notes", &errOut, &edOut));
+    assert(!pt_verify_focused_element_editable(app, 100, CGRectMake(0, 0, 100, 40), "com.apple.Notes", NULL, YES, 0, &errOut, &edOut));
     assert(errOut && strcmp(errOut, "window_changed") == 0 && edOut == NULL);
+
+    // Regression: pt_try_focus_candidate returns Stale ONLY on kAXErrorInvalidUIElement,
+    // and Rejected (fail-closed, no hit-test fallback) on hard errors or window mismatch.
+    fakeGetWindowErr = kAXErrorInvalidUIElement;
+    assert(pt_try_focus_candidate(fakeFocusedWinEl, 900, CGRectMake(0, 0, 100, 40), "com.apple.Notes", 0) == PtFocusCandStale);
+    fakeGetWindowErr = kAXErrorCannotComplete;
+    assert(pt_try_focus_candidate(fakeFocusedWinEl, 900, CGRectMake(0, 0, 100, 40), "com.apple.Notes", 0) == PtFocusCandRejected);
+    fakeGetWindowErr = kAXErrorSuccess;
+    assert(pt_try_focus_candidate(fakeFocusedWinEl, 100, CGRectMake(0, 0, 100, 40), "com.apple.Notes", 0) == PtFocusCandRejected);
 
     useFakeGetWindow = NO;
     fakeGetWindowErr = kAXErrorSuccess;
+    fakeFocusedAttrErr = kAXErrorSuccess;
     CFRelease(fakeFocusedWinEl); fakeFocusedWinEl = NULL;
     CFRelease(fakeMainWinEl); fakeMainWinEl = NULL;
     CFRelease(app);
@@ -769,6 +1093,171 @@ static void checkManualAccessibility(void) {
   hover();
   assert(manual == kCFBooleanTrue && enables == 1 && !restores);
   // Leave the selection open until process exit.
+}
+
+@interface SimRunningApp : NSObject
+@end
+@implementation SimRunningApp
+- (BOOL)isTerminated { return NO; }
+- (NSString *)bundleIdentifier { return @"com.anthropic.claudefordesktop"; }
+- (pid_t)processIdentifier { return SimTargetPid; }
+- (BOOL)activateWithOptions:(NSApplicationActivationOptions)opts {
+  (void)opts;
+  atomic_fetch_add(&simActivations, 1);
+  return YES;
+}
+@end
+
+static void checkFillBackEndToEnd(void) {
+  SimRunningApp *fakeApp = [SimRunningApp new];
+  simPB = [NSPasteboard pasteboardWithUniqueName];
+#if !__has_feature(objc_arc)
+  [simPB retain];
+#endif
+  Method mGenPB = class_getClassMethod([NSPasteboard class], @selector(generalPasteboard));
+  Method mRunApp = class_getClassMethod([NSRunningApplication class], @selector(runningApplicationWithProcessIdentifier:));
+  Method mFront = class_getInstanceMethod([NSWorkspace class], @selector(frontmostApplication));
+  IMP origGenPB = method_getImplementation(mGenPB);
+  IMP origRunApp = method_getImplementation(mRunApp);
+  IMP origFront = method_getImplementation(mFront);
+  method_setImplementation(mGenPB, imp_implementationWithBlock(^id(id self_) { (void)self_; return simPB; }));
+  method_setImplementation(mRunApp, imp_implementationWithBlock(^id(id self_, pid_t p) { (void)self_; return (p == SimTargetPid) ? fakeApp : nil; }));
+  method_setImplementation(mFront, imp_implementationWithBlock(^id(id self_) { (void)self_; return fakeApp; }));
+
+  [NSApplication sharedApplication];
+  Method mKey = class_getInstanceMethod([NSApplication class], @selector(keyWindow));
+  Method mWins = class_getInstanceMethod([NSApplication class], @selector(windows));
+  IMP origKey = method_getImplementation(mKey), origWins = method_getImplementation(mWins);
+  method_setImplementation(mKey, imp_implementationWithBlock(^id(id self_) { (void)self_; return simKeyPanel; }));
+  method_setImplementation(mWins, imp_implementationWithBlock(^id(id self_) { (void)self_; return simPanels; }));
+  SimPanel *panelA = [SimPanel new], *panelB = [SimPanel new];
+  simPanels = [[NSArray alloc] initWithObjects:panelA, panelB, nil];
+
+  useFillBackSim = YES;
+  unlocked = YES;
+
+  AXUIElementRef fieldA = AXUIElementCreateApplication(SimFieldAPid);
+  const char *reply = "AI-REPLY";
+
+  typedef struct {
+    int scenario;
+    int initialFocusPid;
+    int savedHadSel;
+    int savedHasRange;
+    long long savedLoc;
+    long long savedLen;
+    int initALoc;
+    int initALen;
+    BOOL expectOk;
+    const char *expectErr;
+    BOOL expectPosted;
+    int expectFieldPid;
+    BOOL expectReactivated;
+  } FillBackCase;
+
+  FillBackCase cases[] = {
+    // 1. Original Claude Desktop bug: already frontmost, focus appears only after reactivation + settle polls.
+    {1, SimFieldAPid, 0, 1, 0, 0, 0, 0, YES, NULL, YES, SimFieldAPid, YES},
+    // 2. Session cancelled 20ms after Cmd+V; target reads clipboard at 180ms -> MUST read AI-REPLY, then restore old clipboard.
+    {2, SimFieldAPid, 0, 1, 0, 0, 0, 0, YES, NULL, YES, SimFieldAPid, YES},
+    // 3. Selection settles between convergence and Cmd+V -> fresh pre-paste snapshot avoids premature restore; target reads AI-REPLY.
+    {3, SimFieldAPid, 0, 1, 0, 0, 0, 0, YES, NULL, YES, SimFieldAPid, YES},
+    // 4. Picked Field A, focus starts on Field B inside same climbed bounds -> Phase B refocuses A and pastes into A (never B).
+    {4, SimFieldBPid, 0, 1, 0, 0, 0, 0, YES, NULL, YES, SimFieldAPid, YES},
+    // 5. Converged on Field A, then intra-window focus jumps to Field B before Cmd+V -> fail-closed window_changed, NEVER posts Cmd+V.
+    {5, SimFieldAPid, 0, 1, 0, 0, 0, 0, NO, "window_changed", NO, 0, YES},
+    // 6. Replace-selection mode where selection collapsed before paste on direct Phase A convergence -> refuse insert, NEVER posts Cmd+V.
+    {6, SimFieldAPid, 1, 1, 2, 5, 2, 0, NO, "target_not_editable", NO, 0, YES},
+    // 7. Transient kAXErrorCannotComplete on kAXFocusedWindow tick 1 -> retried during convergence and succeeds.
+    {7, SimFieldAPid, 0, 1, 0, 0, 0, 0, YES, NULL, YES, SimFieldAPid, YES},
+  };
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    FillBackCase tc = cases[i];
+    simScenario = tc.scenario;
+    simFocWinReads = 0;
+    simFocElReads = 0;
+    atomic_store(&simFocusPid, tc.initialFocusPid);
+    atomic_store(&simPostedState, 0);
+    atomic_store(&simPastedFieldPid, 0);
+    atomic_store(&simActivations, 0);
+    atomic_store(&simALoc, tc.initALoc);
+    atomic_store(&simALen, tc.initALen);
+    atomic_store(&simBLoc, 0);
+    atomic_store(&simBLen, 0);
+    @synchronized (simPB) {
+#if !__has_feature(objc_arc)
+      [simConsumedText release];
+#endif
+      simConsumedText = nil;
+    }
+    [simPB clearContents];
+    [simPB setString:@"USER-OLD-CLIPBOARD" forType:NSPasteboardTypeString];
+    // Comma's own panels hold the key focus until fill-back yields it (two of them: no A->B->A ping-pong).
+    for (SimPanel *p in simPanels) { p.visible = YES; p.outs = p.fronts = 0; }
+    simKeyPanel = panelA;
+    comma_point_begin_session();
+    comma_point_generation(70 + (int)i);
+    pt_save_fill_target(fieldA, SimTargetPid, SimWinId, tc.savedHadSel, tc.savedHasRange, tc.savedLoc, tc.savedLen);
+
+    long long outLen = 0;
+    char *json = comma_point_fill_back(70 + (int)i, SimTargetPid, SimWinId,
+                                       100, 100, 300, 100, reply, (long long)strlen(reply), &outLen);
+    assert(json != NULL && outLen > 0);
+    if (atomic_load(&simPostedState) != 0) {
+      uint64_t waitEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1000000000ULL;
+      while (atomic_load(&simPostedState) != 2 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < waitEnd) {
+        usleep(5000);
+      }
+      assert(atomic_load(&simPostedState) == 2);
+    }
+    if (tc.expectOk) {
+      assert(strstr(json, "\"ok\":true") != NULL);
+      assert(strstr(json, "\"clipboard_restored\":true") != NULL);
+    } else {
+      assert(strstr(json, "\"ok\":false") != NULL);
+      if (tc.expectErr) assert(strstr(json, tc.expectErr) != NULL);
+    }
+    // Every panel gave up the key focus exactly once and is back on screen.
+    assert(simKeyPanel == nil);
+    for (SimPanel *p in simPanels) assert(p.visible && p.outs == 1 && p.fronts == 1);
+    if (tc.expectReactivated) assert(atomic_load(&simActivations) >= 1);
+    if (tc.expectPosted) {
+      assert(atomic_load(&simPostedState) == 2);
+      assert(atomic_load(&simPastedFieldPid) == tc.expectFieldPid);
+      @synchronized (simPB) {
+        assert(simConsumedText && [simConsumedText isEqualToString:@"AI-REPLY"]);
+      }
+    } else {
+      assert(atomic_load(&simPostedState) == 0);
+    }
+    // User's original clipboard must always be restored cleanly afterward.
+    NSString *finalPB = [simPB stringForType:NSPasteboardTypeString];
+    assert(finalPB && [finalPB isEqualToString:@"USER-OLD-CLIPBOARD"]);
+    comma_point_free(json);
+  }
+
+  CFRelease(fieldA);
+  useFillBackSim = NO;
+  method_setImplementation(mGenPB, origGenPB);
+  method_setImplementation(mRunApp, origRunApp);
+  method_setImplementation(mFront, origFront);
+  method_setImplementation(mKey, origKey);
+  method_setImplementation(mWins, origWins);
+#if !__has_feature(objc_arc)
+  [simPanels release];
+  [panelA release];
+  [panelB release];
+#endif
+  simPanels = nil;
+  [simPB releaseGlobally];
+#if !__has_feature(objc_arc)
+  [simConsumedText release];
+  [simPB release];
+  [fakeApp release];
+#endif
+  simConsumedText = nil;
+  simPB = nil;
 }
 
 int main(void) {
@@ -820,5 +1309,6 @@ int main(void) {
     checkSelfOcclusion();
     checkSubtreeAndPointOcclusion();
     checkManualAccessibility();
+    checkFillBackEndToEnd();
   }
 }

@@ -364,12 +364,22 @@ pub fn menu_row_alpha(disabled~ : Bool, note~ : Bool) -> (Double, Double) {
 /// active row `bg-quaternary` (`bg-menu-hover-error` destroying), its icon `size-xl`, its shortcut at its end
 /// (`menuItemClasses.shortcut`: `shrink-0 text-xs font-regular text-quaternary tabular-nums`), a tick at its end where
 /// chosen; `chevron`: a submenu's `chevron-right-small` at its end instead).
-pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, row_height~ : Double = tw(7.0), chevron~ : Bool = false, open~ : () -> Bool = fn() { false }) -> Unit {
+pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, row_height~ : Double = tw(7.0), chevron~ : Bool = false, group? : SubmenuGroup, entry? : SubmenuEntry) -> Unit {
   // (lit under the pointer, or focused from the keys: a menu opened by the pointer takes focus on its first row
-  // without lighting it, as React Aria's `data-focus-visible` does; a submenu's row stays lit while its submenu is
-  // open, so the pointer can go into the submenu, React Aria's `data-open`)
-  let on = fn() { !it.disabled() && (open() || it.focus_shown() || lit(r, fn() { !it.disabled() })) }
-  let hand = eased_by(r, on, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+  // without lighting it, as React Aria's `data-focus-visible` does. In a level that may open submenus (`group`, `entry`
+  // the one this row opens) the level says which one row is lit, and it goes from row to row at once: a fade would
+  // leave two lit)
+  let on = match group {
+    Some(g) => g.row(r, it, entry?=entry)
+    None => fn() { !it.disabled() && (it.focus_shown() || lit(r, fn() { !it.disabled() })) }
+  }
+  let share = match group {
+    Some(_) => fn() { if on() { 1.0 } else { 0.0 } }
+    None => {
+      let hand = eased_by(r, on, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+      fn() { hand.shown(r) }
+    }
+  }
   let _ = r
   .row(view::Live::Is(true))
   .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -380,9 +390,12 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ro
   .cursor(view::Live::By(fn() { interactive_cursor(disabled=fn() { it.disabled() }) }))
   .ground(view::Live::By(fn() {
     let c = colors()
-    alpha(if item.danger { c.menu_hover_error } else { c.bg_quaternary }, hand.shown(r))
+    alpha(if item.danger { c.menu_hover_error } else { c.bg_quaternary }, share())
   }))
-  .on_pointer_moved(fn() { if !it.disabled() && !it.focused() { let _ = r.ask_focus() } })
+  // (in a level the level gives the keys to the row the pointer comes to)
+  if group is None {
+    let _ = r.on_pointer_moved(fn() { if !it.disabled() && !it.focused() { let _ = r.ask_focus() } })
+  }
   // (an unavailable row at half its opacity, or only its leading part where a note says why: `menu_row_alpha`)
   let (row_alpha, lead_alpha) = menu_row_alpha(disabled=item.disabled, note=item.note != "")
   if row_alpha < 1.0 {
@@ -441,7 +454,7 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ro
   let trailing = if item.shortcut != "" { item.shortcut } else { item.note }
   if trailing != "" {
     let _ = r.box(fn(w : view::View) -> Unit {
-      let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::Is(trailing), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().text_quaternary }))
+      let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::Is(trailing), look=words_in(comma_tokens::type_mini, tabular=true)).ink(view::Live::By(fn() { colors().text_quaternary }))
     })
   }
   // (an icon in the shortcut's slot: `size-4`, `text-quaternary`)
@@ -525,8 +538,13 @@ pub fn select_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, 
 // (the rows of a menu in `m` over the framework's headless menu: menuItemClasses gutter `px-sm`, row `rounded-sm px-md
 // py-sm gap-lg font-medium text-sm text-secondary`, active `bg-quaternary`, its icon `size-xl`; a separator `my-xs
 // border-t-0-5 border-primary`; rows with non-empty `children` open a nested submenu beside the row when `layer` is given)
-fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], close : (Bool) -> Unit, first_row : signals::Ref[Option[view::View]], checked_row : signals::Ref[Option[view::View]], radios~ : Bool = false, select_row~ : Option[Double] = None, layer? : Layer, subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
-  let siblings : Array[signals::Signal[Bool]] = []
+fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], close : (Bool) -> Unit, first_row : signals::Ref[Option[view::View]], checked_row : signals::Ref[Option[view::View]], radios~ : Bool = false, select_row~ : Option[Double] = None, layer? : Layer, subs~ : Array[SubmenuGroup] = [], parent? : SubmenuEntry) -> Unit {
+  // (none where no row opens a submenu: a plain menu is no level of them)
+  let mut opens = false
+  for it0 in all {
+    if it0.children.length() > 0 { opens = true }
+  }
+  let level = if opens && layer is Some(_) { Some(SubmenuGroup::new(m, subs, parent?=parent)) } else { None }
   let mut section = ""
   for it0 in all {
     let item = it0
@@ -553,45 +571,20 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
       continue
     }
     if item.children.length() > 0 {
-      match layer {
-        Some(ly) => {
-          let sub_open : signals::Signal[Bool] = signals::signal(false)
-          subs.push(sub_open)
-          siblings.push(sub_open)
-          // (the submenu's panel and its trigger, once made)
-          let panel : signals::Ref[Option[view::View]] = signals::ref_new(None)
-          let opener : signals::Ref[Option[view::View]] = signals::ref_new(None)
-          let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) {
-            let was = signals::untracked(fn() { sub_open.get() })
-            set_submenu_open(siblings, sub_open, v)
-            // (useSubmenuTrigger.ts: Escape closes only the submenu while the keys are in it; opened under the
-            // pointer, the keys are on its menu, whose Escape closes the whole menu. The submenu closed with the
-            // pointer still on it or its trigger, unpressed, and the keys not in it, was closed by that Escape)
-            if was && !v {
-              match (panel.v, opener.v) {
-                (Some(pv), Some(tv)) => {
-                  let by_escape = signals::untracked(fn() { !pv.focus_within() && (pv.pointed_in() || tv.pointed_in()) && !tv.pressed() })
-                  if by_escape {
-                    close(true)
-                  }
-                }
-                _ => ()
-              }
-            }
-          }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+      match (layer, level) {
+        (Some(ly), Some(lv)) => {
+          // (useSubmenuTrigger.ts: Escape closes only the submenu while the keys are in it; opened under the pointer, the
+          // keys are on its menu, whose Escape closes the whole menu)
+          let entry = lv.entry(closed_by_escape=fn() { close(true) })
           let _ = m.box(fn(g : view::View) -> Unit {
             let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
-            let trigger = menu.sub_trigger(g, sub, fn() { item.label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-              menu_row_look(r, it, item, chevron=true, open=fn() { sub_open.get() })
+            let trigger = menu.sub_trigger(g, entry.sub, fn() { item.label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
+              menu_row_look(r, it, item, chevron=true, group=lv, entry=entry)
             })
-            opener.v = Some(trigger)
             if first_row.v is None && !item.disabled {
               first_row.v = Some(trigger)
             }
-            let h = ly.holder(trigger)
-            show_submenu(h, siblings, sub_open, fn(p : view::View) -> Unit {
-              panel.v = Some(p)
-              let e = opening(p, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+            entry.panel(ly, trigger, fn(p : view::View, e : Eased) -> Unit {
               if item.sub_bottom {
                 // (`<MenuPopover offset={0} placement="right bottom">` from a MenuItem whose root spans the menu's
                 // width (its `px-sm` gutter inside it): the submenu meets the menu's own edge, past the menu's `sm`
@@ -605,7 +598,7 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
               if most > 0.0 {
                 let _ = p.max_width(view::Live::Is(Some(most)))
               }
-              panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { sub_open.get() })
+              panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { entry.open() })
               // (held to the room the window has beside its row, as the root menu is (React Aria's `maxHeight`,
               // `containerPadding` 12): up from its row's foot when its foot is level with it, else down from its
               // top; its rows scrolled in it under the root menu's `space-3xl` edge fade)
@@ -615,19 +608,19 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
                 let room = if item.sub_bottom { ty + th - comma_tokens::space_lg } else { wh - ty + comma_tokens::space_sm - comma_tokens::space_lg }
                 if wh > 0.0 { Some(if room > 48.0 { room } else { 48.0 }) } else { None }
               }))
-              let _ = sub.menu(p, fn(sv : view::View, sm : headless::Menu) -> Unit {
+              let _ = entry.sub.menu(p, fn(sv : view::View, sm : headless::Menu) -> Unit {
                 let _ = sv.shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
                 menu_scroll(sv, fn(rows : view::View) {
                   let sf : signals::Ref[Option[view::View]] = signals::ref_new(None)
                   let sc : signals::Ref[Option[view::View]] = signals::ref_new(None)
-                  menu_rows_in(rows, sm, item.children, close, sf, sc, radios~, layer=ly, subs~)
+                  menu_rows_in(rows, sm, item.children, close, sf, sc, radios~, layer=ly, subs~, parent=entry)
                 })
               }, label=fn() { item.label })
             })
           })
           continue
         }
-        None => ()
+        _ => ()
       }
     }
     let _ = m.box(fn(g : view::View) -> Unit {
@@ -650,7 +643,7 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
       let look = fn(r : view::View, it : headless::MenuItem) -> Unit {
         match select_row {
           Some(h) => select_row_look(r, it, item, h)
-          None => menu_row_look(r, it, item)
+          None => menu_row_look(r, it, item, group?=level)
         }
       }
       // (read out with its shortcut's words after its own: MenuItem's `textValue`)
@@ -694,7 +687,7 @@ fn menu_rows_key(rows : Array[MenuRow]) -> String {
   b.to_string()
 }
 
-fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : (Bool) -> Unit, radios~ : Bool = false, select_row~ : Option[Double] = None, first~ : Bool = false, keys_first~ : Bool = false, layer? : Layer, subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
+fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : (Bool) -> Unit, radios~ : Bool = false, select_row~ : Option[Double] = None, first~ : Bool = false, keys_first~ : Bool = false, layer? : Layer, subs~ : Array[SubmenuGroup] = []) -> Unit {
   let first_row : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let checked_row : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=fn() { close(true) }, fn(_n : view::View, menu : headless::Menu) -> Unit {
@@ -763,12 +756,10 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
     }
   }
   let h = layer.holder(anchor)
-  let subs : Array[signals::Signal[Bool]] = []
+  let subs : Array[SubmenuGroup] = []
   h.reacts(fn() { open.get() }, fn(o : Bool) {
     if !o {
-      for sb in subs {
-        sb.set(false)
-      }
+      close_submenus(subs)
     }
   }, at_start=false)
   escape_closes(h, fn() { open.get() }, fn() { close(true) })
@@ -835,14 +826,17 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
 }
 
 ///|
-/// Comma's dropdown in `parent`: a trigger in the input's look (`min-h-10 rounded-md bg-primary ring-1 ring-primary
-/// shadow-xs px-3.5`, its value text-sm `text-primary` or the placeholder `text-placeholder`, a `text-quaternary`
-/// chevron), opening under it as wide as it the menu surface with a radio row each, a tick by the chosen one. The
-/// trigger's node.
+/// Comma's dropdown in `parent`: a trigger in the input's look (sm `h-7 rounded-sm`, md `h-8 rounded-md`, `bg-primary
+/// ring-1 ring-primary shadow-xs`, its value text-sm `text-primary` or the placeholder `text-placeholder`, a
+/// `text-quaternary` chevron), opening under it as wide as it the menu surface with a radio row each, a tick by the
+/// chosen one. The trigger's node.
 pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String], chosen : signals::Signal[Int], label~ : String = "", placeholder~ : String = "Select", width? : Double, disabled~ : () -> Bool = fn() { false }, size~ : ControlSize = ControlSize::ControlMd) -> view::View {
   let open : signals::Signal[Bool] = signals::signal(false)
-  // (selectRowHeightClassName: the trigger's and every option's height)
-  let row_height = comma_tokens::type_small.line + 2.0 * (if size == ControlSize::ControlSm { comma_tokens::space_md } else { comma_tokens::space_md + comma_tokens::space_xxs })
+  let sm = size == ControlSize::ControlSm
+  let height = if sm { tw(7.0) } else { tw(8.0) }
+  let corner = if sm { comma_tokens::radius_sm } else { comma_tokens::radius_md }
+  // (selectRowHeightClassName: option row height in the popover menu)
+  let row_height = comma_tokens::type_small.line + 2.0 * (if sm { comma_tokens::space_md } else { comma_tokens::space_md + comma_tokens::space_xxs })
   let value = fn() -> String {
     let i = chosen.get()
     if i >= 0 && i < options.length() { options[i] } else { "" }
@@ -852,9 +846,9 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_md))
-    // (select-primitives.tsx selectRowHeightClassName: sm `text-sm line + 2·md`, md `text-sm line + 2·(md + xxs)`;
+    // (aligned with input_node/button_node: sm 28px/radius_sm, md 32px/radius_md;
     // Dropdown.tsx's trigger `ps-[calc(var(--spacing-lg)+var(--spacing-xxs))] pe-2.5` for optical chevron balance)
-    .height(view::Live::Is(Some(row_height)))
+    .height(view::Live::Is(Some(height)))
     .padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, tw(2.5), 0.0)))
     .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
     match width {
@@ -863,7 +857,7 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
     }
     face(
       t,
-      fn() { comma_tokens::radius_md },
+      fn() { corner },
       fn() { let c = colors(); if disabled() { c.bg_disabled } else { c.bg_primary } },
       // (Dropdown.tsx's trigger keeps its `border border-primary` open or not)
       edge=fn() { (comma_tokens::border_width_default, colors().border_primary) },
@@ -1227,34 +1221,4 @@ pub fn dialog_action_node(parent : view::View, label : () -> String, press : () 
   }
   let _ = b.padding(view::Live::Is((tw(3.0), 0.0, tw(3.0), 0.0))).height(view::Live::Is(Some(tw(8.0))))
   b
-}
-
-///|
-/// Menu levels own separate sibling sets so opening a descendant keeps its ancestors open.
-pub fn set_submenu_open(siblings : Array[signals::Signal[Bool]], current : signals::Signal[Bool], open : Bool) -> Unit {
-  cause(fn() {
-    if open && !signals::untracked(fn() { current.get() }) {
-      for other in siblings {
-        if signals::untracked(fn() { other.get() }) { other.set(false) }
-      }
-    }
-    current.set(open)
-  })
-}
-
-///|
-/// The inner panel animates when the pointer leaves the menu. When a sibling
-/// replaces it, unmount the entire branch immediately, including the triggers
-/// that own any deeper floating panels.
-pub fn show_submenu(holder : view::View, siblings : Array[signals::Signal[Bool]], current : signals::Signal[Bool], build : (view::View) -> Unit) -> Unit {
-  let keep = fn() {
-    if current.get() { return true }
-    for other in siblings {
-      if other.get() { return false }
-    }
-    true
-  }
-  holder.show(keep, at_once=true, fn(branch : view::View) -> Unit {
-    branch.show(fn() { current.get() }, leave=comma_tokens::ms_menu_exit, build)
-  })
 }

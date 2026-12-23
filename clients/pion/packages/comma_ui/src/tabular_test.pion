@@ -1,0 +1,35 @@
+import "signals"
+import "ui"
+import "view"
+
+fn assert_tabular_readout(t : ui::Tester, text : String) -> Unit {
+  for d in t.drawn() {
+    if d.words == text {
+      debug_assert(d.words_look.tabular == Some(true), "fixed-width digits for " + text)
+      return
+    }
+  }
+  debug_assert(false, "missing readout: " + text)
+}
+
+test "inbox times, menu shortcuts and slider values opt into tabular digits" {
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = inbox_item_node(p, fn(_) { () }, fn() { "Team" }, fn() { "Update" }, fn() { "45m" }, fn() { false })
+    let _ = inbox_item_node(p, fn(_) { () }, fn() { "Muted" }, fn() { "Update" }, fn() { "9m" }, fn() { false }, time_lead=fn(_) { () })
+    let a = button_node(p, fn() { "More" }, fn() { open.set(true) })
+    menu_node(layer, a, open, fn() { [menu_item("Zoom", fn() { () }, shortcut="⌘1")] })
+  })
+  debug_assert(!ui_theme().tabular, "ordinary text uses proportional digits")
+  assert_tabular_readout(t, "45m")
+  assert_tabular_readout(t, "9m")
+  t.click(view::Role::Button, label="More")
+  t.run_shown(400.0)
+  assert_tabular_readout(t, "⌘1")
+  t.dispose()
+
+  let slider = signal_backed_slider_case(signals::signal(50), [])
+  slider.run_shown(50.0)
+  assert_tabular_readout(slider, "50%")
+  slider.dispose()
+}

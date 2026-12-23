@@ -460,6 +460,124 @@ defmodule SalixAgent.SessionHistoryTest do
              @hits
   end
 
+  test "search skips cold index when hot already fills the page", %{agent: agent, ctx: ctx} do
+    source = state(agent, 300)
+    first = %{hd(source.messages) | content: "onlycold needle 1"}
+    save(%{source | messages: [first | tl(source.messages)]})
+    Worker.index(agent, @session)
+    assert %{indexed: 300, cold: cold} = Hot.state(agent, @session)
+    assert cold > 0
+
+    Process.put(:cold_failure, :unavailable)
+    on_exit(fn -> Process.delete(:cold_failure) end)
+
+    hot_page = search(ctx, %{"query" => "needle", "limit" => 10})
+    assert hot_page["complete"]
+    assert hot_page["has_more"]
+    assert Enum.map(hot_page["results"], & &1["seq"]) == Enum.to_list(300..291//-1)
+
+    cold_miss = search(ctx, %{"query" => "onlycold"})
+    assert cold_miss["reason"] == "cold_index_unavailable"
+
+    Process.delete(:cold_failure)
+    assert [%{"seq" => 1}] = search(ctx, %{"query" => "onlycold"})["results"]
+  end
+
+  test "search bounds single-record multi-part hot scans and resumes without skipping parts", %{
+    agent: agent,
+    ctx: ctx
+  } do
+    wide = "onlyfirstpart " <> String.duplicate("z", 8_192 * 200)
+
+    assert length(Document.documents(%{seq: 2, kind: "message", data: %{"content" => wide}})) >
+             128
+
+    save(%{
+      state(agent, 2)
+      | messages: [
+          %{id: 1, seq: 1, role: "user", content: "small"},
+          %{id: 2, seq: 2, role: "user", content: wide}
+        ]
+    })
+
+    Worker.index(agent, @session)
+    assert %{indexed: 2, cold: 0} = Hot.state(agent, @session)
+
+    with_scan_budget(0)
+    found = pages(&History.search(&1, ctx), %{"query" => "onlyfirstpart", "limit" => 10})
+    assert length(found) >= 2
+    assert hd(found)["results"] == []
+    refute hd(found)["complete"]
+    assert hd(found)["has_more"]
+    assert List.last(found)["complete"]
+
+    hits =
+      found
+      |> Enum.flat_map(& &1["results"])
+      |> Enum.map(&{&1["seq"], &1["part"]})
+
+    assert hits == [{2, 0}]
+  end
+
+  defmodule PagedCold do
+    def transfer(a, s, docs), do: Cold.transfer(a, s, docs)
+
+    def summaries(a, s, kind, terms, ceiling, limit),
+      do: Cold.summaries(a, s, kind, terms, ceiling, limit)
+
+    def search_page(a, s, q, ceiling, before_seq, before_part, limit, _budget_ms) do
+      high = min(ceiling, if(before_part > 0, do: before_seq, else: before_seq - 1))
+
+      if high <= 0 or limit <= 0 do
+        {:ok, [], nil}
+      else
+        low = max(high - 200, 0)
+
+        rows =
+          (Process.get({:cold, a, s}) || [])
+          |> Enum.filter(
+            &(&1["seq"] > low and &1["seq"] <= high and
+                {&1["seq"], &1["part"]} < {before_seq, before_part} and
+                ((is_nil(q) and &1["part"] == 0) or
+                   (is_list(q) and &1["kind"] != "fact" and
+                      Enum.all?(q, fn t -> String.contains?(&1["text"], t) end))))
+          )
+          |> Enum.sort_by(&{&1["seq"], &1["part"]}, :desc)
+          |> Enum.take(limit)
+
+        resume = if length(rows) < limit and low > 0, do: {low + 1, 0}
+        {:ok, rows, resume}
+      end
+    end
+  end
+
+  test "search resumes across budgeted cold search_page windows", %{agent: agent, ctx: ctx} do
+    messages =
+      for seq <- 1..900,
+          do: %{
+            id: seq,
+            seq: seq,
+            role: "user",
+            content: if(seq in [600, 150], do: "coldneedle", else: "hay")
+          }
+
+    save(%{state(agent, 900) | messages: messages})
+    Worker.index(agent, @session)
+    assert %{indexed: 900, cold: cold} = Hot.state(agent, @session)
+    assert cold >= 600
+
+    SystemsRuntime.put_env(:salix_agent, :session_history_cold, PagedCold)
+
+    try do
+      found = pages(&History.search(&1, ctx), %{"query" => "coldneedle", "limit" => 10})
+      assert Enum.any?(found, &(&1["results"] == [] and &1["has_more"] and not &1["complete"]))
+      assert List.last(found)["complete"]
+      assert seqs(found) == [600, 150]
+    after
+      SystemsRuntime.put_env(:salix_agent, :session_history_cold, Cold)
+    end
+  end
+
   test "an oversized cold prefix parks transfer without blocking new canonical indexing", %{
     agent: agent,
     ctx: ctx
@@ -898,6 +1016,43 @@ defmodule SalixAgent.SessionHistoryTest do
     restore_placement(nil)
     assert [:ok] = discover_and_visit(agent)
     assert %{indexed: 40, target: 40} = Hot.state(agent, @session)
+  end
+
+  test "snapshot reads a consistent view without waiting on the history row lock", %{
+    agent: agent
+  } do
+    save(state(agent, 40))
+    assert :ok = Worker.index(agent, @session)
+    assert %{indexed: 40, target: 40, cold: 0} = Hot.state(agent, @session)
+
+    {:error, outcome} =
+      Repo.transaction(fn ->
+        Repo.query!(
+          "SELECT indexed_through FROM agent_session_history_states WHERE agent_id=$1 AND session_id=$2 FOR UPDATE",
+          [agent, @session]
+        )
+
+        Repo.query!(
+          "DELETE FROM agent_session_history_documents WHERE agent_id=$1 AND session_id=$2",
+          [agent, @session]
+        )
+
+        Repo.query!(
+          "UPDATE agent_session_history_states SET cold_through=40 WHERE agent_id=$1 AND session_id=$2",
+          [agent, @session]
+        )
+
+        result =
+          SystemsRuntime.Task.async(fn ->
+            Hot.snapshot(agent, @session, nil, 40, 41, 0, 50)
+          end)
+          |> settled_await()
+
+        Repo.rollback(result)
+      end)
+
+    assert {:ok, {%{indexed: 40, cold: 0}, rows, nil}} = outcome
+    assert rows != []
   end
 
   test "a visit with nothing to index or hand off does not wait on the history row", %{

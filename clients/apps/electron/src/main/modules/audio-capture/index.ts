@@ -24,7 +24,13 @@ import {
 } from "./native-audio";
 import { frameLevel, repairIncompleteWavHeader, WavSink } from "./wav";
 import { mixMono, readWavPcm } from "./mix";
-import type { MicrophoneCapture, MicrophoneSession } from "./microphone";
+import {
+  MicrophoneDeniedError,
+  MicrophoneRestartError,
+  MicrophoneStartAbortedError,
+  type MicrophoneCapture,
+  type MicrophoneSession,
+} from "./microphone";
 import type { AudioCaptureDriveStore, RecordingDriveTarget } from "./drive-recordings";
 import type { RecordingEncoder } from "./encoder";
 
@@ -37,6 +43,9 @@ const LEVEL_PUBLISH_INTERVAL_MS = 80;
 const LEVEL_RELEASE = 0.65;
 /** All-zero PCM for this long after start is treated as a missing TCC grant. */
 const SILENCE_SUSPECT_MS = 4_000;
+const MAX_MIC_RECOVERY_ATTEMPTS = 2;
+const MIC_RECOVERY_STABLE_MS = 5_000;
+const MIC_RECOVERY_DELAY_MS = 250;
 /**
  * While macOS has no answer for system audio recording, the grant is read again
  * this often: one in-process query, only during the one recording a device runs,
@@ -80,6 +89,7 @@ type ActiveCapture = {
   ownerUserId: string;
   capped: boolean;
   channels: number;
+  micAbort: AbortController | undefined;
   micLevel: number;
   micPath: string;
   micSession: MicrophoneSession | undefined;
@@ -87,6 +97,10 @@ type ActiveCapture = {
   microphone: AudioCaptureState["microphone"];
   microphoneDeviceId: string | undefined;
   micGeneration: number;
+  micRecoveryAttempts: number;
+  micRecoveryInProgress: boolean;
+  micSessionFirstFrameAtMs: number | undefined;
+  micSessionLastFrameAtMs: number | undefined;
   micTask: Promise<void> | undefined;
   maxDurationMs: number;
   path: string;
@@ -140,6 +154,8 @@ export class AudioCaptureService implements AudioCaptureProvider {
   #starting: Promise<AudioCaptureState> | undefined;
   #startAbort: AbortController | undefined;
   #startCancelled = false;
+  #startStopRequested = false;
+  #startOwnerUserId: string | undefined;
   #cancelling: Promise<AudioCaptureState> | undefined;
   #closed = false;
   #active: ActiveCapture | undefined;
@@ -288,6 +304,8 @@ export class AudioCaptureService implements AudioCaptureProvider {
       throw new Error("A recording is already in progress.");
     }
     this.#startCancelled = false;
+    this.#startStopRequested = false;
+    this.#startOwnerUserId = admission.principalUserId;
     const startAbort = new AbortController();
     this.#startAbort = startAbort;
     const starting = this.#start(
@@ -301,6 +319,8 @@ export class AudioCaptureService implements AudioCaptureProvider {
       return await starting;
     } finally {
       this.#starting = undefined;
+      this.#startStopRequested = false;
+      this.#startOwnerUserId = undefined;
       if (this.#startAbort === startAbort) {
         this.#startAbort = undefined;
       }
@@ -384,6 +404,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
       ownerUserId,
       capped: false,
       channels: tap.channels,
+      micAbort: undefined,
       micLevel: 0,
       micPath: path.replace(/\.wav$/, ".mic.wav"),
       micSession: undefined,
@@ -391,6 +412,10 @@ export class AudioCaptureService implements AudioCaptureProvider {
       microphone: "off",
       microphoneDeviceId: undefined,
       micGeneration: 0,
+      micRecoveryAttempts: 0,
+      micRecoveryInProgress: false,
+      micSessionFirstFrameAtMs: undefined,
+      micSessionLastFrameAtMs: undefined,
       micTask: undefined,
       maxDurationMs: input.maxDurationMs ?? DEFAULT_MAX_DURATION_MS,
       path,
@@ -429,7 +454,9 @@ export class AudioCaptureService implements AudioCaptureProvider {
       capture.sink = sink;
       const pending = capture.pending.splice(0, capture.pending.length);
       for (const frames of pending) this.#ingest(capture, frames);
-      if (input.microphone) await this.#changeMicrophone(capture, "default");
+      if (input.microphone && !this.#startCancelled && !this.#startStopRequested) {
+        await this.#changeMicrophone(capture, "default");
+      }
       if (!this.#startCancelled) this.#publish({ status: "recording" });
     } catch (error) {
       await this.#teardown(capture);
@@ -446,6 +473,12 @@ export class AudioCaptureService implements AudioCaptureProvider {
     afterSaved = this.#onSaved
   ): Promise<AudioCaptureStopResult> {
     const admission = getCurrentNativeSessionAdmission();
+    if (this.#starting && this.#startOwnerUserId === admission.principalUserId) {
+      this.#startStopRequested = true;
+    }
+    if (this.#active && this.#active.ownerUserId === admission.principalUserId) {
+      this.#active.micAbort?.abort();
+    }
     // Stop and close preserve captured audio; cancel discards it.
     await this.#starting?.catch(() => undefined);
     const capture = this.#active;
@@ -629,18 +662,46 @@ export class AudioCaptureService implements AudioCaptureProvider {
    * otherwise the offset would accumulate across pauses and the mix would
    * drift. Both sinks share one input and one output rate.
    */
-  #alignTracks(capture: ActiveCapture) {
+  #alignTracks(capture: ActiveCapture, pendingMicInputFrames = 0) {
     const system = capture.sink;
     const mic = capture.micSink;
     if (!system || !mic) return;
-    const deltaSamples = system.byteLength / 2 - mic.byteLength / 2;
+    const pendingOutputSamples =
+      pendingMicInputFrames > 0
+        ? Math.round(
+            (pendingMicInputFrames * system.outputSampleRate) / capture.sampleRate
+          )
+        : 0;
+    const deltaSamples =
+      system.byteLength / 2 - pendingOutputSamples - mic.byteLength / 2;
     if (deltaSamples === 0) return;
     const frames = Math.round(
       (Math.abs(deltaSamples) * capture.sampleRate) / system.outputSampleRate
     );
     if (frames <= 0) return;
     if (deltaSamples > 0) mic.write(new Float32Array(frames));
-    else system.write(new Float32Array(frames * capture.channels));
+    else if (pendingMicInputFrames === 0)
+      system.write(new Float32Array(frames * capture.channels));
+  }
+
+  #monotonicNowMs() {
+    return this.#clock.monotonicNowMs?.() ?? this.#clock.now();
+  }
+
+  #waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(new MicrophoneStartAbortedError());
+    if (ms <= 0) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        cancelTimer();
+        reject(new MicrophoneStartAbortedError());
+      };
+      const cancelTimer = this.#clock.setTimer(ms, () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      });
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   /**
@@ -664,6 +725,8 @@ export class AudioCaptureService implements AudioCaptureProvider {
 
   async #teardownPreservingAudio(capture: ActiveCapture) {
     capture.micGeneration += 1;
+    capture.micAbort?.abort();
+    capture.micAbort = undefined;
     capture.micLevel = 0;
     const micSession = capture.micSession;
     capture.micSession = undefined;
@@ -695,30 +758,106 @@ export class AudioCaptureService implements AudioCaptureProvider {
       throw new Error("No recording is available to change.");
     if (capture.ownerUserId !== admission.principalUserId)
       throw new Error("Sign in to the account that started this recording.");
-    if (capture.micTask) throw new Error("The microphone is still changing.");
+    if (capture.micTask) {
+      if (!capture.micRecoveryInProgress) {
+        throw new Error("The microphone is still changing.");
+      }
+      // A manual device pick always preempts an in-flight background recovery.
+      capture.micRecoveryInProgress = false;
+      capture.micGeneration += 1;
+      capture.micAbort?.abort();
+      this.#publish({});
+      await capture.micTask.catch(() => undefined);
+      if (capture.stopped || this.#active !== capture) {
+        throw new Error("No recording is available to change.");
+      }
+    }
+    capture.micRecoveryAttempts = 0;
     await this.#changeMicrophone(capture, input.deviceId);
     return this.#snapshot();
   }
 
   /** One transition: retire callbacks before stopping the helper. */
-  #changeMicrophone(capture: ActiveCapture, deviceId: string | null): Promise<void> {
-    const task = this.#replaceMicrophone(capture, deviceId);
+  #changeMicrophone(
+    capture: ActiveCapture,
+    deviceId: string | null,
+    options?: {
+      delayMs?: number;
+      forceDirect?: boolean;
+      isRecovery?: boolean;
+    }
+  ): Promise<void> {
+    const isRecovery = options?.isRecovery ?? false;
+    capture.micRecoveryInProgress = isRecovery;
+    const task = this.#replaceMicrophone(capture, deviceId, options);
     capture.micTask = task;
     this.#publish({});
     return task.finally(() => {
-      capture.micTask = undefined;
+      if (capture.micTask === task) {
+        capture.micTask = undefined;
+        capture.micRecoveryInProgress = false;
+      }
       if (this.#active === capture) this.#publish({});
     });
   }
 
-  async #replaceMicrophone(capture: ActiveCapture, deviceId: string | null) {
+  #tryScheduleMicRecovery(
+    capture: ActiveCapture,
+    deviceId: string,
+    error: MicrophoneRestartError,
+    alreadyForcedDirect: boolean
+  ): boolean {
+    if (error.mode === "direct") {
+      if (alreadyForcedDirect) return false;
+      void this.#changeMicrophone(capture, deviceId, {
+        forceDirect: true,
+        isRecovery: true,
+      });
+      return true;
+    }
+    const firstFrameAt = capture.micSessionFirstFrameAtMs;
+    const lastFrameAt = capture.micSessionLastFrameAtMs;
+    capture.micSessionFirstFrameAtMs = undefined;
+    capture.micSessionLastFrameAtMs = undefined;
+    if (
+      firstFrameAt !== undefined &&
+      lastFrameAt !== undefined &&
+      lastFrameAt - firstFrameAt >= MIC_RECOVERY_STABLE_MS
+    ) {
+      capture.micRecoveryAttempts = 0;
+    }
+    if (capture.micRecoveryAttempts >= MAX_MIC_RECOVERY_ATTEMPTS) {
+      return false;
+    }
+    capture.micRecoveryAttempts += 1;
+    void this.#changeMicrophone(capture, deviceId, {
+      delayMs: MIC_RECOVERY_DELAY_MS,
+      forceDirect: true,
+      isRecovery: true,
+    });
+    return true;
+  }
+
+  async #replaceMicrophone(
+    capture: ActiveCapture,
+    deviceId: string | null,
+    options?: {
+      delayMs?: number;
+      forceDirect?: boolean;
+      isRecovery?: boolean;
+    }
+  ): Promise<void> {
     const generation = ++capture.micGeneration;
+    capture.micAbort?.abort();
+    capture.micAbort = undefined;
     capture.microphone = "off";
     capture.micLevel = 0;
+    capture.micSessionFirstFrameAtMs = undefined;
+    capture.micSessionLastFrameAtMs = undefined;
     const previous = capture.micSession;
     capture.micSession = undefined;
     await previous?.stop();
-    if (capture.stopped) return;
+    if (capture.stopped || capture.micGeneration !== generation) return;
     if (deviceId === null) {
       capture.microphoneDeviceId = undefined;
       return;
@@ -728,6 +867,8 @@ export class AudioCaptureService implements AudioCaptureProvider {
       capture.microphone = "unavailable";
       return;
     }
+    const forceDirect = options?.forceDirect ?? false;
+    const isRecovery = options?.isRecovery ?? false;
     try {
       // Append to the same mic track across device changes; earlier speech is retained.
       capture.micSink ??= await WavSink.open({
@@ -735,54 +876,146 @@ export class AudioCaptureService implements AudioCaptureProvider {
         path: capture.micPath,
         sampleRate: capture.sampleRate,
       });
-      if (capture.stopped) return;
+      if (
+        capture.stopped ||
+        this.#startStopRequested ||
+        capture.micGeneration !== generation
+      ) {
+        return;
+      }
+      const micAbort = new AbortController();
+      capture.micAbort = micAbort;
       let accepting = false;
+      const pendingSessionFrames: Float32Array[] = [];
       let failed: Error | undefined;
-      const session = await microphone.start({
-        deviceId,
-        sampleRate: capture.sampleRate,
-        onError: (error) => {
-          if (capture.stopped || capture.micGeneration !== generation) return;
-          accepting = false;
-          failed = error;
-          capture.microphone = "unavailable";
-          if (this.#active === capture)
-            this.#publish({
-              reason: `Microphone stopped: ${error.message}`.slice(0, 200),
-            });
-        },
-        onFrames: (frames) => {
+      let session: MicrophoneSession | undefined;
+      try {
+        if (options?.delayMs && options.delayMs > 0) {
+          await this.#waitAbortable(options.delayMs, micAbort.signal);
           if (
-            !accepting ||
             capture.stopped ||
-            capture.paused ||
+            this.#startStopRequested ||
             capture.micGeneration !== generation
-          )
+          ) {
             return;
-          capture.micSink?.write(frames);
-          capture.micLevel = Math.max(
-            frameLevel(frames),
-            capture.micLevel * LEVEL_RELEASE
-          );
-        },
-      });
+          }
+        }
+        session = await microphone.start({
+          deviceId,
+          ...(forceDirect ? { forceDirect: true } : {}),
+          sampleRate: capture.sampleRate,
+          signal: micAbort.signal,
+          onError: (error) => {
+            if (capture.stopped || capture.micGeneration !== generation) return;
+            accepting = false;
+            failed = error;
+            if (
+              error instanceof MicrophoneRestartError &&
+              this.#active === capture &&
+              session !== undefined &&
+              capture.micSession === session &&
+              this.#tryScheduleMicRecovery(capture, deviceId, error, forceDirect)
+            ) {
+              return;
+            }
+            capture.microphone = "unavailable";
+            if (this.#active === capture)
+              this.#publish({
+                reason: `Microphone stopped: ${error.message}`.slice(0, 200),
+              });
+          },
+          onFrames: (frames) => {
+            if (capture.stopped || capture.micGeneration !== generation) return;
+            if (!accepting) {
+              // Buffer first-chunk frames delivered between `ready` and promise
+              // continuation so Process B's opening audio is never dropped.
+              if (!capture.paused) pendingSessionFrames.push(frames);
+              return;
+            }
+            if (capture.paused) return;
+            if (frames.length > 0) {
+              const now = this.#monotonicNowMs();
+              capture.micSessionFirstFrameAtMs ??= now;
+              capture.micSessionLastFrameAtMs = now;
+            }
+            capture.micSink?.write(frames);
+            capture.micLevel = Math.max(
+              frameLevel(frames),
+              capture.micLevel * LEVEL_RELEASE
+            );
+          },
+        });
+      } finally {
+        if (capture.micAbort === micAbort) capture.micAbort = undefined;
+      }
       // Stop/cancel may have won while the helper was opening. Never revive it.
       if (capture.stopped || capture.micGeneration !== generation) {
         await session.stop();
         return;
       }
+      const flushPendingFrames = () => {
+        const pending = pendingSessionFrames.splice(0, pendingSessionFrames.length);
+        const pendingSamples = pending.reduce((sum, chunk) => sum + chunk.length, 0);
+        this.#alignTracks(capture, pendingSamples);
+        if (capture.paused) return;
+        for (const frames of pending) {
+          if (frames.length > 0) {
+            const now = this.#monotonicNowMs();
+            capture.micSessionFirstFrameAtMs ??= now;
+            capture.micSessionLastFrameAtMs = now;
+          }
+          capture.micSink?.write(frames);
+          capture.micLevel = Math.max(
+            frameLevel(frames),
+            capture.micLevel * LEVEL_RELEASE
+          );
+        }
+      };
       if (failed) {
+        if (
+          failed instanceof MicrophoneRestartError &&
+          pendingSessionFrames.length > 0
+        ) {
+          flushPendingFrames();
+        }
         await session.stop();
+        if (
+          failed instanceof MicrophoneRestartError &&
+          this.#active === capture &&
+          this.#tryScheduleMicRecovery(capture, deviceId, failed, forceDirect)
+        ) {
+          return;
+        }
         throw failed;
       }
-      this.#alignTracks(capture);
+      flushPendingFrames();
       capture.micSession = session;
       capture.microphoneDeviceId = deviceId;
       capture.microphone = "on";
       accepting = true;
       this.#publish({ reason: undefined });
     } catch (error) {
-      if (capture.stopped || this.#active !== capture) return;
+      if (
+        capture.stopped ||
+        capture.micGeneration !== generation ||
+        this.#active !== capture ||
+        error instanceof MicrophoneStartAbortedError
+      ) {
+        return;
+      }
+      if (
+        isRecovery &&
+        !(error instanceof MicrophoneDeniedError) &&
+        capture.micRecoveryAttempts < MAX_MIC_RECOVERY_ATTEMPTS
+      ) {
+        capture.micRecoveryAttempts += 1;
+        await this.#replaceMicrophone(capture, deviceId, {
+          delayMs: MIC_RECOVERY_DELAY_MS * 2,
+          forceDirect: true,
+          isRecovery: true,
+        });
+        return;
+      }
       capture.microphone = "unavailable";
       this.#publish({
         reason: `Microphone unavailable: ${describeError(error)}`.slice(0, 200),
@@ -875,6 +1108,8 @@ export class AudioCaptureService implements AudioCaptureProvider {
   }
 
   #stopTap(capture: ActiveCapture) {
+    capture.micAbort?.abort();
+    capture.micAbort = undefined;
     if (capture.stopped) return;
     capture.stopped = true;
     try {
@@ -971,7 +1206,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
           ? Math.max(this.#level, capture?.micLevel ?? 0)
           : 0,
       microphone: capture?.microphone ?? "off",
-      microphoneChanging: Boolean(capture?.micTask),
+      microphoneChanging: Boolean(capture?.micTask && !capture.micRecoveryInProgress),
       ...(capture?.microphoneDeviceId
         ? { microphoneDeviceId: capture.microphoneDeviceId }
         : {}),

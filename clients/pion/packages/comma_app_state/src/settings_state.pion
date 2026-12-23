@@ -1287,8 +1287,6 @@ pub enum SettingsDialog {
   RemoveProfileConfirm(String)
   // Over a local model server's page (`removingLocalModel`): its removal asked again (the runtime).
   RemoveLocalModelConfirm(String)
-  NewLabel
-  EditLabel(String)
   AddDevice
   // Add device › Comma device: its Bluetooth setup (device_setup.pion).
   SetUpCommaDevice
@@ -1943,7 +1941,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
         // (a picture sent: the crop closes, the row shows it at once)
         SettingsCmd::UploadAvatar(_, _, _) => self.settings_dialog.set(SettingsDialog::NoDialog)
         // (a dialog that sent what it asked closes; AddProfile waits for server settlement so errors stay visible)
-        SettingsCmd::SaveName(_) | SettingsCmd::CreateLabel(_, _, _) | SettingsCmd::UpdateLabel(_, _, _, _) | SettingsCmd::SendRequest(_, _, _) =>
+        SettingsCmd::SaveName(_) | SettingsCmd::SendRequest(_, _, _) =>
           self.settings_dialog.set(SettingsDialog::NoDialog)
         SettingsCmd::ArchiveTask(id) =>
           match f.failed {
@@ -2489,12 +2487,12 @@ pub fn AppModel::quick_cua_shortcut(self : AppModel) -> String {
 pub let quick_cua_pref : String = "quickControlComputerEnabled"
 
 ///|
-/// Quick Control Computer engine (defaults to `skydive` on Windows and `live_control` elsewhere).
+/// Quick Control Computer engine (defaults to `skydive`).
 pub let quick_cua_engine_pref : String = "quickControlComputerEngine"
 
 pub fn AppModel::quick_cua_engine(self : AppModel) -> String {
   let saved = self.pref(quick_cua_engine_pref, "")
-  if saved == "skydive" || saved == "live_control" { saved } else if self.platform == Platform::Windows { "skydive" } else { "live_control" }
+  if saved == "live_control" { saved } else { "skydive" }
 }
 
 ///|

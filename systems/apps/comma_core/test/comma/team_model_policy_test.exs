@@ -91,4 +91,71 @@ defmodule Comma.TeamModelPolicyTest do
     assert [%{"id" => "m-paid", "requires_allow_paid" => true}] =
              TeamModelPolicy.model_filter(@policy).(servable)
   end
+
+  test "task_choice matches explicit allow_paid, rejects non-booleans, and ignores platform defaults" do
+    restricted = %{
+      "default_task_model" => %{"kind" => "platform", "tier" => "worker", "model" => "gpt-5.2"},
+      "allowed_models" => [
+        %{"kind" => "catalog", "model" => "gpt-5.2", "reasoning_effort" => "high"}
+      ]
+    }
+
+    assert {:ok,
+            %{
+              "kind" => "catalog",
+              "model" => "gpt-5.2",
+              "reasoning_effort" => "high",
+              "allow_paid" => false
+            }} =
+             TeamModelPolicy.task_choice(restricted, %{
+               "kind" => "catalog",
+               "model" => "gpt-5.2",
+               "allow_paid" => false
+             })
+
+    assert {:error, :model_not_allowed_by_org} =
+             TeamModelPolicy.task_choice(restricted, %{
+               "kind" => "catalog",
+               "model" => "gpt-5.2",
+               "allow_paid" => true
+             })
+
+    for bad <- [nil, "false", 1] do
+      assert {:error, :invalid_model_configuration} =
+               TeamModelPolicy.task_choice(restricted, %{
+                 "kind" => "catalog",
+                 "model" => "gpt-5.2",
+                 "allow_paid" => bad
+               })
+    end
+
+    unrestricted = %{
+      "allowed_models" => [],
+      "default_task_model" => %{
+        "kind" => "catalog",
+        "model" => "gpt-5.2",
+        "reasoning_effort" => "high"
+      }
+    }
+
+    assert {:ok,
+            %{
+              "kind" => "catalog",
+              "model" => "gpt-5.2",
+              "reasoning_effort" => "high",
+              "allow_paid" => false
+            }} =
+             TeamModelPolicy.task_choice(unrestricted, %{
+               "kind" => "catalog",
+               "model" => "gpt-5.2",
+               "allow_paid" => false
+             })
+
+    assert {:ok, %{"kind" => "catalog", "model" => "gpt-5.2", "allow_paid" => true}} =
+             TeamModelPolicy.task_choice(unrestricted, %{
+               "kind" => "catalog",
+               "model" => "gpt-5.2",
+               "allow_paid" => true
+             })
+  end
 end

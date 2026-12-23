@@ -426,7 +426,7 @@ test "session_history: the card's history refused for good (403) keeps saying so
   debug_assert(h.stream_accept(a_path, 403, "{}"), "refused")
   debug_assert(h.respond("GET", page, 200, "{\"conversation_id\":\"c1\",\"participant_id\":\"pa\",\"records\":[{\"id\":\"9\",\"kind\":\"user\",\"input_text\":\"x\",\"timestamp_ms\":1720000009000,\"content\":\"x\"}],\"has_more\":false,\"next_before\":null}"), "the page, late")
   match h.core.computer_use_history() {
-    Some(v) => debug_assert(v.stream_status == "closed" && v.error == "forbidden" && v.records.length() == 0, "still refused: \{v.stream_status} \{v.error} \{v.records.length()}")
+    Some(v) => debug_assert(v.stream_status == "closed" && !v.loading && v.error == "forbidden" && v.records.length() == 0, "still refused: \{v.stream_status} \{v.loading} \{v.error} \{v.records.length()}")
     None => debug_assert(false, "view")
   }
   h.advance(30000L)
@@ -455,4 +455,135 @@ test "session_history: beside the panel's, the card's stream that failed opens a
   h.cmd(CoreCmd::SignOut)
   h.advance(30000L)
   debug_assert(!h.stream_open(a_path) && !h.stream_open(b_path) && h.core.computer_use_history() is None && h.core.session_history() is None, "both gone")
+}
+
+test "session_history: preview slot is independent from panel and computer-use card; clear, workspace switch and sign-out stop it" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let cu_path = "/v1/comma/groups/g1/conversations/c1/participants/pa/history/events"
+  let panel_path = "/v1/comma/groups/g1/conversations/c1/participants/pb/history/events"
+  let prev_path = "/v1/comma/groups/g1/conversations/c1/participants/pc/history/events"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "pa")))
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "pb", None)))
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
+  debug_assert(h.stream_open(cu_path) && h.stream_open(panel_path) && h.stream_open(prev_path), "all three streams open")
+  debug_assert(h.stream_accept(prev_path, 200, ""), "preview accepted")
+  let frame = "{\"conversation_id\":\"c1\",\"participant_id\":\"pc\",\"records\":[{\"id\":\"31\",\"kind\":\"user\",\"input_text\":\"hi\",\"timestamp_ms\":1720000005000,\"content\":\"hi\"}],\"live_records\":[],\"server_time_ms\":1720000007000,\"phase\":\"update\",\"checkpoint\":null}"
+  debug_assert(h.stream_push(prev_path, "event: history\ndata: " + frame + "\n\n"), "preview frame")
+  match (h.core.computer_use_history(), h.core.session_history(), h.core.session_history_preview()) {
+    (Some(a), Some(b), Some(c)) =>
+      debug_assert(a.participant == "pa" && a.records.length() == 0 && b.participant == "pb" && b.records.length() == 0 && c.participant == "pc" && c.records.length() == 1 && c.stream_status == "live", "isolated preview view")
+    _ => debug_assert(false, "all three views present")
+  }
+  // Closing preview stops only preview stream; panel and CU stay open.
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistoryPreview))
+  debug_assert(!h.stream_open(prev_path) && h.core.session_history_preview() is None && h.stream_open(panel_path) && h.stream_open(cu_path), "preview closed without disturbing panel or CU")
+  // Workspace switch clears preview and closes its stream.
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
+  debug_assert(h.stream_open(prev_path), "preview reopened")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.advance(30000L)
+  debug_assert(!h.stream_open(prev_path) && h.core.session_history_preview() is None, "workspace switch cleared preview")
+  // Sign-out clears preview and closes its stream.
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
+  debug_assert(h.stream_open(prev_path), "preview reopened before sign-out")
+  h.cmd(CoreCmd::SignOut)
+  h.advance(30000L)
+  debug_assert(!h.stream_open(prev_path) && h.core.session_history_preview() is None, "sign-out cleared preview")
+}
+
+test "session_history: preview slot reconnects via encoded timer gen and 403 ignores late pages" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let panel_path = "/v1/comma/groups/g1/conversations/c1/participants/pb/history/events"
+  let prev_path = "/v1/comma/groups/g1/conversations/c1/participants/pc/history/events"
+  let prev_page = "/v1/comma/groups/g1/conversations/c1/participants/pc/history?limit=3"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "pb", None)))
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
+  debug_assert(h.stream_accept(panel_path, 200, "") && h.stream_accept(prev_path, 503, "{}"), "panel live, preview failed")
+  match h.core.session_history_preview() {
+    Some(v) => debug_assert(v.stream_status == "reconnecting", "preview reconnecting")
+    None => debug_assert(false, "preview view")
+  }
+  h.advance(1000L)
+  debug_assert(h.stream_open(prev_path) && h.stream_open(panel_path), "preview reconnected without disturbing panel")
+  // Refused with 403: late 200 page must not overwrite forbidden status or records.
+  debug_assert(h.stream_accept(prev_path, 403, "{}"), "preview refused")
+  debug_assert(h.respond("GET", prev_page, 200, "{\"conversation_id\":\"c1\",\"participant_id\":\"pc\",\"records\":[{\"id\":\"9\",\"kind\":\"user\",\"input_text\":\"x\",\"timestamp_ms\":1720000009000,\"content\":\"x\"}],\"has_more\":false,\"next_before\":null}"), "late page")
+  match h.core.session_history_preview() {
+    Some(v) => debug_assert(v.stream_status == "closed" && !v.loading && v.error == "forbidden" && v.records.length() == 0, "forbidden kept and not loading: \{v.stream_status} \{v.loading} \{v.error}")
+    None => debug_assert(false, "preview view")
+  }
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistoryPreview))
+  h.advance(30000L)
+  debug_assert(!h.stream_open(prev_path) && h.core.session_history_preview() is None, "no reconnect timer after clear")
+}
+
+test "session_history: GET 403 closes active SSE stream, cancels reconnect timer, and sets closed/forbidden" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let prev_path = "/v1/comma/groups/g1/conversations/c1/participants/pc/history/events"
+  let prev_page = "/v1/comma/groups/g1/conversations/c1/participants/pc/history?limit=3"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
+  debug_assert(h.stream_accept(prev_path, 200, ""), "stream accepted")
+  debug_assert(h.respond("GET", prev_page, 403, "{}"), "GET 403")
+  match h.core.session_history_preview() {
+    Some(v) => debug_assert(v.stream_status == "closed" && !v.loading && v.error == "forbidden", "GET 403 closed stream and set forbidden: \{v.stream_status} \{v.loading} \{v.error}")
+    None => debug_assert(false, "preview view")
+  }
+  debug_assert(!h.stream_open(prev_path), "SSE stream closed on GET 403")
+  h.advance(30000L)
+  debug_assert(!h.stream_open(prev_path), "SSE stream stays closed after GET 403")
+  // Also cover GET 403 while SSE is waiting on reconnect backoff.
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistoryPreview))
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
+  debug_assert(h.stream_accept(prev_path, 503, "{}"), "stream 503 starts backoff")
+  debug_assert(h.respond("GET", prev_page, 403, "{}"), "GET 403 during backoff")
+  debug_assert(!h.stream_open(prev_path), "stream closed during backoff")
+  h.advance(30000L)
+  debug_assert(!h.stream_open(prev_path), "backoff timer cancelled by GET 403")
+}
+
+test "session_history: preview slot fetches limit=3 and keeps trailing 180s snapshot in recent_records" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let prev_path = "/v1/comma/groups/g1/conversations/c1/participants/pc/history/events"
+  let prev_page = "/v1/comma/groups/g1/conversations/c1/participants/pc/history?limit=3"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
+  let now = 1720000300000L
+  let page_body = "{\"conversation_id\":\"c1\",\"participant_id\":\"pc\",\"records\":[{\"id\":\"3\",\"kind\":\"user\",\"input_text\":\"p3\",\"timestamp_ms\":1720000240000,\"content\":\"p3\"},{\"id\":\"4\",\"kind\":\"user\",\"input_text\":\"p4\",\"timestamp_ms\":1720000260000,\"content\":\"p4\"},{\"id\":\"5\",\"kind\":\"user\",\"input_text\":\"p5\",\"timestamp_ms\":1720000280000,\"content\":\"p5\"}],\"has_more\":true,\"next_before\":\"3\"}"
+  debug_assert(h.respond("GET", prev_page, 200, page_body), "preview limit=3 page")
+  debug_assert(h.stream_accept(prev_path, 200, ""), "preview stream accepted")
+  // Snapshot includes old record 0 (>180s ago) plus 1..5 inside 180s window (<= ledger_head "5").
+  let snap = "{\"conversation_id\":\"c1\",\"participant_id\":\"pc\",\"records\":[{\"id\":\"0\",\"kind\":\"user\",\"input_text\":\"too-old\",\"timestamp_ms\":1720000050000,\"content\":\"too-old\"},{\"id\":\"1\",\"kind\":\"user\",\"input_text\":\"r1\",\"timestamp_ms\":1720000180000,\"content\":\"r1\"},{\"id\":\"2\",\"kind\":\"user\",\"input_text\":\"r2\",\"timestamp_ms\":1720000210000,\"content\":\"r2\"},{\"id\":\"3\",\"kind\":\"user\",\"input_text\":\"p3\",\"timestamp_ms\":1720000240000,\"content\":\"p3\"},{\"id\":\"4\",\"kind\":\"user\",\"input_text\":\"p4\",\"timestamp_ms\":1720000260000,\"content\":\"p4\"},{\"id\":\"5\",\"kind\":\"user\",\"input_text\":\"p5\",\"timestamp_ms\":1720000280000,\"content\":\"p5\"}],\"live_records\":[],\"server_time_ms\":" + now.to_string() + ",\"phase\":\"recent\",\"checkpoint\":\"5\"}"
+  debug_assert(h.stream_push(prev_path, "event: history\ndata: " + snap + "\n\n"), "recent snapshot frame")
+  match h.core.session_history_preview() {
+    Some(v) => {
+      debug_assert(v.records.length() == 3, "durable records stay limit=3: \{v.records.length()}")
+      debug_assert(v.recent_records.length() == 5, "recent_records keeps 1..5 and trims 0: \{v.recent_records.length()}")
+      debug_assert(v.recent_records[0].id == "1" && v.recent_records[4].id == "5", "recent_records keeps <= ledger_head")
+    }
+    None => debug_assert(false, "preview view")
+  }
+  // Empty checkpoint preserves recent_records.
+  let chk = "{\"conversation_id\":\"c1\",\"participant_id\":\"pc\",\"records\":[],\"live_records\":[],\"server_time_ms\":" + now.to_string() + ",\"phase\":\"checkpoint\",\"checkpoint\":\"5\"}"
+  debug_assert(h.stream_push(prev_path, "event: history\ndata: " + chk + "\n\n"), "checkpoint frame")
+  match h.core.session_history_preview() {
+    Some(v) => debug_assert(v.recent_records.length() == 5, "empty checkpoint preserves recent_records")
+    None => debug_assert(false, "preview view")
+  }
+  // Update frame merges record 6 and trims record 1 once server_time_ms advances past 1 + 180s.
+  let upd = "{\"conversation_id\":\"c1\",\"participant_id\":\"pc\",\"records\":[{\"id\":\"6\",\"kind\":\"user\",\"input_text\":\"r6\",\"timestamp_ms\":1720000370000,\"content\":\"r6\"}],\"live_records\":[],\"server_time_ms\":1720000370000,\"phase\":\"update\",\"checkpoint\":null}"
+  debug_assert(h.stream_push(prev_path, "event: history\ndata: " + upd + "\n\n"), "update frame")
+  match h.core.session_history_preview() {
+    Some(v) => {
+      debug_assert(v.records.length() == 4, "durable records got update 6")
+      debug_assert(v.recent_records.length() == 5 && v.recent_records[0].id == "2" && v.recent_records[4].id == "6", "recent_records merged 6 and trimmed 1: \{v.recent_records.length()}")
+    }
+    None => debug_assert(false, "preview view")
+  }
 }

@@ -1,0 +1,92 @@
+import "comma_app"
+import "comma_mesh"
+import "json"
+import "view"
+import "signals"
+
+fn screen_log_string(j : json::Json, key : String, limit : Int) -> Option[String] {
+  match j.get(key) { Some(json::Json::Str(x)) if x.length() <= limit => Some(x); _ => None }
+}
+
+fn screen_log_line(j : json::Json) -> Option[comma_app::ScreenLogLine] {
+  let seq = match j.get("seq") { Some(json::Json::Int(n)) if n >= 0L => n; _ => return None }
+  let at = match screen_log_string(j, "at", 64) { Some(x) => x; _ => return None }
+  let level = match screen_log_string(j, "level", 32) { Some(x) => x; _ => return None }
+  let app = match screen_log_string(j, "app", 256) { Some(x) => x; _ => return None }
+  let text = match screen_log_string(j, "text", 4096) { Some(x) => x; _ => return None }
+  let pid = match j.get("pid") { Some(json::Json::Int(n)) => "[" + n.to_string() + "]"; None => ""; _ => return None }
+  let crash = match j.get("crash") { Some(json::Json::Bool(b)) => b; None => false; _ => return None }
+  Some(comma_app::ScreenLogLine::{ seq, at, level, app: app + pid, text, crash })
+}
+
+fn screen_log_state(j : json::Json, emit : (comma_app::ScreenLogEvent) -> Unit) -> Unit {
+  let dropped = match j.get("dropped") { Some(json::Json::Int(n)) if n >= 0L => n; None => 0L; _ => return }
+  let lines : Array[comma_app::ScreenLogLine] = []
+  match j.get("lines") {
+    Some(json::Json::Array(xs)) if xs.length() <= 1000 => { for x in xs {
+      match screen_log_line(x) { Some(line) => lines.push(line); None => () }
+    } }
+    None => ()
+    _ => return
+  }
+  match j.get("logs") {
+    Some(filter) => {
+      let mode = screen_log_string(filter, "mode", 3)
+      if mode != Some("all") && mode != Some("app") { return }
+      if filter.get("app") is Some(_) && screen_log_string(filter, "app", 256) is None { return }
+      emit(comma_app::ScreenLogEvent::LogStart)
+    }
+    None => ()
+  }
+  if lines.length() > 0 || dropped > 0L { emit(comma_app::ScreenLogEvent::LogBatch(lines, dropped)) }
+}
+
+// The listing belongs to the device instance. A quiet video or a new
+// video call with no listing yet says nothing about the independent log call.
+fn ScreenView::update_log_instance(self : ScreenView) -> Unit {
+  if !self.touch || self.call < 0 { return }
+  let listed = (self.way.listed)(self.call)
+  let instance = match listed.get("instance") { Some(json::Json::Str(i)) => i; _ => self.bound_instance }
+  match listed.get("capabilities") {
+    Some(c) if c.get("logs") is Some(json::Json::Bool(true)) => self.log_instance.set(instance)
+    Some(c) if c.get("logs") is Some(json::Json::Bool(false)) => self.log_instance.set("")
+    _ => if instance != "" && instance != self.log_instance.untracked() { self.log_instance.set("") }
+  }
+}
+
+fn ScreenView::bind_logs(self : ScreenView, slot : view::View, now : (String) -> comma_app::ScreenNow, tails : comma_app::ScreenLogTails) -> Unit {
+  let way = self.way
+  comma_app::bind_screen_logs(slot, tails, self.device, self.screen, now, fn() {
+    self.log_instance.get()
+  }, fn(instance, mode, emit, ended) {
+    let reader = comma_mesh::ScreenFrameReader::new()
+    let reason = signals::ref_new("")
+    let id = (way.debug)(self.device, self.screen, "logs", [("instance", instance), ("mode", mode)], fn(b : Bytes) {
+      match reader.push(b) {
+        Err(why) => ended(false, why)
+        Ok(frames) => { for frame in frames {
+          if frame.0 != comma_mesh::SCREEN_STATE { continue }
+          match json::parse_bytes(frame.1) {
+            Ok(j) => {
+              reason.v = screen_log_string(j, "ended", 1024).unwrap_or(reason.v)
+              screen_log_state(j, emit)
+            }
+            Err(_) => ended(false, "bad_response")
+          }
+        } }
+      }
+    }, fn(code : String, why : String) {
+      let unsupported = ["http_404", "http_405", "unsupported"].contains(code) || (code == "forbidden" && why.contains("not served"))
+      ended(unsupported, log_end_reason(code, why, reason.v))
+    }, fn(_ : Int64) { () })
+    fn() { (way.close)(id) }
+  })
+}
+
+// The empty reason is a clean EOF. Transport errors can themselves have no message.
+fn log_end_reason(code : String, why : String, reason : String) -> String {
+  if reason != "" && reason != "finished" { reason }
+  else if code == "" { "" }
+  else if why != "" { why }
+  else { code }
+}

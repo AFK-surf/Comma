@@ -49,6 +49,13 @@ export function TaskDetailsPopover(props: TaskDetailsPopoverProps) {
                   props.onRevealActivityStep?.(messageId);
                 })
               }
+              onOpenBrowser={
+                props.onOpenBrowser &&
+                (() => {
+                  close();
+                  props.onOpenBrowser?.();
+                })
+              }
               onOpenCodingChanges={
                 props.onOpenCodingChanges &&
                 ((file) => {

@@ -215,6 +215,7 @@ fn sample_rich_history_feed(conv : String, part : String, has_more~ : Bool = fal
     conversation: conv,
     participant: part,
     records: [r_user, r_asst, r_tool1, r_tool2, r_asst2, r_user2],
+    recent_records: [],
     live_records: [],
     clock_offset_ms: 0L,
     stream_status: "live",

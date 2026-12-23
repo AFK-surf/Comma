@@ -1,0 +1,43 @@
+import "comma_app_state"
+import "comma_ui"
+import "markdown"
+import "ui"
+import "view"
+
+fn assert_digit_style(t : ui::Tester, words : String, tabular : Bool) -> Unit {
+  for d in t.drawn() {
+    if d.words == words {
+      debug_assert((d.words_look.tabular == Some(true)) == tabular, "digit style for " + words)
+      return
+    }
+  }
+  debug_assert(false, "missing text: " + words)
+}
+
+test "Markdown table numbers and the sequence position use tabular digits" {
+  let doc = markdown::parse_document("| Count |\n| --- |\n| 1234 |", markdown::Options::gfm())
+  let t = ui::Tester::tree(fn(root : view::View) {
+    match doc.blocks[0] {
+      markdown::Block::Table(_, head, rows) => { let _ = table_node(root, head, rows) }
+      _ => debug_assert(false, "expected a Markdown table")
+    }
+    let _ = sequence_stepper(root, fn() { (2, 11) }, fn(_) { () })
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(200.0)
+  assert_digit_style(t, "1234", true)
+  assert_digit_style(t, "2 / 11", true)
+  t.dispose()
+}
+
+test "CSV preview uses tabular digits for row numbers and numeric columns only" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let table = csv_parse("Name,Score\nTeam 1,1234\nTeam 2,5678")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    data_table_node(root, m, table, "Scores")
+  }, w=480.0, h=320.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(200.0)
+  assert_digit_style(t, "1", true)
+  assert_digit_style(t, "1234", true)
+  assert_digit_style(t, "Team 1", false)
+  t.dispose()
+}

@@ -11,6 +11,10 @@ defmodule SalixStore.OAuth.Adapters.LarkSuite do
   alias SalixStore.OAuth.Adapter
   alias SalixStore.OAuth.LarkSuite.ScopeCatalog
 
+  @doc "Per-request limits for Feishu and Lark registration and credential checks."
+  def auth_timeouts(receive_ms \\ 5_000),
+    do: [connect_options: [timeout: 2_000], pool_timeout: 1_000, receive_timeout: receive_ms]
+
   @type region :: %{
           provider: String.t(),
           default_env_var: String.t(),
@@ -281,11 +285,10 @@ defmodule SalixStore.OAuth.Adapters.LarkSuite do
            [
              method: method,
              url: url,
-             receive_timeout: 15_000,
              retry: false,
              redirect: false,
              headers: [{"accept", "application/json"}]
-           ] ++ opts
+           ] ++ auth_timeouts() ++ opts
          ) do
       {:ok, %{status: status, body: %{"code" => 0} = body}} when status in 200..299 ->
         {:ok, body}

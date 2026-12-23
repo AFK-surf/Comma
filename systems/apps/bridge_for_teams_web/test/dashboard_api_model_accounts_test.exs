@@ -321,19 +321,38 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
       data = get_data(ctx.conn, path)
       assert data["servable_status"] == "ok"
 
+      listed = SalixAgent.Models.listed()
+
+      [sol_model, luna_model | _] =
+        Enum.filter(
+          listed,
+          &(Map.has_key?(&1["routes"], "codex") and Map.has_key?(&1["routes"], "openrouter"))
+        )
+
+      opus_model =
+        Enum.find(listed, fn model ->
+          Map.has_key?(model["routes"], "openrouter") and
+            not Map.has_key?(model["routes"], "codex") and
+            not Map.has_key?(model["listed_routes"] || %{}, "codex")
+        end) || raise("no listed openrouter-only model found")
+
+      sol_id = sol_model["id"]
+      luna_id = luna_model["id"]
+      opus_id = opus_model["id"]
+
       assert %{"served_by" => "subscription", "plans" => ["codex"], "key_sources" => []} =
-               option.(data, "catalog:gpt-6.1-sol")
+               option.(data, "catalog:#{sol_id}")
 
       # This page uses the local catalog even if remote model discovery fails.
-      assert %{"served_by" => "subscription"} = option.(data, "catalog:gpt-6-luna")
-      assert %{"served_by" => nil} = option.(data, "catalog:claude-opus-5-5")
-      refute option.(data, "catalog:claude-opus-5-5+paid")
+      assert %{"served_by" => "subscription"} = option.(data, "catalog:#{luna_id}")
+      assert %{"served_by" => nil} = option.(data, "catalog:#{opus_id}")
+      refute option.(data, "catalog:#{opus_id}+paid")
       refute option.(data, "catalog:claude-opus-4-8")
       refute option.(data, "catalog:gpt-5.6-sol")
 
       # A subscription serves a pay-per-use choice of its model with no key:
       # it runs there first, so the page does not call it unserved.
-      sol = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "allow_paid" => true}
+      sol = %{"kind" => "catalog", "model" => sol_id, "allow_paid" => true}
 
       refute data["pay_per_use_fallback"]
 
@@ -366,18 +385,18 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
 
       # Pay-per-use is a choice of its own, naming the keys that may serve it.
       data = get_data(ctx.conn, path)
-      refute option.(data, "catalog:claude-opus-5-5")
+      refute option.(data, "catalog:#{opus_id}")
 
       assert %{
                "served_by" => "api_key",
                "key_sources" => ["OpenRouter"],
                "choice" => %{"allow_paid" => true} = paid
-             } = option.(data, "catalog:claude-opus-5-5+paid")
+             } = option.(data, "catalog:#{opus_id}+paid")
 
       assert %{"served_by" => "subscription", "key_sources" => ["OpenRouter"]} =
-               option.(data, "catalog:gpt-6.1-sol")
+               option.(data, "catalog:#{sol_id}")
 
-      assert %{"served_by" => "api_key"} = option.(data, "catalog:gpt-6.1-sol+paid")
+      assert %{"served_by" => "api_key"} = option.(data, "catalog:#{sol_id}+paid")
 
       # Allowing it and making it the Worker default lets a Router choose it
       # pay-per-use, the way a Worker can run it.
@@ -387,8 +406,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
         |> json_response(200)
         |> data()
 
-      assert [%{"key" => "catalog:claude-opus-5-5+paid"}] = data["allowed_models"]
-      assert %{"key" => "catalog:claude-opus-5-5+paid"} = data["default_task_model"]
+      paid_key = "catalog:#{opus_id}+paid"
+      assert [%{"key" => ^paid_key}] = data["allowed_models"]
+      assert %{"key" => ^paid_key} = data["default_task_model"]
 
       project = bare_project_fixture(ctx.org, %{name: "Paid"})
       assert {:ok, ^paid} = Models.router_choice(project.id, nil)

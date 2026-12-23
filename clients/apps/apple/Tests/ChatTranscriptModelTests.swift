@@ -412,6 +412,122 @@ final class ChatTranscriptModelTests: XCTestCase {
         XCTAssertEqual(flight.flight.map { String($0.text.characters) }, "/compact")
     }
 
+    /// A flight ends at once when it is cancelled, or when its own id is; another send's id leaves it alone.
+    @MainActor func testCancellingAFlightEndsItAndItsWait() async {
+        let wait = HeldSettle()
+        let controller = OutgoingFlightController(settle: wait.settle)
+        controller.cancel()
+        XCTAssertNil(controller.flight, "Nothing flies, so there is nothing to cancel")
+
+        controller.launch(id: "s1", text: "One", radius: 20)
+        controller.target = CGRect(x: 200, y: 700, width: 120, height: 40)
+        controller.cancel("other")
+        XCTAssertTrue(controller.isFlying("s1"))
+        XCTAssertEqual(controller.target, CGRect(x: 200, y: 700, width: 120, height: 40))
+
+        controller.cancel("s1")
+        XCTAssertNil(controller.flight)
+        XCTAssertNil(controller.target)
+        await until { wait.cancelled == 1 }
+
+        controller.launch(id: "s2", text: "Two", radius: 20)
+        controller.target = .zero
+        controller.cancel()
+        XCTAssertNil(controller.flight)
+        XCTAssertNil(controller.target)
+        await until { wait.cancelled == 2 }
+    }
+
+    /// A second send takes the flight over: the first one's wait ends with it and never ends the second.
+    @MainActor func testASecondLaunchCancelsTheFirstWait() async {
+        let wait = HeldSettle()
+        let controller = OutgoingFlightController(settle: wait.settle)
+        controller.launch(id: "s1", text: "One", radius: 20)
+        controller.launch(id: "s2", text: "Two", radius: 20)
+        await until { wait.cancelled == 1 }
+        XCTAssertTrue(controller.isFlying("s2"))
+
+        await until { wait.waiting == 1 }
+        wait.finish()
+        await until { controller.flight == nil }
+        XCTAssertEqual(wait.cancelled, 1, "The second flight ends on its own once its motion settles")
+    }
+
+    /// A sent row that leaves the transcript mid-flight takes its surface with it.
+    @MainActor func testAFlightEndsWhenItsRowLeaves() async throws {
+        let wait = HeldSettle()
+        let controller = OutgoingFlightController(settle: wait.settle)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        controller.launch(id: "s1", text: "One", radius: 20)
+        let host = UIHostingController(rootView: FlightRow(controller: controller, shown: true))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        await until { controller.target != nil }
+        XCTAssertTrue(controller.isFlying("s1"))
+
+        host.rootView = FlightRow(controller: controller, shown: false)
+        await until { controller.flight == nil }
+        XCTAssertNil(controller.target)
+        await until { wait.cancelled == 1 }
+    }
+
+    /// The reader's own scroll ends the flight at once, with the sent row still on screen; a scroll the app makes,
+    /// and the end of the reader's, leave a flight alone.
+    @MainActor func testTheReadersScrollEndsTheFlightOfARowOnScreen() async throws {
+        let harness = try StoreHarness()
+        await harness.start()
+        let pane = try XCTUnwrap(harness.store.router.pane)
+        let history = (0..<40).map { message("m\($0)", user: false, text: "Line \($0)") }
+        let wait = HeldSettle()
+        let controller = OutgoingFlightController(settle: wait.settle)
+        let scroll = TranscriptScrollProbe()
+        controller.launch(id: "s1", text: "One", radius: 20)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        window.rootViewController = UIHostingController(rootView: FlightTranscript(
+            rows: rows(history, pending: [pending("s1", text: "One")]), pane: pane, store: harness.store,
+            controller: controller, scroll: scroll))
+        window.makeKeyAndVisible()
+        await until { controller.target != nil }
+        let scrollView = try XCTUnwrap(Self.scrollView(in: window))
+
+        // The transcript opens at its end; a scroll asked for before that is lost to the first layout.
+        while !Self.restsAtEnd(scrollView) { await Task.yield() }
+
+        scrollView.setContentOffset(CGPoint(x: 0, y: scrollView.contentOffset.y - 40), animated: true)
+        await until { scroll.phases.contains(.animating) && scroll.phases.last == .idle }
+        XCTAssertTrue(controller.isFlying("s1"), "The app's own scroll leaves the flight alone")
+        XCTAssertNotNil(controller.target)
+
+        // UIKit's report of a finger that starts to drag the transcript.
+        scrollView.delegate?.scrollViewWillBeginDragging?(scrollView)
+        await until { scroll.phases.last == .interacting }
+        XCTAssertNil(controller.flight, "The reader's scroll ends the flight before its motion settles")
+        XCTAssertNil(controller.target)
+        XCTAssertNotNil(scrollView.window, "The transcript is still on screen")
+
+        controller.launch(id: "s1", text: "One", radius: 20)
+        scrollView.delegate?.scrollViewDidEndDragging?(scrollView, willDecelerate: false)
+        await until { scroll.phases.last == .idle }
+        XCTAssertTrue(controller.isFlying("s1"), "The end of the reader's scroll leaves a flight alone")
+    }
+
+    @MainActor private static func restsAtEnd(_ view: UIScrollView) -> Bool {
+        let end = view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height
+        return end > 0 && abs(view.contentOffset.y - end) < 1
+    }
+
+    /// The transcript's own scroll view: the largest one in the window.
+    @MainActor private static func scrollView(in view: UIView) -> UIScrollView? {
+        var found = view.subviews.compactMap(scrollView(in:))
+        if let own = view as? UIScrollView { found.append(own) }
+        return found.max { $0.bounds.height < $1.bounds.height }
+    }
+
     @MainActor func testDynamicUICardPreviewAndTitleDeduplication() {
         XCTAssertNil(DynamicUIChatCard.previewText(for: "   \n\n  "))
         XCTAssertEqual(
@@ -486,6 +602,29 @@ final class ChatTranscriptModelTests: XCTestCase {
             XCTAssertGreaterThan(size.height, 44)
             XCTAssertLessThan(size.height, 140)
         }
+    }
+
+    func testPhoneDynamicUIVersionGating() {
+        func make(_ extra: [String: Any]) -> PhoneDynamicUI? {
+            var dict: [String: Any] = [
+                "contentId": "ui-1",
+                "conversationId": "cnv-1",
+                "messageId": "msg-1",
+                "attachmentIndex": 0,
+                "summary": "Summary",
+            ]
+            for (k, v) in extra { dict[k] = v }
+            return PhoneDynamicUI(dict as NSDictionary)
+        }
+        XCTAssertEqual(make(["version": PhoneDynamicUI.supportedRuntimeLevel])?.isSupported, true)
+        XCTAssertEqual(make(["version": PhoneDynamicUI.supportedRuntimeLevel + 1])?.isSupported, false)
+        XCTAssertEqual(make(["version": 0])?.isSupported, false)
+        XCTAssertEqual(make(["version": 4.5])?.isSupported, false)
+        XCTAssertEqual(make(["version": "4"])?.isSupported, false)
+        XCTAssertEqual(make(["version": true])?.isSupported, false)
+        XCTAssertEqual(make(["version": NSNull()])?.isSupported, false)
+        XCTAssertEqual(make([:])?.version, nil)
+        XCTAssertEqual(make([:])?.isSupported, true)
     }
 
     /// A missing or zero-sized target anchor must skip its connector rather than drawing a line from y = 0
@@ -602,5 +741,57 @@ final class ChatTranscriptModelTests: XCTestCase {
         let a1Line = try XCTUnwrap(lines.first { $0.id == "line:a1" })
         XCTAssertGreaterThanOrEqual(a1Line.path.boundingRect.minY, a1Rect.maxY + 7)
         XCTAssertLessThanOrEqual(a1Line.path.boundingRect.maxY, a2Rect.minY - 7)
+    }
+}
+
+/// A flight's wait that lasts until the test finishes it or the flight cancels it.
+@MainActor @Observable
+private final class HeldSettle {
+    private(set) var waiting = 0
+    private(set) var cancelled = 0
+    @ObservationIgnored private var held: [AsyncStream<Never>.Continuation] = []
+
+    func settle() async throws {
+        let (stream, continuation) = AsyncStream.makeStream(of: Never.self)
+        held.append(continuation)
+        waiting += 1
+        for await _ in stream {}
+        waiting -= 1
+        if Task.isCancelled { cancelled += 1; throw CancellationError() }
+    }
+
+    func finish() { held.forEach { $0.finish() } }
+}
+
+/// The sent row alone in the chat's coordinate space.
+private struct FlightRow: View {
+    let controller: OutgoingFlightController
+    let shown: Bool
+
+    var body: some View {
+        VStack { if shown { OutgoingSlot(controller: controller, id: "s1") { Text(verbatim: "One") } } }
+            .coordinateSpace(.chat)
+    }
+}
+
+/// The phases the transcript's scroll view reports.
+@MainActor @Observable
+private final class TranscriptScrollProbe {
+    var phases: [ScrollPhase] = []
+}
+
+/// The transcript as a conversation mounts it, with a flight under way.
+private struct FlightTranscript: View {
+    let rows: [ChatRow]
+    let pane: ConversationPane
+    let store: CommaStore
+    let controller: OutgoingFlightController
+    let scroll: TranscriptScrollProbe
+
+    var body: some View {
+        ChatTranscriptView(rows: rows, pane: pane, store: store, isTask: false, hasOlderMessages: false,
+                           loadingMore: false, flight: controller, openAttachment: { _, _ in })
+            .onScrollPhaseChange { _, phase in scroll.phases.append(phase) }
+            .coordinateSpace(.chat)
     }
 }

@@ -1,0 +1,564 @@
+// Tasks Feed media strip previews, lazy file hover card, and PR rich link hover card (P-413).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn fmh_png_bytes() -> Bytes {
+  test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A,
+    0x73, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xBC, 0xA3, 0xA1, 0xC1,
+    0xC0, 0xC0, 0xC0, 0xC4, 0x00, 0x06, 0x00, 0x0E, 0xEE, 0x01, 0x30, 0xFE, 0xF9, 0x88, 0x82, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  ])
+}
+
+fn fmh_has_work(fx : Array[comma_app_state::Effect], cmd : comma_app_state::WorkCmd) -> Bool {
+  fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(cmd)))
+}
+
+fn fmh_feed_media(m : comma_app_state::AppModel, key : String, st : comma_app_state::MediaState) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, st))))
+}
+
+fn fmh_feed_folders(m : comma_app_state::AppModel, views : Array[comma_app_state::TaskFilesView]) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Folders(views)))))
+}
+
+fn fmh_cell_xs(t : ui::Tester) -> Array[Double] {
+  let out : Array[Double] = []
+  for d in t.drawn() {
+    if (d.w - 192.0).abs() < 0.5 && (d.h - 144.0).abs() < 0.5 && d.radius > 10.0 && d.alpha > 0.5 {
+      let mut dup = false
+      for x in out {
+        if (x - d.x).abs() < 0.5 { dup = true }
+      }
+      if !dup { out.push(d.x) }
+    }
+  }
+  out
+}
+
+test "Feed P-413: multi-media strip uses 8px gap, direct images load via LoadMedia without ReadFiles, and fallback on refusal" {
+  let media = [
+    comma_app_state::FeedMedia::{ attachment_id: "m1:0", mime_type: "image/png", width: 800, height: 600, filename: "first.png" },
+    comma_app_state::FeedMedia::{ attachment_id: "m1:1", mime_type: "image/png", width: 800, height: 600, filename: "second.png" },
+  ]
+  let (m, fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, media~)])
+  let k0 = feed_media_source_key("g-1", "d", "m1", 0)
+  let k1 = feed_media_source_key("g-1", "d", "m1", 1)
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::LoadMedia(k0)), "direct LoadMedia for first image")
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::LoadMedia(k1)), "direct LoadMedia for second image")
+  debug_assert(!fmh_has_work(fx, comma_app_state::WorkCmd::ReadFiles("d")), "direct attachment_id must not trigger ReadFiles")
+  let xs = fmh_cell_xs(t)
+  debug_assert(xs.length() == 2, "two 192x144 cells drawn: \{xs.length()}")
+  if xs.length() == 2 {
+    let gap = (xs[1] - xs[0]).abs() - 192.0
+    debug_assert((gap - comma_tokens::space_md).abs() < 0.5, "carousel gap must be 8px (space_md), got \{gap}")
+  }
+  fmh_feed_media(m, k0, comma_app_state::MediaState::MediaHere(fmh_png_bytes(), "image/png"))
+  fmh_feed_media(m, k1, comma_app_state::MediaState::MediaRefused("network"))
+  t.run_for(200.0)
+  let mut has_img = false
+  for d in t.drawn() {
+    if d.image is Some((src, _, _)) && src.contains(k0) && d.alpha > 0.5 {
+      has_img = true
+    }
+  }
+  debug_assert(has_img, "loaded direct image drawn in Feed media strip")
+  debug_assert(!shows(t, "first.png"), "loaded image replaces placeholder label")
+  debug_assert(shows(t, "second.png"), "refused image falls back to placeholder label")
+  t.dispose()
+}
+
+test "Feed P-413: non-direct FeedMedia lazily calls ReadFiles and resolves via matchMediaTaskFile" {
+  let media = [
+    comma_app_state::FeedMedia::{ attachment_id: "opaque-id", mime_type: "image/png", width: 800, height: 600, filename: " target.png " },
+  ]
+  let (m, fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, media~)])
+  t.run_for(200.0)
+  debug_assert(fmh_has_work(fx, comma_app_state::WorkCmd::ReadFiles("d")), "visible non-direct media lazily requests ReadFiles")
+  let wrong_msg = comma_app_state::TaskFileRow::{ key: "att:m-other:0", message: "m-other", index: 0, name: "target.png", mime: "image/png", image: true, size: 100L, at_ms: 0L }
+  let exact_msg = comma_app_state::TaskFileRow::{ key: "att:m-out-d:1", message: "m-out-d", index: 1, name: " target.png", mime: "image/png", image: true, size: 200L, at_ms: 0L }
+  fmh_feed_folders(m, [comma_app_state::TaskFilesView::{ task: "d", status: "ready", files: [wrong_msg, exact_msg], team: false, repos: [], docs: [], changes: [], busy: [] }])
+  t.run_for(200.0)
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::LoadMedia(feed_media_source_key("g-1", "d", "m-out-d", 1))), "priority 1 matches outcome_message_id + trimmed filename")
+  debug_assert(!tlf_more(fx, comma_app_state::MoreCmd::LoadMedia(feed_media_source_key("g-1", "d", "m-other", 0))), "must not pick wrong message when outcome_message_id matches")
+  t.dispose()
+}
+
+test "Feed P-413: video media shows 24px circular play badge, closes on unmount, and falls back when decoder or span fails" {
+  let media = [
+    comma_app_state::FeedMedia::{ attachment_id: "m-v:0", mime_type: "video/mp4", width: 1280, height: 720, filename: "demo.mp4" },
+  ]
+  let (_m, _fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, media~)])
+  let id = w45_video(t)
+  debug_assert(id != 0, "video native view opened")
+  let mut badge_count = 0
+  for d in t.drawn() {
+    if (d.w - comma_tokens::space_3xl).abs() < 0.5 && (d.h - comma_tokens::space_3xl).abs() < 0.5 && d.radius >= 12.0 && d.ground == comma_ui::alpha(comma_tokens::palette_alpha_black100, 0.55) {
+      badge_count = badge_count + 1
+    }
+  }
+  debug_assert(badge_count >= 1, "video cell renders 24px circular bg-black/55 play badge: \{badge_count}")
+  pip_fail_decoder(t, id)
+  t.run_for(100.0)
+  debug_assert(shows(t, "demo.mp4") && t.views().contains("close \{id}"), "failed video player closes and falls back to placeholder")
+  t.dispose()
+
+  let (_m2, _fx2, t2) = tlf_feed_page([tlf_entry("d2", comma_app_state::TaskState::Done, 1L, media~)])
+  let id2 = w45_video(t2)
+  debug_assert(id2 != 0, "second video native view opened")
+  t2.dispose()
+  debug_assert(t2.views().contains("close \{id2}"), "video player closed on unmount")
+}
+
+test "Feed P-413: file chip hover card fires 0 ReadFiles before open, shows skeleton while loading, reuses task_file_card when matched, and falls back when unmatched" {
+  let files = [
+    comma_app_state::FeedFile::{ name: "notes.txt", mime_type: "text/plain" },
+    comma_app_state::FeedFile::{ name: "missing.pdf", mime_type: "application/pdf" },
+  ]
+  let (m, fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, files~)])
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  debug_assert(!fmh_has_work(fx, comma_app_state::WorkCmd::ReadFiles("d")), "0 ReadFiles before file chip hover opens")
+  let chip = t.get(view::Role::Button, label="notes.txt").rect
+  t.move_to(chip.0 + chip.2 * 0.5, chip.1 + chip.3 * 0.5)
+  t.run_for(500.0)
+  debug_assert(fmh_has_work(fx, comma_app_state::WorkCmd::ReadFiles("d")), "ReadFiles fired when file chip hover opens")
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "skeleton status shown while loading")
+  let mut sk1 = false
+  let mut sk2 = false
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().bg_secondary {
+      if (d.w - 160.0).abs() < 0.5 && (d.h - 14.0).abs() < 0.5 { sk1 = true }
+      if (d.w - 112.0).abs() < 0.5 && (d.h - 12.0).abs() < 0.5 { sk2 = true }
+    }
+  }
+  debug_assert(sk1 && sk2, "two skeleton bars (160x14 and 112x12) drawn while loading")
+  let matched = comma_app_state::TaskFileRow::{ key: "att:m-f:0", message: "m-f", index: 0, name: " notes.txt ", mime: "text/plain", image: false, size: 2048L, at_ms: 0L }
+  fmh_feed_folders(m, [comma_app_state::TaskFilesView::{ task: "d", status: "ready", files: [matched], team: false, repos: [], docs: [], changes: [], busy: [] }])
+  t.run_for(200.0)
+  let mut has_size = false
+  for w in drawn_words(t) {
+    if w.contains("2.0 KB") { has_size = true }
+  }
+  let exp_key = feed_media_source_key("g-1", "d", "m-f", 0)
+  debug_assert(has_size && tlf_more(fx, comma_app_state::MoreCmd::LoadMedia(exp_key)) && !tlf_more(fx, comma_app_state::MoreCmd::LoadMedia("att:m-f:0")), "matched file reuses task_file_card: \{tlf_said(t)}")
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  let miss = t.get(view::Role::Button, label="missing.pdf").rect
+  t.move_to(miss.0 + miss.2 * 0.5, miss.1 + miss.3 * 0.5)
+  t.run_for(500.0)
+  debug_assert(shows(t, "application/pdf") && t.query(view::Role::Status, label=msg("common_loading")) is None, "unmatched file uses fallback")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Feed P-413: PR chip hover card reuses chat_link_hover tile and lazily reads supported rich links" {
+  let pull = comma_app_state::TaskPull::{ number: 12, state: "merged", url: "https://github.com/example/repo/pull/12" }
+  let (_m, _fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, pull~)])
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let pr = t.get(view::Role::Button, label="#12").rect
+  t.move_to(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+  t.run_for(600.0)
+  debug_assert(shows(t, "GitHub · github.com/example/repo/pull/12"), "GitHub link tile drawn: \{tlf_said(t)}")
+  debug_assert(!shows(t, "https://github.com/example/repo/pull/12"), "raw https URL replaced by rich link tile")
+  ui::set_pointing(None)
+  t.dispose()
+
+  let mail_url = "https://mail.google.com/mail/u/0/#inbox/abc"
+  let mail_pull = comma_app_state::TaskPull::{ number: 7, state: "open", url: mail_url }
+  let (_m2, fx2, t2) = tlf_feed_page([tlf_entry("m", comma_app_state::TaskState::InProgress, 1L, pull=mail_pull)])
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let read = comma_app_state::WorkCmd::ReadLink(mail_url, "", false)
+  debug_assert(!fmh_has_work(fx2, read), "0 ReadLink before hover opens")
+  let pr2 = t2.get(view::Role::Button, label="#7").rect
+  t2.move_to(pr2.0 + pr2.2 * 0.5, pr2.1 + pr2.3 * 0.5)
+  t2.run_for(600.0)
+  debug_assert(fmh_has_work(fx2, read) && t2.query(view::Role::Status, label=msg("common_loading")) is Some(_), "rich link lazily reads and shows skeleton")
+  ui::set_pointing(None)
+  t2.dispose()
+}
+
+test "Feed P-413: helpers parse attachment ids, detect videos, match 3-tier files, compute cover rect, and empty image bytes fall back" {
+  debug_assert(feed_attachment_parts("m1:0") == Some(("m1", 0)), "simple id")
+  debug_assert(feed_attachment_parts("ns:m1:12") == Some(("ns:m1", 12)), "colon inside msg id")
+  debug_assert(feed_attachment_parts(":0") is None && feed_attachment_parts("m1:") is None && feed_attachment_parts("m1:-1") is None && feed_attachment_parts("m1:1a") is None && feed_attachment_parts("opaque") is None && feed_attachment_parts("m1:999999999999") is None, "invalid ids rejected")
+
+  let mk_m = fn(id : String, mime : String, name : String) {
+    comma_app_state::FeedMedia::{ attachment_id: id, mime_type: mime, width: 0, height: 0, filename: name }
+  }
+  debug_assert(feed_is_video_media(mk_m("a", "VIDEO/mp4", "x")) && feed_is_video_media(mk_m("a", "", "clip.mov")) && feed_is_video_media(mk_m("a", "", "clip.webm")) && feed_is_video_media(mk_m("a", "", "clip.m4v")) && feed_is_video_media(mk_m("clip.mkv", "", "")), "video detection")
+  debug_assert(!feed_is_video_media(mk_m("a:0", "image/png", "shot.png")), "image not video")
+
+  let e = tlf_entry("d", comma_app_state::TaskState::Done, 1L)
+  let r_other = comma_app_state::TaskFileRow::{ key: "att:m-other:0", message: "m-other", index: 0, name: "a.png", mime: "image/png", image: true, size: 10L, at_ms: 0L }
+  let r_exact = comma_app_state::TaskFileRow::{ key: "att:m-out-d:1", message: "m-out-d", index: 1, name: " a.png ", mime: "image/png", image: true, size: 10L, at_ms: 0L }
+  let r_vid = comma_app_state::TaskFileRow::{ key: "att:m-out-d:2", message: "m-out-d", index: 2, name: "other.mp4", mime: "video/mp4", image: false, size: 20L, at_ms: 0L }
+  let r_text = comma_app_state::TaskFileRow::{ key: "att:m-out-d:0", message: "m-out-d", index: 0, name: "notes.txt", mime: "text/plain", image: false, size: 5L, at_ms: 0L }
+  let rows = [r_other, r_text, r_exact, r_vid]
+  debug_assert(feed_match_media_file(rows, e, mk_m("op", "image/png", "a.png"), 0) == Some(r_exact), "tier 1 exact outcome_message_id + trimmed name")
+  debug_assert(feed_match_media_file([r_other], e, mk_m("op", "image/png", " a.png "), 0) == Some(r_other), "tier 2 trimmed name")
+  debug_assert(feed_match_media_file(rows, e, mk_m("op", "video/mp4", ""), 1) == Some(r_vid), "tier 3 outcome_message_id media by index")
+  debug_assert(feed_match_media_file(rows, e, mk_m("op", "video/mp4", ""), 5) is None, "tier 3 out of bounds")
+
+  let c1 = feed_video_cover_rect(192.0, 144.0, 1280.0, 720.0)
+  debug_assert((c1.2 - 256.0).abs() < 0.5 && (c1.3 - 144.0).abs() < 0.5 && (c1.0 - (-32.0)).abs() < 0.5 && c1.1.abs() < 0.5, "16:9 cover inside 192x144")
+  let c2 = feed_video_cover_rect(192.0, 144.0, 0.0, 0.0)
+  debug_assert(c2 == (0.0, 0.0, 192.0, 144.0), "zero natural video falls back to container")
+
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("e", comma_app_state::TaskState::Done, 1L, media=[mk_m("m9:0", "image/png", "empty.png")])])
+  fmh_feed_media(m, feed_media_source_key("g-1", "e", "m9", 0), comma_app_state::MediaState::MediaHere(Bytes::new(0), "image/png"))
+  t.run_for(100.0)
+  debug_assert(shows(t, "empty.png"), "empty image bytes fall back to placeholder")
+  t.dispose()
+}
+
+test "Feed P-413 R2: indexing and error show fallback (never skeleton), reopen retries, ready skips re-read" {
+  let files = [comma_app_state::FeedFile::{ name: "report.pdf", mime_type: "application/pdf" }]
+  let (m, fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, files~)])
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let chip = t.get(view::Role::Button, label="report.pdf").rect
+  t.move_to(chip.0 + chip.2 * 0.5, chip.1 + chip.3 * 0.5)
+  t.run_for(500.0)
+  let count_reads = fn() {
+    let mut n = 0
+    for e in fx {
+      if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadFiles("d"))) { n = n + 1 }
+    }
+    n
+  }
+  debug_assert(count_reads() == 1, "first open fires 1 ReadFiles")
+
+  // While initial GET is in flight, files_status stays "" (in-flight GET dedup lives in comma_core files_loading) and skeleton shows.
+  fmh_feed_folders(m, [comma_app_state::TaskFilesView::{ task: "d", status: "", files: [], team: false, repos: [], docs: [], changes: [], busy: [] }])
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "empty status shows skeleton")
+
+  // indexing shows fallback, NOT skeleton, and reopening retries.
+  let before_idx = count_reads()
+  fmh_feed_folders(m, [comma_app_state::TaskFilesView::{ task: "d", status: "indexing", files: [], team: false, repos: [], docs: [], changes: [], busy: [] }])
+  t.run_for(100.0)
+  debug_assert(shows(t, "application/pdf") && t.query(view::Role::Status, label=msg("common_loading")) is None, "indexing shows fallback, never skeleton")
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  t.move_to(chip.0 + chip.2 * 0.5, chip.1 + chip.3 * 0.5)
+  t.run_for(500.0)
+  debug_assert(count_reads() == before_idx + 1, "reopen after indexing retries ReadFiles: \{count_reads()}")
+
+  // error shows fallback, NOT skeleton, and reopening retries.
+  let before_err = count_reads()
+  fmh_feed_folders(m, [comma_app_state::TaskFilesView::{ task: "d", status: "error", files: [], team: false, repos: [], docs: [], changes: [], busy: [] }])
+  t.run_for(100.0)
+  debug_assert(shows(t, "application/pdf") && t.query(view::Role::Status, label=msg("common_loading")) is None, "error shows fallback, never skeleton")
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  t.move_to(chip.0 + chip.2 * 0.5, chip.1 + chip.3 * 0.5)
+  t.run_for(500.0)
+  debug_assert(count_reads() == before_err + 1, "reopen after error retries ReadFiles: \{count_reads()}")
+
+  // ready does not re-fire ReadFiles on reopen.
+  let before_ready = count_reads()
+  fmh_feed_folders(m, [comma_app_state::TaskFilesView::{ task: "d", status: "ready", files: [], team: false, repos: [], docs: [], changes: [], busy: [] }])
+  t.run_for(100.0)
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  t.move_to(chip.0 + chip.2 * 0.5, chip.1 + chip.3 * 0.5)
+  t.run_for(500.0)
+  debug_assert(count_reads() == before_ready, "reopen when ready skips ReadFiles: \{count_reads()}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Feed P-413 R2: clicking loaded image opens Lightbox without opening task; drag opens neither" {
+  let single = [comma_app_state::FeedMedia::{ attachment_id: "m-lb:0", mime_type: "image/png", width: 800, height: 600, filename: "hero.png" }]
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, media=single)])
+  let k_lb = feed_media_source_key("g-1", "d", "m-lb", 0)
+  fmh_feed_media(m, k_lb, comma_app_state::MediaState::MediaHere(fmh_png_bytes(), "image/png"))
+  t.run_for(200.0)
+  let mut img_rect = (0.0, 0.0, 0.0, 0.0)
+  for d in t.drawn() {
+    if d.image is Some((src, _, _)) && src.contains(k_lb) {
+      img_rect = (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(img_rect.2 > 100.0, "single image drawn")
+  t.tap(img_rect.0 + img_rect.2 * 0.5, img_rect.1 + img_rect.3 * 0.5)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label="hero.png") is Some(_), "clicking single loaded image opens Lightbox")
+  debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is None, "clicking image must not open task")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  t.dispose()
+
+  let multi = [
+    comma_app_state::FeedMedia::{ attachment_id: "m-ml:0", mime_type: "image/png", width: 800, height: 600, filename: "one.png" },
+    comma_app_state::FeedMedia::{ attachment_id: "m-ml:1", mime_type: "image/png", width: 800, height: 600, filename: "two.png" },
+    comma_app_state::FeedMedia::{ attachment_id: "m-ml:2", mime_type: "image/png", width: 800, height: 600, filename: "three.png" },
+  ]
+  let (m2, _fx2, t2) = tlf_feed_page([tlf_entry("d2", comma_app_state::TaskState::Done, 1L, media=multi)])
+  let k_ml0 = feed_media_source_key("g-1", "d2", "m-ml", 0)
+  for i in 0..<3 {
+    fmh_feed_media(m2, feed_media_source_key("g-1", "d2", "m-ml", i), comma_app_state::MediaState::MediaHere(fmh_png_bytes(), "image/png"))
+  }
+  t2.run_for(200.0)
+  let mut cell0 = (0.0, 0.0, 0.0, 0.0)
+  for d in t2.drawn() {
+    if d.image is Some((src, _, _)) && src.contains(k_ml0) {
+      cell0 = (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(cell0.2 > 100.0, "multi image drawn")
+  t2.drag(cell0.0 + 120.0, cell0.1 + 70.0, cell0.0 - 80.0, cell0.1 + 70.0)
+  t2.run_for(300.0)
+  debug_assert(t2.query(view::Role::Dialog, label="one.png") is None && t2.query(view::Role::Button, label=msg("task_feed_back_to_column")) is None, "drag across multi images opens neither Lightbox nor task")
+  t2.dispose()
+}
+
+test "Feed P-413 R2: PR rich link hover card uses 384 width for skeleton/rich and 320 for LinkGone" {
+  let mail_url = "https://mail.google.com/mail/u/0/#inbox/r2"
+  let mail_pull = comma_app_state::TaskPull::{ number: 9, state: "open", url: mail_url }
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("m", comma_app_state::TaskState::InProgress, 1L, pull=mail_pull)])
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let pr = t.get(view::Role::Button, label="#9").rect
+  t.move_to(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+  t.run_for(600.0)
+  let card_w = fn() -> Double { t.get(view::Role::Group, label="#9").rect.2 }
+  let w_skel = card_w()
+  debug_assert((w_skel - 384.0).abs() < 1.0, "LinkSkeleton width 384, got \{w_skel}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Links([
+    (mail_url, comma_app_state::LinkView::LinkMail(comma_app_state::MailView::{ href: mail_url, title: "Launch update", sender: "Ada", recipients: "Team", at_ms: 0L, body: [] })),
+  ])))))
+  t.run_for(200.0)
+  let w_rich = card_w()
+  debug_assert((w_rich - 384.0).abs() < 1.0 && shows(t, "Launch update"), "LinkRich width 384, got \{w_rich}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Links([
+    (mail_url, comma_app_state::LinkView::LinkGone),
+  ])))))
+  t.run_for(200.0)
+  let w_gone = card_w()
+  debug_assert((w_gone - 320.0).abs() < 1.0, "LinkGone width 320, got \{w_gone}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Feed P-413 R2: offscreen needs_lookup fires 0 ReadFiles until scrolled into view" {
+  let entries : Array[comma_app_state::FeedEntry] = []
+  for i in 0..<8 {
+    let media = if i == 7 {
+      [comma_app_state::FeedMedia::{ attachment_id: "opaque-off", mime_type: "image/png", width: 800, height: 600, filename: "late.png" }]
+    } else {
+      [comma_app_state::FeedMedia::{ attachment_id: "m-\{i}:0", mime_type: "image/png", width: 800, height: 600, filename: "top-\{i}.png" }]
+    }
+    entries.push(tlf_entry("off-\{i}", comma_app_state::TaskState::Done, (100 + i).to_int64(), media~))
+  }
+  let (_m, fx, t) = tlf_feed_page(entries)
+  t.run_for(200.0)
+  debug_assert(!fmh_has_work(fx, comma_app_state::WorkCmd::ReadFiles("off-7")), "offscreen needs_lookup fires 0 ReadFiles before scroll")
+  t.dispose()
+}
+
+test "Feed P-413 R2: source key codec, video SpanRefused unplayable, and dual-cell FeedSpanHub refcounting" {
+  let k = feed_media_source_key("g:1", "c:2", "ns:m3", 4)
+  debug_assert(parse_feed_media_source_key(k) == Some(("g:1", "c:2", "ns:m3", 4)), "round-trip with colons")
+  debug_assert(feed_media_source_key("", "c", "m", 0) == "" && feed_media_source_key("g", "", "m", 0) == "" && feed_media_source_key("g", "c", "m", -1) == "", "empty parts or negative index rejected")
+  debug_assert(parse_feed_media_source_key("att:m:0") is None && parse_feed_media_source_key("feedatt:0:1:c1:m0") is None, "non-feedatt or empty group rejected")
+
+  // Unit proof: two Feed video asks on same hub key (same offset + staggered offset).
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let _ = effects_of(m)
+  let hub = FeedSpanHub::{ key: k, asks: [], refs: 2, next_id: 0, stop_obs: fn() { () } }
+  let asks1 : Array[FeedSpanAsk] = []
+  let asks2 : Array[FeedSpanAsk] = []
+  let got1 : Array[(Int, Double)] = []
+  let got2 : Array[(Int, Double)] = []
+  let ref1 = signals::ref_new(0)
+  let ref2 = signals::ref_new(0)
+  let tr1 = feed_stream_track(m, hub, asks1, "a.mp4", "video/mp4", fn() { ref1.v = ref1.v + 1 })
+  let tr2 = feed_stream_track(m, hub, asks2, "b.mp4", "video/mp4", fn() { ref2.v = ref2.v + 1 })
+  let stop1 = (tr1.read)(0.0, 4, fn(b : Bytes, tot : Double, _more : Bool) { got1.push((b.length(), tot)) })
+  let stop2 = (tr2.read)(0.0, 4, fn(b : Bytes, tot : Double, _more : Bool) { got2.push((b.length(), tot)) })
+  let stop2_s = (tr2.read)(4096.0, 4, fn(b : Bytes, tot : Double, _more : Bool) { got2.push((b.length(), tot)) })
+  stop1()
+  let has_span = fn(o : Int64) {
+    let mut found = false
+    for row in m.media_spans_of(k) {
+      if row.0 == o { found = true }
+    }
+    found
+  }
+  let feed_span = fn(o : Int64, r : comma_app_state::SpanRead) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MediaSpan(k, o, r))))
+  }
+  feed_span(0L, comma_app_state::SpanRead::SpanHere(Bytes::new(4), 8192L))
+  debug_assert(has_span(0L), "closing cell 1 while cell 2 waits on 0L must NOT ForgetMediaSpan(0L)")
+  hub.take(m, m.media_spans_of(k))
+  debug_assert(got1.length() == 0 && got2.length() == 1 && got2[0] == (4, 8192.0), "surviving cell 2 still receives 0L")
+  debug_assert(!has_span(0L), "0L forgotten after delivery")
+  feed_span(4096L, comma_app_state::SpanRead::SpanHere(Bytes::new(4), 8192L))
+  debug_assert(has_span(4096L), "staggered 4096L stays live after 0L delivered")
+  stop2()
+  stop2_s()
+  debug_assert(!has_span(4096L), "4096L forgotten once last waiter stops")
+  feed_span(4096L, comma_app_state::SpanRead::SpanHere(Bytes::new(4), 8192L))
+  debug_assert(!has_span(4096L), "late 4096L dropped after last waiter stopped")
+
+  // UI proof: two video cells sharing same source get distinct player keys; SpanRefused falls back and tears down observer.
+  let vm = [
+    comma_app_state::FeedMedia::{ attachment_id: "m-sh:0", mime_type: "video/mp4", width: 1280, height: 720, filename: "clip-a.mp4" },
+    comma_app_state::FeedMedia::{ attachment_id: "m-sh:0", mime_type: "video/mp4", width: 1280, height: 720, filename: "clip-b.mp4" },
+  ]
+  let (m2, fx2, t2) = tlf_feed_page([tlf_entry("dv", comma_app_state::TaskState::Done, 1L, media=vm)])
+  let open_ids : Array[Int] = []
+  for l in t2.views() {
+    if l.starts_with("open ") {
+      let parts : Array[String] = []
+      for p in l.split(" ") {
+        parts.push(p.to_string())
+      }
+      if parts.length() >= 2 {
+        match parts[1].to_double() {
+          Some(v) => open_ids.push(v.to_int())
+          None => ()
+        }
+      }
+    }
+  }
+  debug_assert(open_ids.length() == 2 && open_ids[0] != open_ids[1], "two same-source video cells open two distinct native players: \{open_ids.length()}")
+  let req0 = t2.view_reads(open_ids[0], 0.0, 1000)
+  let req1 = t2.view_reads(open_ids[1], 0.0, 1000)
+  t2.run_for(100.0)
+  let sk = feed_media_source_key("g-1", "dv", "m-sh", 0)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MediaSpan(sk, 0L, comma_app_state::SpanRead::SpanRefused("gone")))))
+  t2.run_for(200.0)
+  debug_assert(t2.view_answers(open_ids[0]).contains((req0, 0, -2.0)) && t2.view_answers(open_ids[1]).contains((req1, 0, -2.0)), "SpanRefused delivered to both video players")
+  debug_assert(t2.views().contains("close \{open_ids[0]}") && t2.views().contains("close \{open_ids[1]}"), "both video players closed on SpanRefused")
+  debug_assert(shows(t2, "clip-a.mp4") && shows(t2, "clip-b.mp4"), "SpanRefused transitions both video cells to placeholder fallback")
+  debug_assert(m2.media_spans_of(sk).is_empty(), "0L span forgotten after SpanRefused")
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(sk, 8192L, 1000))))
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MediaSpan(sk, 8192L, comma_app_state::SpanRead::SpanHere(Bytes::new(4), 16384L)))))
+  t2.run_for(100.0)
+  debug_assert(m2.media_spans_of(sk).length() == 1, "span observer torn down after unplayable (8192L not auto-forgotten), got \{m2.media_spans_of(sk).length()} views=\{t2.views().length()}")
+  t2.dispose()
+}
+
+test "Feed P-413 R2: MediaRefused image does not loop in place and refetches once on visibility re-entry" {
+  let entries : Array[comma_app_state::FeedEntry] = []
+  for i in 0..<8 {
+    let media = [comma_app_state::FeedMedia::{ attachment_id: "m-r\{i}:0", mime_type: "image/png", width: 800, height: 600, filename: "img-\{i}.png" }]
+    entries.push(tlf_entry("vis-\{i}", comma_app_state::TaskState::Done, (10 + i).to_int64(), media~))
+  }
+  let (m, fx, t) = tlf_feed_page(entries)
+  let k0 = feed_media_source_key("g-1", "vis-0", "m-r0", 0)
+  let count_loads = fn() {
+    let mut n = 0
+    for e in fx {
+      if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k0)) { n = n + 1 }
+    }
+    n
+  }
+  t.run_for(200.0)
+  debug_assert(count_loads() == 1, "initial visible image fires 1 LoadMedia, got \{count_loads()}")
+  fmh_feed_media(m, k0, comma_app_state::MediaState::MediaRefused("offline"))
+  t.run_for(400.0)
+  debug_assert(count_loads() == 1, "refused image does not loop in place while visible")
+  // Scroll Done column down so vis-0 leaves viewport (+120 margin), then back to top.
+  let p0 = tlf_at(t, "img-0.png")
+  debug_assert(p0.0 >= 0.0 && p0.1 >= 0.0, "img-0.png placeholder visible")
+  let wx = p0.0
+  let wy = p0.1
+  for _ in 0..<8 {
+    t.wheel(wx, wy, 320.0)
+    t.run_for(80.0)
+  }
+  for _ in 0..<8 {
+    t.wheel(wx, wy, -320.0)
+    t.run_for(80.0)
+  }
+  t.run_for(200.0)
+  debug_assert(count_loads() == 2, "re-entering visibility after refusal refetches once (got \{count_loads()})")
+  t.dispose()
+}
+
+test "Feed P-413 R3: task_files_section stays hidden on empty/None status, file hover isolates feedatt keys vs team key, and FeedSpanHub prunes cell_asks and honors stop inside answer" {
+  // (1) Ordinary task details panel must never show task_panel_files_failed while task_files_view is None or "".
+  let tm = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-slow")), tasks=[
+    tlf_task("t-slow", "Slow files task", comma_app_state::TaskState::InProgress),
+  ])
+  let tt = page(tm)
+  tt.run_for(200.0)
+  debug_assert(!shows(tt, msg("task_panel_files_failed")), "None files view must not flash task_panel_files_failed")
+  fmh_feed_folders(tm, [comma_app_state::TaskFilesView::{ task: "t-slow", status: "", files: [], team: false, repos: [], docs: [], changes: [], busy: [] }])
+  tt.run_for(200.0)
+  debug_assert(!shows(tt, msg("task_panel_files_failed")), "empty status must not flash task_panel_files_failed")
+  tt.dispose()
+
+  // (2) Two Feed conversations sharing msg:idx emit isolated feedatt: LoadMedia keys from file chip hover cards; team files keep original key.
+  let f_dup = [comma_app_state::FeedFile::{ name: "dup.png", mime_type: "image/png" }]
+  let e_a = tlf_entry("conv-a", comma_app_state::TaskState::NeedsReview, 2L, files=f_dup)
+  let e_b = comma_app_state::FeedEntry::{ ..tlf_entry("conv-b", comma_app_state::TaskState::InProgress, 1L, files=f_dup), group: "g-2" }
+  let e_team = tlf_entry("conv-team", comma_app_state::TaskState::Done, 3L, files=[comma_app_state::FeedFile::{ name: "team.png", mime_type: "image/png" }])
+  let (m, fx, t) = tlf_feed_page([e_a, e_b, e_team])
+  let row_a = comma_app_state::TaskFileRow::{ key: "att:m-dup:0", message: "m-dup", index: 0, name: "dup.png", mime: "image/png", image: true, size: 120L, at_ms: 0L }
+  let row_team = comma_app_state::TaskFileRow::{ key: "team:doc:0", message: "m-team", index: 0, name: "team.png", mime: "image/png", image: true, size: 120L, at_ms: 0L }
+  fmh_feed_folders(m, [
+    comma_app_state::TaskFilesView::{ task: "conv-a", status: "ready", files: [row_a], team: false, repos: [], docs: [], changes: [], busy: [] },
+    comma_app_state::TaskFilesView::{ task: "conv-b", status: "ready", files: [row_a], team: false, repos: [], docs: [], changes: [], busy: [] },
+    comma_app_state::TaskFilesView::{ task: "conv-team", status: "ready", files: [row_team], team: true, repos: [], docs: [], changes: [], busy: [] },
+  ])
+  t.run_for(100.0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let chips = t.all(view::Role::Button, label="dup.png")
+  debug_assert(chips.length() == 2, "two dup.png chips rendered")
+  t.move_to(chips[0].rect.0 + chips[0].rect.2 * 0.5, chips[0].rect.1 + chips[0].rect.3 * 0.5)
+  t.run_for(500.0)
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  t.move_to(chips[1].rect.0 + chips[1].rect.2 * 0.5, chips[1].rect.1 + chips[1].rect.3 * 0.5)
+  t.run_for(500.0)
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  let tchip = t.get(view::Role::Button, label="team.png").rect
+  t.move_to(tchip.0 + tchip.2 * 0.5, tchip.1 + tchip.3 * 0.5)
+  t.run_for(500.0)
+  let ka = feed_media_source_key("g-1", "conv-a", "m-dup", 0)
+  let kb = feed_media_source_key("g-2", "conv-b", "m-dup", 0)
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::LoadMedia(ka)), "conv-a hover card loads isolated key ka")
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::LoadMedia(kb)), "conv-b hover card loads isolated key kb")
+  debug_assert(!tlf_more(fx, comma_app_state::MoreCmd::LoadMedia("att:m-dup:0")), "non-team Feed file hover card must not use bare att: key")
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::LoadMedia("team:doc:0")), "team Feed file hover card keeps original key")
+  ui::set_pointing(None)
+  t.dispose()
+
+  // (3) FeedSpanHub: stop() called synchronously inside answer() halts continuation; cell_asks stays empty after finish/cancel.
+  let m3 = comma_app_state::AppModel::new(tasks=[])
+  let fx3 = effects_of(m3)
+  let sk = feed_media_source_key("g-1", "s3", "m-v", 0)
+  let hub = FeedSpanHub::{ key: sk, asks: [], refs: 1, next_id: 0, stop_obs: fn() { () } }
+  let cell_asks : Array[FeedSpanAsk] = []
+  let stop_ref = signals::ref_new(fn() { () })
+  let chunks = signals::ref_new(0)
+  let tr = feed_stream_track(m3, hub, cell_asks, "s.mp4", "video/mp4", fn() { () })
+  let stop_cb = (tr.read)(0.0, 8192, fn(_b : Bytes, _tot : Double, _more : Bool) {
+    chunks.v = chunks.v + 1
+    (stop_ref.v)()
+  })
+  stop_ref.v = stop_cb
+  m3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MediaSpan(sk, 0L, comma_app_state::SpanRead::SpanHere(Bytes::new(1024), 8192L)))))
+  hub.take(m3, m3.media_spans_of(sk))
+  let mut next_reads = 0
+  for e in fx3 {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaSpan(sk, 1024L, 7168)) {
+      next_reads = next_reads + 1
+    }
+  }
+  debug_assert(chunks.v == 1 && next_reads == 0, "stop() inside answer() must prevent reading next chunk (next_reads=\{next_reads})")
+  debug_assert(cell_asks.length() == 0, "cell_asks pruned immediately after stop inside answer (got \{cell_asks.length()})")
+  let _ = (tr.read)(0.0, 4, fn(_b : Bytes, _tot : Double, _more : Bool) { () })
+  m3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MediaSpan(sk, 0L, comma_app_state::SpanRead::SpanHere(Bytes::new(4), 4L)))))
+  hub.take(m3, m3.media_spans_of(sk))
+  debug_assert(cell_asks.length() == 0, "cell_asks pruned immediately after completed read (got \{cell_asks.length()})")
+}

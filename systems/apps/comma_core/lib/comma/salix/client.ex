@@ -329,7 +329,11 @@ defmodule Comma.Salix.Client do
   """
   @callback task_run(workspace :: map(), conversation_id :: String.t()) ::
               {:ok, map()} | {:error, term()}
-  @optional_callbacks task_run: 2
+
+  @doc "As `task_run/2`, using the Task already read for the transcript."
+  @callback task_run_for_conversation(workspace :: map(), conversation :: map()) ::
+              {:ok, map()} | {:error, term()}
+  @optional_callbacks task_run: 2, task_run_for_conversation: 2
 
   @doc """
   Sends `subscriber` `{:coding_sandbox_said, conversation_id}` each time the

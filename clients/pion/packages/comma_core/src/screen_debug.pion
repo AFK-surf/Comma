@@ -43,6 +43,7 @@ pub fn screen_debug_path(screen : String, action : String, query : Array[(String
   if !screen_is_device(screen) {
     return Err("screen is required")
   }
+  if action == "logs" { return screen_logs_path(screen, query) }
   let takes : Array[String] = match action {
     "state" | "restart" | "record-stop" | "screenshot" => []
     "appearance" => ["value"]

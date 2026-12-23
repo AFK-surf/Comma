@@ -64,12 +64,14 @@ test "plugins sign-in: checked within 2 s with its state, again while it is wait
   debug_assert(ps_asks(h) == 2, "one at a time")
   debug_assert(ps_pending(h) && ps_activity(h) == "authorizing", "still waited on")
   debug_assert(h.core.plugins().authorization == Some(("github", "https://github.example/auth")), "its page the same")
-  h.advance(2000L)
+  h.advance(2999L)
+  debug_assert(ps_asks(h) == 2, "back off after waiting")
+  h.advance(1L)
   // (a check that fails ends nothing)
   debug_assert(h.fail("POST", PS_INSTALL, "offline") && ps_activity(h) == "authorizing", "a lost check")
-  h.advance(2000L)
+  h.advance(5000L)
   debug_assert(h.respond("POST", PS_INSTALL, 503, "{\"error\":\"plugins_unavailable\"}") && ps_activity(h) == "authorizing", "a refused check")
-  h.advance(2000L)
+  h.advance(8000L)
   debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "done")
   let v = h.core.plugins()
   debug_assert(v.plugins[0].plugin.installed && v.plugins[0].activity == "idle" && v.authorization.is_none(), "connected, nothing waited on")
@@ -78,7 +80,7 @@ test "plugins sign-in: checked within 2 s with its state, again while it is wait
   debug_assert(ps_asks(h) == asks && ps_kinds(h) == "", "and nothing more asked or said")
 }
 
-test "plugins sign-in: given up after 120 s and at most 60 checks, and said once" {
+test "plugins sign-in: given up after 120 s and at most 16 scheduled checks, and said once" {
   let h = ps_waiting()
   let mut at = 0L
   while at < 118000L {
@@ -89,7 +91,7 @@ test "plugins sign-in: given up after 120 s and at most 60 checks, and said once
   debug_assert(ps_activity(h) == "authorizing", "waited on until its end")
   h.advance(2000L)
   let asks = ps_asks(h)
-  debug_assert(asks <= 61, "the install and at most 60 checks: " + asks.to_string())
+  debug_assert(asks <= 17, "the install and at most 16 scheduled checks: " + asks.to_string())
   debug_assert(h.core.plugins().authorization.is_none() && ps_activity(h) == "idle", "given up at 120 s")
   debug_assert(ps_kinds(h) == "authorization_timed_out:github:", "said")
   h.advance(300000L)
@@ -106,8 +108,8 @@ test "plugins sign-in: checked while no page shows it, past its end never; the p
   h.cmd(CoreCmd::SelectWorkspace("ws_1"))
   h.advance(2000L)
   debug_assert(ps_asks(h) == 2 && ps_pending(h), "checked at 2 s")
-  h.advance(2000L)
-  debug_assert(ps_asks(h) == 3, "and every 2 s")
+  h.advance(3000L)
+  debug_assert(ps_asks(h) == 3, "second after 3 s")
   debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "done in the browser")
   h.cmd(CoreCmd::OpenPlugins)
   debug_assert(h.fail("GET", "/v1/comma/workspaces/ws_1/plugins", "offline"), "the catalog out of reach")
@@ -243,4 +245,12 @@ test "plugins: the catalog's failure shows until it is read; asked again by hand
   debug_assert(h.respond("GET", path, 200, ps_catalog(true)) && h.core.plugins().loaded && h.core.plugins().error.is_none(), "read 10 s after the second")
   h.advance(60000L)
   debug_assert(!h.has_request("GET", path), "and not asked again")
+}
+
+test "plugins sign-in: a forbidden check ends the attempt immediately" {
+  let h = ps_waiting()
+  h.advance(2000L)
+  debug_assert(h.respond("POST", PS_INSTALL, 403, "{\"error\":\"forbidden\"}"), "rejected")
+  h.advance(20000L)
+  debug_assert(ps_activity(h) == "idle" && ps_asks(h) == 2 && ps_kinds(h) == "install_failed:github:forbidden", "stopped once")
 }

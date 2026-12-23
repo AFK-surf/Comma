@@ -52,7 +52,7 @@ struct MessageExtras: View {
                     .padding(.trailing, message.isUser ? 0 : 12)
                 }
                 ForEach(message.dynamicUIs) { ui in
-                    DynamicUIChatCard(ui: ui, disabled: openDynamicUI == nil) {
+                    DynamicUIChatCard(ui: ui, disabled: openDynamicUI == nil || !ui.isSupported) {
                         openDynamicUI?(ui)
                     }
                     .frame(maxWidth: 560, alignment: .leading)

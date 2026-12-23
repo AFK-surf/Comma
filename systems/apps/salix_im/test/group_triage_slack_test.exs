@@ -1701,181 +1701,29 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert_received {:evaluated, %{"recent_context" => []}, _identity}
   end
 
-  test "thread context folds consecutive identical plain other_bot messages without folding distinct alerts, attachments/blocks, empty bot_id, root, or across human handoffs",
-       %{connect: connect} do
+  test "thread context preserves consecutive other_bot messages verbatim", %{connect: connect} do
     root = ts(0)
-    target = ts(30)
-    shared_prefix = String.duplicate("ALERT service=api region=us-east ", 20)
 
-    bot_msg = fn msg_ts, attrs ->
-      Map.merge(
-        %{
-          "type" => "message",
-          "ts" => msg_ts,
-          "bot_id" => "B_ALERT",
-          "username" => "AlertBot",
-          "text" => "still checking..."
-        },
-        attrs
-      )
+    bot_msg = fn msg_ts, text ->
+      %{
+        "type" => "message",
+        "ts" => msg_ts,
+        "bot_id" => "B_ALERT",
+        "username" => "AlertBot",
+        "text" => text
+      }
     end
 
-    :ok = GroupTriage.Slack.observe_slack(connect, event(target, %{"thread_ts" => root}))
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(10), %{"thread_ts" => root}))
     decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
 
-    # Part A: verify folding + handoff break + root preservation in one run (<= 10 messages).
-    SlackApi.route("conversations.replies", fn _params ->
-      {:ok,
-       %{
-         "messages" => [
-           bot_msg.(root, %{"text" => "still checking..."}),
-           bot_msg.(ts(1), %{}),
-           bot_msg.(ts(2), %{}),
-           bot_msg.(ts(3), %{}),
-           bot_msg.(ts(4), %{}),
-           listed(ts(5), %{"user" => "U_ALICE", "text" => "taking over"}),
-           bot_msg.(ts(6), %{}),
-           bot_msg.(ts(7), %{"text" => shared_prefix <> "metric=cpu_98"}),
-           bot_msg.(ts(8), %{"text" => shared_prefix <> "metric=mem_99"})
-         ],
-         "next_cursor" => ""
-       }}
-    end)
-
-    assert [{_id, "applied"}] = run()
-    assert_received {:evaluated, req_a, _identity}
-
-    assert Enum.map(req_a["recent_context"], & &1["message_id"]) == [
-             root,
-             ts(4),
-             ts(5),
-             ts(6),
-             ts(7),
-             ts(8)
-           ]
-
-    assert Enum.at(req_a["recent_context"], 0)["text"] == "still checking..."
-    assert Enum.at(req_a["recent_context"], 1)["text"] == "still checking... [repeated 4 times]"
-    assert Enum.at(req_a["recent_context"], 3)["text"] == "still checking..."
-
-    # Part B: attachments, blocks, file_attachments, nameless raw files, empty-text human
-    # break, empty bot_id, and 500-byte cap on folded suffix.
-    Repo.query!("DELETE FROM slack_group_triage_batches")
-    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(31), %{"thread_ts" => root}))
-
-    SlackApi.route("conversations.replies", fn _params ->
-      {:ok,
-       %{
-         "messages" => [
-           bot_msg.(root, %{"text" => "root alert"}),
-           bot_msg.(ts(9), %{"text" => "rich", "attachments" => [%{"text" => "a"}]}),
-           bot_msg.(ts(10), %{"text" => "rich", "attachments" => [%{"text" => "b"}]}),
-           bot_msg.(ts(11), %{"text" => "blk", "blocks" => [%{"type" => "section"}]}),
-           bot_msg.(ts(12), %{"text" => "blk", "blocks" => [%{"type" => "section"}]}),
-           bot_msg.(ts(13), %{"text" => "raw file", "files" => [%{"id" => "F1"}]}),
-           bot_msg.(ts(14), %{"text" => "raw file", "files" => [%{"id" => "F2"}]}),
-           %{"type" => "message", "ts" => ts(15), "app_id" => "A_ANON", "text" => "ping"},
-           %{"type" => "message", "ts" => ts(16), "app_id" => "A_ANON", "text" => "ping"}
-         ],
-         "next_cursor" => ""
-       }}
-    end)
-
-    assert [{_id, "applied"}] = run()
-    assert_received {:evaluated, req_b, _identity}
-
-    assert Enum.map(req_b["recent_context"], & &1["message_id"]) == [
-             root,
-             ts(9),
-             ts(10),
-             ts(11),
-             ts(12),
-             ts(13),
-             ts(14),
-             ts(15),
-             ts(16)
-           ]
-
-    refute Enum.any?(req_b["recent_context"], &String.contains?(&1["text"], "[repeated"))
-
-    # Part C: empty-text human message breaks bot folding, and long folded text stays <= 500 B.
-    Repo.query!("DELETE FROM slack_group_triage_batches")
-    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(32), %{"thread_ts" => root}))
-    long_bot_text = String.duplicate("x", 520)
-
-    SlackApi.route("conversations.replies", fn _params ->
-      {:ok,
-       %{
-         "messages" => [
-           bot_msg.(root, %{"text" => "root"}),
-           bot_msg.(ts(17), %{"text" => "ping"}),
-           %{
-             "type" => "message",
-             "ts" => ts(18),
-             "user" => "U_ALICE",
-             "text" => "",
-             "files" => [%{"id" => "F_IMG"}]
-           },
-           bot_msg.(ts(19), %{"text" => "ping"}),
-           bot_msg.(ts(20), %{"text" => long_bot_text}),
-           bot_msg.(ts(21), %{"text" => long_bot_text})
-         ],
-         "next_cursor" => ""
-       }}
-    end)
-
-    assert [{_id, "applied"}] = run()
-    assert_received {:evaluated, req_c, _identity}
-    assert Enum.map(req_c["recent_context"], & &1["message_id"]) == [root, ts(17), ts(19), ts(21)]
-    assert Enum.at(req_c["recent_context"], 1)["text"] == "ping"
-    assert Enum.at(req_c["recent_context"], 2)["text"] == "ping"
-    folded_long = Enum.at(req_c["recent_context"], 3)["text"]
-    assert String.ends_with?(folded_long, " [repeated 2 times]")
-    assert byte_size(folded_long) <= 500
-  end
-
-  test "thread context folds consecutive other_bot messages with identical rich_text blocks across different block_ids",
-       %{connect: connect} do
-    root = ts(0)
-
-    rich_blocks = fn block_id, text ->
-      [
-        %{
-          "type" => "rich_text",
-          "block_id" => block_id,
-          "elements" => [
-            %{
-              "type" => "rich_text_section",
-              "elements" => [%{"type" => "text", "text" => text}]
-            }
-          ]
-        }
-      ]
-    end
-
-    bot_msg = fn msg_ts, block_id, text ->
-      %{
-        "type" => "message",
-        "subtype" => "bot_message",
-        "ts" => msg_ts,
-        "bot_id" => "B_NOISY",
-        "bot_profile" => %{"name" => "DeployBot"},
-        "text" => text,
-        "blocks" => rich_blocks.(block_id, text)
-      }
-    end
-
-    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(40), %{"thread_ts" => root}))
-    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
-
     SlackApi.route("conversations.replies", fn _params ->
       {:ok,
        %{
          "messages" => [
            listed(root, %{"user" => "U_ALICE", "text" => "deploy started"}),
-           bot_msg.(ts(1), "blk_1", "still checking..."),
-           bot_msg.(ts(2), "blk_2", "still checking..."),
-           bot_msg.(ts(3), "blk_3", "still checking...")
+           bot_msg.(ts(1), "still checking..."),
+           bot_msg.(ts(2), "still checking...")
          ],
          "next_cursor" => ""
        }}
@@ -1883,76 +1731,13 @@ defmodule SalixIM.GroupTriageSlackTest do
 
     assert [{_id, "applied"}] = run()
     assert_received {:evaluated, req, _identity}
-    assert Enum.map(req["recent_context"], & &1["message_id"]) == [root, ts(3)]
-    assert Enum.at(req["recent_context"], 1)["text"] == "still checking... [repeated 3 times]"
-  end
+    assert Enum.map(req["recent_context"], & &1["message_id"]) == [root, ts(1), ts(2)]
 
-  test "thread context does not fold other_bot messages with non-rich_text blocks or differing rich_text elements",
-       %{connect: connect} do
-    root = ts(0)
-
-    bot_msg = fn msg_ts, blocks ->
-      %{
-        "type" => "message",
-        "subtype" => "bot_message",
-        "ts" => msg_ts,
-        "bot_id" => "B_NOISY",
-        "bot_profile" => %{"name" => "DeployBot"},
-        "text" => "status update",
-        "blocks" => blocks
-      }
-    end
-
-    rich = fn block_id, body ->
-      %{
-        "type" => "rich_text",
-        "block_id" => block_id,
-        "elements" => [
-          %{
-            "type" => "rich_text_section",
-            "elements" => [%{"type" => "text", "text" => body}]
-          }
-        ]
-      }
-    end
-
-    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(41), %{"thread_ts" => root}))
-    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
-
-    SlackApi.route("conversations.replies", fn _params ->
-      {:ok,
-       %{
-         "messages" => [
-           listed(root, %{"user" => "U_ALICE", "text" => "deploy started"}),
-           bot_msg.(ts(1), [rich.("b1", "step 1"), %{"type" => "actions", "elements" => []}]),
-           bot_msg.(ts(2), [rich.("b2", "step 1"), %{"type" => "actions", "elements" => []}]),
-           bot_msg.(ts(3), [rich.("b3", "step 1")]),
-           bot_msg.(ts(4), [rich.("b4", "step 2")]),
-           bot_msg.(ts(5), %{"type" => "rich_text"}),
-           bot_msg.(ts(6), %{"type" => "rich_text"}),
-           Map.put(bot_msg.(ts(7), []), "text", "  step"),
-           Map.put(bot_msg.(ts(8), []), "text", "step")
-         ],
-         "next_cursor" => ""
-       }}
-    end)
-
-    assert [{_id, "applied"}] = run()
-    assert_received {:evaluated, req, _identity}
-
-    assert Enum.map(req["recent_context"], & &1["message_id"]) == [
-             root,
-             ts(1),
-             ts(2),
-             ts(3),
-             ts(4),
-             ts(5),
-             ts(6),
-             ts(7),
-             ts(8)
+    assert Enum.map(req["recent_context"], & &1["text"]) == [
+             "deploy started",
+             "still checking...",
+             "still checking..."
            ]
-
-    refute Enum.any?(req["recent_context"], &String.contains?(&1["text"], "[repeated"))
   end
 
   ## still.fail

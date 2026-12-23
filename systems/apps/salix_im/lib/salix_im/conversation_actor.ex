@@ -3819,11 +3819,14 @@ defmodule SalixIM.ConversationActor do
       "or this updates an earlier matter, open with one short plain-language sentence recapping " <>
       "the prior context (only verified facts from the input) before stating what just changed so " <>
       "a context-switching reader does not have to recall the old thread; in Comma Home (never for " <>
-      "codes or external IM), attach one native question block ONLY when execution.suggested_actions " <>
-      "contains a server-grounded reply draft (reply_slack or draft_gmail) or when an ask handoff " <>
-      "needs ownership confirmation (never auto-attach a question card for speculative sandbox_pr, " <>
-      "sandbox_repo, new_station_task, or draft_task actions); " <>
-      "never start a Task or write to a station in this turn. " <>
+      "signal, codes, junk, external IM, or non-act roles), attach one native question block when " <>
+      "execution.suggested_actions contains server-grounded actions (reply_slack, draft_gmail, " <>
+      "sandbox_pr, sandbox_repo, or new_station_task; up to 2 concrete choices + close, skipping " <>
+      "generic draft_task; for ask keep the ownership prompt, combined affirmative labels, " <>
+      "\"Not mine\"/\"不是我的\" close choice, and never mark recommended; for interrupt never mark " <>
+      "reply_slack recommended) or, when an ask handoff has no concrete grounded action, attach " <>
+      "the 2-choice ownership confirmation card (neither recommended); ToolCallProvenance blocks " <>
+      "Task/station writes during automatic turns until the owner clicks or replies. " <>
       "When this is a single handoff going only to Home (evidence.delivery.app_active is true, " <>
       "no ready evidence.delivery.personal_targets, or pool is prep/code), you may finish in one " <>
       "turn by calling end_turn with outcome \"done\" and reply targeting im_api.internal.send_message " <>
@@ -7231,6 +7234,10 @@ defmodule SalixIM.ConversationActor do
   end
 
   def handle_info({:retry_conversation_recovery, _stale_token}, state),
+    do: {:noreply, state}
+
+  # Late reply after reserve_egress_archive/2 timed out; the reservation is unused.
+  def handle_info({@egress_archive_reply_tag, _token, _request_ref, _reservation}, state),
     do: {:noreply, state}
 
   def handle_info(:cleanup_deleted_conversation, %{deleted?: true} = state) do

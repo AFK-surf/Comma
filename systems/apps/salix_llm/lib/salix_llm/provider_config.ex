@@ -29,6 +29,10 @@ defmodule SalixLlm.ProviderConfig do
   for a caller whose prompt prefix is never reused, where the ~1.25x cache-write
   premium would have nothing to read it back.
 
+  `prompt_cache_ttl` (Anthropic Claude only, default `"1h"`) selects `"5m"`
+  (omits explicit `ttl`, using Anthropic's 5-minute default) or `"1h"`.
+  Short-lived Workers default to `"5m"`; Routers keep `"1h"`.
+
   `prompt_cache_key` (OpenAI protocols only) is sent verbatim on Responses and
   Chat Completions requests. `SalixAgent.LLM` derives one stable key per
   session so that every round of a conversation lands on the same provider
@@ -54,6 +58,7 @@ defmodule SalixLlm.ProviderConfig do
           thinking: map() | nil,
           response_format: map() | nil,
           prompt_cache_key: String.t() | nil,
+          prompt_cache_ttl: String.t() | nil,
           thinking_replay_after: integer() | :all | nil,
           default_headers: %{optional(String.t()) => String.t()},
           public_egress_only: boolean() | nil
@@ -67,7 +72,7 @@ defmodule SalixLlm.ProviderConfig do
       o
       |> Map.take(~w(protocol model base_url max_tokens prompt_caching store include
         context_management reasoning reasoning_effort anthropic_stream_efforts thinking
-        response_format prompt_cache_key thinking_replay_after default_headers))
+        response_format prompt_cache_key prompt_cache_ttl thinking_replay_after default_headers))
       |> put_anthropic_stream_efforts()
 
     SalixVerifiedKernel.Provider.call(:config, {data, resolve_key(o), resolve_auth_token(o)})

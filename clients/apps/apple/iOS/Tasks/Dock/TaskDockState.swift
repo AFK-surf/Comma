@@ -21,9 +21,11 @@ final class TaskDockState {
     var keyboardOverlap: CGFloat = 0
     /// The full-height side panel keeps system clearance inside its surface.
     var topInset: CGFloat = 0
-    /// What sits at either side of the transcript: in landscape, the sensor housing on one side and its mirror on
-    /// the other, so nothing (the composer's + least of all) lies under the Dynamic Island.
-    var sideInset: CGFloat = 0
+    /// What sits at either side of the transcript: on Duo's vertical status bar, the real asymmetric safe-area
+    /// insets; in Dynamic Island landscape, the sensor housing on one side and its mirror on the other.
+    var leadingInset: CGFloat = 0
+    var trailingInset: CGFloat = 0
+    var browserLeadingInset: CGFloat = 0
     var browserTrailingInset: CGFloat = 0
     /// Duo's bottom presentation keeps task actions beside the composer, below the camera.
     var actionsByComposer = false

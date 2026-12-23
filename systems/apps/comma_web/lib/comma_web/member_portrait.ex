@@ -50,6 +50,7 @@ defmodule CommaWeb.MemberPortrait do
   alias CommaWeb.{
     HomeMail,
     ProactiveCheck,
+    ProactiveOwnerContext,
     ProactivePeriodicRetry,
     ProactiveSourceError,
     RecommendationComposioMemberSource,
@@ -82,6 +83,12 @@ defmodule CommaWeb.MemberPortrait do
   @calendar_signal_bytes 2_400
   @feedback_signal_limit 12
   @feedback_signal_bytes 2_400
+  @desktop_feedback_limit 10
+  @desktop_feedback_bytes 2_000
+  @desktop_feedback_positive_statuses ~w(accepted_task draft_steered)
+  @desktop_feedback_negative_statuses ~w(dismissed)
+  @desktop_feedback_statuses @desktop_feedback_positive_statuses ++
+                               @desktop_feedback_negative_statuses
   @delivery_engagement_limit 12
   @delivery_engagement_bytes 2_000
   @engagement_window_ms 14 * 24 * 60 * 60 * 1000
@@ -260,7 +267,11 @@ defmodule CommaWeb.MemberPortrait do
            |> Comma.MemberSourceItems.current()
            |> Enum.flat_map(&(&1.items || [])),
          now_ms = SystemsClock.system_time(:millisecond),
-         %{entries: mail_interactions, interaction_receipts: interaction_receipts} =
+         %{
+           conversation: home_conversation,
+           entries: mail_interactions,
+           interaction_receipts: interaction_receipts
+         } =
            home_mail_interactions(ctx.group_id, home, profile.user_id, now_ms),
          engagement_opts =
            portrait_reply_lookup_opts(
@@ -297,7 +308,8 @@ defmodule CommaWeb.MemberPortrait do
            "calendar" => calendar_signals_from_items(pool_items),
            "sentMail" => sent_mail(workspace, profile),
            "deliveryEngagement" => engagement,
-           "feedbackSignals" => verified_feedback
+           "feedbackSignals" => verified_feedback,
+           "desktopFeedback" => desktop_feedback(workspace, profile, home_conversation, now_ms)
          },
          input =
            input(
@@ -346,7 +358,7 @@ defmodule CommaWeb.MemberPortrait do
 
   @portrait_evidence_keys ~w(
     ownMessages activeChannels sentMail calendar ownWork personalSignals feedbackSignals
-    memory tasks conversation facts previous
+    desktopFeedback memory tasks conversation facts previous
   )
 
   @doc false
@@ -454,6 +466,7 @@ defmodule CommaWeb.MemberPortrait do
           |> Map.filter(fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
 
         %{
+          conversation: conversation,
           entries: entries,
           interaction_receipts:
             MailInteraction.interaction_receipts(conversation, owner_id, now_ms),
@@ -461,8 +474,54 @@ defmodule CommaWeb.MemberPortrait do
         }
 
       _ ->
-        %{entries: %{}, interaction_receipts: [], scope_rules: %{}}
+        %{conversation: nil, entries: %{}, interaction_receipts: [], scope_rules: %{}}
     end
+  end
+
+  @doc false
+  def desktop_feedback(workspace, profile, conversation, now_ms, opts \\ [])
+
+  def desktop_feedback(workspace, profile, conversation, now_ms, opts)
+      when is_map(workspace) and is_map(profile) and is_map(conversation) and
+             is_integer(now_ms) and is_list(opts) do
+    at = DateTime.from_unix!(now_ms, :millisecond)
+
+    focus_opts =
+      opts
+      |> Keyword.put(:statuses, @desktop_feedback_statuses)
+      |> Keyword.put(
+        :max_items,
+        clamp_desktop_feedback_bound(opts, :max_items, @desktop_feedback_limit)
+      )
+      |> Keyword.put(
+        :max_bytes,
+        clamp_desktop_feedback_bound(opts, :max_bytes, @desktop_feedback_bytes)
+      )
+
+    workspace
+    |> ProactiveOwnerContext.desktop_focus(profile.user_id, conversation, profile, at, focus_opts)
+    |> filter_desktop_feedback()
+  rescue
+    _ -> []
+  catch
+    :exit, _ -> []
+  end
+
+  def desktop_feedback(_workspace, _profile, _conversation, _now_ms, _opts), do: []
+
+  defp clamp_desktop_feedback_bound(opts, key, default) do
+    case Keyword.get(opts, key) do
+      n when is_integer(n) and n > 0 -> min(n, default)
+      _ -> default
+    end
+  end
+
+  defp filter_desktop_feedback(items) do
+    items
+    |> List.wrap()
+    |> Enum.filter(&(is_map(&1) and &1["status"] in @desktop_feedback_statuses))
+    |> Enum.take(@desktop_feedback_limit)
+    |> bound_entries(@desktop_feedback_bytes)
   end
 
   @doc """
@@ -1136,6 +1195,11 @@ defmodule CommaWeb.MemberPortrait do
       |> Enum.take(@feedback_signal_limit)
       |> bound_entries(@feedback_signal_bytes)
 
+    desktop_feedback =
+      extra
+      |> Map.get("desktopFeedback", [])
+      |> filter_desktop_feedback()
+
     engagement = bound_delivery_engagement(Map.get(extra, "deliveryEngagement"))
 
     %{
@@ -1147,6 +1211,7 @@ defmodule CommaWeb.MemberPortrait do
       "ownWork" => Enum.take(own_work, @own_work_limit),
       "personalSignals" => personal,
       "feedbackSignals" => feedback,
+      "desktopFeedback" => desktop_feedback,
       "deliveryEngagement" => engagement,
       "memory" => memory,
       "tasks" => tasks,
@@ -2620,6 +2685,17 @@ defmodule CommaWeb.MemberPortrait do
     evidence_texts = evidence_text_map(input)
     active_base_corpus = active_corpus(input)
 
+    desktop_feedback_items =
+      input["desktopFeedback"]
+      |> List.wrap()
+      |> Enum.filter(&(is_map(&1) and &1["status"] in @desktop_feedback_statuses))
+
+    positive_desktop_feedback =
+      Enum.filter(desktop_feedback_items, &(&1["status"] in @desktop_feedback_positive_statuses))
+
+    negative_desktop_feedback =
+      Enum.filter(desktop_feedback_items, &(&1["status"] in @desktop_feedback_negative_statuses))
+
     active_allowed =
       MapSet.new(
         Enum.map(input["ownMessages"] || [], & &1["permalink"]) ++
@@ -2628,6 +2704,7 @@ defmodule CommaWeb.MemberPortrait do
           Enum.map(input["calendar"] || [], & &1["url"]) ++
           Enum.map(input["ownWork"] || [], & &1["url"]) ++
           Enum.map(input["memory"] || [], & &1["path"]) ++
+          Enum.map(positive_desktop_feedback, & &1["url"]) ++
           for(
             {key, evidence} <- [
               {"activeChannels", "activeChannels"},
@@ -2655,9 +2732,12 @@ defmodule CommaWeb.MemberPortrait do
     feedback_allowed =
       MapSet.new(
         Enum.map(input["feedbackSignals"] || [], & &1["url"]) ++
-          if(input["feedbackSignals"] not in [nil, []], do: ["feedbackSignals"], else: [])
+          if(input["feedbackSignals"] not in [nil, []], do: ["feedbackSignals"], else: []) ++
+          Enum.map(negative_desktop_feedback, & &1["url"]) ++
+          if(negative_desktop_feedback != [], do: ["desktopFeedback"], else: [])
       )
       |> MapSet.delete(nil)
+      |> MapSet.delete("")
 
     interest_allowed = MapSet.union(active_allowed, passive_allowed)
     guard_allowed = MapSet.union(active_allowed, feedback_allowed)
@@ -3026,6 +3106,32 @@ defmodule CommaWeb.MemberPortrait do
         add.(map, f["url"], feedback_parts.(f))
       end)
     end)
+    |> then(fn acc ->
+      input["desktopFeedback"]
+      |> List.wrap()
+      |> Enum.filter(&(is_map(&1) and &1["status"] in @desktop_feedback_positive_statuses))
+      |> Enum.reduce(acc, fn d, map ->
+        add.(map, d["url"], [d["title"], d["url"], d["toolkit"]])
+      end)
+    end)
+    |> then(fn acc ->
+      input["desktopFeedback"]
+      |> List.wrap()
+      |> Enum.filter(&(is_map(&1) and &1["status"] in @desktop_feedback_negative_statuses))
+      |> Enum.reduce(acc, fn d, map ->
+        if is_binary(d["url"]) and d["url"] != "" do
+          text =
+            [d["title"], d["url"], d["toolkit"]]
+            |> Enum.filter(&is_binary/1)
+            |> Enum.join("\n")
+            |> String.downcase()
+
+          Map.update(map, {:desktop_dismissed, d["url"]}, text, &(&1 <> "\n" <> text))
+        else
+          map
+        end
+      end)
+    end)
     |> then(
       &add.(
         &1,
@@ -3076,11 +3182,21 @@ defmodule CommaWeb.MemberPortrait do
         |> Enum.flat_map(feedback_parts)
       )
     end)
+    |> then(fn acc ->
+      add.(
+        acc,
+        "desktopFeedback",
+        input["desktopFeedback"]
+        |> List.wrap()
+        |> Enum.filter(&(is_map(&1) and &1["status"] in @desktop_feedback_negative_statuses))
+        |> Enum.flat_map(&[&1["title"], &1["url"], &1["toolkit"]])
+      )
+    end)
   end
 
   # First-party active corpus (excludes passive `personalSignals`,
-  # `feedbackSignals`, and unrelated `previous` watches) used for active work
-  # entries (`duty`, `ongoing`, `place`, `alias`).
+  # `feedbackSignals`, dismissed `desktopFeedback`, and unrelated `previous`
+  # watches) used for active work entries (`duty`, `ongoing`, `place`, `alias`).
   defp active_corpus(input) do
     [
       Enum.flat_map(input["ownMessages"] || [], &own_message_parts/1),
@@ -3088,6 +3204,13 @@ defmodule CommaWeb.MemberPortrait do
       Enum.flat_map(input["sentMail"] || [], &[&1["subject"], &1["snippet"], &1["to"]]),
       Enum.flat_map(input["calendar"] || [], &[&1["title"], &1["attendees"]]),
       Enum.flat_map(input["ownWork"] || [], &[&1["title"], &1["url"]]),
+      Enum.flat_map(
+        Enum.filter(
+          List.wrap(input["desktopFeedback"]),
+          &(is_map(&1) and &1["status"] in @desktop_feedback_positive_statuses)
+        ),
+        &[&1["title"], &1["url"], &1["toolkit"]]
+      ),
       Enum.flat_map(input["memory"] || [], &[&1["path"], &1["text"]]),
       Enum.flat_map(input["tasks"] || [], &[&1["title"], &1["note"]]),
       Enum.map(input["conversation"] || [], & &1["text"]),
@@ -3142,7 +3265,14 @@ defmodule CommaWeb.MemberPortrait do
         for ref <- evidence,
             is_binary(ref),
             MapSet.member?(allowed, ref),
-            text = Map.get(evidence_texts, ref),
+            text <-
+              if(kind in ~w(exclusion preference),
+                do: [
+                  Map.get(evidence_texts, ref),
+                  Map.get(evidence_texts, {:desktop_dismissed, ref})
+                ],
+                else: [Map.get(evidence_texts, ref)]
+              ),
             is_binary(text),
             do: text
 

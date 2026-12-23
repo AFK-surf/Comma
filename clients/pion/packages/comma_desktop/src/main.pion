@@ -1451,11 +1451,13 @@ pub fn main(world : World) -> Int {
     }
     Mode::Shots(dir) => {
       host::install()
+      comma_ui::set_lines_as_web(true)
       let faces = use_fonts(world)
       shots(dir, faces)
     }
     Mode::Demo => {
       host::install()
+      comma_ui::set_lines_as_web(true)
       // (the system's language, before the first page: the sign-in page speaks it while the choice is "Follow system")
       comma_app::set_system_locale(comma_app::system_locale_of(hostapi::preferred_languages()))
       let _ = use_fonts(world)
@@ -1481,6 +1483,7 @@ pub fn main(world : World) -> Int {
         host_data_begin(world, info)
       }
       host::install()
+      comma_ui::set_lines_as_web(true)
       // (the system's language, before the first page: the sign-in page speaks it while the choice is "Follow system")
       comma_app::set_system_locale(comma_app::system_locale_of(hostapi::preferred_languages()))
       let _ = use_fonts(world)
@@ -1495,6 +1498,9 @@ test "P1-301: offscreen 2x light and dark composer large-attachment progress sho
     return
   }
   host::install()
+  let was = comma_ui::lines_as_web_on()
+  let was_dark = comma_ui::dark_override()
+  comma_ui::set_lines_as_web(true)
   let inter = ui::env("COMMA_FONT")
   if inter != "" {
     let _ = ui::face_add(hostapi::face_ui, inter, weight=0)
@@ -1555,5 +1561,6 @@ test "P1-301: offscreen 2x light and dark composer large-attachment progress sho
     let ok = film::picture(fn(root : view::View) { comma_app::app_root(root, m) }, path=path, w=1280.0, h=820.0, scale=2.0, dark=dark, at=1200.0, theme=comma_ui::ui_theme)
     debug_assert(ok, "rendered " + path)
   }
-  comma_ui::set_dark(None)
+  comma_ui::set_lines_as_web(was)
+  comma_ui::set_dark(was_dark)
 }

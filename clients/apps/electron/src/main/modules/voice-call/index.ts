@@ -1,6 +1,6 @@
 // The desktop voice call's `comma.voice.v1` socket (docs/messaging-voice.md#websocket-voice-api). The core runs the
-// call (packages/core/src/voice-call.ts) and gives this socket its voice key: the key stays in Main, and only the
-// socket's text messages go back to the core. The call's audio goes between the socket and the main window, in the
+// call (packages/core/src/voice-call.ts) and gives this socket its voice key: the key stays in Main, and the
+// socket's text messages and RTT go back to the core. The call's audio goes between the socket and the main window, in the
 // order Salix sent it: frames, the marks it asks to hear back once played, and a clear when the caller interrupts.
 // The window's audio runs from the call's first open until the core closes the call: a socket that drops mid-call and
 // is reopened (`session.resume`) keeps the same speaker and microphone, so the caller hears no restart.
@@ -28,6 +28,9 @@ export interface VoiceSocketLike {
   send(data: string | Uint8Array, options?: { binary: boolean }): void;
   close(code: number): void;
   terminate(): void;
+  ping(data: string): void;
+  on(event: "ping", listener: () => void): void;
+  on(event: "pong", listener: (data: Buffer) => void): void;
   on(event: "open", listener: () => void): void;
   on(
     event: "message",
@@ -55,6 +58,7 @@ const connectWs = (url: URL, key: string): VoiceSocketLike => {
     handshakeTimeout: 15_000,
   });
   return {
+    ping: (data) => socket.ping(data),
     send: (data, options) => socket.send(data, options ?? {}),
     close: (code) => socket.close(code),
     terminate: () => socket.terminate(),
@@ -133,6 +137,25 @@ export class VoiceCallSocket {
     const socket = (this.#deps.connect ?? connectWs)(parsed, key);
     this.#socket = socket;
     const mine = () => this.#socket === socket;
+    // One probe on open, then reuse Salix's 15 s heartbeat. No extra timer or pending queue.
+    const clock = this.#deps.clock ?? realMainClock;
+    const now = () => clock.monotonicNowMs?.() ?? clock.now();
+    let sent = -Infinity;
+    let pending = false;
+    const probe = () => {
+      if (!mine() || !this.#open || this.#textOnly) return;
+      const time = now();
+      if (time - sent < 10_000) return;
+      sent = time;
+      pending = true;
+      socket.ping(String(sent));
+    };
+    socket.on("ping", probe);
+    socket.on("pong", (data) => {
+      if (!mine() || !pending || data.toString() !== String(sent)) return;
+      pending = false;
+      this.#deps.tell({ kind: "rtt", ms: Math.max(0, Math.round(now() - sent)) });
+    });
     socket.on("open", () => {
       if (!mine()) return;
       this.#open = true;
@@ -142,6 +165,7 @@ export class VoiceCallSocket {
         this.#deps.audio({ kind: "start" });
       }
       this.#deps.tell({ kind: "open" });
+      probe();
     });
     socket.on("message", (data, binary) => {
       if (!mine()) return;

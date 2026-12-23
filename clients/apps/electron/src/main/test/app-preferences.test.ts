@@ -131,7 +131,7 @@ describe("AppPreferencesService", () => {
     expect(service.state().clientSettings?.openCommaShortcut).toEqual(optionComma);
     expect(JSON.parse(await readFile(untouched, "utf8"))).toMatchObject({
       clientSettings: { openCommaShortcut: optionComma },
-      defaultsRevision: 2,
+      defaultsRevision: 3,
     });
     // Option-Space chosen again afterwards stays.
     await service.update({ clientSettings: { openCommaShortcut: optionSpace } });
@@ -179,7 +179,7 @@ describe("AppPreferencesService", () => {
       });
       expect(JSON.parse(await readFile(filePath, "utf8"))).toMatchObject({
         clientSettings: { computerMesh: "on" },
-        defaultsRevision: 2,
+        defaultsRevision: 3,
       });
       // Off chosen in Settings › Debug afterwards stays off.
       await service.update({ clientSettings: { computerMesh: "off" } });
@@ -190,6 +190,36 @@ describe("AppPreferencesService", () => {
       });
       expect(reopened.state().clientSettings?.computerMesh).toBe("off");
       await reopened.close();
+    }
+  });
+
+  it("moves the old Live Control default to Skydive and keeps later choices", async () => {
+    const { revision: _revision, ...preferences } = defaultAppPreferences;
+    for (const defaultsRevision of [undefined, 2, 3, 4]) {
+      const filePath = await temporaryPreferencesPath();
+      await writeFile(
+        filePath,
+        JSON.stringify({
+          ...preferences,
+          defaultsRevision,
+          clientSettings: {
+            ...defaultCommaClientSettings,
+            quickControlComputerEngine: "live_control",
+          },
+        })
+      );
+      const service = await AppPreferencesService.open({
+        filePath,
+        platform: createPlatform(),
+      });
+      const migrate = defaultsRevision === undefined || defaultsRevision < 3;
+      const engine = migrate ? "skydive" : "live_control";
+      expect(service.state().clientSettings?.quickControlComputerEngine).toBe(engine);
+      expect(JSON.parse(await readFile(filePath, "utf8"))).toMatchObject({
+        defaultsRevision: migrate ? 3 : defaultsRevision,
+        clientSettings: { quickControlComputerEngine: engine },
+      });
+      await service.close();
     }
   });
 
@@ -892,7 +922,7 @@ describe("AppPreferencesService", () => {
     expect(service.state().launchAtLogin).toBe(false);
     expect(JSON.parse(await readFile(filePath, "utf8"))).toEqual({
       airDropName: null,
-      defaultsRevision: 2,
+      defaultsRevision: 3,
       keepAwakeWhenLidClosed: false,
       launchAtLogin: false,
       notchSideWidth: 156,
@@ -1107,7 +1137,7 @@ describe("AppPreferencesService", () => {
     });
     expect(JSON.parse(await readFile(filePath, "utf8"))).toEqual({
       airDropName: null,
-      defaultsRevision: 2,
+      defaultsRevision: 3,
       keepAwakeWhenLidClosed: false,
       launchAtLogin: true,
       notchSideWidth: 156,
@@ -1319,7 +1349,7 @@ describe("AppPreferencesService", () => {
     });
     expect(JSON.parse(await readFile(filePath, "utf8"))).toEqual({
       airDropName: null,
-      defaultsRevision: 2,
+      defaultsRevision: 3,
       keepAwakeWhenLidClosed: false,
       launchAtLogin: false,
       notchSideWidth: 156,
@@ -1464,7 +1494,7 @@ describe("AppPreferencesService", () => {
     });
     expect(JSON.parse(await readFile(filePath, "utf8"))).toEqual({
       airDropName: null,
-      defaultsRevision: 2,
+      defaultsRevision: 3,
       keepAwakeWhenLidClosed: false,
       launchAtLogin: true,
       notchSideWidth: 156,
@@ -1536,7 +1566,7 @@ describe("AppPreferencesService", () => {
     );
     expect(JSON.parse(await readFile(filePath, "utf8"))).toEqual({
       airDropName: null,
-      defaultsRevision: 2,
+      defaultsRevision: 3,
       keepAwakeWhenLidClosed: false,
       launchAtLogin: false,
       notchSideWidth: 156,

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import CommaCore
 
 /// The composer: attach button, growing field and Send, and while typing the @ and / menus. It is a view of its
@@ -63,6 +64,8 @@ struct ConversationComposer: View {
                 }
             }
         }
+        // A downward drag on the composer puts the keyboard away, as one on the transcript does.
+        .gesture(KeyboardSwipeAway(enabled: focus.wrappedValue) { focus.wrappedValue = false })
         .triggerMenu(store: store, pane: pane, model: menu, enabled: expanded && button.surface == nil,
                      returnFocus: { fieldA11yFocused = true })
         .animation(CommaMotion.stateChange, value: hasDrafts)
@@ -275,5 +278,67 @@ private struct PlusButtonStyle: ButtonStyle {
             .scaleEffect(pressed ? (onGlass ? 1.15 : 0.9) : 1)
             .animation(pressed ? .spring(response: 0.2, dampingFraction: 0.7) : .spring(response: 0.35, dampingFraction: 0.6),
                        value: pressed)
+    }
+}
+
+/// The pan that puts the keyboard away: a downward, mostly vertical drag that starts on the composer. Once it has
+/// gone `travel` it ends the touch for the controls under it, so the drag neither sends nor attaches. It leaves the
+/// field its own drags: one that scrolls a long draft back to its start, one that moves a selection's handles, and
+/// one that follows a long press, which moves the caret.
+private struct KeyboardSwipeAway: UIGestureRecognizerRepresentable {
+    let enabled: Bool
+    let dismiss: () -> Void
+
+    private static let travel: CGFloat = 24
+    /// A touch held this long before it moves is on its way to a long press.
+    private static let held: TimeInterval = 0.4
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) { pan.isEnabled = enabled }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        guard pan.state == .changed, pan.translation(in: pan.view).y >= Self.travel else { return }
+        // One dismissal a drag: the pan ends here whether or not the field gives up its focus.
+        pan.isEnabled = false
+        pan.isEnabled = enabled
+        dismiss()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private var touched: TimeInterval = 0
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            touched = touch.timestamp
+            return true
+        }
+
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer, let view = pan.view else { return false }
+            let velocity = pan.velocity(in: view)
+            guard velocity.y > 0, velocity.y > abs(velocity.x) * 1.6,
+                  ProcessInfo.processInfo.systemUptime - touched < KeyboardSwipeAway.held else { return false }
+            let translation = pan.translation(in: view), location = pan.location(in: view)
+            let start = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+            var under = view.hitTest(start, with: nil)
+            while let candidate = under, !(candidate is UITextView) { under = candidate.superview }
+            guard let text = under as? UITextView else { return true }
+            if let selection = text.selectedTextRange, !selection.isEmpty { return false }
+            return text.contentOffset.y <= -text.adjustedContentInset.top + 0.5
+        }
+
+        /// The drag runs beside the field's own scrolling, which has nowhere to go when this begins; any other
+        /// gesture under it (a button's press) gives way to it.
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            other.view is UIScrollView
+        }
     }
 }

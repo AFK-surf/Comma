@@ -730,6 +730,31 @@ import CommaCore
         XCTAssertEqual(m.entries(in: "comma-system-files", path: []).map(\.name), ["memory"])
     }
 
+    func testDrivePlaceholderForEachCatalogState() {
+        func placeholder(loaded: Bool = true, failed: Bool = false, nodeOff: Bool = false, searching: Bool = false,
+                         entries: Int?, matches: Int? = nil) -> PhoneDrivePlaceholder? {
+            .resolve(loaded: loaded, failed: failed, nodeOff: nodeOff, searching: searching, entryCount: entries, matchCount: matches)
+        }
+        // No spaces.
+        XCTAssertEqual(placeholder(loaded: false, entries: nil), .loading)
+        XCTAssertEqual(placeholder(entries: nil), .noFiles)
+        XCTAssertEqual(placeholder(nodeOff: true, entries: nil), .folderEmptyOffline, "The offline note replaces the plain empty state")
+        XCTAssertEqual(placeholder(nodeOff: true, searching: true, entries: nil), .noFiles)
+        // An empty space.
+        XCTAssertNil(placeholder(loaded: false, entries: 0))
+        XCTAssertEqual(placeholder(entries: 0), .folderEmpty)
+        XCTAssertEqual(placeholder(nodeOff: true, entries: 0), .folderEmptyOffline)
+        XCTAssertEqual(placeholder(nodeOff: true, searching: true, entries: 0, matches: 0), .noSearchResults)
+        // A space with files.
+        XCTAssertNil(placeholder(entries: 3))
+        XCTAssertNil(placeholder(nodeOff: true, entries: 3))
+        XCTAssertEqual(placeholder(nodeOff: true, searching: true, entries: 3, matches: 0), .noSearchResults)
+        XCTAssertNil(placeholder(searching: true, entries: 3, matches: 1))
+        // A failure shows its own message instead.
+        XCTAssertNil(placeholder(failed: true, nodeOff: true, entries: nil))
+        XCTAssertNil(placeholder(failed: true, searching: true, entries: 3, matches: 0))
+    }
+
     func testDriveSubscriptionSurvivesFolderNavigationAndReceivesLiveUpdates() async throws {
         let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core)
         h.core.serve("drive") { _ in PhoneMigrationFixtures.driveHierarchy }

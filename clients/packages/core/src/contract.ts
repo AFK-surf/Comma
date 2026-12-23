@@ -2575,7 +2575,8 @@ export type AgentRequest =
   | AgentLocationRequest
   | AgentPhoneRequest
   | AgentPluginRequest
-  | AgentTaskCreateRequest;
+  | AgentTaskCreateRequest
+  | AgentBrowserControlRequest;
 
 interface AgentRequestBase {
   id: string;
@@ -2632,6 +2633,21 @@ export interface AgentPluginRequest extends AgentRequestBase {
     brand: string | null;
     /** The Workspace it goes into. */
     workspace: string;
+  };
+}
+
+/**
+ * An Agent paused cloud browser mutations (`browser.request_control`) and asks the person to take over (for sign-in,
+ * 2FA, or a manual step) and return control when finished.
+ */
+export interface AgentBrowserControlRequest extends AgentRequestBase {
+  type: "browser_control";
+  outcome: "returned" | "closed" | null;
+  browser: {
+    agentId: string;
+    sessionId: string;
+    url: string | null;
+    title: string | null;
   };
 }
 

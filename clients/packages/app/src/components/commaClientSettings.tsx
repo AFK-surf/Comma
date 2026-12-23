@@ -26,6 +26,7 @@ import { readLegacyCommaClientSettings } from "./readLegacyCommaClientSettings";
 export const commaClientSettingsStorageKey = "comma.client-settings";
 
 interface CommaClientSettingsContextValue {
+  ready: boolean;
   settings: CommaClientSettings;
   update(
     patch: CommaClientSettingsPatch,
@@ -113,7 +114,7 @@ export function CommaWebClientSettingsProvider({
     setSettings((current) => mergeClientSettings(current, parsedPatch));
   }, []);
 
-  const value = useMemo(() => ({ settings, update }), [settings, update]);
+  const value = useMemo(() => ({ settings, update, ready: true }), [settings, update]);
 
   return (
     <CommaClientSettingsContext.Provider value={value}>
@@ -146,6 +147,7 @@ export function CommaElectronClientSettingsProvider({
     parsedMigrationSettings ??
     structuredClone(defaultCommaClientSettings);
   const [settings, setSettings] = useState<CommaClientSettings>(initialSettings);
+  const [ready, setReady] = useState(initialPreferences !== undefined);
   const [pendingCount, setPendingCount] = useState(0);
   const highWaterRevisionRef = useRef(initialPreferences?.revision ?? 0);
   const ownerHasSettingsRef = useRef(initialPreferences?.clientSettings !== undefined);
@@ -156,6 +158,7 @@ export function CommaElectronClientSettingsProvider({
   const acceptPreferences = useCallback((snapshot: AppPreferences) => {
     if (snapshot.revision < highWaterRevisionRef.current) return;
     highWaterRevisionRef.current = snapshot.revision;
+    setReady(true);
     const next = snapshot.clientSettings;
     if (!next) return;
     ownerHasSettingsRef.current = true;
@@ -210,7 +213,7 @@ export function CommaElectronClientSettingsProvider({
     [acceptPreferences, bridge]
   );
 
-  const value = useMemo(() => ({ settings, update }), [settings, update]);
+  const value = useMemo(() => ({ settings, update, ready }), [settings, update, ready]);
 
   const pending = pendingCount > 0;
 
@@ -231,7 +234,7 @@ export function StaticCommaClientSettingsProvider({
   settings: CommaClientSettings;
 }) {
   const update = useCallback(async () => undefined, []);
-  const value = useMemo(() => ({ settings, update }), [settings, update]);
+  const value = useMemo(() => ({ settings, update, ready: true }), [settings, update]);
 
   return (
     <CommaClientSettingsContext.Provider value={value}>

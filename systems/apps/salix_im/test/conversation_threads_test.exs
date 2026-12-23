@@ -4397,6 +4397,66 @@ defmodule SalixIM.ConversationThreadsTest do
     assert done_left == 0
   end
 
+  test "strips NUL bytes from thread previews and participants during live projection and backfill" do
+    ctx = setup_user_chat(%{"threads_indexed" => true})
+
+    root =
+      append_msg!(ctx, %{
+        "user_name" => "Alice\0Smith",
+        "content" => [%{"type" => "text", "text" => "root\0message"}]
+      })
+
+    append_msg!(ctx, %{
+      "actor_type" => "agent",
+      "agent_id" => "agt_router",
+      "agent_name" => "Com\0ma",
+      "reply_to_message_id" => root["message_id"],
+      "thread_root_message_id" => root["message_id"],
+      "content" => [%{"type" => "text", "text" => "reply\0body"}]
+    })
+
+    assert {:ok, summary} = ConversationThreads.get_summary(ctx.scope, root["message_id"])
+    assert summary["root_preview"] == "rootmessage"
+    assert summary["last_reply_preview"] == "replybody"
+    assert Enum.map(summary["participants"], & &1["name"]) == ["Comma", "AliceSmith"]
+
+    append_msg!(ctx, %{
+      "actor_type" => "agent",
+      "agent_id" => "agt_router",
+      "agent_name" => "Com\0ma",
+      "reply_to_message_id" => root["message_id"],
+      "thread_root_message_id" => root["message_id"],
+      "content" => [%{"type" => "text", "text" => "\0\0"}]
+    })
+
+    assert {:ok, after_dup} = ConversationThreads.get_summary(ctx.scope, root["message_id"])
+    assert after_dup["reply_count"] == 2
+    assert after_dup["last_reply_preview"] == nil
+    assert Enum.map(after_dup["participants"], & &1["name"]) == ["Comma", "AliceSmith"]
+
+    Repo.query!(
+      "DELETE FROM salix_conversation_threads WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group_id, ctx.conversation_id]
+    )
+
+    {:ok, conv, rev} = ConversationPGStore.read(ctx.scope)
+
+    {:ok, _prev, _updated, _next_rev} =
+      ConversationPGStore.update(ctx.scope, {conv, rev}, fn rec ->
+        rec
+        |> Map.put("threads_indexed", false)
+        |> Map.put("question_state_indexed_seq", 0)
+      end)
+
+    drain_backfill!(ctx.group_id, ctx.conversation_id, 10)
+
+    assert {:ok, %{} = rebuilt} = ConversationThreads.get_summary(ctx.scope, root["message_id"])
+    assert rebuilt["root_preview"] == "rootmessage"
+    assert rebuilt["reply_count"] == 2
+    assert rebuilt["last_reply_preview"] == nil
+    assert Enum.map(rebuilt["participants"], & &1["name"]) == ["Comma", "AliceSmith"]
+  end
+
   defp drain_backfill!(group_id, conversation_id, batch_size, max_steps \\ 50) do
     res =
       Enum.reduce_while(1..max_steps, 0, fn _, cursor ->

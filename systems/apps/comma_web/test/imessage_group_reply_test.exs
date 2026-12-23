@@ -571,6 +571,8 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       platform = SalixAgent.AccountPool.platform_tenant()
 
       on_exit(fn ->
+        SalixStore.S3.delete(SalixStore.Keys.ctl_system_platform_models())
+
         SalixAgent.SubscriptionStore.query(
           "DELETE FROM subscription_accounts WHERE tenant_id = $1",
           [platform]

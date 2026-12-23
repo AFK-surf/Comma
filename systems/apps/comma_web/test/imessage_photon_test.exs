@@ -1257,23 +1257,28 @@ defmodule CommaWeb.IMessagePhotonTest do
     assert webhook(body, now, sign(body, now)).status == 503
   end
 
-  test "message.failed webhook logs content failures at warning and auxiliary failures at info" do
+  test "message.failed webhook logs RFC 9457 content failures at warning and auxiliary failures at info" do
     now = DateTime.to_unix(SystemsClock.utc_now())
 
-    text_failed =
+    timeout_failed =
       Jason.encode!(%{
         "type" => "message.failed",
         "data" => %{
           "object" => %{
-            "id" => "pho_msg_failed_text",
+            "id" => "pho_msg_failed_timeout",
             "platform" => "imessage",
             "status" => "failed",
             "space" => %{"id" => @space},
-            "content" => %{"type" => "text", "text" => "private user text must not be logged"},
-            "metadata" => %{"transport" => "sms"},
+            "content" => %{
+              "type" => "attachment",
+              "text" => "private user text must not be logged"
+            },
+            "metadata" => %{"transport" => "imessage"},
             "failure" => %{
-              "code" => "message_submission_unknown",
-              "message" => "Photon could not confirm whether the message was sent."
+              "code" => "MESSAGE_SUBMISSION_UNKNOWN",
+              "status" => 504,
+              "title" => "Message Submission Unknown",
+              "detail" => "We couldn't confirm whether this operation took effect on iMessage."
             }
           }
         }
@@ -1281,20 +1286,60 @@ defmodule CommaWeb.IMessagePhotonTest do
 
     assert {:failed,
             %{
-              message_id: "pho_msg_failed_text",
+              message_id: "pho_msg_failed_timeout",
               space_id: @space,
-              content_type: "text",
-              failure_code: "message_submission_unknown",
+              content_type: "attachment",
+              failure_code: "MESSAGE_SUBMISSION_UNKNOWN",
+              failure_status: 504,
+              failure_title: "Message Submission Unknown",
+              failure_detail:
+                "We couldn't confirm whether this operation took effect on iMessage.",
+              failure_message:
+                "We couldn't confirm whether this operation took effect on iMessage.",
+              message_transport: "imessage"
+            }} = PhotonIMessage.webhook_event(timeout_failed)
+
+    unsupported_failed =
+      Jason.encode!(%{
+        "type" => "message.failed",
+        "data" => %{
+          "object" => %{
+            "id" => "pho_msg_failed_sms",
+            "platform" => "imessage",
+            "status" => "failed",
+            "space" => %{"id" => @space},
+            "content" => %{"type" => "text", "text" => "private user text must not be logged"},
+            "metadata" => %{"transport" => "sms"},
+            "failure" => %{
+              "code" => "MESSAGE_TYPE_UNSUPPORTED",
+              "status" => 422,
+              "title" => "Message Type Unsupported"
+            }
+          }
+        }
+      })
+
+    assert {:failed,
+            %{
+              message_id: "pho_msg_failed_sms",
+              failure_code: "MESSAGE_TYPE_UNSUPPORTED",
+              failure_status: 422,
+              failure_title: "Message Type Unsupported",
+              failure_detail: nil,
+              failure_message: "Message Type Unsupported",
               message_transport: "sms"
-            }} = PhotonIMessage.webhook_event(text_failed)
+            }} = PhotonIMessage.webhook_event(unsupported_failed)
 
-    warn_log =
-      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
-        assert webhook(text_failed, now, sign(text_failed, now)).status == 200
-      end)
+    for payload <- [timeout_failed, unsupported_failed] do
+      warn_log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          assert webhook(payload, now, sign(payload, now)).status == 200
+        end)
 
-    assert warn_log =~ "imessage_photon_message_failed"
-    refute warn_log =~ "private user text must not be logged"
+      assert warn_log =~ "imessage_photon_message_failed"
+      refute warn_log =~ "private user text must not be logged"
+      settle_refute_receive({:photon_list, _})
+    end
 
     for aux_type <- ["space.typing.update", "typing", "profile"] do
       aux_failed =
@@ -1307,7 +1352,11 @@ defmodule CommaWeb.IMessagePhotonTest do
               "status" => "failed",
               "space" => %{"id" => @space},
               "content" => %{"type" => aux_type},
-              "failure" => %{"code" => "MESSAGE_TYPE_UNSUPPORTED"}
+              "failure" => %{
+                "code" => "MESSAGE_TYPE_UNSUPPORTED",
+                "status" => 422,
+                "title" => "Message Type Unsupported"
+              }
             }
           }
         })
@@ -1338,6 +1387,33 @@ defmodule CommaWeb.IMessagePhotonTest do
 
     merged = IMessagePhotonRuntime.merge([{"m-sms-1", at, ev1}, {"m-sms-2", at, ev2}])
     assert merged["message"]["message_transport"] == "sms"
+
+    # Mixed burst: keep the selected trigger/reply message's own transport instead of a trailing message's.
+    sms_reply =
+      received(
+        "m-sms-reply",
+        @alice,
+        %{"type" => "text", "format" => "plain", "text" => "ask"},
+        at
+      )
+      |> Map.put("parentMessageId", "pho_msg_parent")
+      |> Map.put("metadata", %{"transport" => "sms"})
+
+    imsg_followup =
+      received("m-imsg-2", @alice, %{"type" => "text", "format" => "plain", "text" => "pic"}, at)
+      |> Map.put("metadata", %{"transport" => "imessage"})
+
+    assert {:ok, ev_sms_reply} = PhotonIMessage.to_event(sms_reply)
+    assert {:ok, ev_imsg_followup} = PhotonIMessage.to_event(imsg_followup)
+
+    mixed =
+      IMessagePhotonRuntime.merge([
+        {"m-sms-reply", at, ev_sms_reply},
+        {"m-imsg-2", at, ev_imsg_followup}
+      ])
+
+    assert mixed["message"]["message_id"] == "m-sms-reply"
+    assert mixed["message"]["message_transport"] == "sms"
   end
 
   test "a pushed Message is handled before it is listed, and once", %{
@@ -1717,7 +1793,28 @@ defmodule CommaWeb.IMessagePhotonTest do
     for {response, code, requests} <- [
           {{409, %{"code" => "SPACE_NOT_SENDABLE", "detail" => "Space is not active"}},
            "imessage_send_rejected", 1},
-          {{502, %{"code" => "UPSTREAM_FAILURE"}}, "imessage_delivery_unknown", 3}
+          {{502, %{"code" => "UPSTREAM_FAILURE"}}, "imessage_delivery_unknown", 3},
+          {{200,
+            %{
+              "id" => "pho_msg_replayed_422",
+              "status" => "failed",
+              "failure" => %{
+                "code" => "MESSAGE_TYPE_UNSUPPORTED",
+                "status" => 422,
+                "title" => "Message Type Unsupported",
+                "detail" => "Unsupported reply target."
+              }
+            }}, "imessage_send_rejected", 1},
+          {{202,
+            %{
+              "id" => "pho_msg_replayed_504",
+              "status" => "failed",
+              "failure" => %{
+                "code" => "MESSAGE_SUBMISSION_UNKNOWN",
+                "status" => 504,
+                "title" => "Message Submission Unknown"
+              }
+            }}, "imessage_delivery_unknown", 1}
         ] do
       SystemsRuntime.put_env(:comma_web, :photon_test_send_response, response)
 

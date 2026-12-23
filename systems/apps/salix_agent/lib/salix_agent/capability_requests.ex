@@ -19,7 +19,7 @@ defmodule SalixAgent.CapabilityRequests do
 
   @default_request_ttl_seconds 120
   @pending_page 100
-  @request_types ~w(host_access computer_use_start location oauth_authorization account_link channel_link plugin_install task_create)
+  @request_types ~w(host_access computer_use_start location oauth_authorization account_link channel_link plugin_install task_create browser_control)
 
   @impl true
   def create_capability_request(attrs) when is_map(attrs) do
@@ -820,6 +820,132 @@ defmodule SalixAgent.CapabilityRequests do
     end
   end
 
+  @doc """
+  Record a pending `browser_control` request for the conversation so Comma shows
+  an inline handoff card alongside other authorization requests. Reuses an
+  already-pending request for the same agent session and conversation.
+  """
+  @spec request_browser_control(map(), map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def request_browser_control(owner, surface, ctx, info \\ %{})
+      when is_map(owner) and is_map(surface) and is_map(ctx) and is_map(info) do
+    conversation_id = get_in(surface, ["surface_ref", "conversation_id"])
+    url = nonblank(info["url"] || info[:url])
+    title = nonblank(info["title"] || info[:title])
+
+    payload =
+      %{
+        "agent_id" => owner.agent_id,
+        "session_id" => owner.session_id
+      }
+      |> then(fn map -> if url, do: Map.put(map, "url", url), else: map end)
+      |> then(fn map -> if title, do: Map.put(map, "title", title), else: map end)
+
+    existing =
+      case find_pending_browser_control(owner, conversation_id) do
+        {:ok, [first | _]} -> first
+        _ -> nil
+      end
+
+    tool_call_id =
+      (existing && existing["tool_call_id"]) ||
+        nonblank(ctx[:tool_call_id]) ||
+        SystemsRuntime.Proc.random_bytes(8) |> Base.encode16(case: :lower)
+
+    attrs =
+      %{
+        "tenant_id" => owner.tenant_id,
+        "group_id" => owner.group_id,
+        "source_agent_id" => owner.agent_id,
+        "source_session_id" => owner.session_id,
+        "tool_call_id" => tool_call_id,
+        "request_type" => "browser_control",
+        "request_payload" => %{"browser_control" => payload},
+        "expires_at" => now() + 86_400
+      }
+      |> Map.merge(surface)
+
+    attrs =
+      if existing && is_binary(existing["request_id"]),
+        do: Map.put(attrs, "request_id", existing["request_id"]),
+        else: attrs
+
+    create_capability_request(attrs)
+  end
+
+  defp find_pending_browser_control(owner, conversation_id)
+       when is_binary(conversation_id) and conversation_id != "" do
+    case PG.pending_in_conversation(
+           owner.group_id,
+           owner.tenant_id,
+           conversation_id,
+           "browser_control",
+           now(),
+           nil,
+           @pending_page
+         ) do
+      {:ok, %{items: items}} ->
+        matching =
+          Enum.filter(items, fn request ->
+            request["source_agent_id"] == owner.agent_id and
+              request["source_session_id"] == owner.session_id
+          end)
+
+        {:ok, matching}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp find_pending_browser_control(owner, conversation_id) do
+    collect_pending_strict(
+      owner.group_id,
+      owner.tenant_id,
+      "browser_control",
+      fn request ->
+        if request["source_agent_id"] == owner.agent_id and
+             request["source_session_id"] == owner.session_id and
+             get_in(request, ["surface_ref", "conversation_id"]) == conversation_id do
+          {:ok, [request]}
+        else
+          {:ok, []}
+        end
+      end
+    )
+  end
+
+  @doc """
+  Settle every pending `browser_control` request for `owner` when the person
+  returns control or the browser closes. Does not schedule async tool delivery
+  because `browser.request_control` is synchronous.
+  """
+  @spec complete_browser_control(map(), String.t()) :: :ok
+  def complete_browser_control(owner, status \\ "returned")
+      when is_map(owner) and status in ["returned", "closed"] do
+    case collect_pending_strict(owner.group_id, owner.tenant_id, "browser_control", fn request ->
+           if request["source_agent_id"] == owner.agent_id and
+                request["source_session_id"] == owner.session_id do
+             {:ok, [request]}
+           else
+             {:ok, []}
+           end
+         end) do
+      {:ok, requests} ->
+        Enum.each(requests, fn request ->
+          _ = complete(request, %{"status" => status}, nil)
+        end)
+
+      {:error, reason} ->
+        Logger.warning("browser_control requests not read: #{inspect(reason)}")
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
   @doc "A person declines a plugin install request: the Agent's waiting call returns that they declined."
   @spec decline_plugin_install(String.t(), String.t(), String.t()) ::
           {:ok, map()} | {:error, term()}
@@ -1262,6 +1388,9 @@ defmodule SalixAgent.CapabilityRequests do
   def tool_name_for_request(%{"request_type" => "task_create"}),
     do: "task.request_create"
 
+  def tool_name_for_request(%{"request_type" => "browser_control"}),
+    do: "browser.request_control"
+
   # A phone's consent (env.android) or a simulator's (env.screen): the call that asked waits for it.
   def tool_name_for_request(%{
         "request_type" => "computer_use_start",
@@ -1353,6 +1482,8 @@ defmodule SalixAgent.CapabilityRequests do
     |> Map.put("updated_at", timestamp)
     |> Map.put("completed_at", timestamp)
   end
+
+  defp reconcile_terminal_result(%{"request_type" => "browser_control"} = request), do: request
 
   defp reconcile_terminal_result(%{"result" => result} = request) when is_map(result), do: request
 

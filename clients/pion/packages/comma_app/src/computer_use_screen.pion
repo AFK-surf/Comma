@@ -144,6 +144,7 @@ fn computer_use_card(slot : view::View, f : Frame, s : comma_app_state::Computer
       }
     })
     let ready = fn() { seen.get() }
+    f.layer.watch_keep_clear(card, active=fn() { ready() && !full.get() }, frozen=fn() { dragging.get() })
     let size = fn() {
       // (the route outlet's room, as the floating Router's: followed as the window and the panels move)
       let (aw, _ah) = router_room(m)
@@ -249,10 +250,30 @@ fn computer_use_card(slot : view::View, f : Frame, s : comma_app_state::Computer
     })
     // (what it says on its name: why the computer would not be driven while that stands, else its name)
     let refusal = fn() { match look() { Some(l) => (l.refused)(); None => "" } }
-    cu_name(card, fn() { let r = refusal(); if r != "" { screen_control_refusal(r) } else { cu_title(s, target.get(), named.get()) } }, now)
+    cu_name(card, fn() -> String {
+      let r = refusal()
+      if r != "" { return screen_control_refusal(r) }
+      let showing = match look() { Some(l) => (l.showing)(); None => None }
+      let title = fn() -> String {
+        if s.screen == "" && target.get() == "app" && named.get() == "" && s.apps.length() == 0 {
+          match showing {
+            Some(t) if !t.locked() && t.apps.length() > 0 => return t.apps.join(", ")
+            _ => ()
+          }
+        }
+        cu_title(s, target.get(), named.get())
+      }
+      let notice = screen_notice(showing, title)
+      if notice != "" { notice } else { title() }
+    }, now)
     let can = fn() { match look() { Some(l) => (l.can)(); None => false } }
     // (refused, failed, gone, or no longer to be driven (a station from before): the person's ask let go with it)
-    card.reacts(fn() { refusal() != "" || !can() || (match now() { ScreenNow::ScreenFailed(_) => true; _ => false }) }, fn(r : Bool) { if r { want.set(false) } }, at_start=false)
+    card.reacts(fn() { refusal() != "" || !can() || (match now() { ScreenNow::ScreenFailed(_) => true; _ => false }) }, fn(r : Bool) {
+      if r && want.untracked() {
+        want.set(false)
+        match signals::untracked(look) { Some(l) => { let _ = (l.choose)(false) }; None => () }
+      }
+    }, at_start=false)
     let acts = CuActs::{
       full,
       target,

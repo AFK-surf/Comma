@@ -1,0 +1,2 @@
+# No external dependencies. Standard packages come from the pinned compiler.
+version = 1

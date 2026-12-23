@@ -40,6 +40,8 @@ let VOICE_KEEP_ALIVE_MS : Int64 = 15000L
 
 let VOICE_SILENCE_BYTES : Int = 960
 
+let VOICE_RTT_THROTTLE_MS : Int64 = 10000L
+
 // --- URL & RFC 6455 Adapters (delegating to the single authoritative `comma_net/src/ws.pion`) ------------------------
 
 ///|
@@ -133,6 +135,7 @@ fn parse_upgrade_response(
 enum VoiceOutMsg {
   Text(String)
   Binary(ImmBytes)
+  Ping(ImmBytes)
   Pong(ImmBytes)
   Close(Option[Int])
 }
@@ -816,9 +819,75 @@ fn encode_out_msg(msg : VoiceOutMsg) -> (Bytes, Bool) {
   match msg {
     VoiceOutMsg::Text(t) => (ws_encode_client_frame_seeded(1, t.to_bytes(), os_random_i64()), false)
     VoiceOutMsg::Binary(b) => (ws_encode_client_frame_seeded(2, b.to_bytes(), os_random_i64()), false)
+    VoiceOutMsg::Ping(b) => (ws_encode_client_frame_seeded(0x9, b.to_bytes(), os_random_i64()), false)
     VoiceOutMsg::Pong(b) => (ws_encode_client_frame_seeded(0xA, b.to_bytes(), os_random_i64()), false)
     VoiceOutMsg::Close(code) => (ws_encode_client_frame_seeded(0x8, ws_close_payload(code), os_random_i64()), true)
   }
+}
+
+struct VoiceRttProbe {
+  mut sent_ms : Int64
+  mut has_sent : Bool
+  mut pending : Bool
+  mut payload : Bytes
+}
+
+fn VoiceRttProbe::new() -> VoiceRttProbe {
+  VoiceRttProbe::{ sent_ms: 0L, has_sent: false, pending: false, payload: Bytes::new(0) }
+}
+
+fn VoiceRttProbe::enabled(slot : VoiceCallSlot, out_q : VoiceOutboundQueue) -> Bool {
+  slot.subprotocol == comma_protocol::VOICE_SUBPROTOCOL &&
+    !slot.text_only &&
+    slot.revoked.load() == 0 &&
+    !out_q.is_closing() &&
+    !out_q.is_aborted()
+}
+
+fn VoiceRttProbe::maybe_ping(self : VoiceRttProbe, slot : VoiceCallSlot, out_q : VoiceOutboundQueue, now_ms : Int64) -> Unit {
+  if !VoiceRttProbe::enabled(slot, out_q) {
+    return
+  }
+  if self.has_sent && now_ms - self.sent_ms < VOICE_RTT_THROTTLE_MS {
+    return
+  }
+  let payload = now_ms.to_string().to_bytes()
+  if out_q.push_control(VoiceOutMsg::Ping(payload.to_imm())) {
+    self.sent_ms = now_ms
+    self.has_sent = true
+    self.pending = true
+    self.payload = payload
+  }
+}
+
+fn bytes_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn VoiceRttProbe::on_pong(
+  self : VoiceRttProbe,
+  conn_id : Int,
+  slot : VoiceCallSlot,
+  out_q : VoiceOutboundQueue,
+  payload : Bytes,
+  now_ms : Int64,
+  events : Channel[NetEvent],
+) -> Unit {
+  if !self.pending || !VoiceRttProbe::enabled(slot, out_q) || !bytes_eq(payload, self.payload) {
+    return
+  }
+  self.pending = false
+  let rtt64 = if now_ms > self.sent_ms { now_ms - self.sent_ms } else { 0L }
+  let rtt = if rtt64 > 2147483647L { 2147483647 } else { rtt64.to_int() }
+  events.send(NetEvent::VoiceCallRtt(conn_id, rtt))
 }
 
 // PCM16LE sample boundaries need not coincide with message boundaries.
@@ -855,13 +924,26 @@ fn dispatch_ws_step(
   slot : VoiceCallSlot,
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
+  probe~ : Option[VoiceRttProbe] = None,
+  now_ms~ : Int64 = 0L,
 ) -> Option[(Option[Int], String)] {
   match step {
     WsParseStep::Ping(p) => {
       let _ = out_q.push_control(VoiceOutMsg::Pong(p.to_imm()))
+      match probe {
+        Some(pr) => pr.maybe_ping(slot, out_q, now_ms)
+        None => ()
+      }
       None
     }
-    WsParseStep::Pong(_) | WsParseStep::NeedMoreBytes | WsParseStep::ConsumedContinue => None
+    WsParseStep::Pong(p) => {
+      match probe {
+        Some(pr) => pr.on_pong(conn_id, slot, out_q, p, now_ms, events)
+        None => ()
+      }
+      None
+    }
+    WsParseStep::NeedMoreBytes | WsParseStep::ConsumedContinue => None
     WsParseStep::Frame(WsFrame::Closed(code, reason)) => {
       let opt_code = if code == 1005 { None } else { Some(code) }
       Some((opt_code, reason))
@@ -1119,6 +1201,8 @@ fn run_duplex_ws(
   }
 
   // 4. Single-thread-owned non-blocking full-duplex loop (100% OpenSSL & Schannel thread-safe!).
+  let rtt_probe = VoiceRttProbe::new()
+  rtt_probe.maybe_ping(slot, out_q, clock_monotonic_us() / 1000L)
   let stream = VoicePcmStream::new()
   let dec = voice_ws_client_parser(leftover)
   let mut close_code = 1006
@@ -1240,7 +1324,7 @@ fn run_duplex_ws(
         }
         Ok(None) => break
         Ok(Some(step)) =>
-          match dispatch_ws_step(stream, step, conn_id, slot, out_q, events) {
+          match dispatch_ws_step(stream, step, conn_id, slot, out_q, events, probe=Some(rtt_probe), now_ms=clock_monotonic_us() / 1000L) {
             Some((opt_code, reason)) => {
               close_code = opt_code.unwrap_or(1005)
               close_reason = reason
@@ -1389,6 +1473,8 @@ fn run_mactls_ws(
     return
   }
 
+  let rtt_probe = VoiceRttProbe::new()
+  rtt_probe.maybe_ping(slot, out_q, clock_monotonic_us() / 1000L)
   let reader_done = AtomicInt::new(0)
   let writer_done = AtomicInt::new(0)
   let close_info : Mutex[Array[(Int, String)]] = Mutex::new([])
@@ -1458,7 +1544,7 @@ fn run_mactls_ws(
           }
           Ok(None) => break
           Ok(Some(step)) =>
-            match dispatch_ws_step(stream, step, conn_id, slot, out_q, events) {
+            match dispatch_ws_step(stream, step, conn_id, slot, out_q, events, probe=Some(rtt_probe), now_ms=clock_monotonic_us() / 1000L) {
               Some((opt_code, reason)) => {
                 close_info.with_lock(fn(a : Array[(Int, String)]) -> Unit { a.push((opt_code.unwrap_or(1005), reason)) })
                 let _ = out_q.push_control(VoiceOutMsg::Close(opt_code))
@@ -2562,5 +2648,109 @@ test "voice downlink: odd boundaries join in order, clear discards a half sample
       Ok(Some(VoiceAudioCmd::Clear(_))) => vc_eq(expected, "")
       _ => abort("lost or reordered output")
     }
+  }
+}
+
+test "voice rtt probe: open ping, matching pong, mismatch/stale ignore, Salix ping throttle, text_only and cua skip" {
+  // 1. Wire encoding: VoiceOutMsg::Ping emits masked RFC 6455 opcode 0x9.
+  let (wire, is_close) = encode_out_msg(VoiceOutMsg::Ping("1000".to_bytes().to_imm()))
+  vc_ok(!is_close && wire[0].to_int() == 0x89)
+  match voice_ws_server_parser(wire).next_event() {
+    Ok(Some(WsParseStep::Ping(p))) => vc_eq(p.to_string(), "1000")
+    _ => debug_assert(false, "expected RFC 6455 Ping frame")
+  }
+
+  // 2. Normal voice socket: open ping -> mismatch ignored -> matching pong reports RTT -> Salix ping echoes Pong + 10s throttle.
+  let q = VoiceOutboundQueue::new(comma_tls::Interrupt::new())
+  let slot = VoiceCallSlot::new(101)
+  let events : Channel[NetEvent] = Channel::new(16)
+  let stream = VoicePcmStream::new()
+  q.mark_established()
+  vc_ok(slot.attach(7, q))
+  let probe = VoiceRttProbe::new()
+  probe.maybe_ping(slot, q, 1000L)
+  let first_payload = match q.pop_next() {
+    Some(VoiceOutMsg::Ping(b)) => b.to_bytes()
+    _ => {
+      debug_assert(false, "expected initial open Ping")
+      Bytes::new(0)
+    }
+  }
+  vc_eq(first_payload.to_string(), "1000")
+
+  // Unrelated / malformed binary pong is ignored.
+  let bad_pong = Bytes::new(2)
+  bad_pong[0] = 0xFF.to_byte()
+  bad_pong[1] = 0xFE.to_byte()
+  let _ = dispatch_ws_step(stream, WsParseStep::Pong("unrelated".to_bytes()), 7, slot, q, events, probe=Some(probe), now_ms=1020L)
+  let _ = dispatch_ws_step(stream, WsParseStep::Pong(bad_pong), 7, slot, q, events, probe=Some(probe), now_ms=1021L)
+  vc_ok(events.try_recv().unwrap_or(None).is_none())
+
+  // Salix Ping within 10s echoes Pong but does NOT send another RTT probe.
+  let _ = dispatch_ws_step(stream, WsParseStep::Ping("hb-1".to_bytes()), 7, slot, q, events, probe=Some(probe), now_ms=5000L)
+  match q.pop_next() {
+    Some(VoiceOutMsg::Pong(b)) => vc_eq(b.to_bytes().to_string(), "hb-1")
+    _ => debug_assert(false, "expected Pong echo for Salix Ping")
+  }
+  vc_ok(q.pop_next().is_none())
+
+  // Matching Pong reports RTT = 42 ms, and duplicate Pong is ignored.
+  let _ = dispatch_ws_step(stream, WsParseStep::Pong(first_payload), 7, slot, q, events, probe=Some(probe), now_ms=1042L)
+  match events.try_recv() {
+    Ok(Some(NetEvent::VoiceCallRtt(7, 42))) => ()
+    _ => debug_assert(false, "expected NetEvent::VoiceCallRtt(7, 42)")
+  }
+  let _ = dispatch_ws_step(stream, WsParseStep::Pong(first_payload), 7, slot, q, events, probe=Some(probe), now_ms=1099L)
+  vc_ok(events.try_recv().unwrap_or(None).is_none())
+
+  // 10s throttle boundary: 10999 ms skipped, 11000 ms piggybacks new Ping.
+  let _ = dispatch_ws_step(stream, WsParseStep::Ping("hb-2".to_bytes()), 7, slot, q, events, probe=Some(probe), now_ms=10999L)
+  match q.pop_next() {
+    Some(VoiceOutMsg::Pong(b)) => vc_eq(b.to_bytes().to_string(), "hb-2")
+    _ => debug_assert(false, "expected Pong echo hb-2")
+  }
+  vc_ok(q.pop_next().is_none())
+
+  let _ = dispatch_ws_step(stream, WsParseStep::Ping("hb-3".to_bytes()), 7, slot, q, events, probe=Some(probe), now_ms=11000L)
+  match q.pop_next() {
+    Some(VoiceOutMsg::Pong(b)) => vc_eq(b.to_bytes().to_string(), "hb-3")
+    _ => debug_assert(false, "expected Pong echo hb-3")
+  }
+  let second_payload = match q.pop_next() {
+    Some(VoiceOutMsg::Ping(b)) => b.to_bytes()
+    _ => {
+      debug_assert(false, "expected piggybacked Ping at 11000 ms")
+      Bytes::new(0)
+    }
+  }
+  vc_eq(second_payload.to_string(), "11000")
+
+  // Closing/revoked socket ignores pending Pong.
+  slot.revoke()
+  let _ = dispatch_ws_step(stream, WsParseStep::Pong(second_payload), 7, slot, q, events, probe=Some(probe), now_ms=11050L)
+  vc_ok(events.try_recv().unwrap_or(None).is_none())
+
+  // 3. `text_only` and `comma.cua.v1` sockets never emit RTT probes (still echo Pong for server Ping).
+  for pair in [(true, comma_protocol::VOICE_SUBPROTOCOL), (false, comma_protocol::LIVE_CONTROL_SUBPROTOCOL)] {
+    let qx = VoiceOutboundQueue::new(comma_tls::Interrupt::new())
+    let sx = VoiceCallSlot::new(202, text_only=pair.0, subprotocol=pair.1)
+    let evx : Channel[NetEvent] = Channel::new(8)
+    qx.mark_established()
+    vc_ok(sx.attach(9, qx))
+    let px = VoiceRttProbe::new()
+    px.maybe_ping(sx, qx, 1000L)
+    vc_ok(qx.pop_next().is_none())
+    let _ = dispatch_ws_step(VoicePcmStream::new(), WsParseStep::Ping("hb".to_bytes()), 9, sx, qx, evx, probe=Some(px), now_ms=20000L)
+    match qx.pop_next() {
+      Some(VoiceOutMsg::Pong(b)) => vc_eq(b.to_bytes().to_string(), "hb")
+      _ => debug_assert(false, "expected Pong echo")
+    }
+    vc_ok(qx.pop_next().is_none())
+  }
+
+  // 4. `driver::to_input` maps `NetEvent::VoiceCallRtt` to `Input::VoiceCallRtt`.
+  match to_input(NetEvent::VoiceCallRtt(7, 42)) {
+    Some(comma_core::Input::VoiceCallRtt(7, 42)) => ()
+    _ => debug_assert(false, "expected Input::VoiceCallRtt(7, 42)")
   }
 }

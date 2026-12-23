@@ -406,7 +406,11 @@ defmodule SalixAgent.VoiceCuaModelTest do
     overridden = LlmResolver.apply_voice_cua_model(baseline_llm, router_record, cua_ctx)
     assert overridden["model"] == "gpt-6.1-terra"
     assert overridden["reasoning_effort"] == "low"
-    assert overridden["protocol"] == "responses"
+    assert overridden["catalog_model"] == "gpt-6.1-terra"
+    assert overridden["platform"] == true
+    assert overridden["platform_only"] == true
+    assert overridden["credential_scope"] == "platform"
+    refute Map.has_key?(overridden, "protocol")
     assert overridden["handover"] == %{"enabled" => true}
 
     # Isolation: normal voice call, non-voice origin (even with forged flag), and worker role stay unchanged.

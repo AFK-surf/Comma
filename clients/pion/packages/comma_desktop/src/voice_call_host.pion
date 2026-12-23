@@ -232,6 +232,7 @@ pub struct StagedFrame {
   pub frames : Int
   pub real_samples : Int
   pub is_fade : Bool
+  is_bridge : Bool
   ramp_down : Bool
   pub level : Double
 }
@@ -280,9 +281,13 @@ pub struct VoicePlayoutQueue {
   marks : Array[(String, Int64)]
   mut primed : Bool
   mut wait_samples : Int
+  mut recovering : Bool
   mut target_samples : Int
   mut steady_samples : Int
   mut dry_ms : Int64
+  mut bridge_left : Int
+  mut bridge_origin : Int
+  mut last_sample : Int
   mut gain : Int
   device_lead : Int
   // Keep the next device samples for an interruption, never a repeated DC value.
@@ -310,9 +315,13 @@ pub fn VoicePlayoutQueue::new(mac~ : Bool = false) -> VoicePlayoutQueue {
     marks: [],
     primed: false,
     wait_samples: 0,
+    recovering: false,
     target_samples: VOICE_MIN_BUFFER_SAMPLES,
     steady_samples: 0,
     dry_ms: -1L,
+    bridge_left: 0,
+    bridge_origin: 0,
+    last_sample: 0,
     gain: 0,
     device_lead,
     flight: Bytes::new(2 * (device_lead + VOICE_FRAME_SAMPLES)),
@@ -364,9 +373,21 @@ pub fn VoicePlayoutQueue::enqueue(self : VoicePlayoutQueue, pcm : Bytes, now_ms 
   if self.dry_ms >= 0L {
     if now_ms >= self.dry_ms && now_ms - self.dry_ms < 300L {
       self.underruns += 1
-      self.steady_samples = 0
-      let wider = self.target_samples + 2 * VOICE_FRAME_SAMPLES
-      self.target_samples = if wider > VOICE_MAX_BUFFER_SAMPLES { VOICE_MAX_BUFFER_SAMPLES } else { wider }
+      if now_ms - self.dry_ms < 20L {
+        self.recovering = false
+        self.primed = true
+        self.wait_samples = 0
+      } else {
+        self.recovering = true
+        self.steady_samples = 0
+        let wider = self.target_samples + 2 * VOICE_FRAME_SAMPLES
+        self.target_samples = if wider > VOICE_MAX_BUFFER_SAMPLES { VOICE_MAX_BUFFER_SAMPLES } else { wider }
+        self.bridge_left = 0
+        self.bridge_origin = 0
+      }
+    } else {
+      self.bridge_left = 0
+      self.bridge_origin = 0
     }
     self.dry_ms = -1L
   }
@@ -504,6 +525,53 @@ pub fn VoicePlayoutQueue::clear(self : VoicePlayoutQueue) -> Unit {
       self.tail.push(v * (n - i) / n)
     }
     self.fade_left = n
+  } else {
+    let buffered = self.buffered_samples()
+    let fade = if self.primed {
+      if VOICE_FADE_SAMPLES < buffered { VOICE_FADE_SAMPLES } else { buffered }
+    } else {
+      0
+    }
+    let just_ended = self.primed && buffered == 0
+    let remaining = if just_ended { VOICE_FRAME_SAMPLES } else { self.bridge_left }
+    let bridge_src = if just_ended { self.last_sample } else { self.bridge_origin }
+    let bridge = if bridge_src != 0 && remaining > 0 {
+      if VOICE_FADE_SAMPLES < remaining { VOICE_FADE_SAMPLES } else { remaining }
+    } else {
+      0
+    }
+    let gain_num = if just_ended { voice_ramp } else { voice_ramp - self.gain }
+    let start_amp = bridge_src * remaining / VOICE_FRAME_SAMPLES * gain_num / voice_ramp
+    let n = if fade > bridge { fade } else { bridge }
+    if n > 0 {
+      let tmp : Array[Int] = []
+      let mut any_nonzero = false
+      for i in 0..<n {
+        let mut s = 0
+        if i < fade {
+          s = s + self.samples[self.head + i] * self.gain / voice_ramp * (fade - i) / (fade + 1)
+        }
+        if i < bridge {
+          s = s + start_amp * (bridge - i) / bridge
+        }
+        if s > 32767 {
+          s = 32767
+        } else if s < -32768 {
+          s = -32768
+        }
+        if s != 0 {
+          any_nonzero = true
+        }
+        tmp.push(s)
+      }
+      if any_nonzero {
+        self.tail.clear()
+        for s in tmp {
+          self.tail.push(s)
+        }
+        self.fade_left = n
+      }
+    }
   }
   self.samples.clear()
   self.head = 0
@@ -517,6 +585,10 @@ pub fn VoicePlayoutQueue::clear(self : VoicePlayoutQueue) -> Unit {
   self.marks.clear()
   self.primed = false
   self.wait_samples = 0
+  self.recovering = false
+  self.bridge_left = 0
+  self.bridge_origin = 0
+  self.last_sample = 0
   self.gain = 0
   self.dry_ms = -1L
   self.last_arrival_ms = -1L
@@ -534,6 +606,12 @@ pub fn VoicePlayoutQueue::on_device_reopened(self : VoicePlayoutQueue) -> Unit {
   self.device_written = 0L
   self.completed_cursor = 0L
   self.dev_chunks.clear()
+  self.fade_left = 0
+  self.tail.clear()
+  self.bridge_left = 0
+  self.bridge_origin = 0
+  self.last_sample = 0
+  self.gain = 0
 }
 
 ///|
@@ -551,6 +629,33 @@ pub fn VoicePlayoutQueue::stage_frame(self : VoicePlayoutQueue, now_ms~ : Int64 
 fn VoicePlayoutQueue::stage_burst(self : VoicePlayoutQueue, max_frames : Int, now_ms : Int64) -> StagedFrame {
   let n = if max_frames < 1 { 1 } else { max_frames }
   self.stage_samples(n * VOICE_FRAME_SAMPLES, self.device_written - self.completed_cursor, now_ms)
+}
+
+fn VoicePlayoutQueue::stage_bridge(self : VoicePlayoutQueue, max_samples : Int) -> StagedFrame {
+  let take = if max_samples < self.bridge_left { max_samples } else { self.bridge_left }
+  if take <= 0 {
+    return StagedFrame::{ pcm: Bytes::new(0), frames: 0, real_samples: 0, is_fade: false, is_bridge: false, ramp_down: false, level: 0.0 }
+  }
+  let out = Bytes::new(take * 2)
+  let mut sum_sq = 0.0
+  for i in 0..<take {
+    let s = self.bridge_origin * (self.bridge_left - i) / VOICE_FRAME_SAMPLES
+    let nf = s.to_double() / 32768.0
+    sum_sq = sum_sq + nf * nf
+    let u = if s < 0 { s + 65536 } else { s }
+    out[i * 2] = (u % 256).to_byte()
+    out[i * 2 + 1] = (u / 256).to_byte()
+  }
+  let rms = (sum_sq / take.to_double()).sqrt()
+  StagedFrame::{
+    pcm: out,
+    frames: take,
+    real_samples: 0,
+    is_fade: false,
+    is_bridge: true,
+    ramp_down: false,
+    level: if rms > 1.0 { 1.0 } else { rms },
+  }
 }
 
 fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int, device_ahead : Int64, now_ms : Int64) -> StagedFrame {
@@ -571,6 +676,7 @@ fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int,
       frames: self.fade_left,
       real_samples: 0,
       is_fade: true,
+      is_bridge: false,
       ramp_down: false,
       level: if rms > 1.0 { 1.0 } else { rms },
     }
@@ -588,25 +694,26 @@ fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int,
           has_pending_mark = true
         }
       }
-      if avail >= self.target_samples || self.wait_samples >= self.target_samples || has_pending_mark {
-        if self.steady_samples >= 10 * VOICE_OUT_RATE && self.target_samples > VOICE_MIN_BUFFER_SAMPLES {
-          self.target_samples -= 2 * VOICE_FRAME_SAMPLES
-          self.steady_samples = 0
-        }
+      let start_target = if self.recovering { 2 * VOICE_FRAME_SAMPLES } else { self.target_samples }
+      if avail >= start_target || self.wait_samples >= start_target || has_pending_mark {
         self.primed = true
         self.wait_samples = 0
+        self.recovering = false
       } else {
-        return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
+        return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, is_bridge: false, ramp_down: false, level: 0.0 }
       }
     } else {
       self.wait_samples = 0
-      return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
+      if self.bridge_left > 0 && self.bridge_origin != 0 {
+        return self.stage_bridge(max_samples)
+      }
+      return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, is_bridge: false, ramp_down: false, level: 0.0 }
     }
   }
 
   if avail <= 0 && device_ahead > 0L {
     // The device still plays audio written earlier: the next chunk may yet arrive in time.
-    return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
+    return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, is_bridge: false, ramp_down: false, level: 0.0 }
   }
   if avail <= 0 {
     // Only a packet arriving within 300 ms distinguishes starvation from a pause.
@@ -614,7 +721,12 @@ fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int,
     self.primed = false
     self.wait_samples = 0
     self.gain = 0
-    return StagedFrame::{ pcm: Bytes::new(0), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
+    self.bridge_origin = self.last_sample
+    self.bridge_left = VOICE_FRAME_SAMPLES
+    if self.bridge_origin != 0 {
+      return self.stage_bridge(max_samples)
+    }
+    return StagedFrame::{ pcm: Bytes::new(0), frames: 0, real_samples: 0, is_fade: false, is_bridge: false, ramp_down: false, level: 0.0 }
   }
 
   // Keep the last frame (including any remainder) editable until the next
@@ -632,7 +744,7 @@ fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int,
   }
   let take = if available < max_samples { available } else { max_samples }
   if take <= 0 {
-    return StagedFrame::{ pcm: Bytes::new(0), frames: 0, real_samples: 0, is_fade: false, ramp_down: false, level: 0.0 }
+    return StagedFrame::{ pcm: Bytes::new(0), frames: 0, real_samples: 0, is_fade: false, is_bridge: false, ramp_down: false, level: 0.0 }
   }
   // Salix marks every batch for playback credit, even in the middle of a word.
   let ramp_down = !marked && take == avail
@@ -640,7 +752,16 @@ fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int,
   let mut sum_sq = 0.0
   for i in 0..<take {
     let gain = self.gain_at(i + 1, avail, ramp_down)
-    let s = self.samples[self.head + i] * gain / voice_ramp
+    let mut s = self.samples[self.head + i] * gain / voice_ramp
+    if self.bridge_left > i && self.bridge_origin != 0 {
+      let b = self.bridge_origin * (self.bridge_left - i) / VOICE_FRAME_SAMPLES
+      s = s + b * (voice_ramp - gain) / voice_ramp
+      if s > 32767 {
+        s = 32767
+      } else if s < -32768 {
+        s = -32768
+      }
+    }
     let nf = s.to_double() / 32768.0
     sum_sq = sum_sq + nf * nf
     let u = if s < 0 { s + 65536 } else { s }
@@ -653,6 +774,7 @@ fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int,
     frames: take,
     real_samples: take,
     is_fade: false,
+    is_bridge: false,
     ramp_down,
     level: if rms > 1.0 { 1.0 } else { rms },
   }
@@ -676,6 +798,16 @@ pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : In
     self.fade_left -= accepted
     return
   }
+  if staged.is_bridge {
+    let dec = if accepted < self.bridge_left { accepted } else { self.bridge_left }
+    self.bridge_left -= dec
+    if self.bridge_left == 0 {
+      self.bridge_origin = 0
+    }
+    let u = staged.pcm[(accepted - 1) * 2].to_int() + staged.pcm[(accepted - 1) * 2 + 1].to_int() * 256
+    self.last_sample = if u >= 32768 { u - 65536 } else { u }
+    return
+  }
   let real_consumed = if accepted < staged.real_samples { accepted } else { staged.real_samples }
   if real_consumed > 0 {
     let rc64 = real_consumed.to_int64()
@@ -684,6 +816,13 @@ pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : In
     let s_start = self.enqueued_cursor
     let s_end = s_start + rc64
     self.gain = self.gain_at(real_consumed, self.buffered_samples(), staged.ramp_down)
+    let u = staged.pcm[(real_consumed - 1) * 2].to_int() + staged.pcm[(real_consumed - 1) * 2 + 1].to_int() * 256
+    self.last_sample = if u >= 32768 { u - 65536 } else { u }
+    let dec = if real_consumed < self.bridge_left { real_consumed } else { self.bridge_left }
+    self.bridge_left -= dec
+    if self.bridge_left == 0 {
+      self.bridge_origin = 0
+    }
     self.head = self.head + real_consumed
     self.enqueued_cursor = s_end
     // Coalesce contiguous device+stream segments so `dev_chunks` stays O(1) even if device completion stalls.
@@ -699,8 +838,13 @@ pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : In
       self.dev_chunks.push((d_start, d_end, s_start, s_end))
     }
     self.compact()
+    self.steady_samples += real_consumed
+    if self.steady_samples >= 10 * VOICE_OUT_RATE {
+      let next = self.target_samples - 2 * VOICE_FRAME_SAMPLES
+      self.target_samples = if next < VOICE_MIN_BUFFER_SAMPLES { VOICE_MIN_BUFFER_SAMPLES } else { next }
+      self.steady_samples -= 10 * VOICE_OUT_RATE
+    }
   }
-  if self.steady_samples < 10 * VOICE_OUT_RATE { self.steady_samples += real_consumed }
 }
 
 // One-based index into a staged write. A short write commits only its own
@@ -1962,11 +2106,11 @@ test "voice playout keeps an 80 ms device lead: one primed write starts it, a 20
   for _i in 0..<20 {
     play_tick()
     let _ = playout_pump_step(q, Some(spk), fn(n : String) { fired.push(n) })
-    if comp < enq {
+    if comp < end_pos {
       debug_assert(fired.length() == 0, "m-end waits for the device to finish")
     }
   }
-  debug_assert(enq == end_pos && comp == end_pos, "every sample written and played")
+  debug_assert(q.enqueued_cursor == end_pos && enq >= end_pos && enq <= end_pos + VOICE_FRAME_SAMPLES.to_int64() && comp == enq, "every sample written and played (at most 1 bridge frame)")
   debug_assert(fired.length() == 1 && fired[0] == "m-end", "m-end fires once after the last sample plays")
 
   // 2. A 20 ms utterance with its mark: written on the first tick (no wait for more), played, then acknowledged.
@@ -2000,7 +2144,7 @@ test "voice playout keeps an 80 ms device lead: one primed write starts it, a 20
     let _ = playout_pump_step(q2, Some(spk), fn(n : String) { part_fired.push(n) })
     debug_assert(part_fired.length() == (if comp >= 1920L { 1 } else { 0 }), "m-part fires exactly when 1920 frames played")
   }
-  debug_assert(enq == 1920L && part_fired.length() == 1 && part_fired[0] == "m-part", "the tail followed; m-part fired once")
+  debug_assert(q2.enqueued_cursor == 1920L && enq >= 1920L && enq <= 1920L + VOICE_FRAME_SAMPLES.to_int64() && part_fired.length() == 1 && part_fired[0] == "m-part", "the tail followed; m-part fired once")
 
   // 4. `clear` mid-utterance drops its mark; the next utterance builds the device lead again and settles its own mark.
   cap = 1000000
@@ -2251,6 +2395,9 @@ test "voice call 2x light and dark offscreen screenshots when COMMA_VOICE_SHOTS_
     return
   }
   host::install()
+  let was = comma_ui::lines_as_web_on()
+  let was_dark = comma_ui::dark_override()
+  comma_ui::set_lines_as_web(true)
   let font = ui::env("COMMA_SHOTS_FONT")
   if font != "" {
     let _ = ui::face_add(hostapi::face_ui, font, weight=0)
@@ -2326,6 +2473,8 @@ test "voice call 2x light and dark offscreen screenshots when COMMA_VOICE_SHOTS_
     )
     debug_assert(ok2, "expanded screenshot rendered")
   }
+  comma_ui::set_lines_as_web(was)
+  comma_ui::set_dark(was_dark)
 }
 
 test "voice irregular PCM blocks never re-prime while samples are in flight" {
@@ -2399,7 +2548,7 @@ test "voice pacing marks preserve full amplitude across every batch" {
         write: fn(b : Bytes, frames : Int) {
           for i in 0..<frames {
             let sample = b[2 * i].to_int() + b[2 * i + 1].to_int() * 256
-            let attenuated = written + i >= 120 && sample != 12000
+            let attenuated = written + i >= 120 && written + i < n * batches && sample != 12000
             if attenuated && !low { dips += 1 }
             low = attenuated
           }
@@ -2420,9 +2569,9 @@ test "voice pacing marks preserve full amplitude across every batch" {
           debug_assert(name == "pace:\{fired}", "mark order")
           fired += 1
         }, now_ms=now.to_int64())
-        debug_assert(fired == done / n, "mark at device completion")
+        debug_assert(fired == (if done >= n * batches { batches } else { done / n }), "mark at device completion")
       }
-      debug_assert(done == n * batches && fired == batches && q.underruns == 0, "continuous stream")
+      debug_assert(q.enqueued_cursor == (n * batches).to_int64() && done >= n * batches && done <= n * batches + VOICE_FRAME_SAMPLES && fired == batches && q.underruns == 0, "continuous stream")
       if dips != 0 { failures = failures + " mac=\{mac} \{timing.0}/\{timing.1}: \{dips}" }
     }
   }
@@ -2453,8 +2602,12 @@ test "voice downlink: irregular WS chunks preserve both sine phases through spea
           let i = written + j
           let u = pcm[j * 2].to_int() + 256 * pcm[j * 2 + 1].to_int()
           let sample = if u >= 32768 { u - 65536 } else { u }
-          let gain = if i < 120 { i + 1 } else { 120 }
-          debug_assert(sample == wave(i) * gain / 120, "PCM phase or gain at \{i}")
+          if i < count {
+            let gain = if i < 120 { i + 1 } else { 120 }
+            debug_assert(sample == wave(i) * gain / 120, "PCM phase or gain at \{i}")
+          } else {
+            debug_assert(i < count + VOICE_FRAME_SAMPLES, "bridge exceeds 1 frame at \{i}")
+          }
           let slope = 30000.0 * 6.283185307179586 * hz.to_double() / 24000.0
           debug_assert((sample - prev).to_double().abs() <= slope + 252.0, "discontinuity")
           prev = sample
@@ -2495,13 +2648,13 @@ test "voice downlink: irregular WS chunks preserve both sine phases through spea
       }
       completed = if completed + 480 > written { written } else { completed + 480 }
       let result = playout_pump_step(q, Some(spk), fn(name : String) {
-        debug_assert(name == "sine" && completed == count, "early output.played")
+        debug_assert(name == "sine" && completed >= count, "early output.played")
         fired += 1
       })
       debug_assert(result.is_ok() && q.underruns == 0, "spurious underrun")
-      debug_assert(fired == (if completed == count { 1 } else { 0 }), "late or duplicate mark")
+      debug_assert(fired == (if completed >= count { 1 } else { 0 }), "late or duplicate mark")
     }
-    debug_assert(written == count && completed == count && fired == 1, "entire wave delivered")
+    debug_assert(q.enqueued_cursor == count.to_int64() && written >= count && written <= count + VOICE_FRAME_SAMPLES && completed == written && fired == 1, "entire wave delivered")
   }
 }
 
@@ -2578,4 +2731,370 @@ test "voice unmarked dry fades through the last 5 ms and resumes a short write a
   for i in 0..<80 {
     debug_assert(rest.pcm[2 * i + 1] == frame.pcm[2 * (400 + i) + 1], "no gain discontinuity")
   }
+}
+
+fn read_pcm16(b : Bytes, i : Int) -> Int {
+  let u = b[2 * i].to_int() + b[2 * i + 1].to_int() * 256
+  if u >= 32768 { u - 65536 } else { u }
+}
+
+test "voice playout: short gap bridges with decaying last sample, counts underrun, keeps target, and crossfades" {
+  let q = VoicePlayoutQueue::new()
+  let mut now = 0L
+  let mut done = 0L
+  let mut prev = 0
+  let mut max_step = 0
+  let record = fn(pcm : Bytes, frames : Int) {
+    for i in 0..<frames {
+      let s = read_pcm16(pcm, i)
+      let step = (s - prev).abs()
+      if step > max_step { max_step = step }
+      prev = s
+    }
+  }
+  for rep in 0..<5 {
+    let amp = if rep % 2 == 0 { 12000 } else { -12000 }
+    q.enqueue(make_tone(amp), now)
+    q.mark("m-\{rep}")
+    let f = q.stage_frame(now_ms=now)
+    debug_assert(f.frames == VOICE_FRAME_SAMPLES && f.real_samples == VOICE_FRAME_SAMPLES, "rep \{rep} plays immediately without re-priming")
+    record(f.pcm, f.frames)
+    q.commit_accepted(f.frames, f)
+    done += f.frames.to_int64()
+    let _ = q.advance_completed(done)
+    now += 20L
+    // Queue runs dry: stages a decaying 1-frame bridge with no real samples.
+    let br = q.stage_frame(now_ms=now)
+    debug_assert(br.frames == VOICE_FRAME_SAMPLES && br.real_samples == 0, "short gap emits 1-frame bridge")
+    debug_assert(read_pcm16(br.pcm, 0) == amp, "bridge starts at last sample")
+    debug_assert(read_pcm16(br.pcm, VOICE_FRAME_SAMPLES - 1).abs() <= 30, "bridge decays near zero")
+    record(br.pcm, br.frames)
+    q.commit_accepted(br.frames, br)
+    done += br.frames.to_int64()
+    let _ = q.advance_completed(done)
+    now += 10L // 10 ms < 20 ms
+  }
+  // A short gap returning before the bridge is written crossfades smoothly into the next run.
+  q.enqueue(make_tone(12000), now)
+  q.mark("m-xf-0")
+  let f0 = q.stage_frame(now_ms=now)
+  q.commit_accepted(f0.frames, f0)
+  done += f0.frames.to_int64()
+  let _ = q.advance_completed(done)
+  let _ = q.stage_frame(now_ms=now + 20L) // arm bridge without committing
+  q.enqueue(make_tone(-12000), now + 30L)
+  q.mark("m-xf-1")
+  let fx = q.stage_frame(now_ms=now + 30L)
+  debug_assert(fx.frames == VOICE_FRAME_SAMPLES, "crossfade starts immediately")
+  let mut xf_prev = 12000
+  let mut xf_max = 0
+  for i in 0..<fx.frames {
+    let s = read_pcm16(fx.pcm, i)
+    let step = (s - xf_prev).abs()
+    if step > xf_max { xf_max = step }
+    xf_prev = s
+  }
+  debug_assert(xf_max < 327, "crossfade step stays < 0.01 full scale, got \{xf_max}")
+  debug_assert(max_step < 327, "bridge decay step stays < 0.01 full scale, got \{max_step}")
+  debug_assert(q.underruns == 6 && q.target_samples == VOICE_MIN_BUFFER_SAMPLES, "all short gaps counted without raising target: u=\{q.underruns} t=\{q.target_samples}")
+}
+
+test "voice playout: synthetic bridge samples never advance enqueued_cursor or trigger pending mark" {
+  let q = VoicePlayoutQueue::new()
+  q.enqueue(make_tone(12000), 0L)
+  q.mark("m1")
+  let f1 = q.stage_frame(now_ms=0L)
+  q.commit_accepted(f1.frames, f1)
+  let fired1 = q.advance_completed(480L)
+  debug_assert(fired1.length() == 1 && fired1[0] == "m1", "m1 fires after real 480")
+  let br = q.stage_frame(now_ms=20L)
+  debug_assert(br.frames == 480 && br.real_samples == 0, "bridge frame staged")
+  q.commit_accepted(br.frames, br)
+  debug_assert(q.enqueued_cursor == 480L && q.played_stream_cursor == 480L, "bridge never advances stream cursors")
+  q.enqueue(make_tone(12000), 35L)
+  q.mark("m2")
+  let fired_bridge = q.advance_completed(960L)
+  debug_assert(fired_bridge.length() == 0, "bridge completion never fires m2")
+  let f2 = q.stage_frame(now_ms=35L)
+  q.commit_accepted(f2.frames, f2)
+  debug_assert(q.advance_completed(1439L).length() == 0, "m2 waits for all real samples")
+  let fired2 = q.advance_completed(1440L)
+  debug_assert(fired2.length() == 1 && fired2[0] == "m2", "m2 fires once real audio completes")
+}
+
+test "voice playout: longer stall raises target_samples and caps recovery wait at 40 ms" {
+  let q = VoicePlayoutQueue::new()
+  let mut now = 0L
+  let mut done = 0L
+  // 19 ms gap must NOT raise target_samples; 20 ms boundary MUST raise target_samples.
+  q.enqueue(make_tone(10000), now)
+  q.mark("b0")
+  let f0 = q.stage_frame(now_ms=now)
+  q.commit_accepted(f0.frames, f0)
+  done += 480L
+  let _ = q.advance_completed(done)
+  now += 20L
+  let br0 = q.stage_frame(now_ms=now)
+  q.commit_accepted(br0.frames, br0)
+  done += br0.frames.to_int64()
+  let _ = q.advance_completed(done)
+  q.enqueue(make_tone(10000), now + 19L)
+  debug_assert(q.underruns == 1 && q.target_samples == 1920, "19 ms gap keeps target at 80 ms")
+
+  q.mark("b1")
+  let f1 = q.stage_frame(now_ms=now + 19L)
+  q.commit_accepted(f1.frames, f1)
+  done += 480L
+  let _ = q.advance_completed(done)
+  now += 39L
+  let br1 = q.stage_frame(now_ms=now)
+  q.commit_accepted(br1.frames, br1)
+  done += br1.frames.to_int64()
+  let _ = q.advance_completed(done)
+  q.enqueue(make_tone(10000), now + 20L)
+  debug_assert(q.underruns == 2 && q.target_samples == 2880, "20 ms stall raises target to 120 ms")
+
+  // Drive target to 240 ms (5760) via longer stalls, then check recovery wait is capped at 40 ms (2 ticks).
+  let mut t = now + 20L
+  for _i in 0..<3 {
+    q.mark("w")
+    let fw = q.stage_frame(now_ms=t)
+    q.commit_accepted(fw.frames, fw)
+    done += fw.frames.to_int64()
+    let _ = q.advance_completed(done)
+    t += 20L
+    let brw = q.stage_frame(now_ms=t)
+    q.commit_accepted(brw.frames, brw)
+    done += brw.frames.to_int64()
+    let _ = q.advance_completed(done)
+    t += 60L
+    q.enqueue(make_tone(10000), t)
+  }
+  debug_assert(q.target_samples == VOICE_MAX_BUFFER_SAMPLES, "target capped at 240 ms")
+  debug_assert(q.stage_frame(now_ms=t).frames == 0, "first 20 ms waits")
+  let rec = q.stage_frame(now_ms=t + 20L)
+  debug_assert(rec.frames == VOICE_FRAME_SAMPLES && rec.real_samples == VOICE_FRAME_SAMPLES, "recovers after 40 ms even with 240 ms target")
+}
+
+test "voice playout: 10 calm seconds lower target_samples by 40 ms without a pause" {
+  let q = VoicePlayoutQueue::new()
+  // Raise target_samples from 1920 (80 ms) to 2880 (120 ms) via one 60 ms stall.
+  q.enqueue(make_tone(8000), 0L)
+  q.mark("s0")
+  let f0 = q.stage_frame(now_ms=0L)
+  q.commit_accepted(f0.frames, f0)
+  let _ = q.advance_completed(480L)
+  let br = q.stage_frame(now_ms=20L)
+  q.commit_accepted(br.frames, br)
+  let _ = q.advance_completed(960L)
+  q.enqueue(make_tone(8000), 80L)
+  debug_assert(q.target_samples == 2880, "target widened to 120 ms")
+
+  let mut done = 960L
+  let mut t = 80L
+  for i in 0..<499 {
+    q.enqueue(make_tone(8000), t)
+    q.mark("c-\{i}")
+    let f = q.stage_frame(now_ms=t)
+    q.commit_accepted(f.frames, f)
+    done += f.frames.to_int64()
+    let _ = q.advance_completed(done)
+    t += 20L
+  }
+  debug_assert(q.target_samples == 2880, "still 120 ms at 9.98 s")
+  q.enqueue(make_tone(8000), t)
+  q.mark("c-499")
+  let f_last = q.stage_frame(now_ms=t)
+  q.commit_accepted(f_last.frames, f_last)
+  debug_assert(q.primed && q.target_samples == 1920, "drops to 80 ms right at 10 calm seconds without pause")
+
+  // Another 10 calm seconds stays clamped at 80 ms (VOICE_MIN_BUFFER_SAMPLES).
+  for i in 0..<500 {
+    t += 20L
+    done += 480L
+    let _ = q.advance_completed(done)
+    q.enqueue(make_tone(8000), t)
+    q.mark("k-\{i}")
+    let f = q.stage_frame(now_ms=t)
+    q.commit_accepted(f.frames, f)
+  }
+  debug_assert(q.target_samples == VOICE_MIN_BUFFER_SAMPLES, "never drops below 80 ms")
+}
+
+test "voice playout: clear fades residual bridge after end or mid-gap and resets recovering" {
+  // A. Clear right after the last real sample finished (device ahead == 0, primed == true, avail == 0).
+  let q_end = VoicePlayoutQueue::new()
+  q_end.enqueue(make_tone(12000), 0L)
+  q_end.mark("end")
+  let fe = q_end.stage_frame(now_ms=0L)
+  q_end.commit_accepted(fe.frames, fe)
+  debug_assert(q_end.advance_completed(480L).length() == 1, "end mark fired")
+  q_end.clear()
+  let te = q_end.stage_frame(now_ms=20L)
+  debug_assert(te.is_fade && te.frames == VOICE_FADE_SAMPLES, "clear emits 10 ms bridge tail")
+  debug_assert(read_pcm16(te.pcm, 0) == 12000, "tail starts at last sample")
+  debug_assert(read_pcm16(te.pcm, te.frames - 1).abs() <= 60, "tail fades to zero")
+
+  // B. Clear mid-gap after a partial bridge write (200 written and completed, 280 bridge remaining).
+  let q_mid = VoicePlayoutQueue::new()
+  q_mid.enqueue(make_tone(12000), 0L)
+  q_mid.mark("mid")
+  let fm = q_mid.stage_frame(now_ms=0L)
+  q_mid.commit_accepted(fm.frames, fm)
+  let _ = q_mid.advance_completed(480L)
+  let br = q_mid.stage_frame(now_ms=20L)
+  q_mid.commit_accepted(200, br)
+  let _ = q_mid.advance_completed(680L)
+  q_mid.clear()
+  let tm = q_mid.stage_frame(now_ms=25L)
+  debug_assert(tm.is_fade && tm.frames == VOICE_FADE_SAMPLES, "mid-gap clear fades remaining bridge")
+  debug_assert(read_pcm16(tm.pcm, 0) == 7000, "mid-gap tail starts at remaining bridge amplitude 12000*280/480")
+  debug_assert(read_pcm16(tm.pcm, tm.frames - 1).abs() <= 40, "mid-gap tail fades to zero")
+
+  // C. Clear after a long stall resets recovering so the next run waits full target_samples (120 ms).
+  let q_rec = VoicePlayoutQueue::new()
+  q_rec.enqueue(make_tone(9000), 0L)
+  q_rec.mark("r0")
+  let fr0 = q_rec.stage_frame(now_ms=0L)
+  q_rec.commit_accepted(fr0.frames, fr0)
+  let _ = q_rec.advance_completed(480L)
+  let _ = q_rec.stage_frame(now_ms=20L)
+  q_rec.enqueue(make_tone(9000), 80L)
+  debug_assert(q_rec.target_samples == 2880, "target widened to 120 ms")
+  q_rec.clear()
+  q_rec.enqueue(make_tone(9000), 100L)
+  for i in 0..<5 {
+    debug_assert(q_rec.stage_frame(now_ms=100L + i.to_int64() * 20L).frames == 0, "waits full 120 ms at tick \{i}")
+  }
+  debug_assert(q_rec.stage_frame(now_ms=200L).frames == VOICE_FRAME_SAMPLES, "starts at 120 ms after clear")
+}
+
+test "voice playout: crossfade partial writes match one full 480-sample write sample-for-sample" {
+  let run_setup = fn() -> VoicePlayoutQueue {
+    let q = VoicePlayoutQueue::new()
+    q.enqueue(make_tone(12000), 0L)
+    q.mark("m0")
+    let f0 = q.stage_frame(now_ms=0L)
+    q.commit_accepted(f0.frames, f0)
+    let _ = q.advance_completed(480L)
+    let _ = q.stage_frame(now_ms=20L) // arm bridge without committing
+    q.enqueue(make_tone(-12000), 30L)
+    q.mark("m1")
+    q
+  }
+  let q_full = run_setup()
+  let full = q_full.stage_frame(now_ms=30L)
+  debug_assert(full.frames == VOICE_FRAME_SAMPLES && full.real_samples == VOICE_FRAME_SAMPLES, "full recovery frame")
+  let want : Array[Int] = []
+  for i in 0..<full.frames {
+    want.push(read_pcm16(full.pcm, i))
+  }
+  q_full.commit_accepted(full.frames, full)
+  debug_assert(q_full.advance_completed(960L).length() == 1, "full mark completes at 960")
+
+  let q_part = run_setup()
+  let got : Array[Int] = []
+  let mut pos = 0
+  let chunks = [0, 1, 60, 119, 300]
+  for w in chunks {
+    let st = q_part.stage_frame(now_ms=30L)
+    debug_assert(st.frames == VOICE_FRAME_SAMPLES - pos, "remaining frames before write \{w}")
+    q_part.commit_accepted(w, st)
+    for i in 0..<w {
+      got.push(read_pcm16(st.pcm, i))
+    }
+    pos += w
+  }
+  debug_assert(pos == VOICE_FRAME_SAMPLES && got.length() == want.length(), "all 480 samples collected")
+  for i in 0..<VOICE_FRAME_SAMPLES {
+    debug_assert(got[i] == want[i], "partial write mismatch at \{i}: got \{got[i]} want \{want[i]}")
+  }
+  debug_assert(q_part.advance_completed(959L).length() == 0, "m1 waits for all 480 real samples")
+  let fired = q_part.advance_completed(960L)
+  debug_assert(fired.length() == 1 && fired[0] == "m1", "m1 fires once at 960")
+}
+
+test "voice playout: on_device_reopened drops stale device residue and preserves uncommitted real PCM" {
+  // 1. Marked +12000 full frame accepted, completed 0 -> switch speaker.
+  let q1 = VoicePlayoutQueue::new()
+  q1.enqueue(make_tone(12000), 0L)
+  q1.mark("old")
+  let f1 = q1.stage_frame(now_ms=0L)
+  q1.commit_accepted(f1.frames, f1)
+  q1.on_device_reopened()
+  let after1 = q1.stage_frame(now_ms=20L)
+  debug_assert(after1.frames == 0, "new device empty queue plays 0 samples after switch, got \{after1.frames}")
+  debug_assert(q1.advance_completed(480L).length() == 0 && q1.marks.length() == 0, "old uncompleted mark dropped")
+
+  // 2a. Mid-bridge switch with empty queue emits 0 samples.
+  let q2 = VoicePlayoutQueue::new()
+  q2.enqueue(make_tone(12000), 0L)
+  q2.mark("h0")
+  let f2 = q2.stage_frame(now_ms=0L)
+  q2.commit_accepted(f2.frames, f2)
+  let _ = q2.advance_completed(480L)
+  let br2 = q2.stage_frame(now_ms=20L)
+  q2.commit_accepted(200, br2)
+  let _ = q2.advance_completed(680L)
+  q2.on_device_reopened()
+  let after2 = q2.stage_frame(now_ms=25L)
+  debug_assert(after2.frames == 0, "stale half-bridge dropped on speaker switch, got \{after2.frames}")
+
+  // 2b. Mid-bridge switch preserves uncommitted real PCM and starts cleanly from gain 0.
+  let q3 = VoicePlayoutQueue::new()
+  q3.enqueue(make_tone(12000), 0L)
+  q3.mark("p0")
+  let f3a = q3.stage_frame(now_ms=0L)
+  q3.commit_accepted(f3a.frames, f3a)
+  let _ = q3.advance_completed(480L)
+  let br3 = q3.stage_frame(now_ms=20L)
+  q3.commit_accepted(200, br3)
+  let _ = q3.advance_completed(680L)
+  q3.enqueue(make_tone(-12000), 30L)
+  q3.mark("new")
+  q3.on_device_reopened()
+  let f3b = q3.stage_frame(now_ms=30L)
+  debug_assert(f3b.frames == VOICE_FRAME_SAMPLES && f3b.real_samples == VOICE_FRAME_SAMPLES, "uncommitted real PCM preserved")
+  debug_assert(read_pcm16(f3b.pcm, 0) == -12000 * 1 / voice_ramp, "real PCM starts cleanly from gain 0, got \{read_pcm16(f3b.pcm, 0)}")
+  q3.commit_accepted(f3b.frames, f3b)
+  let fired3 = q3.advance_completed(480L)
+  debug_assert(fired3.length() == 1 && fired3[0] == "new", "new mark fires on new device")
+}
+
+test "voice playout: clear mid-crossfade with ahead == 0 emits smooth nonzero decay tail" {
+  let check_tail = fn(accepted_n : Int, label : String) {
+    let q = VoicePlayoutQueue::new()
+    q.enqueue(make_tone(12000), 0L)
+    q.mark("m0")
+    let f0 = q.stage_frame(now_ms=0L)
+    q.commit_accepted(f0.frames, f0)
+    let _ = q.advance_completed(480L)
+    let _ = q.stage_frame(now_ms=20L) // arm dry bridge without committing
+    q.enqueue(make_tone(-12000), 30L)
+    q.mark("m1")
+    let fr = q.stage_frame(now_ms=30L)
+    let last_out = read_pcm16(fr.pcm, accepted_n - 1)
+    q.commit_accepted(accepted_n, fr)
+    let _ = q.advance_completed(480L + accepted_n.to_int64())
+    q.clear()
+    let tail = q.stage_frame(now_ms=35L)
+    debug_assert(tail.is_fade && tail.frames == VOICE_FADE_SAMPLES, "\{label}: clear emits 10 ms decay tail, got is_fade=\{tail.is_fade} frames=\{tail.frames}")
+    let first = read_pcm16(tail.pcm, 0)
+    debug_assert((first - last_out).abs() <= 100, "\{label}: tail starts near last output \{last_out}, got \{first}")
+    let last = read_pcm16(tail.pcm, tail.frames - 1)
+    debug_assert(last.abs() <= 60, "\{label}: tail fades to zero, got \{last}")
+    let mut prev = last_out
+    let mut max_step = 0
+    for i in 0..<tail.frames {
+      let s = read_pcm16(tail.pcm, i)
+      let step = (s - prev).abs()
+      if step > max_step { max_step = step }
+      prev = s
+    }
+    debug_assert(max_step < 327, "\{label}: tail has no abrupt jump, max_step=\{max_step}")
+    q.commit_accepted(tail.frames, tail)
+    debug_assert(q.stage_frame(now_ms=45L).frames == 0, "\{label}: nothing left after tail")
+  }
+  check_tail(120, "accepted-120")
+  check_tail(60, "accepted-60")
 }

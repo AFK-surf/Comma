@@ -523,10 +523,15 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
             let docked = ab_docked_without(cur.docked_bindings, ab.id)
             if cur.place == AgentBrowserPlace::Docked {
               match cur.binding {
-                Some(b) if b.key() == ab.id => {
-                  self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Closed })
-                  fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
-                }
+                Some(b) if b.key() == ab.id =>
+                  match cur.active_inline {
+                    Some(ai) if ai.key() == ab.id =>
+                      self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Inline })
+                    _ => {
+                      self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Closed })
+                      fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
+                    }
+                  }
                 _ => self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked })
               }
             } else {
@@ -731,7 +736,25 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
       self.sidebar_open_tab(SideTab::Link(LinkTab::{ kind, href: at, title }))
     }
     SidebarAct::OpenAsc(ws, name) => self.open_asc(ws, name)
-    SidebarAct::AscFeed(value) => { self.asc.set(value); [] }
+    SidebarAct::AscFeed(value) => {
+      let prev = self.asc.untracked()
+      self.asc.set(value)
+      if value.action_seq > 0 && (value.workspace != prev.workspace || value.action_seq > prev.action_seq) {
+        match value.action_done {
+          "xc-started" => self.say("", said="asc_xc_started", tone=NoticeTone::NoticeDone)
+          "clip-saved" => self.say("", said="asc_done_saved", tone=NoticeTone::NoticeDone)
+          "review-submitted" => self.say("", said="asc_review_submitted_done", tone=NoticeTone::NoticeDone)
+          "review-withdrawn" => self.say("", said="asc_review_withdrawn_done", tone=NoticeTone::NoticeDone)
+          "review-removed" => self.say("", said="asc_review_removed_done", tone=NoticeTone::NoticeDone)
+          "review-saved" => self.say("", said="asc_review_info_saved", tone=NoticeTone::NoticeDone)
+          _ => ()
+        }
+        if value.failed_action == "xc-builds" || value.failed_action == "clip-edit" || value.failed_action == "review-act" {
+          self.say("", said="asc_action_reverted", tone=NoticeTone::NoticeFailed)
+        }
+      }
+      []
+    }
     SidebarAct::AscDo(op, arg) => [Effect::Asc(self.asc.untracked().workspace, op, arg)]
     SidebarAct::AscTask(group, task, title) => self.sidebar_open_tab(SideTab::Task(TaskTab::{ group, task, title }))
     SidebarAct::AscDraft(prompt) => {

@@ -1,0 +1,14 @@
+test "screen state distinguishes a heartbeat from an empty target" {
+  let read = fn(body : String) -> ScreenState {
+    match screen_event(SCREEN_STATE, body.to_bytes()) {
+      Some(ScreenEvent::State(st)) => st
+      _ => abort("expected state")
+    }
+  }
+  let beat = read("{\"alive\":true}")
+  debug_assert(beat.apps is None && beat.windows is None, "no target")
+  let empty = read("{\"apps\":[],\"windows\":0}")
+  debug_assert(empty.apps == Some([]) && empty.windows == Some(0), "explicitly empty")
+  let locked = read("{\"apps\":[\"Notes\",\"loginwindow\"]}")
+  debug_assert(locked.apps == Some(["Notes", "loginwindow"]) && locked.windows is None, "names without a count")
+}

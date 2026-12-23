@@ -110,14 +110,14 @@ function makeZip(entries) {
 test("base URL defaults to monoid.garden public release and honors SKYDIVE_RELEASE_BASE_URL", () => {
   assert.equal(
     resolveSkydiveBaseUrl({}),
-    "https://monoid.garden/s3/afk-ai/skydive-releases/v0.1.0"
+    "https://monoid.garden/s3/afk-ai/skydive-releases/v0.2.1"
   );
   assert.equal(resolveSkydiveBaseUrl({}), SKYDIVE_RELEASE_BASE_URL);
   assert.equal(
     resolveSkydiveBaseUrl({
-      SKYDIVE_RELEASE_BASE_URL: "https://mirror.example.invalid/skydive/v0.1.0///",
+      SKYDIVE_RELEASE_BASE_URL: "https://mirror.example.invalid/skydive/v0.2.1///",
     }),
-    "https://mirror.example.invalid/skydive/v0.1.0"
+    "https://mirror.example.invalid/skydive/v0.2.1"
   );
   assert.equal(
     resolveSkydiveBaseUrl({ SKYDIVE_RELEASE_BASE_URL: "  " }),
@@ -137,8 +137,8 @@ test("rejects unsafe archive paths", () => {
     assert.throws(() => validateArchiveEntryPath(bad), /Unsafe Skydive archive entry/);
   }
   assert.equal(
-    validateArchiveEntryPath("skydive-v0.1.0-linux-x64/SkydiveHost"),
-    "skydive-v0.1.0-linux-x64/SkydiveHost"
+    validateArchiveEntryPath("skydive-v0.2.1-linux-x64/SkydiveHost"),
+    "skydive-v0.2.1-linux-x64/SkydiveHost"
   );
 });
 
@@ -309,8 +309,8 @@ test("supports offline local overrides and verified cache reuse without network"
     assert.equal(readFileSync(overrideResult.rtcPath, "utf8"), "rtc-lib");
 
     const tarBytes = makeTarGz([
-      { name: "skydive-v0.1.0-linux-x64/SkydiveHost", content: "cached-host" },
-      { name: "skydive-v0.1.0-linux-x64/libskydive_rtc.so", content: "cached-rtc" },
+      { name: "skydive-v0.2.1-linux-x64/SkydiveHost", content: "cached-host" },
+      { name: "skydive-v0.2.1-linux-x64/libskydive_rtc.so", content: "cached-rtc" },
     ]);
     const spec = {
       archive: "fixture.tar.gz",

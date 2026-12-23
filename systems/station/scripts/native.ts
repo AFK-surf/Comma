@@ -653,7 +653,7 @@ function inOrder<T>(probes: Promise<T>[]): (i: number) => Promise<T> {
 }
 function pack(dir: string, name: string, into: string): string {
   const file = join(into, name);
-  run(TAR, ["-czf", file, "-C", dir, "."]);
+  run(process.platform === "win32" ? "python" : "python3", [join(ROOT, "scripts/package-archive.py"), dir, file, "--native"]);
   return file;
 }
 

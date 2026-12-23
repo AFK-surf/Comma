@@ -35,6 +35,7 @@ defmodule SalixLlm.SiteProxy do
   @type req :: %{
           optional(:model) => String.t(),
           optional(:prompt_cache_key) => String.t(),
+          optional(:cache_prefix_messages) => pos_integer() | nil,
           optional(:messages) => [map()],
           optional(:max_tokens) => integer(),
           optional(:temperature) => number() | nil,
@@ -277,6 +278,12 @@ defmodule SalixLlm.SiteProxy do
 
   defp marshal_anthropic(cfg, req, stream?) do
     {system, turns} = split_system(req[:messages] || [])
+
+    cfg =
+      case req[:cache_prefix_messages] do
+        n when is_integer(n) and n > 0 -> Map.put(cfg, :site_cache_prefix_messages, n)
+        _ -> cfg
+      end
 
     {url, body, headers} =
       SalixVerifiedKernel.Provider.site_anthropic(

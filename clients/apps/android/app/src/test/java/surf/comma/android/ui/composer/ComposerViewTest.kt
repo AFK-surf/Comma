@@ -447,6 +447,60 @@ class ComposerViewTest {
         }
     }
 
+    @Test fun `a downward drag on the focused composer puts the keyboard away`() = withComposer { activity, root, composer ->
+        val density = activity.resources.displayMetrics.density
+        fun dp(value: Int) = (value * density).toInt()
+        root.measure(View.MeasureSpec.makeMeasureSpec(dp(400), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(800), View.MeasureSpec.EXACTLY))
+        root.layout(0, 0, dp(400), dp(800))
+        val field = composer.field
+        var sent = 0
+        composer.onSend = { _, _ -> sent++ }
+        /** Drags from [from]'s centre by ([dx], [dy]) dp in steps, after holding still for [heldMs]. */
+        fun drag(from: View, dx: Int, dy: Int, heldMs: Long = 0) {
+            val start = Rect().also { from.getDrawingRect(it); composer.offsetDescendantRectToMyCoords(from, it) }
+            val x = start.exactCenterX()
+            val y = start.exactCenterY()
+            fun event(action: Int, at: Long, step: Float) = android.view.MotionEvent.obtain(0, at, action,
+                x + dp(dx) * step, y + dp(dy) * step, 0).also { composer.dispatchTouchEvent(it); it.recycle() }
+            event(android.view.MotionEvent.ACTION_DOWN, 0, 0f)
+            if (heldMs > 0) event(android.view.MotionEvent.ACTION_MOVE, heldMs, 0f)
+            for (step in 1..4) event(android.view.MotionEvent.ACTION_MOVE, heldMs + step * 16L, step / 4f)
+            event(android.view.MotionEvent.ACTION_UP, heldMs + 80, 1f)
+        }
+        fun focus() {
+            field.requestFocus()
+            assertTrue(field.hasFocus())
+        }
+
+        focus()
+        drag(field, dx = 0, dy = -60)
+        assertTrue("an upward drag keeps the keyboard", field.hasFocus())
+        drag(field, dx = 60, dy = 30)
+        assertTrue("a sideways drag keeps the keyboard", field.hasFocus())
+        drag(field, dx = 0, dy = 60, heldMs = 600)
+        assertTrue("a drag after a long press moves the caret and keeps the keyboard", field.hasFocus())
+        drag(field, dx = 0, dy = 60)
+        assertFalse("a downward drag on the field puts the keyboard away", field.hasFocus())
+
+        focus()
+        field.setText("Ship it")
+        drag(byDescription(composer, activity.getString(R.string.composer_send)), dx = 0, dy = 60)
+        assertFalse("a downward drag from Send puts the keyboard away", field.hasFocus())
+        assertEquals("and does not send", 0, sent)
+        assertEquals("Ship it", field.text.toString())
+
+        focus()
+        field.setText((1..40).joinToString("\n") { "line $it" })
+        root.measure(View.MeasureSpec.makeMeasureSpec(dp(400), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(800), View.MeasureSpec.EXACTLY))
+        root.layout(0, 0, dp(400), dp(800))
+        field.scrollTo(0, dp(100))
+        assertTrue(field.canScrollVertically(-1))
+        drag(field, dx = 0, dy = 60)
+        assertTrue("a drag that scrolls a long draft back keeps the keyboard", field.hasFocus())
+    }
+
     @Test fun `a physical keyboard's Return sends and keeps focus, Shift- or Alt-Return breaks the line`() = withComposer { _, _, composer ->
         val sent = mutableListOf<String>()
         composer.onSend = { text, _ -> sent += text }

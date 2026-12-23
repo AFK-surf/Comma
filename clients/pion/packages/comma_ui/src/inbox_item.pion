@@ -108,6 +108,7 @@ pub fn inbox_item_node(
   let footer_second = !layered && !subtitle_shown && footer is Some(_)
   // (`py-[10px]` for a row of three)
   let pad_y = if layered { 10.0 } else { comma_tokens::space_md }
+  let time_look = words_in(role, tabular=true)
   let time_node = fn(at : view::View) {
     let _ = at.box(fn(w : view::View) -> Unit {
       let _ = w.shrink(view::Live::Is(0.0))
@@ -117,11 +118,11 @@ pub fn inbox_item_node(
           let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).alpha(view::Live::By(time_shown))
           lead(w)
           let _ = w.box(fn(t : view::View) -> Unit {
-            let _ = t.words(view::Live::By(time), look=words_in(role)).ink(view::Live::By(fn() { colors().text_quaternary }))
+            let _ = t.words(view::Live::By(time), look=time_look).ink(view::Live::By(fn() { colors().text_quaternary }))
           })
         }
         None => {
-          let _ = w.words(view::Live::By(time), look=words_in(role))
+          let _ = w.words(view::Live::By(time), look=time_look)
           .ink(view::Live::By(fn() { colors().text_quaternary }))
           .alpha(view::Live::By(time_shown))
         }

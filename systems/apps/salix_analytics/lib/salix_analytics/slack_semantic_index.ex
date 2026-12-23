@@ -325,6 +325,7 @@ defmodule SalixAnalytics.SlackSemanticIndex do
   end
 
   @encode_wait_ms 2500
+  @query_wait_ms 3500
   @media_wait_ms 15_000
 
   defp consume_media(url, headers, cancelled) do
@@ -511,7 +512,9 @@ defmodule SalixAnalytics.SlackSemanticIndex do
            post(
              ch[:base_url],
              [body: sql, params: params, headers: ch_headers(ch)],
-             Keyword.get(budget, :pool_timeout, 50)
+             Keyword.get(budget, :pool_timeout, 50),
+             :semantic_unavailable,
+             @query_wait_ms
            ),
          {:ok, rows} <- decode_rows(body),
          true <- length(rows) <= count do
@@ -561,8 +564,14 @@ defmodule SalixAnalytics.SlackSemanticIndex do
     end
   end
 
-  defp post(url, opts, pool_timeout \\ 50, busy_error \\ :semantic_unavailable) do
-    deadline = SystemsClock.monotonic_time(:millisecond) + 2500
+  defp post(
+         url,
+         opts,
+         pool_timeout \\ 50,
+         busy_error \\ :semantic_unavailable,
+         wait_ms \\ @encode_wait_ms
+       ) do
+    deadline = SystemsClock.monotonic_time(:millisecond) + wait_ms
 
     opts =
       opts ++
@@ -571,12 +580,12 @@ defmodule SalixAnalytics.SlackSemanticIndex do
           retry: false,
           redirect: false,
           decode_body: false,
-          receive_timeout: SystemsClock.timeout(@encode_wait_ms),
+          receive_timeout: SystemsClock.timeout(wait_ms),
           pool_timeout: pool_timeout,
           into: fn chunk, acc -> collect(chunk, acc, deadline) end
         ]
 
-    case bounded_post(url, opts, @encode_wait_ms) do
+    case bounded_post(url, opts, wait_ms) do
       {:ok, %{status: 200, body: body, private: private}} ->
         if private[:semantic_overflow], do: {:error, :semantic_unavailable}, else: {:ok, body}
 

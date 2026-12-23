@@ -171,8 +171,8 @@ enum Timer {
   PaletteSearch(Int, Int)
   // A watched pull request's status read again (task_work.pion): (generation, Task).
   PullWatch(Int, String)
-  // Session history live SSE stream reconnect (session_history.pion): (lease_gen, history_gen).
-  HistoryReconnect(Int, Int, Bool)
+  // Session history live SSE stream reconnect (session_history.pion): (lease_gen, stream_gen, slot: 0=panel, 1=cu, 2=preview).
+  HistoryReconnect(Int, Int, Int)
   // Cooperative non-blocking Web Guest PoW batch: (epoch, round, challenge, next_nonce).
   GuestPowStep(Int, Int, comma_protocol::GuestPowChallenge, Int)
   // Subscription OAuth device-code poll (workspace_extra.pion): (extra_epoch, sign_in_gen, attempt_id).
@@ -318,6 +318,7 @@ pub struct ChatState {
   // more each time it is made anew after it was let go), the release that lets it go 30 s after it was closed (-1
   // none), and the conversation's revision its detail said last (a command's older answer is not taken).
   mut shown : TaskShown
+  mut received_statuses : Bool
   mut instance : Int
   mut release_timer : Int
   // Positive only for an unarchived, reviewable conversation detail.
@@ -1083,6 +1084,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::VaultChanged(id, a) => self.on_vault_changed(id, a)
     Input::GoogleGranted(id, r) => self.on_google(id, r)
     Input::VoiceCallOpened(id) => self.on_voice_call_opened(id)
+    Input::VoiceCallRtt(id, rtt_ms) => self.on_voice_call_rtt(id, rtt_ms)
     Input::VoiceCallMessage(id, text) => self.on_voice_call_message(id, text)
     Input::VoiceCallClosed(id, code, reason) => self.on_voice_call_closed(id, code, reason)
     Input::LiveControlOpened(id) => self.on_live_control_opened(id)
@@ -1260,7 +1262,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::DraftFlush => self.flush_drafts()
     Timer::PaletteSearch(epoch, gen) => self.on_palette_wait(epoch, gen)
     Timer::PullWatch(gen, task) => self.on_pull_watch(gen, task)
-    Timer::HistoryReconnect(gen, hgen, cu) => self.on_history_reconnect(gen, hgen, cu)
+    Timer::HistoryReconnect(gen, sgen, slot) => self.on_history_reconnect(gen, sgen, slot)
     Timer::GuestPowStep(epoch, round, pow, next_nonce) => self.on_guest_pow_step(epoch, round, pow, next_nonce)
     Timer::SignInPoll(epoch, gen, id) => self.on_sign_in_poll(epoch, gen, id)
     Timer::RequestsRetry(gen, prefer, seq) => self.on_requests_retry(gen, prefer, seq)

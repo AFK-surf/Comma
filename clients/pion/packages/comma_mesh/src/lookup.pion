@@ -1,0 +1,485 @@
+// Where a station is when the control plane did not say: on this network by mDNS, as the desktops' stations announce
+// themselves (`comma-station`, and `ember` as they did before), and by its id in the BitTorrent DHT, where every iroh
+// endpoint publishes its relay and addresses (pkarr: a DNS packet its key signed). Both only ask: nothing of this
+// device is announced. The DHT is asked while a dial needs it, and let go after.
+
+import "base64"
+import "dns"
+import "iroh_endpoint"
+import "mainline_dht"
+import "mdns"
+import "netaddr"
+import "udp"
+
+let mdns_services : ImmArray[String] = ["comma-station", "ember"].to_imm()
+/// The nodes the DHT is entered by, as the station's own (`systems/station/vendor/n0-mainline`).
+let dht_doors : ImmArray[(String, Int)] = [
+  ("router.bittorrent.com", 6881), ("dht.transmissionbt.com", 6881), ("dht.libtorrent.org", 25401), ("relay.pkarr.org", 6881),
+].to_imm()
+/// How long the doors' names have to be found before the DHT is entered by those that were.
+let dht_doors_us : Int64 = 2000000L
+/// A station not found is asked for again after this long, while a dial still needs it.
+let dht_again_us : Int64 = 5000000L
+/// The DHT is let go once no dial needed it for this long.
+let dht_unused_us : Int64 = 30000000L
+
+/// What a lookup says of a peer.
+struct Found {
+  /// Its id, 32 bytes.
+  peer : Bytes
+  addrs : Array[netaddr::SocketAddr]
+  relays : Array[String]
+  source : iroh_endpoint::AddrSource
+}
+
+struct Lan {
+  slot : Int
+  services : Array[mdns::MdnsAddressLookup]
+  mut joined : Array[Int64]
+}
+
+struct Door {
+  port : Int
+  mut slot : Int
+}
+
+struct DhtGet {
+  handle : Int
+  peer : Bytes
+  key : String
+}
+
+struct DhtRun {
+  sock : udp::UdpSocket
+  slot : Int
+  bufs : udp::RecvBuffers
+  doors : Array[Door]
+  entries : Array[mainline_dht::Addr]
+  began : Int64
+  mut node : Option[mainline_dht::Dht]
+  mut gets : Array[DhtGet]
+  /// When a peer is asked for again, by its id.
+  again : Map[String, Int64]
+  known : DhtKnown
+  mut needed : Int64
+}
+
+/// The newest each peer published, by its id: the number of its record, and what the record says.
+struct DhtKnown {
+  newest : Map[String, (Int64, Option[Found])]
+}
+
+fn DhtKnown::new() -> DhtKnown {
+  DhtKnown::{ newest: Map::new() }
+}
+
+/// A record of `peer`'s (`key`), numbered `seq`: what it says, when it is newer than what is known.
+fn DhtKnown::hear(self : DhtKnown, peer : Bytes, key : String, seq : Int64, packet : Bytes) -> Option[Found] {
+  match self.newest.get(key) {
+    Some((had, _)) if seq <= had => return None
+    _ => ()
+  }
+  let f = published(peer, packet)
+  self.newest.set(key, (seq, f))
+  f
+}
+
+fn DhtKnown::of(self : DhtKnown, key : String) -> Option[Found] {
+  match self.newest.get(key) {
+    Some((_, f)) => f
+    None => None
+  }
+}
+
+struct Lookup {
+  io : Int64
+  lan : Option[Lan]
+  mut dht : Option[DhtRun]
+}
+
+/// `lan`: on this network too.
+fn Lookup::new(io : Int64, id : Bytes, lan : Bool, now : Int64) -> Lookup {
+  Lookup::{ io, lan: if lan { Lan::open(io, id, now) } else { None }, dht: None }
+}
+
+/// Without multicast there is none, and the other ways are tried.
+fn Lan::open(io : Int64, id : Bytes, now : Int64) -> Option[Lan] {
+  let slot = c_cast(io)
+  if slot < 0 {
+    return None
+  }
+  let services : Array[mdns::MdnsAddressLookup] = []
+  for name in mdns_services {
+    match mdns::MdnsAddressLookup::new(id, false, name, random_bytes(32), now / 1000L) {
+      Ok(m) => services.push(m)
+      Err(_) => ()
+    }
+  }
+  Some(Lan::{ slot, services, joined: [] })
+}
+
+/// The addresses this machine has now: the group is joined on each one's network.
+fn Lookup::networks(self : Lookup, addrs : Array[netaddr::SocketAddr]) -> Unit {
+  match self.lan {
+    Some(lan) => {
+      let on : Array[Int64] = [0L]
+      for each in lan.services {
+        let mut m = each
+        m.publish(mdns::EndpointData::new(addrs))
+        for v in m.interfaces_v4() {
+          let via = v.bits.to_int64()
+          if !on.contains(via) { on.push(via) }
+        }
+      }
+      for via in lan.joined { if !on.contains(via) { let _ = c_cast_join(self.io, lan.slot, via, 0) } }
+      for via in on { if !lan.joined.contains(via) { let _ = c_cast_join(self.io, lan.slot, via, 1) } }
+      lan.joined = on
+    }
+    None => ()
+  }
+}
+
+/// Asks this network for `peer`: what is known already goes to `into`, what comes later to `step`'s.
+fn Lookup::ask_lan(self : Lookup, peer : Bytes, now : Int64, into : Array[Found]) -> Unit {
+  match self.lan {
+    Some(lan) => { for each in lan.services {
+      let mut m = each
+      let (_, known) = m.resolve(now / 1000L, peer)
+      match known {
+        Some(info) => into.push(found_near(info))
+        None => ()
+      }
+    } }
+    None => ()
+  }
+}
+
+fn found_near(info : mdns::EndpointInfo) -> Found {
+  Found::{
+    peer: info.endpoint_id,
+    addrs: info.data.addrs,
+    relays: match info.data.relay_url {
+      Some(r) => [r]
+      None => []
+    },
+    source: iroh_endpoint::AddrSource::Mdns,
+  }
+}
+
+/// A dial needs what the DHT knows of `peer`. What is known already goes to `into` the `first` time the dial asks: the
+/// same record is not said again when it comes again. What comes later goes to `step`'s.
+fn Lookup::ask_dht(self : Lookup, peer : Bytes, now : Int64, first : Bool, into : Array[Found]) -> Unit {
+  let run = match self.dht {
+    Some(r) => r
+    None => match DhtRun::open(self.io, now) {
+      Some(r) => {
+        self.dht = Some(r)
+        r
+      }
+      None => return
+    }
+  }
+  run.needed = now
+  let key = base64::hex_encode(peer)
+  if first {
+    match run.known.of(key) {
+      Some(f) => into.push(f)
+      None => ()
+    }
+  }
+  let mut node = match run.node {
+    Some(n) => n
+    None => return
+  }
+  for g in run.gets { if g.key == key { return } }
+  match run.again.get(key) {
+    Some(t) if now < t => return
+    _ => ()
+  }
+  let (handle, had) = node.get_mutable(now / 1000L, peer, None, None)
+  run.gets.push(DhtGet::{ handle, peer, key })
+  for r in had { run.hear(handle, r, into) }
+}
+
+fn DhtRun::open(io : Int64, now : Int64) -> Option[DhtRun] {
+  let sock = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::v4(0, 0, 0, 0), 0)) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let port = match sock.local_addr() {
+    Ok(a) => a.port
+    Err(_) => {
+      let _ = sock.close()
+      return None
+    }
+  }
+  let slot = c_udp(io, port, 0)
+  if slot < 0 {
+    let _ = sock.close()
+    return None
+  }
+  let doors : Array[Door] = []
+  for d in dht_doors { doors.push(Door::{ port: d.1, slot: dial_slot(io, d.0, d.1, 10000, true) }) }
+  Some(DhtRun::{
+    sock, slot, bufs: udp::RecvBuffers::new(8, 2048), doors, entries: [], began: now, node: None, gets: [], again: Map::new(), known: DhtKnown::new(),
+    needed: now,
+  })
+}
+
+fn DhtRun::close(self : DhtRun, io : Int64) -> Unit {
+  for d in self.doors { if d.slot >= 0 { c_drop(io, d.slot) } }
+  c_drop(io, self.slot)
+  let _ = self.sock.close()
+}
+
+/// Enters the DHT once the doors' names are found, or those that can be in time.
+fn DhtRun::enter(self : DhtRun, io : Int64, now : Int64) -> Unit {
+  let mut waits = false
+  for d in self.doors {
+    if d.slot < 0 {
+      continue
+    }
+    match c_state(io, d.slot) {
+      0 => {
+        waits = true
+        continue
+      }
+      1 => {
+        let mut n = 0
+        while true {
+          let ip = c_found(io, d.slot, n)
+          if ip < 0L {
+            break
+          }
+          self.entries.push(mainline_dht::Addr::{ ip: ip.to_int().to_uint(), port: d.port })
+          n = n + 1
+        }
+      }
+      _ => ()
+    }
+    c_drop(io, d.slot)
+    d.slot = -1
+  }
+  if self.entries.length() > 0 && (!waits || now >= self.began + dht_doors_us) {
+    self.node = mainline_dht::Dht::new(mainline_dht::DhtConfig::new(self.entries.copy(), 0), random_bytes(32), now / 1000L, 0)
+  }
+}
+
+/// What came of what was asked, to `into`.
+fn Lookup::step(self : Lookup, now : Int64, into : Array[Found]) -> Unit {
+  match self.lan {
+    Some(lan) => {
+      if (c_ready(self.io, lan.slot) & readable) != 0 {
+        lan.take_in(self.io, now)
+      }
+      for each in lan.services {
+        let mut m = each
+        if m.poll_timeout() <= now / 1000L {
+          m.handle_timeout(now / 1000L)
+        }
+        while true {
+          match m.poll_output() {
+            Some(mdns::LookupOutput::Resolved(_, info)) => into.push(found_near(info))
+            Some(_) => ()
+            None => break
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  match self.dht {
+    Some(run) => if now > run.needed + dht_unused_us {
+      run.close(self.io)
+      self.dht = None
+    } else {
+      if run.node is None { run.enter(self.io, now) }
+      match run.node {
+        Some(n) => {
+          let mut node = n
+          run.turn(self.io, mut node, now, into)
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+fn Lan::take_in(self : Lan, io : Int64, now : Int64) -> Unit {
+  let buf = Bytes::new(9000)
+  let from = Bytes::new(8)
+  for _ in 0..<64 {
+    let n = c_cast_recv(io, self.slot, bytes_data_ptr(buf), buf.length().to_int64(), bytes_data_ptr(from)).to_int()
+    if n < 0 {
+      return
+    }
+    let ip = netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: from.read_i32_le(0).to_uint() })
+    for each in self.services {
+      let mut m = each
+      m.handle_datagram(now / 1000L, ip, buf.slice(0, n))
+    }
+  }
+}
+
+fn DhtRun::turn(self : DhtRun, io : Int64, mut node : mainline_dht::Dht, now : Int64, into : Array[Found]) -> Unit {
+  let ms = now / 1000L
+  if (c_ready(io, self.slot) & readable) != 0 && node.can_read(ms) {
+    for _ in 0..<16 {
+      let n = self.sock.recv_status(self.bufs)
+      if n <= 0 {
+        break
+      }
+      for i in 0..<n {
+        let m = self.bufs.meta(i)
+        let ip = match m.addr.ip {
+          udp::IpAddr::V4(v) => v.to_int().to_uint()
+          _ => continue
+        }
+        let base = i * self.bufs.slot_size()
+        let step = if m.stride > 0 { m.stride } else { m.len }
+        let mut at = 0
+        while at < m.len && !m.truncated {
+          let end = if at + step < m.len { at + step } else { m.len }
+          node.handle_datagram(ms, c_wall_us(), mainline_dht::Addr::{ ip, port: m.addr.port }, self.bufs.data().slice(base + at, base + end))
+          at = end
+        }
+      }
+    }
+  }
+  node.tick(ms)
+  while true {
+    match node.poll_action() {
+      // (its socket is on a port of the system's choice: it stays)
+      Some(_) => node.on_rebound(ms, None)
+      None => break
+    }
+  }
+  while true {
+    match node.poll_event() {
+      Some(mainline_dht::DhtEvent::GetResponse(handle, r)) => self.hear(handle, r, into)
+      Some(mainline_dht::DhtEvent::GetDone(handle, _)) => {
+        let rest : Array[DhtGet] = []
+        for g in self.gets { if g.handle == handle { self.again.set(g.key, now + dht_again_us) } else { rest.push(g) } }
+        self.gets = rest
+      }
+      Some(_) => ()
+      None => break
+    }
+  }
+}
+
+/// An answer to what was asked as `handle`: what is new in it, to `into`.
+fn DhtRun::hear(self : DhtRun, handle : Int, r : mainline_dht::Response, into : Array[Found]) -> Unit {
+  match r {
+    mainline_dht::Response::Mutable(item) => { for g in self.gets {
+      if g.handle == handle {
+        match self.known.hear(g.peer, g.key, item.seq, item.value) {
+          Some(f) => into.push(f)
+          None => ()
+        }
+      }
+    } }
+    _ => ()
+  }
+}
+
+/// What an iroh endpoint publishes in the DHT (pkarr): a DNS packet with TXT records at `_iroh.<its id>`, each string of
+/// them `relay=<url>` or `addr=<ip:port>`. The item's signature, checked as it came, is the endpoint's own.
+fn published(peer : Bytes, packet : Bytes) -> Option[Found] {
+  let msg = match dns::decode_message(packet) {
+    Ok(m) => m
+    Err(_) => return None
+  }
+  let addrs : Array[netaddr::SocketAddr] = []
+  let relays : Array[String] = []
+  for r in msg.answers {
+    let labels = r.name.labels()
+    if labels.length() == 0 || labels[0].to_string() != "_iroh" {
+      continue
+    }
+    match r.rdata {
+      dns::RData::TXT(texts) => { for t in texts {
+        let s = t.to_string()
+        if s.starts_with("relay=") {
+          relays.push(s.slice(6, s.length()))
+        } else if s.starts_with("addr=") {
+          match netaddr::SocketAddr::parse(s.slice(5, s.length())) {
+            Some(a) => if !has_addr(addrs, a) { addrs.push(a) }
+            None => ()
+          }
+        }
+      } }
+      _ => ()
+    }
+  }
+  if addrs.length() + relays.length() == 0 {
+    return None
+  }
+  Some(Found::{ peer, addrs, relays, source: iroh_endpoint::AddrSource::Dht })
+}
+
+/// Sends what is to be asked: when there is something to do again, or -1.
+fn Lookup::flush(self : Lookup, now : Int64) -> Int64 {
+  let mut at = -1L
+  match self.lan {
+    Some(lan) => { for each in lan.services {
+      let mut m = each
+      while true {
+        match m.poll_transmit() {
+          Some(t) => {
+            let ok = match t.egress {
+              mdns::Egress::V4Default => c_cast_send(self.io, lan.slot, 0L, bytes_data_ptr(t.payload), t.payload.length().to_int64()) != 0
+              mdns::Egress::V4Interface(v) => c_cast_send(self.io, lan.slot, v.bits.to_int64(), bytes_data_ptr(t.payload), t.payload.length().to_int64()) != 0
+              mdns::Egress::V6Default => false
+            }
+            m.on_send_result(t, ok)
+          }
+          None => break
+        }
+      }
+      at = sooner(at, from_ms(m.poll_timeout()))
+    } }
+    None => ()
+  }
+  match self.dht {
+    Some(run) => {
+      at = sooner(at, run.needed + dht_unused_us + 1L)
+      match run.node {
+        Some(n) => {
+          let mut node = n
+          while true {
+            match node.poll_transmit() {
+              Some((data, to)) => {
+                let dst = udp::SocketAddr::new(udp::IpAddr::V4(to.ip.to_int64()), to.port)
+                let _ = run.sock.try_send(udp::Transmit::{ destination: dst, ecn: None, contents: data, offset: 0, length: data.length(), segment_size: None, src_ip: None })
+              }
+              None => break
+            }
+          }
+          at = sooner(at, from_ms(node.poll_timeout(now / 1000L)))
+        }
+        None => if run.entries.length() > 0 { at = sooner(at, run.began + dht_doors_us) }
+      }
+    }
+    None => ()
+  }
+  at
+}
+
+/// A package's time in ms, as the driver's in µs: -1 for one that never comes.
+fn from_ms(t : Int64) -> Int64 {
+  if t < 0L || t > 4000000000000000L { -1L } else { t * 1000L }
+}
+
+fn Lookup::close(self : Lookup) -> Unit {
+  match self.lan {
+    Some(lan) => c_drop(self.io, lan.slot)
+    None => ()
+  }
+  match self.dht {
+    Some(run) => run.close(self.io)
+    None => ()
+  }
+  self.dht = None
+}

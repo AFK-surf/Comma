@@ -317,13 +317,14 @@ pub fn words_node(
   weight~ : Int = comma_tokens::weight_regular,
   wrap~ : Bool = false,
   max_lines~ : Int = 0,
+  tabular? : Bool,
 ) -> view::View {
   parent.box(fn(w : view::View) -> Unit {
     if wrap {
       // (wrapping words take the width they are given, never their one-line width)
       let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     }
-    let _ = w.words(view::Live::By(words), look=comma_ui::words_in(role, weight=weight, wrap=wrap, max_lines=max_lines)).ink(view::Live::By(ink))
+    let _ = w.words(view::Live::By(words), look=comma_ui::words_in(role, weight~, wrap~, max_lines~, tabular?=tabular)).ink(view::Live::By(ink))
   })
 }
 

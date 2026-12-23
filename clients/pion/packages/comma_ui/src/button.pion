@@ -26,7 +26,7 @@ pub enum Hierarchy {
 }
 
 ///|
-/// A button's size (types.ts ButtonSize): Small 24, Medium 28, Normal 32 (default), Large 44.
+/// A button's size (types.ts ButtonSize): Small 24, Medium 28, Normal 32 (default), Large 36.
 #derive(Eq)
 pub enum Size {
   Small
@@ -43,6 +43,15 @@ pub fn Size::height(self : Size) -> Double {
     Size::Medium => tw(7.0)
     Size::Normal => tw(8.0)
     Size::Large => tw(9.0)
+  }
+}
+
+///|
+/// Corner radius aligned with the Linear compact ladder: `radius_sm` (6) for small/medium, `radius_md` (8) for normal/large.
+pub fn Size::radius(self : Size) -> Double {
+  match self {
+    Size::Small | Size::Medium => comma_tokens::radius_sm
+    Size::Normal | Size::Large => comma_tokens::radius_md
   }
 }
 
@@ -226,7 +235,9 @@ fn is_link(h : Hierarchy) -> Bool {
 /// trailing icon (adornmentTrailing). A caller's own class on it
 /// (`h-[…] text-xs [&_.comma-icon-slot]:size-3.5`) as `height`, `words` and `icon_side`; `words_shown` drawn in place
 /// of `label`, which it is still read out as (a shorter word over its `aria-label`); `held_ground` its ground while
-/// pressed (a caller's `:active` background). The node.
+/// pressed (a caller's `:active` background); `press_to` its held scale (a caller's `--button-press-scale`; 1.0: none,
+/// a part of a joined control); `rest_ink` / `hover_ink` its words' colour at rest and under the pointer; `leading_ink`
+/// its leading icon's own colour (a `text-…` className on it), the words' while disabled. The node.
 pub fn button_node(
   parent : view::View,
   label : () -> String,
@@ -253,6 +264,9 @@ pub fn button_node(
   corner? : Double,
   spins~ : Bool = false,
   rest_ink? : () -> Int64,
+  hover_ink? : () -> Int64,
+  leading_ink? : () -> Int64,
+  press_to? : Double,
 ) -> view::View {
   let is_disabled = match disabled {
     Some(d) => d
@@ -263,7 +277,7 @@ pub fn button_node(
   let glyph = icon_side.unwrap_or(size.icon())
   let role = words.unwrap_or(size.type_role())
   let link = is_link(hierarchy)
-  let corner = corner.unwrap_or(if icon_only { comma_tokens::radius_sm } else { comma_tokens::radius_md })
+  let corner = corner.unwrap_or(if icon_only { comma_tokens::radius_sm } else { size.radius() })
   let build_btn = fn(host : view::View) -> view::View {
     headless::button(host, label, fn(_v : view::View) { press() }, disabled=is_disabled, fn(v : view::View, _b : headless::Button) -> Unit {
       if full_width {
@@ -337,6 +351,10 @@ pub fn button_node(
           (Some(g), Some(e)) => (mix(g(), e.shown(v), on.0), on.1, on.2)
           _ => on
         }
+        let on = match hover_ink {
+          Some(hi) => (on.0, on.1, hi())
+          None => on
+        }
         // (a caller's own words colour at rest, its hierarchy's under the hand: a `text-quaternary` className beside
         // the hierarchy's `hover:text-…`)
         let rest = match rest_ink {
@@ -369,11 +387,18 @@ pub fn button_node(
       // (`:active` / `[data-pressed]`: the tactile surface settles flush into the plane)
       let held = fn() { live() && v.pressed() }
       if !link {
+        let has_edge = match hierarchy {
+          Hierarchy::TertiaryColor | Hierarchy::TertiaryGray => false
+          _ => true
+        }
         let pad = if icon_only { size.icon_only_pad() } else { size.pad() }
         // (`compact`: a caller's `h-auto px-… py-…`: as tall as its words and that padding)
         match compact {
           Some((px, py)) => {
-            let _ = v.padding(view::Live::Is((px, py, px, py)))
+            let _ = v.padding(view::Live::By(fn() {
+              let bw = if !icon_only && has_edge { default_border_width(v) } else { 0.0 }
+              (px + bw, py, px + bw, py)
+            }))
             match height {
               Some(h) => { let _ = v.height(view::Live::Is(Some(h))) }
               None => ()
@@ -381,18 +406,17 @@ pub fn button_node(
           }
           None => {
             let _ = v.height(view::Live::Is(Some(height.unwrap_or(size.height()))))
-            // (optical horizontal padding: 6/8/10/14px on icon sides to match Button.tsx)
+            // (optical horizontal padding: 6/8/10/14px on icon sides; include left/right border width for auto-width border-box parity)
             let pad_l = if !icon_only && !dot && leading is Some(_) { size.icon_pad() } else { pad }
             let pad_r = if !icon_only && trailing is Some(_) { size.icon_pad() } else { pad }
-            let _ = v.padding(view::Live::Is((pad_l, 0.0, pad_r, 0.0)))
+            let _ = v.padding(view::Live::By(fn() {
+              let bw = if !icon_only && has_edge { default_border_width(v) } else { 0.0 }
+              (pad_l + bw, 0.0, pad_r + bw, 0.0)
+            }))
           }
         }
         if icon_only {
           let _ = v.width(view::Live::Is(Some(height.unwrap_or(size.height()))))
-        }
-        let has_edge = match hierarchy {
-          Hierarchy::TertiaryColor | Hierarchy::TertiaryGray => false
-          _ => true
         }
         let surf = hierarchy.surface()
         face(
@@ -415,7 +439,10 @@ pub fn button_node(
           insets?=if surf != Surface::Bare { Some(fn() { if is_disabled() { [] } else { surface_insets(surf, held(), is_dark()) } }) } else { None },
           radius=corner,
         )
-        press_scale(v, size.press(icon_only), on=live)
+        let to = press_to.unwrap_or(size.press(icon_only))
+        if to != 1.0 {
+          press_scale(v, to, on=live)
+        }
       }
       let words_ink = fn() { now().2 }
       if dot {
@@ -437,7 +464,11 @@ pub fn button_node(
       } else {
         match leading {
           Some(i) => {
-            let n = icon_node(v, i, glyph, words_ink)
+            let ink = match leading_ink {
+              Some(li) => fn() { mix(disabled_looks(hierarchy, colors()).2, off_shown(), li()) }
+              None => words_ink
+            }
+            let n = icon_node(v, i, glyph, ink)
             // (`spins`: the leading icon turning, LoadingIndicator's `animate-spin`, still under reduced motion)
             if spins {
               ui::cycle_spin(n, 1000.0)

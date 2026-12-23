@@ -94,9 +94,27 @@ export function useAgentRequests({
     for (const group of groupAgentRequestsByAnchor(requests, messages)) {
       if (group.messageId !== undefined) {
         byReply.set(group.messageId, group.requests);
+        // Keep a turn hosting a live pending inline browser mounted while the
+        // reader scrolls upward in a long conversation so the stream never drops.
+        if (
+          group.requests.some(
+            (req) => req.type === "browser_control" && req.status === "pending"
+          )
+        ) {
+          tails.push({
+            awaitsDecision: true,
+            key: `request:hold:${group.messageId}`,
+            messageId: group.messageId,
+            node: null,
+          });
+        }
         continue;
       }
+      const hasPendingBrowser = group.requests.some(
+        (req) => req.type === "browser_control" && req.status === "pending"
+      );
       tails.push({
+        ...(hasPendingBrowser ? { awaitsDecision: true } : {}),
         key: "request:tail",
         messageId: undefined,
         node: (
@@ -111,7 +129,12 @@ export function useAgentRequests({
     }
     return {
       allRequests,
-      cards: { groupId, conversationId, workspaceId, byReply },
+      cards: {
+        groupId,
+        conversationId,
+        workspaceId,
+        byReply,
+      },
       requests,
       tails,
     };

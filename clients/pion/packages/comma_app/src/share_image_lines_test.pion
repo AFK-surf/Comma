@@ -1,0 +1,60 @@
+// The share card's words stand on the baselines renderShareCardToCanvas paints them on, at any scale of its preview,
+// lines set as Chromium does or not.
+
+import "comma_ui"
+import "hostapi"
+import "ui"
+import "view"
+
+// (Inter's and Geist Mono's ascents and descents)
+fn shl_metrics() -> Unit {
+  let fill = fn(size : Double, style : Int, out : FixedArray[Double]) -> Unit {
+    let mono = (style & hostapi::style_mono) != 0
+    out[0] = size * (if mono { 1.005 } else { 0.96875 })
+    out[1] = size * (if mono { 0.295 } else { 0.2415 })
+    out[2] = out[0] + out[1]
+  }
+  let h = hostapi::host()
+  h.font_metrics = fn(size, _weight, style, out) { fill(size, style, out) }
+  h.font_metrics_base = Some(fn(size, _weight, style, out) { fill(size, style, out) })
+}
+
+test "share_image: the card's words stand on their baselines at every scale, lines set either way" {
+  let was = ui::web_lines_on()
+  let dark = comma_ui::dark_override()
+  let s = SharePayload::{ selected: "Ship on Friday.", before: "", after: "", before_join: ShareJoin::JoinParagraph, after_join: ShareJoin::JoinParagraph }
+  comma_ui::set_dark(Some(false))
+  for web in [false, true] {
+    for k in [1.0, 0.8, 0.55] {
+      let t = ui::Tester::tree(fn(root : view::View) {
+        ui::set_web_lines(web)
+        let _ = share_card_node(root, s, "Launch notes", "Dec 22, 2026", k)
+      }, w=480.0, h=800.0, scale=2.0, theme=comma_ui::ui_theme, platform=0, begun=shl_metrics)
+      t.draw()
+      let h = share_card_height(s)
+      let title = h - sh_footer_chrome + sh_footer_gap + 12.0
+      // (the one line of the body, a little above the middle of the room it leaves)
+      let (size, line, gap) = share_body_type(s.selected)
+      let lines = layout_share_lines(s, sh_content_width, sh_body_measure(size))
+      debug_assert(lines.length() == 1, "\{lines.length()} lines")
+      let body = line + (if lines[0].paragraph_end { gap } else { 0.0 })
+      let top = sh_header_baseline + 4.0 + 42.0
+      let passage = top + (h - (top + body + 36.0 + sh_footer_chrome)) * 0.42 + line / 2.0 + size * 0.36
+      let mut met = 0
+      for r in t.text_runs() {
+        let want = match r.text {
+          "comma.surf" | "Dec 22, 2026" => sh_header_baseline
+          "Ship on Friday." => passage
+          "Launch notes" => title
+          _ => continue
+        }
+        met += 1
+        debug_assert((r.base - want * k).abs() <= 0.26, "\{r.text} at \{k}, web=\{web}: on \{r.base}, painted on \{want * k}")
+      }
+      debug_assert(met == 4, "\{met} of the card's words")
+      t.dispose()
+    }
+  }
+  ui::set_web_lines(was)
+  comma_ui::set_dark(dark)
+}

@@ -155,6 +155,56 @@ import CommaCore
         XCTAssertEqual(h.core.topics("drive").count, 1)
     }
 
+    func testDriveShowsOneEmptyStateWhenTheNodeIsOff() async throws {
+        let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core); await h.start()
+        let scene = try scene()
+        defer { scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
+
+        // The centered empty state reaches the lower half of a portrait page; the offline note and its own empty
+        // state stay in the upper half. The page with the node on shows that the check sees a centered one.
+        let nodeOn = try await driveWithoutSpaces("drive-06-node-on-portrait", node: "ready", scene: scene)
+        XCTAssertFalse(try lowerHalfIsBlank(nodeOn), "The centered empty state shows while the node is on")
+        let nodeOff = try await driveWithoutSpaces("drive-07-node-off-portrait", node: "off", scene: scene)
+        XCTAssertTrue(try lowerHalfIsBlank(nodeOff), "Only the empty state with the offline note shows while the node is off")
+
+        _ = try await driveWithoutSpaces("drive-08-node-off-landscape", node: "off", landscape: true, scene: scene)
+        _ = try await driveWithoutSpaces("drive-09-node-off-landscape-largest-text", node: "off", landscape: true,
+                                         size: .accessibilityExtraExtraExtraLarge, scene: scene)
+
+        func driveWithoutSpaces(_ name: String, node: String, landscape: Bool = false, size: UIContentSizeCategory = .large,
+                                scene: UIWindowScene) async throws -> UIImage {
+            h.core.serve("drive") { _ in ["node": ["status": node], "spaces": [[String: Any]](), "files": [[String: Any]]()] }
+            let model = PhoneDriveModel(store: h.store, workspace: try XCTUnwrap(h.store.workspace))
+            let original = scene.windows.first(where: \.isKeyWindow)
+            let window = UIWindow(windowScene: scene)
+            window.overrideUserInterfaceStyle = .light
+            window.traitOverrides.preferredContentSizeCategory = size
+            window.rootViewController = UIHostingController(rootView: NavigationStack { PhoneDriveView(model: model) }.environment(AppNavigation(tab: .settings)))
+            window.makeKeyAndVisible()
+            defer { model.stopFollowing(); window.isHidden = true; window.rootViewController = nil; original?.makeKeyAndVisible() }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: landscape ? .landscapeRight : .portrait))
+            let deadline = ContinuousClock.now + .seconds(8)
+            while !model.feed.loaded || (window.bounds.width > window.bounds.height) != landscape, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(model.feed.loaded, name)
+            XCTAssertEqual(window.bounds.width > window.bounds.height, landscape, name)
+            try await Task.sleep(for: .milliseconds(700)); window.layoutIfNeeded()
+            return save(window, name)
+        }
+    }
+
+    /// True when every pixel in the lower half of `image` has one color.
+    private func lowerHalfIsBlank(_ image: UIImage) throws -> Bool {
+        let source = try XCTUnwrap(image.cgImage)
+        let half = try XCTUnwrap(source.cropping(to: CGRect(x: 0, y: source.height / 2, width: source.width, height: source.height - source.height / 2)))
+        var pixels = [UInt8](repeating: 0, count: half.width * half.height * 4)
+        let context = try XCTUnwrap(CGContext(data: &pixels, width: half.width, height: half.height, bitsPerComponent: 8, bytesPerRow: half.width * 4,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(half, in: CGRect(x: 0, y: 0, width: half.width, height: half.height))
+        return pixels.indices.allSatisfy { abs(Int(pixels[$0]) - Int(pixels[$0 % 4])) <= 2 }
+    }
+
     private func hasNewMemoryFileButton(in window: UIWindow) -> Bool {
         func findNavigationController(_ vc: UIViewController?) -> UINavigationController? {
             if let nav = vc as? UINavigationController { return nav }
@@ -520,11 +570,12 @@ import CommaCore
         try inspect?(window)
     }
     private func scene() throws -> UIWindowScene { try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.filter { $0.activationState == .foregroundActive }.max { $0.coordinateSpace.bounds.width < $1.coordinateSpace.bounds.width }) }
-    private func save(_ window: UIWindow, _ name: String) {
+    @discardableResult private func save(_ window: UIWindow, _ name: String) -> UIImage {
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
         let attachment = XCTAttachment(image: image); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ios-migration-evidence", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try? image.pngData()?.write(to: directory.appendingPathComponent(name + ".png"))
+        return image
     }
 }

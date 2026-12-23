@@ -134,6 +134,7 @@ esac
 here="$(cd "$(dirname "$0")/.." && pwd)"
 clients="$(cd "$here/../../.." && pwd)"
 repo="$(cd "$clients/.." && pwd)"
+archive="$repo/systems/station/scripts/package-archive.py"
 # Puts the clients' iroh for native.ts target $1 into directory $2 (--mesh-lib, else R2's prebuilt one), and says
 # where; nothing when there is none.
 bundle_mesh() {
@@ -162,7 +163,11 @@ if [ -n "$prebuilt" ]; then
   cp "$prebuilt" "$out/comma_desktop.unstripped"
 else
   : "${PIONC:?set PIONC to pionc2, or pass --prebuilt}"
-  "$PIONC" build --release -o "$out/comma_desktop.unstripped" "$here"
+  (
+    # Match LSMinimumSystemVersion without changing the Swift helper builds.
+    if [ "$(uname -s)" = Darwin ]; then export MACOSX_DEPLOYMENT_TARGET=13.0; fi
+    "$PIONC" build --release -o "$out/comma_desktop.unstripped" "$here"
+  )
 fi
 cp "$out/comma_desktop.unstripped" "$out/comma_desktop"
 # Runs a program for at most $1 seconds (killed after; exit 142): perl's alarm, there on macOS and Linux alike.
@@ -186,7 +191,7 @@ for n in InterVariable GeistMono-Variable; do
   if [ -n "${FONT_DIR:-}" ] && [ -f "$FONT_DIR/$n.ttf" ]; then
     cp "$FONT_DIR/$n.ttf" "$fonts/$n.ttf"
   elif [ ! -f "$fonts/$n.ttf" ]; then
-    python3 -c "import sys; from fontTools.ttLib import TTFont; f=TTFont(sys.argv[1]); f.flavor=None; f.save(sys.argv[2])" \
+    python3 -c "import sys; from fontTools.ttLib import TTFont; f=TTFont(sys.argv[1], recalcTimestamp=False); f.flavor=None; f.save(sys.argv[2])" \
       "$clients/packages/ui/src/fonts/$n.woff2" "$fonts/$n.ttf"
   fi
 done
@@ -319,6 +324,10 @@ case "$(uname -s)" in
       exit 1
     fi
     strip -x "$out/comma_desktop"
+    # Run the identity probe with a valid signature. Sign the bundle only after
+    # build.json and the nested signatures are in place.
+    codesign --remove-signature "$out/comma_desktop"
+    codesign --force --sign - --identifier "$bundle_id" "$out/comma_desktop"
     app="$out/$app_name.app"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -636,8 +645,6 @@ SGPLIST
 </dict>
 </plist>
 PLIST
-    # (signed ad hoc first: macOS runs no arm64 program whose signature `strip` made invalid; the app is signed whole below)
-    codesign --force --sign - "$app/Contents/MacOS/comma_desktop" 2> /dev/null
     packed_identity "$app/Contents/MacOS/comma_desktop"
     write_build_json "$packed" "$app/Contents/Resources/build.json"
     ident="${APPLE_SIGN_IDENTITY:-${COMMA_MACOS_SIGN_IDENTITY:-}}"
@@ -748,9 +755,9 @@ NODEENT
       signed="Developer ID, notarized"
     fi
     # (the updater's release file: the stapled app when notarized, packed in parallel with the tar.gz archive)
-    ditto -c -k --keepParent "$app" "$zip" &
+    python3 "$archive" "$app" "$zip" &
     PID_ZIP=$!
-    tar -C "$out" -czf "$tgz" "$app_name.app" &
+    python3 "$archive" "$app" "$tgz" &
     PID_TGZ=$!
     wait "$PID_ZIP"
     wait "$PID_TGZ"
@@ -899,11 +906,7 @@ INSTALL
     bash "$here/scripts/check-package-bundle.sh" "${check_args[@]}"
     tgz="$out/$linux_stem-$code-x64-linux.tar.gz"
     rm -f "$tgz"
-    if command -v pigz > /dev/null 2>&1; then
-      tar -C "$out" -cf - "$linux_stem" | pigz > "$tgz"
-    else
-      tar -C "$out" -czf "$tgz" "$linux_stem"
-    fi
+    python3 "$archive" "$pkg" "$tgz"
     echo "== ldd"
     ldd "$pkg/comma_desktop"
     sizes

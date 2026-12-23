@@ -109,6 +109,7 @@ defmodule BillingCore.Metering.PricingBackfill do
         waived: 0,
         ensured: %{},
         unpriced: %{},
+        max_unpriced_attempts: 0,
         failed_reasons: %{}
       }
 
@@ -126,6 +127,7 @@ defmodule BillingCore.Metering.PricingBackfill do
         backed_off_count: acc.backed_off,
         failed_count: acc.failed,
         unpriced: acc.unpriced,
+        max_unpriced_attempts: acc.max_unpriced_attempts,
         failed_reasons: acc.failed_reasons,
         charged: Enum.reverse(acc.charged),
         pending: Enum.reverse(acc.still_pending)
@@ -168,12 +170,22 @@ defmodule BillingCore.Metering.PricingBackfill do
           {:pending, next_pending} ->
             schedule_retry(repo, sql, pending, now)
 
-            %{
-              acc
-              | still_pending: [next_pending | acc.still_pending],
-                backed_off: acc.backed_off + 1,
-                unpriced: tally(acc.unpriced, unpriced_key(pending))
-            }
+            if unpriced_pending?(next_pending) do
+              %{
+                acc
+                | still_pending: [next_pending | acc.still_pending],
+                  backed_off: acc.backed_off + 1,
+                  unpriced: tally(acc.unpriced, unpriced_key(pending)),
+                  max_unpriced_attempts:
+                    max(acc.max_unpriced_attempts, (pending.attempts || 0) + 1)
+              }
+            else
+              %{
+                acc
+                | still_pending: [next_pending | acc.still_pending],
+                  backed_off: acc.backed_off + 1
+              }
+            end
 
           {:error, reason}
           when reason in [
@@ -214,6 +226,9 @@ defmodule BillingCore.Metering.PricingBackfill do
 
   # Summary keys name what is missing (a catalog price or an error class),
   # never an account or a source key.
+  defp unpriced_pending?(pending),
+    do: Map.get(pending, :pending_reason) != "pool_window_grant_pending"
+
   defp unpriced_key(pending), do: "#{pending.provider}/#{canonical_sku(pending)}"
 
   defp reason_key({:exception, module}), do: "exception:" <> inspect(module)

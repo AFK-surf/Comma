@@ -92,8 +92,8 @@ fn coding_action(parent : view::View, layer : comma_ui::Layer, words : () -> Str
 fn line_counts(parent : view::View, additions : Int, deletions : Int, role~ : comma_tokens::TypeRole = comma_tokens::type_mini, weight~ : Int = comma_tokens::weight_regular) -> Unit {
   let _ = parent.box(fn(c : view::View) -> Unit {
     let _ = c.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs))
-    let _ = words_node(c, fn() { "+" + counted(additions) }, role, fn() { comma_ui::colors().text_success_primary }, weight~)
-    let _ = words_node(c, fn() { "−" + counted(deletions) }, role, fn() { comma_ui::colors().text_error_primary }, weight~)
+    let _ = words_node(c, fn() { "+" + counted(additions) }, role, fn() { comma_ui::colors().text_success_primary }, weight~, tabular=true)
+    let _ = words_node(c, fn() { "−" + counted(deletions) }, role, fn() { comma_ui::colors().text_error_primary }, weight~, tabular=true)
   })
 }
 

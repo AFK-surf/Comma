@@ -59,6 +59,11 @@ defmodule BridgeForTeamsWeb.ResponseSanitizer do
         url_key?(key_string) and is_binary(nested) ->
           {key, sanitize_url(nested)}
 
+        html_key?(key_string) and is_binary(nested) ->
+          if CredentialRedaction.contains_html_credential?(nested),
+            do: {key, "[REDACTED]"},
+            else: {key, nested}
+
         true ->
           {key, sanitize(nested)}
       end
@@ -113,5 +118,10 @@ defmodule BridgeForTeamsWeb.ResponseSanitizer do
     key
     |> String.downcase()
     |> then(&(String.ends_with?(&1, "url") or String.ends_with?(&1, "uri")))
+  end
+
+  defp html_key?(key) do
+    normalized = String.downcase(key)
+    normalized == "html" or String.ends_with?(normalized, "_html")
   end
 end

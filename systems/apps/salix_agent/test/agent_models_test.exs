@@ -116,6 +116,29 @@ defmodule SalixAgent.AgentModelsTest do
     assert {:ok, %{"models" => models, "truncated" => false}} =
              AgentManagement.run(:models, %{"limit" => 100}, c.ctx)
 
+    listed_catalog = SalixAgent.Models.listed()
+
+    codex_id =
+      listed_catalog
+      |> Enum.find(
+        &(&1["vendor"] == "openai" and Map.has_key?(&1["routes"], "codex") and
+            "high" in List.wrap(&1["efforts"]))
+      )
+      |> Map.fetch!("id")
+
+    listed_anthropic =
+      Enum.filter(
+        listed_catalog,
+        &(&1["vendor"] == "anthropic" and Map.has_key?(&1["routes"], "anthropic"))
+      )
+
+    anthropic_model =
+      Enum.find(listed_anthropic, &String.contains?(&1["id"], "haiku")) ||
+        List.first(listed_anthropic) || raise("no listed anthropic model found")
+
+    anthropic_id = anthropic_model["id"]
+    anthropic_query = if String.contains?(anthropic_id, "haiku"), do: "haiku", else: "claude"
+
     by_id = Map.new(models, &{&1["id"], &1})
 
     assert %{
@@ -125,7 +148,7 @@ defmodule SalixAgent.AgentModelsTest do
              "requires_allow_paid" => false,
              "family" => family,
              "efforts" => efforts
-           } = by_id["gpt-6.1-sol"]
+           } = by_id[codex_id]
 
     assert is_binary(family) and "high" in efforts
 
@@ -134,7 +157,7 @@ defmodule SalixAgent.AgentModelsTest do
              "served_by" => "api_key",
              "api_key_sources" => [%{"id" => "anthropic", "name" => anthropic}],
              "requires_allow_paid" => true
-           } = by_id["claude-haiku-5-5"]
+           } = by_id[anthropic_id]
 
     assert is_binary(anthropic)
 
@@ -155,18 +178,20 @@ defmodule SalixAgent.AgentModelsTest do
     assert {:ok, %{"models" => [_one], "truncated" => true}} =
              AgentManagement.run(:models, %{"limit" => 1}, c.ctx)
 
-    assert {:ok, %{"models" => haiku}} =
-             AgentManagement.run(:models, %{"query" => "haiku"}, c.ctx)
+    assert {:ok, %{"models" => matched_anthropic}} =
+             AgentManagement.run(:models, %{"query" => anthropic_query}, c.ctx)
 
-    assert haiku != [] and Enum.all?(haiku, &(&1["id"] =~ "haiku"))
-    refute Enum.any?(haiku, &(&1["id"] == "claude-haiku-4-5"))
+    assert matched_anthropic != [] and
+             Enum.all?(matched_anthropic, &(&1["id"] =~ anthropic_query))
+
+    refute Enum.any?(matched_anthropic, &(&1["id"] == "claude-haiku-4-5"))
 
     # Broad vendor queries and older model queries stay within the 3-month window;
     # private custom endpoint ids remain discoverable.
     assert {:ok, %{"models" => openai}} =
              AgentManagement.run(:models, %{"query" => "openai", "limit" => 100}, c.ctx)
 
-    assert Enum.any?(openai, &(&1["id"] == "gpt-6.1-sol"))
+    assert Enum.any?(openai, &(&1["id"] == codex_id))
     refute Enum.any?(openai, &(&1["id"] in ["gpt-5.6-sol", "gpt-4o"]))
 
     assert {:ok, %{"models" => []}} =
@@ -178,17 +203,26 @@ defmodule SalixAgent.AgentModelsTest do
 
   defmodule OneModelPorts do
     @moduledoc false
-    def model_filter(_scope),
-      do: {:ok, &Enum.filter(&1, fn model -> model["id"] == "gpt-6.1-sol" end)}
+    def model_id do
+      SalixAgent.Models.listed()
+      |> Enum.find(&Map.has_key?(&1["routes"], "codex"))
+      |> Map.fetch!("id")
+    end
+
+    def model_filter(_scope) do
+      id = model_id()
+      {:ok, &Enum.filter(&1, fn model -> model["id"] == id end)}
+    end
 
     def user_context(_scope), do: {:ok, %{"locale" => nil, "timezone" => nil}}
   end
 
   test "the product's model filter applies before limit", %{tenant: tenant} = c do
+    expected = OneModelPorts.model_id()
     subscription(tenant, "codex", "ok")
     SystemsRuntime.put_env(:salix_agent, :agent_management_ports, OneModelPorts)
 
-    assert {:ok, %{"models" => [%{"id" => "gpt-6.1-sol"}], "truncated" => false}} =
+    assert {:ok, %{"models" => [%{"id" => ^expected}], "truncated" => false}} =
              AgentManagement.run(:models, %{"limit" => 1}, c.ctx)
   end
 

@@ -32,6 +32,7 @@ pub struct ScreenStats {
   pub loss : Option[Double]
   pub latency : Option[(Double, Double)]
   pub capture : String
+  pub encoder : String
   pub hardware : Option[Bool]
   pub rate : Option[(Double, Double)]
 }
@@ -39,7 +40,7 @@ pub struct ScreenStats {
 ///|
 /// Nothing had yet.
 pub fn screen_stats_none() -> ScreenStats {
-  ScreenStats::{ via: "", codec: "", width: 0, height: 0, frames: 0, bytes: 0L, rtt: None, loss: None, latency: None, capture: "", hardware: None, rate: None }
+  ScreenStats::{ via: "", codec: "", width: 0, height: 0, frames: 0, bytes: 0L, rtt: None, loss: None, latency: None, capture: "", encoder: "", hardware: None, rate: None }
 }
 
 ///|
@@ -323,9 +324,19 @@ fn screen_stats_panel(layer : comma_ui::Layer, anchor : view::View, open : signa
     .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("remote_screen_stats")))))
     comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
     let _ = words_node(p, fn() { msg("remote_screen_stats") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
-    p.switch_by(fn() { (reading.get(), locale()) }, fn(body : view::View, k : (ScreenStats, comma_i18n::Locale)) -> Unit {
+    // Keep the hover anchor mounted while rates, counters and encoder readings change.
+    let rows = signals::computed(fn(_) { screen_stat_rows(reading.get()) })
+    p.switch_by(fn() {
+      let names : Array[Array[String]] = []
+      for group in rows.get() {
+        let keys : Array[String] = []
+        for row in group { keys.push(row.0) }
+        names.push(keys)
+      }
+      names
+    }, fn(body : view::View, names : Array[Array[String]]) -> Unit {
       let _ = body.gap(view::Live::Is(comma_tokens::space_md))
-      for i, group in screen_stat_rows(k.0) {
+      for i, group in names {
         let _ = body.box(fn(dl : view::View) -> Unit {
           let _ = dl.gap(view::Live::Is(comma_tokens::space_xs))
           if i > 0 {
@@ -334,14 +345,20 @@ fn screen_stats_panel(layer : comma_ui::Layer, anchor : view::View, open : signa
               let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
             })
           }
-          for row in group {
-            let (name, value, tone) = row
+          for j, name in group {
+            let current = fn() -> (String, String, Int) {
+              let all = rows.get()
+              if i < all.length() && j < all[i].length() { all[i][j] } else { (name, "", 0) }
+            }
             let _ = dl.box(fn(r : view::View) -> Unit {
               let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_lg))
               let _ = words_node(r, fn() { name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
               let look = view::WordsLook::{ ..comma_ui::words_in(comma_tokens::type_mini), tabular: Some(true) }
               let _ = r.box(fn(v : view::View) -> Unit {
-                let _ = v.shrink(view::Live::Is(0.0)).words(view::Live::Is(value), look~).ink(view::Live::By(fn() { screen_tone_ink(tone, comma_ui::colors().text_primary) }))
+                if name == msg("remote_screen_stat_encoder") {
+                  comma_ui::tooltip_node(layer, v, fn() { reading.get().encoder }, disabled=fn() { reading.get().encoder == "" })
+                }
+                let _ = v.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { current().1 }), look~).ink(view::Live::By(fn() { screen_tone_ink(current().2, comma_ui::colors().text_primary) }))
               })
             })
           }

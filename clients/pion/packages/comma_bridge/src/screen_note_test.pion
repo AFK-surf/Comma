@@ -1,3 +1,6 @@
+import "view"
+import "ui"
+import "signals"
 // A screen's selection staged through the bridge (comma_app screen_send_to_chat): a picture the bridge does not take
 // stages no note and opens nothing; one it takes is staged with its note; signed out, the notes go.
 
@@ -24,4 +27,163 @@ test "screen to chat over the bridge: a picture past what it keeps stages no not
   debug_assert(notes.length() == 1 && notes[0].thread == "home" && notes[0].note == "why" && m.pasted_for("home").items.length() == 1, "its note with its file")
   m.act(comma_app_state::AppAction::SignedOut)
   debug_assert(m.more.screen_notes.get().length() == 0, "signed out: no notes")
+}
+
+fn rvb(big : Int, png : Int, f : (comma_app_state::AppModel, () -> Bool, Bridge) -> Unit, before_second~ : (ui::Tester, (comma_app::ScreenLogEvent) -> Unit) -> Unit = fn(_t, _emit) { () }) -> Unit {
+  let (h, sigs, b) = ctw_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "session ok")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard")])), "workspaces ok")
+  ctw_sync(h, sigs, b)
+  let m = b.model
+  m.sidebar.host.set("place:drive")
+  if big > 0 { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("t-other", [("big", "big.bin", Bytes::new(big))], false)))) }
+  let emit : signals::Ref[(comma_app::ScreenLogEvent) -> Unit] = signals::ref_new(fn(_e : comma_app::ScreenLogEvent) { () })
+  let port = rvb_port()
+  comma_app::set_screen_view(Some(comma_app::ScreenPort::{ ..port, mount: fn(slot : view::View, d : String, _t : String, s : String, _a : Array[String]) {
+    comma_app::bind_screen_logs(slot, comma_app::ScreenLogTails::new(), d, s, port.now, fn() { "one" }, fn(_i, _m, e, _end) { emit.v = e; fn() { () } })
+    true
+  } }))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let layer = comma_app::own_layer(root, None)
+    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A", apps: [] })
+  }, w=560.0, h=720.0)
+  t.draw()
+  (emit.v)(comma_app::ScreenLogEvent::LogStart)
+  (emit.v)(comma_app::ScreenLogEvent::LogBatch([comma_app::ScreenLogLine::{ seq: 1L, at: "10:00:00", level: "Error", app: "Orders", text: "checkout failed", crash: false }], 0L))
+  t.run_for(150.0)
+  let shots = signals::ref_new(0)
+  f(m, fn() {
+    shots.v += 1
+    if shots.v == 2 { before_second(t, emit.v) }
+    comma_app::screen_send_to_chat(m, Bytes::new(png), "why", ("dev_1", "simulator:A", "Phone"))
+  }, b)
+  t.dispose()
+  comma_app::set_screen_view(None)
+}
+
+fn rvb_names(m : comma_app_state::AppModel) -> String {
+  let out : Array[String] = []
+  for d in m.pasted_for("home").items { out.push(d.key + "=" + d.name) }
+  out.join(",")
+}
+
+test "remote logs bridge refused picture leaves no logs behind" {
+  rvb(127 * 1048576, 2 * 1048576, fn(m, send, _bridge) {
+    debug_assert(!send(), "refused")
+    debug_assert(rvb_names(m) == "", "left staged: " + rvb_names(m))
+  })
+}
+
+test "remote logs bridge taking the picture away takes its logs away" {
+  rvb(0, 1024, fn(m, send, _bridge) {
+    debug_assert(send(), "staged")
+    let items = m.pasted_for("home").items
+    debug_assert(items.length() == 2, "two: " + rvb_names(m))
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(items[0].key))))
+    debug_assert(rvb_names(m) == "", "left staged: " + rvb_names(m))
+  })
+}
+
+test "remote logs bridge two selections of one screen carry one log file" {
+  rvb(0, 1024, fn(m, send, _bridge) {
+    debug_assert(send() && send(), "staged")
+    let mut n = 0
+    for d in m.pasted_for("home").items { if d.name.contains("app-logs") { n += 1 } }
+    debug_assert(n == 1, "logs \{n}: " + rvb_names(m))
+  })
+}
+
+fn rvb_port() -> comma_app::ScreenPort {
+  comma_app::ScreenPort::{
+    mount: fn(_s : view::View, _d : String, _t : String, _x : String, _a : Array[String]) { true },
+    now: fn(_d : String) { comma_app::ScreenNow::ScreenLive }, retry: fn(_d : String) { () }, control: fn(_d : String) { false },
+    choose: fn(_d : String, _on : Bool) { () }, refused: fn(_d : String) { "" }, again: fn(_d : String) { false }, stats: fn(_d : String) { None },
+    picture: fn(_d : String) { None }, copied: fn(_d : String) { (0, false) }, press: fn(_d : String, _s : String, _a : String) { () },
+    shutdown: fn(_d : String, _s : String, _i : String, done : (Bool) -> Unit) { done(false) },
+    facts: fn(_d : String) { comma_app::screen_facts_none() },
+    debug: None, asks: None, look: fn(_s : view::View, _d : String, _x : String, _a : Array[String]) { None },
+  }
+}
+
+test "remote logs bridge releases the shared tail only with its last picture" {
+  rvb(0, 1024, fn(m, send, _bridge) {
+    debug_assert(send() && send(), "two selections")
+    let notes = m.more.screen_notes.get()
+    debug_assert(notes.length() == 2 && notes[0].log_key != "" && notes[0].log_key == notes[1].log_key, "same tail")
+    for i in 0..<2 {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(notes[i].key))))
+      debug_assert(m.pasted_for("home").items.length() == 2 - i * 2, "remaining files")
+    }
+  })
+}
+
+test "remote logs bridge drops the tail on sign out" {
+  rvb(0, 1024, fn(m, send, bridge) {
+    debug_assert(send(), "selection")
+    let key = m.more.screen_notes.get()[0].log_key
+    m.act(comma_app_state::AppAction::SignedOut)
+    debug_assert(bridge.attachments().thread_of(key).is_none(), "bridge released")
+    debug_assert(!rvb_names(m).contains("app-logs") && m.more.screen_notes.get().length() == 0, "signed out")
+  })
+}
+
+test "remote logs bridge feed without the screenshot releases its log" {
+  rvb(0, 1024, fn(m, send, bridge) {
+    debug_assert(send(), "staged")
+    let note = m.more.screen_notes.get()[0]
+    bridge.remove_attachment(note.key)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(bridge.attachments()))))
+    debug_assert(bridge.attachments().thread_of(note.log_key).is_none() && rvb_names(m) == "", "gone from both")
+  })
+}
+
+fn check_kept_log(m : comma_app_state::AppModel, send : () -> Bool, bridge : Bridge) -> Unit {
+  debug_assert(send(), "first picture")
+  let old = m.more.screen_notes.get()[0].log_key
+  debug_assert(old != "" && send(), "second picture accepted")
+  let notes = m.more.screen_notes.get()
+  debug_assert(notes.length() == 2 && notes[0].log_key == old && notes[1].log_key == old, "both still reference the original log")
+  debug_assert(m.pasted_for("home").items.length() == 3 && bridge.attachments().thread_of(old) == Some("home"), "two pictures and original log")
+  debug_assert(comma_app_state::screen_picture_names(notes).contains((old, "app-logs.txt")), "original log goes with the message")
+}
+
+test "remote logs bridge keeps the first log after clearing the drawer and taking another picture" {
+  rvb(0, 1024, check_kept_log, before_second=fn(t, _emit) {
+    t.tap_by_name(comma_app::msg("remote_screen_logs_clear"))
+    t.run_for(200.0)
+  })
+}
+
+test "remote logs bridge keeps the first log when the second picture fits but its log exceeds the byte budget" {
+  rvb(128 * 1048576 - 2300, 1024, check_kept_log, before_second=fn(t, emit) {
+    let xs : Array[String] = []
+    for _i in 0..<900 { xs.push("x") }
+    emit(comma_app::ScreenLogEvent::LogBatch([comma_app::ScreenLogLine::{ seq: 2L, at: "10:00:01", level: "Info", app: "Orders", text: xs.join(""), crash: false }], 0L))
+    t.run_for(150.0)
+  })
+}
+
+test "remote logs bridge removing the log directly clears its reference without dropping the picture" {
+  rvb(0, 1024, fn(m, send, bridge) {
+    debug_assert(send(), "first picture")
+    let old = m.more.screen_notes.get()[0].log_key
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(old))))
+    debug_assert(m.more.screen_notes.get()[0].log_key == "" && m.pasted_for("home").items.length() == 1 && bridge.attachments().thread_of(old).is_none(), "picture alone")
+    debug_assert(send(), "second picture")
+    let notes = m.more.screen_notes.get()
+    debug_assert(notes[0].log_key != "" && notes[0].log_key == notes[1].log_key && notes[0].log_key != old, "fresh shared log")
+  })
+}
+
+test "remote logs model removes the orphan before the host processes the removal effects" {
+  rvb(0, 1024, fn(m, send, bridge) {
+    debug_assert(send(), "staged")
+    let note = m.more.screen_notes.get()[0]
+    let effects = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(note.key))))
+    debug_assert(bridge.attachments().thread_of(note.log_key) == Some("home") && effects.length() == 2, "host still holds both files")
+    debug_assert(m.pasted_for("home").items.length() == 0, "model already dropped both")
+  })
 }

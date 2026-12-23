@@ -116,23 +116,11 @@ fn team_url_host(url : String) -> String {
 ///|
 /// Formats an ISO 8601 date (`YYYY-MM-DD…`) as a localized medium date (`Jun 1, 2026` / `2026年6月1日`), never raw ISO.
 pub fn format_team_day(raw : String, zh : Bool) -> String {
-  let s = raw.trim().to_string()
-  if s.length() < 10 {
-    return ""
-  }
-  if s.code_unit_at(4) != 0x2D || s.code_unit_at(7) != 0x2D {
-    return ""
-  }
-  for i in [0, 1, 2, 3, 5, 6, 8, 9] {
-    if !is_ascii_digit(s.code_unit_at(i)) {
-      return ""
-    }
-  }
-  let y = digits_at(s, 0, 4).to_int()
-  let mo = digits_at(s, 5, 2).to_int()
-  let d = digits_at(s, 8, 2).to_int()
-  if mo < 1 || mo > 12 || d < 1 || d > 31 {
-    return ""
+  // JavaScript Date treats date-only ISO strings as midnight UTC, unlike calendar events.
+  let iso = raw.trim().to_string()
+  let (y, mo, d, _, _, _) = match parse_iso_date(if iso.length() == 10 { iso + "T00:00:00Z" } else { iso }) {
+    Some(date) => date
+    None => return ""
   }
   if zh {
     "\{y}年\{mo}月\{d}日"
@@ -275,7 +263,11 @@ fn team_general_edit_slug_page(page : view::View, m : comma_app_state::AppModel)
         if !slug_ok(s) {
           return (msg("team_settings_slug_invalid"), true)
         }
-        match m.more.team.get().slug_check {
+        let team = m.more.team.get()
+        if team.slug_failed == s {
+          return (msg("team_settings_slug_check_failed"), false)
+        }
+        match team.slug_check {
           Some((checked, ok, reason)) if checked == s =>
             if ok {
               (msg("team_settings_slug_available"), false)
@@ -1542,9 +1534,18 @@ fn org_usage_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
             row_value(x, fn() { msg("team_settings_period_range", args=[("start", p_start), ("end", p_end)]) })
           })
         } else if t.pool_period != "" {
-          // Parse fallback `YYYY-MM-DD … YYYY-MM-DD` if `team_admin` period fields weren't set.
-          let formatted = format_team_day(t.pool_period, zh)
-          row(card, msg("team_settings_period"), "", fn(x : view::View) { row_value(x, fn() { if formatted != "" { formatted } else { t.pool_period } }) })
+          // The overview supplies either endpoint alone or both joined by an en dash.
+          let period = t.pool_period.split(" – ")
+          let start = format_team_day(period[0].to_string(), zh)
+          let end = if period.length() == 2 { format_team_day(period[1].to_string(), zh) } else { "" }
+          let formatted = if start != "" && end != "" {
+            msg("team_settings_period_range", args=[("start", start), ("end", end)])
+          } else if start != "" {
+            start
+          } else {
+            t.pool_period
+          }
+          row(card, msg("team_settings_period"), "", fn(x : view::View) { row_value(x, fn() { formatted }) })
         }
         match t.my_used {
           None => note_row(card, msg("team_settings_my_usage_unavailable"))

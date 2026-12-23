@@ -10,6 +10,13 @@ import {
   AgentRequestCardsContext,
   useAgentRequests,
 } from "../chat/requests/useAgentRequests";
+import {
+  AgentBrowserRequestContext,
+  type AgentBrowserRequestContextValue,
+} from "../chat/requests/AgentRequestCard";
+import { AgentBrowserPanel } from "../chat/conversation/browser/AgentBrowserPanel";
+import { FloatingAgentBrowser } from "../chat/conversation/browser/FloatingAgentBrowser";
+import { agentBrowserId } from "../chat/conversation/browser/agentBrowserPlace";
 import type { ChatPendingSend, ChatThreadSummary } from "@comma/chat-contract";
 import {
   decodeUserMessage,
@@ -39,6 +46,7 @@ import { spacing } from "@comma/ui/tokens";
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -257,6 +265,19 @@ export function RouterThreadPane({
     ownTurnsOnly: true,
     workspaceId: target.workspaceId,
   });
+  const [floatingBrowser, setFloatingBrowser] = useState<
+    { agentId: string; sessionId: string } | undefined
+  >(undefined);
+  const threadBrowserPanelId = useId();
+  const browserRequestContext = useMemo<AgentBrowserRequestContextValue>(
+    () => ({
+      browserOpen: floatingBrowser !== undefined,
+      onOpenBrowser: target.workspaceId
+        ? (browserTarget) => setFloatingBrowser(browserTarget)
+        : undefined,
+    }),
+    [floatingBrowser, target.workspaceId]
+  );
   const replyCount = Math.max(summary?.replyCount ?? 0, thread.length - (root ? 1 : 0));
 
   const fileSource = useMemo<ThreadFileSource>(
@@ -674,60 +695,64 @@ export function RouterThreadPane({
                 <InlineTaskLinkAdapterProvider adapter={taskLinks}>
                   <ChatTaskCardsContext.Provider value={taskCards}>
                     <AgentRequestCardsContext.Provider value={requestCards}>
-                      <div className="comma-chat-column comma-router-thread-column">
-                        {rootReply.map(renderRow)}
-                        {replyCount > 0 ? (
-                          <div
-                            className="comma-router-thread-divider"
-                            data-testid="router-thread-divider"
-                          >
-                            <span className="comma-router-thread-divider-label">
-                              {messages.router_thread_replies({
-                                count: replyCount,
-                                formattedCount: formatNumber(replyCount, locale),
-                              })}
-                            </span>
-                          </div>
-                        ) : null}
-                        {value?.hasOlder ? (
-                          <ScrollAreaLoadMore
-                            edge="start"
-                            hasMore
-                            loading={value.loadingOlder}
-                            onLoadMore={() => void actions.loadOlder(rootMessageId)}
-                            quiet
-                          />
-                        ) : null}
-                        {replyRows.map((message) => (
-                          <div
-                            className="comma-router-thread-row"
-                            data-highlighted={
-                              highlighted === message.messageId ? "true" : undefined
-                            }
-                            key={message.messageId}
-                          >
-                            {renderRow(message)}
-                          </div>
-                        ))}
-                        {assistantDraft && assistantDraft.text ? (
-                          <AssistantResponseRow
-                            bubbleTail
-                            chainState={undefined}
-                            draft={assistantDraft}
-                            groupId={target.groupId}
-                            live
-                            referenceMode="link"
-                            showActions={false}
-                            streamId={assistantDraft.draftId}
-                            workspaceId={target.workspaceId}
-                          />
-                        ) : null}
-                        {requestTails.map((tail) => (
-                          <div className="comma-router-thread-row" key={tail.key}>
-                            {tail.node}
-                          </div>
-                        ))}
-                      </div>
+                      <AgentBrowserRequestContext.Provider
+                        value={browserRequestContext}
+                      >
+                        <div className="comma-chat-column comma-router-thread-column">
+                          {rootReply.map(renderRow)}
+                          {replyCount > 0 ? (
+                            <div
+                              className="comma-router-thread-divider"
+                              data-testid="router-thread-divider"
+                            >
+                              <span className="comma-router-thread-divider-label">
+                                {messages.router_thread_replies({
+                                  count: replyCount,
+                                  formattedCount: formatNumber(replyCount, locale),
+                                })}
+                              </span>
+                            </div>
+                          ) : null}
+                          {value?.hasOlder ? (
+                            <ScrollAreaLoadMore
+                              edge="start"
+                              hasMore
+                              loading={value.loadingOlder}
+                              onLoadMore={() => void actions.loadOlder(rootMessageId)}
+                              quiet
+                            />
+                          ) : null}
+                          {replyRows.map((message) => (
+                            <div
+                              className="comma-router-thread-row"
+                              data-highlighted={
+                                highlighted === message.messageId ? "true" : undefined
+                              }
+                              key={message.messageId}
+                            >
+                              {renderRow(message)}
+                            </div>
+                          ))}
+                          {assistantDraft && assistantDraft.text ? (
+                            <AssistantResponseRow
+                              bubbleTail
+                              chainState={undefined}
+                              draft={assistantDraft}
+                              groupId={target.groupId}
+                              live
+                              referenceMode="link"
+                              showActions={false}
+                              streamId={assistantDraft.draftId}
+                              workspaceId={target.workspaceId}
+                            />
+                          ) : null}
+                          {requestTails.map((tail) => (
+                            <div className="comma-router-thread-row" key={tail.key}>
+                              {tail.node}
+                            </div>
+                          ))}
+                        </div>
+                      </AgentBrowserRequestContext.Provider>
                     </AgentRequestCardsContext.Provider>
                   </ChatTaskCardsContext.Provider>
                 </InlineTaskLinkAdapterProvider>
@@ -752,6 +777,34 @@ export function RouterThreadPane({
           value={draft.text}
         />
       </div>
+      {floatingBrowser && target.workspaceId ? (
+        <FloatingAgentBrowser
+          area={paneRef}
+          browserKey={agentBrowserId(target.workspaceId, {
+            agent_id: floatingBrowser.agentId,
+            session_id: floatingBrowser.sessionId,
+          })}
+        >
+          <AgentBrowserPanel
+            binding={{
+              agent_id: floatingBrowser.agentId,
+              busy: false,
+              control: "handoff_pending",
+              session_id: floatingBrowser.sessionId,
+              status: "ready",
+              updated_at: "",
+            }}
+            canDock={false}
+            id={threadBrowserPanelId}
+            onPlace={(next) => {
+              if (next === "closed") setFloatingBrowser(undefined);
+            }}
+            onRefresh={() => undefined}
+            place="floating"
+            workspaceId={target.workspaceId}
+          />
+        </FloatingAgentBrowser>
+      ) : null}
     </section>
   );
 }

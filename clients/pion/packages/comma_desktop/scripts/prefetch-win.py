@@ -37,6 +37,15 @@ def fetch(part):
     env.pop("COMMA_TOOL_CACHE", None)
     if part == "synch":
         args = [Path(__file__).with_name("fetch-synch-win.mjs"), work, ready / "synch.exe"]
+    elif part == "skydive":
+        stage = work / "skydive-release"
+        args = [
+            "clients/scripts/fetch-skydive-release.mjs",
+            "--platform", "win32",
+            "--arch", "x64",
+            "--cache-dir", work / "skydive-cache",
+            "--out-dir", stage,
+        ]
     else:
         args = ["systems/station/scripts/native.ts", "fetch", part, "win32-x64"]
     result = subprocess.run(
@@ -50,6 +59,10 @@ def fetch(part):
     elif result.returncode == 0 and part == "launcher":
         exe = Path(result.stdout.strip().splitlines()[-1]) / "comma-station.exe"
         exe.rename(ready / exe.name)
+    elif result.returncode == 0 and part == "skydive":
+        stage = work / "skydive-release"
+        if (stage / "SkydiveHost.exe").is_file() and (stage / "skydive_rtc.dll").is_file():
+            stage.rename(ready / "skydive-release")
     print(f"prefetch {part} exit={result.returncode} {monotonic() - start:.2f}s", flush=True)
 
 
@@ -73,7 +86,8 @@ scratch.mkdir()
 fetches = [Thread(target=fetch, args=(part,), daemon=True) for part in ("synch", "client-mesh")]
 for worker in fetches:
     worker.start()
-# Prefetch the station launcher independently without delaying prepare_assets.
+# Prefetch the station launcher and Skydive independently without delaying prepare_assets.
 Thread(target=fetch, args=("launcher",), daemon=True).start()
+Thread(target=fetch, args=("skydive",), daemon=True).start()
 Thread(target=prepare_assets, daemon=True).start()
 sys.stdin.buffer.read(1)

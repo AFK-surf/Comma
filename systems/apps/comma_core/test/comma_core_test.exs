@@ -1862,7 +1862,7 @@ defmodule CommaCoreTest do
              })
   end
 
-  test "a coding Task's detail carries its run; another Task's carries none" do
+  test "Task detail includes sandbox and ordinary runs and omits unavailable runs" do
     {user, workspace, session} = setup_user_workspace("coding@example.com")
     group_id = workspace["default_group_id"]
 
@@ -1889,12 +1889,19 @@ defmodule CommaCoreTest do
     assert detail["run"] == run
 
     plain = RuntimeFake.put_conversation(workspace, %{"title" => "Plain Task"})
-    RuntimeFake.put_task_run(plain["conversation_id"], run)
+
+    assert {:ok, unavailable} =
+             Comma.Conversations.get(user, session, group_id, plain["conversation_id"])
+
+    refute Map.has_key?(unavailable, "run")
+
+    plain_run = %{"place" => %{"kind" => "salix"}, "model" => nil}
+    RuntimeFake.put_task_run(plain["conversation_id"], plain_run)
 
     assert {:ok, plain_detail} =
              Comma.Conversations.get(user, session, group_id, plain["conversation_id"])
 
-    refute Map.has_key?(plain_detail, "run")
+    assert plain_detail["run"] == plain_run
   end
 
   test "Task snapshot includes originating Home user message only for authorized initial reads" do

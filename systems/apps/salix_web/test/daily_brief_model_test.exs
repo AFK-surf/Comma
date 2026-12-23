@@ -93,4 +93,127 @@ defmodule Salix.Bindings.DailyBriefModelTest do
     assert step_2["content"] =~ ~s("mine")
     assert step_3["content"] =~ ~s("draft")
   end
+
+  defmodule AnthropicCapture do
+    @moduledoc false
+    import Plug.Conn
+
+    def init(opts), do: opts
+
+    def call(conn, owner: owner) do
+      {:ok, raw, conn} = read_body(conn)
+      SystemsRuntime.Proc.send(owner, {:anthropic_body, Jason.decode!(raw)})
+
+      body = %{
+        "content" => [%{"type" => "text", "text" => "ok"}],
+        "stop_reason" => "end_turn",
+        "usage" => %{"input_tokens" => 10, "output_tokens" => 5}
+      }
+
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(200, Jason.encode!(body))
+    end
+  end
+
+  defmodule PassMeter do
+    @behaviour SalixAgent.LLMMetering
+    @impl true
+    def before_llm_call(_fact), do: :ok
+    @impl true
+    def after_llm_call(_fact), do: :ok
+  end
+
+  test "personal views send 5m cache_control on the shared user prefix over Anthropic, while team view omits it" do
+    owner = SystemsRuntime.Proc.self()
+    previous_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, PassMeter)
+
+    on_exit(fn ->
+      if previous_meter == nil,
+        do: SystemsRuntime.delete_env(:salix_agent, :llm_metering_mod),
+        else: SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, previous_meter)
+    end)
+
+    bandit =
+      start_supervised!(
+        {Bandit,
+         plug: {AnthropicCapture, owner: owner},
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [num_acceptors: 2]},
+        id: :daily_brief_anthropic_capture
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+
+    {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Brief Cache Tenant"})
+
+    {:ok, group} =
+      Salix.Control.Groups.create(
+        %{
+          "name" => "Brief Cache Group",
+          "billing_owner" => %{
+            "billing_account_id" => "billing-brief",
+            "product_owner_type" => "organization",
+            "product_owner_id" => "org-brief",
+            "charge_policy" => "platform_paid"
+          }
+        },
+        tenant["tenant_id"]
+      )
+
+    SalixAgent.TestSupport.configure_platform_tier!(
+      "router",
+      "http://127.0.0.1:#{port}",
+      "claude-sonnet-5-5",
+      %{"protocol" => "anthropic"}
+    )
+
+    {:ok, agent} =
+      SalixAgent.Control.create(
+        %{"group_id" => group["group_id"], "name" => "Router", "role" => "router"},
+        tenant["tenant_id"]
+      )
+
+    {:ok, _} =
+      Salix.Control.Groups.update(group["group_id"], %{"router_agent_id" => agent["agent_id"]})
+
+    input = %{"items" => [%{"ref" => "m1", "text" => "update"}]}
+
+    for view <- [:mine, :personal, nil] do
+      req =
+        if view == nil,
+          do: %{agent_id: agent["agent_id"], input: input},
+          else: %{agent_id: agent["agent_id"], input: input, view: view}
+
+      assert {:ok, %{text: "ok"}} = DailyBriefModel.compose(req)
+      assert_received {:anthropic_body, body}
+
+      assert [
+               %{
+                 "role" => "user",
+                 "content" => [
+                   %{
+                     "type" => "text",
+                     "text" => shared_text,
+                     "cache_control" => %{"type" => "ephemeral"}
+                   }
+                 ]
+               },
+               %{"role" => "user", "content" => step_text}
+             ] = body["messages"]
+
+      assert is_binary(shared_text) and shared_text != ""
+      assert is_binary(step_text) and step_text != ""
+    end
+
+    assert {:ok, %{text: "ok"}} =
+             DailyBriefModel.compose(%{agent_id: agent["agent_id"], input: input, view: :team})
+
+    assert_received {:anthropic_body, team_body}
+    assert [%{"role" => "user", "content" => team_content}] = team_body["messages"]
+    assert is_binary(team_content)
+    refute Jason.encode!(team_body) =~ "cache_control"
+  end
 end

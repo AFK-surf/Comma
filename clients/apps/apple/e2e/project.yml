@@ -33,6 +33,7 @@ targets:
         excludes: ["*.plist", "*.entitlements", "Core/Comma-Bridging-Header.h"]
       - path: ../Shared
         excludes: ["State/**", "Chat/**"]
+      - path: ../Shared/Chat/ThinkingBubble.swift
       - path: ../../../packages/core/native
       - path: Fixture
       - path: Common

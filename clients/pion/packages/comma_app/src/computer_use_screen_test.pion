@@ -14,6 +14,7 @@ import "view"
 // What the scripted port was asked: the looks opened (device, screen, apps), how many were let go, Watch or Control
 // asked of them, the sidebar's own views mounted (their screen and apps); how the open look stands.
 struct CuPort {
+  showing : signals::Signal[Option[ScreenTarget]]
   looks : Array[(String, String, Array[String])]
   mut gone : Int
   mounts : Array[(String, Array[String])]
@@ -31,7 +32,7 @@ struct CuPort {
 }
 
 fn cu_port() -> CuPort {
-  CuPort::{ looks: [], gone: 0, mounts: [], chosen: [], now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), listed: signals::signal(None), gone_now: signals::signal(false), slow: false, keeps: false }
+  CuPort::{ showing: signals::signal(None), looks: [], gone: 0, mounts: [], chosen: [], now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), listed: signals::signal(None), gone_now: signals::signal(false), slow: false, keeps: false }
 }
 
 fn CuPort::port(self : CuPort) -> ScreenPort {
@@ -55,6 +56,7 @@ fn CuPort::port(self : CuPort) -> ScreenPort {
       self.looks.push((device, screen, apps))
       let _ = slot.owns(fn() { self.gone += 1 })
       Some(ScreenLook::{
+        showing: fn() { self.showing.get() },
         now: fn() { self.now.get() },
         ratio: fn() { 1.6 },
         control: fn() { self.control.get() },
@@ -106,7 +108,7 @@ fn cu_feed(m : comma_app_state::AppModel, steps : Array[Array[comma_app_state::S
       rs.push(r)
     }
   }
-  m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t1", participant: part, records: rs, live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
+  m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t1", participant: part, records: rs, recent_records: [], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
 }
 
 fn cu_app(cp : CuPort, on~ : Bool = true) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
@@ -305,10 +307,10 @@ test "computer-use card: the app or the whole display; filling the route it is d
   debug_assert(cu_card(t, msg("remote_screen_control_refused")) is Some(_), "why it was not let drive")
   match t.query(view::Role::Button, label=msg("remote_screen_control")) { Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); None => abort("Control") }
   t.run_for(400.0)
-  debug_assert(cp.chosen == [true, true], "asked again")
+  debug_assert(cp.chosen == [true, false, true], "asked again")
   match t.query(view::Role::Button, label=msg("remote_screen_exit_fullscreen")) { Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); None => abort("exit") }
   t.run_for(600.0)
-  debug_assert(cp.chosen == [true, true, false] && !cp.control.get(), "leaving the route's whole: Watch at once")
+  debug_assert(cp.chosen == [true, false, true, false] && !cp.control.get(), "leaving the route's whole: Watch at once")
   debug_assert(cu_rect(t).2 == 320.0, "small again")
   t.dispose()
   set_screen_view(None)
@@ -401,7 +403,7 @@ test "computer-use card: Control asked and taken back before the computer said: 
   cp.refused.set("no")
   t.run_for(300.0)
   tap(msg("remote_screen_control"))
-  debug_assert(cp.chosen == [true, false, true, true], "refused: the next press asks again: \{cp.chosen.length()}")
+  debug_assert(cp.chosen == [true, false, true, false, true], "refused: the next press asks again: \{cp.chosen.length()}")
   // (leaving the route's whole while it waits: Watch at once)
   tap(msg("remote_screen_exit_fullscreen"))
   debug_assert(cp.chosen[cp.chosen.length() - 1] == false, "left: Watch")
@@ -473,4 +475,88 @@ test "computer-use card: another chat, the switch off or signing out lets the ca
 test "computer-use card: its drag room keeps it md inside the route from its xl corner" {
   let (min_x, max_x, min_y, max_y) = computer_use_drag_room(1000.0, 800.0, 320.0, 200.0)
   debug_assert(min_x == 8.0 - (1000.0 - 16.0 - 320.0) && max_x == 8.0 && min_y == -8.0 && max_y == 800.0 - 8.0 - 200.0 - 16.0, "the room")
+}
+
+test "computer-use card: refusal, lock and no window take precedence over the name" {
+  let cp = cu_port()
+  let (_m, t) = cu_live(cp)
+  cp.showing.set(Some(ScreenTarget::{ apps: ["Safari"], windows: 0 }))
+  t.run_for(300.0)
+  debug_assert(t.find(msg("remote_screen_no_window", args=[("app", "Safari")])).is_some(), t.semantics_dump())
+  cp.showing.set(Some(ScreenTarget::{ apps: ["loginwindow"], windows: 0 }))
+  t.run_for(300.0)
+  debug_assert(t.find(msg("remote_screen_locked")).is_some(), "lock first")
+  cp.refused.set("no")
+  t.run_for(300.0)
+  debug_assert(t.find(screen_control_refusal("no")).is_some() && t.find(msg("remote_screen_locked")).is_none(), "refusal first")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "computer-use card: an unnamed app uses the station's name in the no-window notice" {
+  let cp = cu_port()
+  let (m, t, _fx) = cu_app(cp)
+  cp.now.set(ScreenNow::ScreenLive)
+  cu_feed(m, [cu_rec(1, "start", [])])
+  cp.showing.set(Some(ScreenTarget::{ apps: ["Notes"], windows: 0 }))
+  t.run_for(800.0)
+  debug_assert(t.find(msg("remote_screen_no_window", args=[("app", "Notes")])).is_some(), t.semantics_dump())
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "P-402 computer-use card registers keep-clear alongside meeting recorder and releases on fullscreen or close" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  meeting_window_port.set(false)
+  let cp = cu_port()
+  set_screen_view(Some(cp.port()))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.user_id.set("u_lin")
+  m.more.abilities.set(["meeting"])
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t1")))
+  m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
+  let layer = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ layer, model: m }
+    status_bars(f)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  // 1. Connecting computer-use card is not registered yet.
+  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
+  t.run_for(400.0)
+  debug_assert(layer.keep_clear_bounds().length() == 0, "connecting card not in keep-clear")
+  // 2. Once live, card registers; meeting recorder appearing registers alongside it (2 regions).
+  cp.now.set(ScreenNow::ScreenLive)
+  t.run_for(800.0)
+  debug_assert(cu_card(t, "Safari") is Some(_), "live card is visible")
+  debug_assert(layer.keep_clear_bounds().length() == 1, "live card registered in keep-clear: \{layer.keep_clear_bounds().length()}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
+  t.run_for(400.0)
+  let both = layer.keep_clear_bounds()
+  debug_assert(both.length() == 2, "both card and meeting recorder registered: \{both.length()}")
+  // 3. Entering fullscreen releases the card's keep-clear area (only recorder stays).
+  cu_hover_tap(t, msg("remote_screen_fullscreen"))
+  let in_full = layer.keep_clear_bounds()
+  debug_assert(in_full.length() == 1, "fullscreen card released keep-clear: \{in_full.length()}")
+  debug_assert(layer.recorder_bounds() == Some(in_full[0]), "only recorder remains during fullscreen")
+  // 4. Exiting fullscreen re-registers the card's floating rect.
+  match t.query(view::Role::Button, label=msg("remote_screen_exit_fullscreen")) {
+    Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
+    None => abort("no exit fullscreen button")
+  }
+  t.run_for(600.0)
+  debug_assert(layer.keep_clear_bounds().length() == 2, "exiting fullscreen re-registers card")
+  // 5. Closing the card releases its keep-clear area; discarding recorder leaves none.
+  cu_hover_tap(t, msg("remote_screen_close"))
+  debug_assert(layer.keep_clear_bounds().length() == 1, "closing card releases keep-clear")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(10000L))))
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  t.run_for(400.0)
+  debug_assert(layer.keep_clear_bounds().length() == 0, "all keep-clear areas released")
+  t.dispose()
+  set_screen_view(None)
 }

@@ -334,8 +334,9 @@ const fullE2eOnly = new Set([
 ]);
 
 // Jobs that `push: main` may skip when `queue-reuse` confirms green same-SHA
-// Queue CI results and warm `refs/heads/main` caches. Release, mobile, desktop
-// packaging, website smoke, and E2E jobs are never reusable through this path.
+// Queue CI results and warm `refs/heads/main` caches. Release builds
+// (`android-checks` release/variants shards, `build-electron`, `build-website`,
+// `android-staging-release`) and E2E jobs are never reusable through this path.
 const queueReusableJobs = new Set([
   "workflow-checks",
   "typecheck-lint-format",
@@ -343,6 +344,10 @@ const queueReusableJobs = new Set([
   "unit-node-linux",
   "unit-jsdom",
   "browser-component-test",
+  "apple-ios-build",
+  "android-unit-test",
+  "computer-use",
+  "website-smoke",
   "build-web",
 ]);
 

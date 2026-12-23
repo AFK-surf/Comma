@@ -183,7 +183,7 @@ defmodule SalixStore.AgentPGStoreTest do
 
         Postgrex.query!(
           conn,
-          "SELECT owner_epoch FROM salix_agents WHERE agent_id = $1 FOR SHARE",
+          "SELECT owner_epoch FROM salix_agents WHERE agent_id = $1 FOR KEY SHARE",
           [id]
         )
       end
@@ -211,6 +211,58 @@ defmodule SalixStore.AgentPGStoreTest do
       assert {:error, :fenced} = AgentPGStore.commit(old, [%{op: "inc", by: 99}])
     after
       for conn <- connections do
+        Postgrex.query!(conn, "ROLLBACK", [])
+        GenServer.stop(conn)
+      end
+    end
+  end
+
+  test "Agent KEY SHARE guards coexist with renew and root commit without blocking either way", %{
+    id: id,
+    record: record
+  } do
+    assert {:ok, owned} = AgentPGStore.create(id, "owner-a", @sm, record)
+    guard = connection()
+    writer = connection()
+
+    try do
+      Postgrex.query!(guard, "BEGIN", [])
+
+      assert %{rows: [[1, 1]]} =
+               Postgrex.query!(
+                 guard,
+                 "SELECT owner_epoch, config_revision FROM salix_agents WHERE agent_id = $1 FOR KEY SHARE",
+                 [id]
+               )
+
+      # renew and commit use FOR NO KEY UPDATE, so neither waits on FOR KEY SHARE.
+      assert {:ok, renewed} = AgentPGStore.renew(owned)
+      assert {:ok, _committed} = AgentPGStore.commit(renewed, [%{op: "inc", by: 1}])
+      Postgrex.query!(guard, "COMMIT", [])
+
+      # And conversely, a FOR KEY SHARE guard does not wait behind an in-flight renew/commit lock.
+      Postgrex.query!(writer, "BEGIN", [])
+
+      Postgrex.query!(
+        writer,
+        "SELECT agent_id FROM salix_agents WHERE agent_id = $1 FOR NO KEY UPDATE",
+        [id]
+      )
+
+      Postgrex.query!(guard, "BEGIN", [])
+      Postgrex.query!(guard, "SET LOCAL lock_timeout = '2s'", [])
+
+      assert %{rows: [[1, 1]]} =
+               Postgrex.query!(
+                 guard,
+                 "SELECT owner_epoch, config_revision FROM salix_agents WHERE agent_id = $1 FOR KEY SHARE",
+                 [id]
+               )
+
+      Postgrex.query!(guard, "COMMIT", [])
+      Postgrex.query!(writer, "COMMIT", [])
+    after
+      for conn <- [guard, writer] do
         Postgrex.query!(conn, "ROLLBACK", [])
         GenServer.stop(conn)
       end

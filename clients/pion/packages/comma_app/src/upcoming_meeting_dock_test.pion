@@ -47,6 +47,108 @@ test "upcoming meeting: its card at the window's top right, Join over Record loc
   t.dispose()
 }
 
+test "upcoming meeting: the split control's parts fill it to its edge, square at the rule, their words in its middle" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let now = m.clock.get()
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Team stand-up", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let t = page(m)
+  t.run_for(600.0)
+  let rail = t.get(view::Role::Group, label=msg("upcoming_meeting_reminder_label")).rect
+  let r = comma_tokens::radius_md
+  let at = fn(d : view::Drawn, q : (Double, Double, Double, Double)) -> Bool {
+    (d.x - q.0).abs() < 0.1 && (d.y - q.1).abs() < 0.1 && (d.w - q.2).abs() < 0.1 && (d.h - q.3).abs() < 0.1
+  }
+  // (its outer shadow, `shadow-xs`, drawn about it; the held state's inner one is of another colour)
+  let xs = comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)[0].color
+  let raised = fn() -> Bool {
+    let mut lit = false
+    for d in t.drawn_shadows() {
+      let (x, y, w, h, _, _, color) = d
+      if color == xs && (x + w / 2.0 - rail.0 - rail.2 / 2.0).abs() < 0.6 && (w - rail.2).abs() < 8.0 && (y + h / 2.0 - rail.1 - rail.3 / 2.0).abs() < 4.0 {
+        lit = true
+      }
+    }
+    lit
+  }
+  debug_assert((rail.3 - comma_tokens::space_4xl).abs() < 0.1, "the control 32 high: \{umd_r(rail)}")
+  debug_assert(raised(), "raised as a secondary button is")
+  // (on the Tester's 2x screen)
+  let (bot, rec) = (t.get(view::Role::Button, label=msg("upcoming_meeting_send_bot")).rect, t.get(view::Role::Button, label=msg("upcoming_meeting_record_locally")).rect)
+  debug_assert((rec.0 - bot.0 - bot.2 - comma_tokens::border_width_0_5).abs() < 0.01, "the rule between them as wide as the edge: \{umd_r(bot)} \{umd_r(rec)}")
+  let c = comma_ui::colors()
+  // (a part's words' ink, its icon's rect and colour, and its words' box)
+  let look = fn(b : (Double, Double, Double, Double), words : String) -> (Int64, (Double, Double, Double, Double), Int64, (Double, Double, Double, Double)) {
+    let mut ink = 0L
+    let mut at_words = (0.0, 0.0, 0.0, 0.0)
+    let mut icon = (0.0, 0.0, 0.0, 0.0)
+    let mut tint = 0L
+    for d in t.drawn() {
+      if d.words == words {
+        ink = d.ink
+        at_words = (d.x, d.y, d.w, d.h)
+      }
+      if d.tint != 0L && d.x >= b.0 && d.x + d.w <= b.0 + b.2 && d.y >= b.1 && d.y + d.h <= b.1 + b.3 {
+        icon = (d.x, d.y, d.w, d.h)
+        tint = d.tint
+      }
+    }
+    (ink, icon, tint, at_words)
+  }
+  // (`Record`: `padding-inline: md` inside the edge, its icon 3.5)
+  let (_, mic, _, short) = look(rec, msg("upcoming_meeting_record_short"))
+  debug_assert((mic.0 - rec.0 - comma_tokens::space_md).abs() < 0.01 && (mic.2 - comma_ui::tw(3.5)).abs() < 0.01, "md before the microphone, 3.5 wide: \{umd_r(mic)} in \{umd_r(rec)}")
+  debug_assert((rec.0 + rec.2 - short.0 - short.2 - comma_tokens::space_md - comma_tokens::border_width_0_5).abs() < 0.01, "md after the words, inside the edge: \{umd_r(short)} in \{umd_r(rec)}")
+  // (the mark in its slot of 4, cut to its own box so that it fills it)
+  let (_, mark, _, _) = look(bot, msg("upcoming_meeting_send_bot"))
+  debug_assert((mark.2 - comma_ui::tw(4.0)).abs() < 0.01 && upcoming_mark.svg != comma_icons::brand_comma_mark.svg, "the mark fills its slot: \{umd_r(mark)}")
+  for part in [
+    (msg("upcoming_meeting_send_bot"), msg("upcoming_meeting_send_bot"), (r, 0.0, 0.0, r), c.text_primary),
+    (msg("upcoming_meeting_record_locally"), msg("upcoming_meeting_record_short"), (0.0, r, r, 0.0), c.button_secondary_fg),
+  ] {
+    let (label, words, corners, icon_ink) = part
+    let b = t.get(view::Role::Button, label=label).rect
+    debug_assert((b.1 - rail.1).abs() < 0.1 && (b.3 - rail.3).abs() < 0.1, "\{label} from the control's top to its foot: \{umd_r(b)} in \{umd_r(rail)}")
+    let (ink, _, tint, _) = look(b, words)
+    debug_assert(ink == c.button_secondary_fg && tint == icon_ink, "\{label} at rest: button-secondary-fg, its icon \{icon_ink}: \{ink} \{tint}")
+    t.move_to(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    t.run_for(400.0)
+    let (ink, _, tint, _) = look(b, words)
+    debug_assert(ink == c.text_primary && tint == c.text_primary, "\{label} under the pointer: text-primary: \{ink} \{tint}")
+    let mut ground = false
+    let mut middle = -1.0
+    for d in t.drawn() {
+      if at(d, b) && d.ground == comma_ui::colors().bg_secondary_hover {
+        ground = d.corners == Some(corners)
+      }
+      if d.words == words {
+        middle = d.y + d.h / 2.0
+      }
+    }
+    debug_assert(ground, "\{label} lit across all of it, round on its outer side alone")
+    debug_assert((middle - (rail.1 + rail.3 / 2.0)).abs() < 0.1, "\{words} in the control's middle: \{middle} in \{umd_r(rail)}")
+    // (held by a finger, which a button of its own shrinks under: this part keeps its size, the control pressed flush)
+    let (x, y) = (b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    t.press_at(x, y)
+    t.run_for(400.0)
+    let mut held = false
+    for d in t.drawn() {
+      if at(d, b) && d.ground == comma_ui::colors().bg_quaternary {
+        held = true
+      }
+    }
+    debug_assert(held, "\{label} held: bg-quaternary, its size kept")
+    debug_assert(!raised(), "\{label} held: the control flush")
+    // (called off: nothing pressed)
+    t.touch(3, x, y)
+    t.run_for(400.0)
+    debug_assert(raised(), "\{label} let go: raised again")
+  }
+  t.dispose()
+}
+
 test "upcoming meeting: more due, the next peeks under the card and brings itself to the front" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let now = m.clock.get()
@@ -98,12 +200,16 @@ test "dock: a Task to review leads it with the same +N toggle as a card's, its c
   t.run_for(600.0)
   let more = t.get(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "9")])).rect
   let count_w = umd_drawn_w(t, "+8")
-  // (`.comma-chat-dock-more-btn`: 3xl high, `px-sm`, the count then `xxs` and its xl chevron)
+  // (`.comma-chat-dock-more-btn`: 3xl high, `ps-md pe-xxs`, the count then `xxs` and its xl chevron)
   debug_assert((more.3 - comma_tokens::space_3xl).abs() < 0.5, "the toggle 24 high: \{umd_r(more)}")
-  debug_assert(count_w > 0.0 && (more.2 - (2.0 * comma_tokens::space_sm + count_w + comma_tokens::space_xxs + comma_tokens::space_xl)).abs() < 1.0, "+8 and its chevron in the pill: \{umd_r(more)} (count \{count_w})")
+  debug_assert(count_w > 0.0 && (more.2 - (comma_tokens::space_md + comma_tokens::space_xxs + count_w + comma_tokens::space_xxs + comma_tokens::space_xl)).abs() < 1.0, "+8 and its chevron in the pill: \{umd_r(more)} (count \{count_w})")
   // (the running pill: as tall as the focus bubble, `3xl + lg`)
   let pill = t.get(view::Role::Button, label="1 in progress").rect
   debug_assert((pill.3 - (comma_tokens::space_3xl + comma_tokens::space_lg)).abs() < 0.5, "1 in progress 36 high: \{umd_r(pill)}")
+  // (its glyph `md` in from the border, its chevron's box `xs`: the chevron's own blank evens the two)
+  let label_w = umd_drawn_w(t, "1 in progress")
+  let sides = comma_tokens::space_md + comma_tokens::space_xs + 2.0 * comma_tokens::border_width_default
+  debug_assert(label_w > 0.0 && (pill.2 - (sides + 2.0 * comma_tokens::space_xl + 2.0 * comma_tokens::space_sm + label_w)).abs() < 1.0, "1 in progress and its chevron in the pill: \{umd_r(pill)} (label \{label_w})")
   t.dispose()
 }
 

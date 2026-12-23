@@ -33,6 +33,12 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTaskDetail do
   @reminder_close "</system-reminder>"
   @agent_page_limit 500
   @terminal_statuses ~w(completed failed cancelled)
+  @markdown_extensions [autolink: true, strikethrough: true, table: true, tasklist: true]
+  @placeholder_angle_tag ~r/\A<([A-Za-z][A-Za-z0-9_-]*)>\z/
+  @non_placeholder_html_tags MapSet.new(
+                               MDEx.Document.default_sanitize_options()[:tags] ++
+                                 ~w(script style iframe object embed applet form input button textarea select option optgroup link meta head body html title base frame frameset svg math template noscript canvas video audio source track img picture map area slot dialog)
+                             )
 
   @doc "The task page: header, schedule, participants and the latest messages."
   def show(org, project, role, task_id) do
@@ -679,9 +685,13 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTaskDetail do
 
   # Sanitized server-side, as the LiveView page rendered it: links open in a
   # new tab, and scripts or raw HTML never reach the browser.
-  defp markdown_html(text) do
-    MDEx.to_html!(text,
-      extension: [autolink: true, strikethrough: true, table: true, tasklist: true],
+  @doc false
+  def markdown_html(text) do
+    text
+    |> MDEx.parse_document!(extension: @markdown_extensions)
+    |> MDEx.traverse_and_update(&preserve_placeholder_tag/1)
+    |> MDEx.to_html!(
+      extension: @markdown_extensions,
       sanitize:
         Keyword.put(MDEx.Document.default_sanitize_options(), :set_tag_attribute_values, %{
           "a" => %{"target" => "_blank"}
@@ -690,6 +700,20 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTaskDetail do
   rescue
     _ -> text |> Phoenix.HTML.html_escape() |> Phoenix.HTML.safe_to_string()
   end
+
+  defp preserve_placeholder_tag(%MDEx.HtmlInline{literal: literal, sourcepos: sourcepos} = node) do
+    case Regex.run(@placeholder_angle_tag, literal, capture: :all_but_first) do
+      [tag] ->
+        if MapSet.member?(@non_placeholder_html_tags, String.downcase(tag)),
+          do: node,
+          else: %MDEx.Text{literal: literal, sourcepos: sourcepos}
+
+      _ ->
+        node
+    end
+  end
+
+  defp preserve_placeholder_tag(node), do: node
 
   defp attachment(block, message, org, project, task_id, index) do
     path = attachment_path(block)

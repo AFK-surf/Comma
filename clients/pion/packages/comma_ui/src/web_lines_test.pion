@@ -1,0 +1,127 @@
+// Lines set as Chromium sets them (`set_lines_as_web`): kept over every offscreen run until let go of, words of a
+// control on one baseline in English and in Chinese, the same as Chromium's, at every size, at any size of words and on
+// any screen.
+
+import "hostapi"
+import "ui"
+import "view"
+
+// (Inter's and PingFang SC's ascents and descents, as macOS says them)
+fn wl_metrics() -> Unit {
+  let fill = fn(size : Double, out : FixedArray[Double], han : Bool) -> Unit {
+    out[0] = size * 0.96875
+    out[1] = size * 0.2415
+    out[2] = size * 1.21
+    out[3] = if han { size * 1.06 } else { -1.0 }
+    out[4] = if han { size * 0.34 } else { -1.0 }
+  }
+  let h = hostapi::host()
+  h.font_metrics = fn(size, _weight, _style, out) { fill(size, out, true) }
+  h.font_metrics_base = Some(fn(size, _weight, _style, out) { fill(size, out, false) })
+}
+
+// (how lines are set and the look as they are now: what is given back puts them back)
+fn wl_kept() -> () -> Unit {
+  let (kept, web, dark) = (lines_as_web_on(), ui::web_lines_on(), dark_override())
+  fn() {
+    set_lines_as_web(kept)
+    ui::set_web_lines(web)
+    set_dark(dark)
+  }
+}
+
+fn wl_run(make : (view::View) -> Unit, scale~ : Double = 2.0) -> ui::Tester {
+  set_dark(Some(false))
+  ui::Tester::tree(fn(root : view::View) {
+    let _ = root.padding(view::Live::Is((40.0, 40.0, 40.0, 40.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+    make(root)
+  }, w=600.0, h=400.0, scale~, theme=ui_theme, platform=0, begun=wl_metrics)
+}
+
+fn wl_line(t : ui::Tester, words : String) -> ui::TextRun {
+  for r in t.text_runs() {
+    if r.text == words {
+      return r
+    }
+  }
+  abort("no words \{words}")
+}
+
+// Where Chromium puts the baseline of words `size` on a line `line` high from the line's top, on a screen of `scale`
+// pixels a point (LayoutNG's FontHeight::AddLeading over Inter's ascent and descent, all on whole device pixels).
+fn wl_chromium(size : Double, line : Double, scale : Double) -> Double {
+  let a = (size * 0.96875 * scale).round()
+  let d = (size * 0.2415 * scale).round()
+  (a + ((line * scale - a - d) / 2.0).floor()) / scale
+}
+
+test "web lines: said once, every offscreen run after has them, until let go of" {
+  let was = wl_kept()
+  set_lines_as_web(false)
+  let seen : Array[Bool] = []
+  let look = fn() {
+    let t = wl_run(fn(_root : view::View) { seen.push(ui::web_lines_on()) })
+    t.draw()
+    seen.push(ui::web_lines_on())
+    t.dispose()
+  }
+  look()
+  set_lines_as_web(true)
+  look()
+  look()
+  set_lines_as_web(false)
+  debug_assert(!ui::web_lines_on(), "let go of at once")
+  look()
+  debug_assert(seen == [false, false, true, true, true, true, false, false], "kept by the runs between, by no other")
+  was()
+}
+
+test "web lines: a button's words stand on Chromium's baseline at every size, English and Chinese alike" {
+  let was = wl_kept()
+  set_lines_as_web(true)
+  for scale in [1.0, 2.0, 3.0] {
+    for size in [Size::Small, Size::Medium, Size::Normal, Size::Large] {
+      for k in [0.875, 1.0, 1.25] {
+        for words in ["Join meeting", "加入会议", "打开 Zoom"] {
+          let box : Array[view::View] = []
+          let t = wl_run(fn(root : view::View) { box.push(button_node(root, fn() { words }, fn() { () }, size~)) }, scale~)
+          t.set_font_scale(k)
+          t.draw()
+          let (_, y, _, h) = box[0].placed_now()
+          let role = size.type_role()
+          let l = wl_line(t, words)
+          let line = l.bottom - l.top
+          // (at another size of words a line stands between device pixels, and is drawn on the nearest)
+          let px = if k == 1.0 { 0.01 } else { 1.01 / scale }
+          debug_assert((l.top - y - (h - line) / 2.0).abs() <= px, "\{words} at \{k} on \{scale}x: its line in the middle")
+          let want = l.top + wl_chromium(role.size * k, line, scale)
+          debug_assert((l.base - want).abs() <= px, "\{words} at \{k} on \{scale}x: on \{l.base}, Chromium's \{want}")
+          debug_assert(y + h > l.base + role.size * 0.34 * k && l.base - role.size * 0.93 * k > y, "\{words} at \{k} on \{scale}x within its button")
+          t.dispose()
+        }
+      }
+    }
+  }
+  was()
+}
+
+test "web lines: a field's placeholder and what is typed stand on one baseline, English and Chinese alike" {
+  let was = wl_kept()
+  set_lines_as_web(true)
+  let bases : Array[Double] = []
+  for words in ["Search", "搜索任务"] {
+    for typed in [false, true] {
+      let t = wl_run(fn(root : view::View) {
+        let field = if typed { ui::Field::new(text=words) } else { ui::Field::new() }
+        let _ = input_node(root, field, placeholder=words)
+      })
+      t.draw()
+      bases.push(wl_line(t, words).base)
+      t.dispose()
+    }
+  }
+  for b in bases {
+    debug_assert((b - bases[0]).abs() < 0.01, "on \{b}, the first on \{bases[0]}")
+  }
+  was()
+}

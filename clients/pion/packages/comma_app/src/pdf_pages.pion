@@ -620,7 +620,7 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
             })
             let _ = b.box(fn(w : view::View) -> Unit {
               let _ = w.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label="pdf-page-pill:" + (current.get() + 1).to_string() + "/" + count.to_string())) }))
-              let _ = words_node(w, fn() { msg("file_preview_page_count", args=[("page", (current.get() + 1).to_string()), ("total", count.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+              let _ = words_node(w, fn() { msg("file_preview_page_count", args=[("page", (current.get() + 1).to_string()), ("total", count.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, tabular=true)
             })
           })
         })

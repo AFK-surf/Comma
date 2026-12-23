@@ -181,7 +181,58 @@ class ComposerView @JvmOverloads constructor(
             plusTouched = !expanded() && plusBounds().contains(event.x.toInt(), event.y.toInt())
         }
         if (plusTouched) plusPress?.track(event)
+        if (swipeAway(event)) return true
         return super.dispatchTouchEvent(event)
+    }
+
+    private enum class Swipe { NONE, WATCHING, DONE }
+    private var swipe = Swipe.NONE
+    private var swipeMoved = false
+    private var swipeX = 0f
+    private var swipeY = 0f
+
+    /**
+     * A downward drag on the composer puts the keyboard away. The children see the touch until the drag has gone
+     * [SWIPE_AWAY_DP], then lose it, so the drag neither sends nor attaches. A drag that scrolls a long draft back
+     * to its start, and one that follows a long press (it moves the caret), stay the field's.
+     */
+    private fun swipeAway(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                swipeX = event.x
+                swipeY = event.y
+                swipeMoved = false
+                val field = Rect().also { editText.getDrawingRect(it); offsetDescendantRectToMyCoords(editText, it) }
+                val scrollsDraft = field.contains(event.x.toInt(), event.y.toInt()) && editText.canScrollVertically(-1)
+                swipe = if (editText.hasFocus() && !scrollsDraft) Swipe.WATCHING else Swipe.NONE
+            }
+            MotionEvent.ACTION_MOVE -> if (swipe == Swipe.WATCHING) {
+                val dx = event.x - swipeX
+                val dy = event.y - swipeY
+                val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+                if (!swipeMoved) {
+                    if (kotlin.math.hypot(dx, dy) > slop) swipeMoved = true
+                    else if (event.eventTime - event.downTime >= android.view.ViewConfiguration.getLongPressTimeout()) {
+                        swipe = Swipe.NONE
+                    }
+                }
+                if (swipe == Swipe.WATCHING && event.pointerCount == 1 &&
+                    dy >= style.dp(SWIPE_AWAY_DP) && dy > kotlin.math.abs(dx) * 1.6f
+                ) {
+                    swipe = Swipe.DONE
+                    val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                    super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                    hideKeyboard()
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val done = swipe == Swipe.DONE
+                swipe = Swipe.NONE
+                return done
+            }
+        }
+        return swipe == Swipe.DONE
     }
 
     /** Actual capsule edge in the parent, including the current keyboard/panel translation. */
@@ -1184,6 +1235,8 @@ class ComposerView @JvmOverloads constructor(
         /** Under the composer, above the gesture bar (or the keyboard). */
         const val BOTTOM_DP = 8
         const val MAX_LINES = 6
+        /** How far down a drag on the composer goes before the keyboard leaves. */
+        const val SWIPE_AWAY_DP = 24
         const val PLUS_OPEN_ROTATION = 45f
         const val CAMERA_DIRECTORY = "composer-camera"
         const val KEY_CAMERA = "comma.composer.camera"

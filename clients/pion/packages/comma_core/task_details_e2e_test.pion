@@ -260,6 +260,7 @@ test "task details e2e: the messages around one the transcript does not hold are
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))
   debug_assert(h.answer_detail("g_1", "t1", td_older_page([td_milestone("m300", 300, "Shipped")], "", true), kind="agent_task"), "history read")
   h.cmd(CoreCmd::MessageContext("t1", "m42"))
+  debug_assert(h.core.context_loading("t1"), "context read pending")
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m42/context", 200, td_page([td_msg("m41", 41, "user", "", "", td_text("Older ask"))])), "answered without it")
   let rows = fn() -> Array[String] {
     let out : Array[String] = []
@@ -276,10 +277,11 @@ test "task details e2e: the messages around one the transcript does not hold are
     }
     out
   }
-  debug_assert(rows() == ["m300"], "nothing changed")
+  debug_assert(rows() == ["m300"] && !h.core.context_loading("t1"), "missing target releases the read")
   h.cmd(CoreCmd::MessageContext("t1", "m42"))
+  debug_assert(h.core.context_loading("t1"), "context read pending")
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m42/context", 200, td_page([td_msg("m41", 41, "user", "", "", td_text("Older ask")), td_milestone("m42", 42, "Checked"), td_milestone("m300", 300, "Shipped")])), "answered")
-  debug_assert(rows() == ["m41", "m42", "m300"], "shown before what it held, each once")
+  debug_assert(h.core.context_contains("t1", "m42") && rows() == ["m41", "m42", "m300"], "shown before what it held, each once")
   h.cmd(CoreCmd::CloseChat("t1"))
   debug_assert(rows() == ["m300"], "gone with the thread")
 }
@@ -373,6 +375,7 @@ test "task details e2e: an older session's answer to the messages around a messa
   debug_assert(first >= 0 && second > first, "read again")
   let page = td_page([td_msg("old", 1, "user", "", "", td_text("Older"))])
   h.answer_id(first, 200, [], page.to_bytes())
+  debug_assert(h.core.context_loading("t1"), "the old session cannot clear the new read")
   h.answer_id(second, 200, [], page.to_bytes())
   let ids : Array[String] = []
   match h.core.chat_view("t1") {

@@ -2135,8 +2135,11 @@ defmodule CommaWeb.ProactiveResearchTest do
       |> CommaWeb.ProactiveReplay.load!()
 
     judge = fn messages ->
-      [content] = for %{role: "user", content: c} <- messages, do: c
-      payload = Jason.decode!(content)
+      payload =
+        messages
+        |> Enum.filter(&(&1.role == "user"))
+        |> Enum.reduce(%{}, fn %{content: c}, acc -> Map.merge(acc, Jason.decode!(c)) end)
+
       [candidate] = payload["candidates"]
       research = payload["research"] || []
       round = payload["investigationRound"] || 1
@@ -2261,8 +2264,11 @@ defmodule CommaWeb.ProactiveResearchTest do
     unreadable_kase = Map.put(kase, "github_files", [])
 
     unreadable_judge = fn messages ->
-      [content] = for %{role: "user", content: c} <- messages, do: c
-      payload = Jason.decode!(content)
+      payload =
+        messages
+        |> Enum.filter(&(&1.role == "user"))
+        |> Enum.reduce(%{}, fn %{content: c}, acc -> Map.merge(acc, Jason.decode!(c)) end)
+
       [candidate] = payload["candidates"]
       research = payload["research"] || []
 
@@ -2921,8 +2927,14 @@ defmodule CommaWeb.ProactiveResearchTest do
 
       judge = fn messages ->
         round = :atomics.add_get(round_counter, 1, 1)
-        [%{role: "system", content: _sys}, %{role: "user", content: user_json}] = messages
-        payload = Jason.decode!(user_json)
+
+        [
+          %{role: "system", content: _sys},
+          %{role: "user", content: prefix_json},
+          %{role: "user", runtime_trailing: true, content: suffix_json}
+        ] = messages
+
+        payload = Map.merge(Jason.decode!(prefix_json), Jason.decode!(suffix_json))
         [%{"id" => cand_id}] = payload["candidates"]
         decisions = get_in(payload, ["contentSchema", "properties", "decision", "enum"]) || []
 
@@ -3016,8 +3028,16 @@ defmodule CommaWeb.ProactiveResearchTest do
     test_pid = self()
 
     [_report] =
-      CommaWeb.ProactiveReplay.run(untrusted_case, fn [_, %{content: user_json}] ->
-        payload = Jason.decode!(user_json)
+      CommaWeb.ProactiveReplay.run(untrusted_case, fn [
+                                                        _,
+                                                        %{role: "user", content: prefix_json},
+                                                        %{
+                                                          role: "user",
+                                                          runtime_trailing: true,
+                                                          content: suffix_json
+                                                        }
+                                                      ] ->
+        payload = Map.merge(Jason.decode!(prefix_json), Jason.decode!(suffix_json))
         [%{"id" => cand_id}] = payload["candidates"]
 
         sources =

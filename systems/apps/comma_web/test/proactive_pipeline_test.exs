@@ -738,7 +738,11 @@ defmodule CommaWeb.ProactivePipelineTest do
       input_a = Map.put(shared, "candidates", [%{"id" => "item-a", "title" => "First PR"}])
       input_b = Map.put(shared, "candidates", [%{"id" => "item-b", "title" => "Second PR"}])
 
-      [sys_a, %{content: user_a}] =
+      [
+        sys_a,
+        %{role: "user", content: prefix_a},
+        %{role: "user", runtime_trailing: true, content: suffix_a}
+      ] =
         CommaWeb.RecommendationRenderer.attention_messages(
           input_a,
           "zh-CN",
@@ -747,7 +751,11 @@ defmodule CommaWeb.ProactivePipelineTest do
           allow_investigate: true
         )
 
-      [sys_b, %{content: user_b}] =
+      [
+        sys_b,
+        %{role: "user", content: prefix_b},
+        %{role: "user", runtime_trailing: true, content: suffix_b}
+      ] =
         CommaWeb.RecommendationRenderer.attention_messages(
           input_b,
           "zh-CN",
@@ -757,15 +765,14 @@ defmodule CommaWeb.ProactivePipelineTest do
         )
 
       assert sys_a == sys_b
-      assert Jason.decode!(user_a)["candidates"] == [%{"id" => "item-a", "title" => "First PR"}]
-      assert Jason.decode!(user_b)["candidates"] == [%{"id" => "item-b", "title" => "Second PR"}]
+      assert prefix_a == prefix_b
+      assert Jason.decode!(suffix_a)["candidates"] == [%{"id" => "item-a", "title" => "First PR"}]
 
-      # Shared prefix must cover everything before "candidates" (>80% of the prompt bytes).
-      {idx_a, _} = :binary.match(user_a, ~s("candidates":))
-      {idx_b, _} = :binary.match(user_b, ~s("candidates":))
-      assert idx_a == idx_b
-      assert binary_part(user_a, 0, idx_a) == binary_part(user_b, 0, idx_b)
-      assert idx_a / byte_size(user_a) > 0.80
+      assert Jason.decode!(suffix_b)["candidates"] == [
+               %{"id" => "item-b", "title" => "Second PR"}
+             ]
+
+      refute String.contains?(prefix_a, ~s("candidates":))
 
       # Round 2 adds research/investigationRound AFTER candidates + relatedContext.
       input_a_r1 = Map.put(input_a, "relatedContext", [%{"title" => "Local match"}])
@@ -776,7 +783,7 @@ defmodule CommaWeb.ProactivePipelineTest do
         |> Map.put("investigationRound", 2)
         |> Map.put("maxInvestigationRounds", 3)
 
-      [_, %{content: r1_json}] =
+      [_, %{content: r1_prefix_msg}, %{runtime_trailing: true, content: r1_suffix}] =
         CommaWeb.RecommendationRenderer.attention_messages(
           input_a_r1,
           "zh-CN",
@@ -785,7 +792,7 @@ defmodule CommaWeb.ProactivePipelineTest do
           allow_investigate: true
         )
 
-      [_, %{content: r2_json}] =
+      [_, %{content: r2_prefix_msg}, %{runtime_trailing: true, content: r2_suffix}] =
         CommaWeb.RecommendationRenderer.attention_messages(
           input_a_r2,
           "zh-CN",
@@ -794,14 +801,17 @@ defmodule CommaWeb.ProactivePipelineTest do
           allow_investigate: true
         )
 
-      # Entire round-1 body (minus closing "}") must be an exact byte-for-byte prefix of round 2!
-      r1_prefix = binary_part(r1_json, 0, byte_size(r1_json) - 1)
-      assert String.starts_with?(r2_json, r1_prefix <> ",")
+      assert r1_prefix_msg == prefix_a
+      assert r2_prefix_msg == prefix_a
+
+      # Entire round-1 suffix body (minus closing "}") must be an exact byte-for-byte prefix of round 2!
+      r1_prefix = binary_part(r1_suffix, 0, byte_size(r1_suffix) - 1)
+      assert String.starts_with?(r2_suffix, r1_prefix <> ",")
 
       # Mixed-source batches with different allowed_research_sources (Slack+web_read vs
       # private Gmail without web_read vs untrusted memory/pool) still share the exact
-      # system prompt and complete owner-context prefix all the way up to "contentSchema".
-      [sys_s, %{content: slack_json}] =
+      # system prompt and complete owner-context prefix message.
+      [sys_s, %{content: slack_prefix}, %{runtime_trailing: true, content: slack_suffix}] =
         CommaWeb.RecommendationRenderer.attention_messages(
           input_a,
           "zh-CN",
@@ -811,7 +821,7 @@ defmodule CommaWeb.ProactivePipelineTest do
           allowed_research_sources: ~w(memory pool web_read github_issue slack_search)
         )
 
-      [sys_m, %{content: mail_json}] =
+      [sys_m, %{content: mail_prefix}, %{runtime_trailing: true, content: mail_suffix}] =
         CommaWeb.RecommendationRenderer.attention_messages(
           input_b,
           "zh-CN",
@@ -821,7 +831,7 @@ defmodule CommaWeb.ProactivePipelineTest do
           allowed_research_sources: ~w(memory pool github_issue slack_search)
         )
 
-      [sys_u, %{content: untrusted_json}] =
+      [sys_u, %{content: untrusted_prefix}, %{runtime_trailing: true, content: untrusted_suffix}] =
         CommaWeb.RecommendationRenderer.attention_messages(
           input_b,
           "zh-CN",
@@ -834,31 +844,23 @@ defmodule CommaWeb.ProactivePipelineTest do
       assert sys_s == sys_m
       assert sys_m == sys_u
 
-      s_schema = Jason.decode!(slack_json)["contentSchema"]
-      m_schema = Jason.decode!(mail_json)["contentSchema"]
-      u_schema = Jason.decode!(untrusted_json)["contentSchema"]
+      s_schema = Jason.decode!(slack_suffix)["contentSchema"]
+      m_schema = Jason.decode!(mail_suffix)["contentSchema"]
+      u_schema = Jason.decode!(untrusted_suffix)["contentSchema"]
       assert length(Enum.uniq([s_schema, m_schema, u_schema])) == 3
 
-      {schema_s, _} = :binary.match(slack_json, ~s("contentSchema":))
-      {schema_m, _} = :binary.match(mail_json, ~s("contentSchema":))
-      {schema_u, _} = :binary.match(untrusted_json, ~s("contentSchema":))
-      {conv_s, _} = :binary.match(slack_json, ~s("conversation":))
-      assert schema_s == schema_m
-      assert schema_m == schema_u
-      assert conv_s < schema_s
-
-      shared_prefix = binary_part(slack_json, 0, schema_s)
-      assert shared_prefix == binary_part(mail_json, 0, schema_m)
-      assert shared_prefix == binary_part(untrusted_json, 0, schema_u)
+      assert slack_prefix == mail_prefix
+      assert mail_prefix == untrusted_prefix
+      refute String.contains?(slack_prefix, ~s("contentSchema":))
 
       for key <-
             ~w(outputLanguage timezone memberIdentity member standingMemory notebook matters conversation) do
-        assert String.contains?(shared_prefix, ~s("#{key}":))
+        assert String.contains?(slack_prefix, ~s("#{key}":))
       end
 
       # A later check, and a round that may not investigate, keep the system
       # message and the owner context byte for byte.
-      [sys_last, %{content: last_json}] =
+      [sys_last, %{content: last_prefix}, %{runtime_trailing: true, content: last_suffix}] =
         CommaWeb.RecommendationRenderer.attention_messages(
           input_a_r2,
           "zh-CN",
@@ -868,12 +870,213 @@ defmodule CommaWeb.ProactivePipelineTest do
         )
 
       assert sys_last == sys_a
-      assert String.starts_with?(last_json, shared_prefix)
-      assert Jason.decode!(last_json)["canInvestigate"] == false
-      assert Jason.decode!(slack_json)["canInvestigate"] == true
+      assert last_prefix == slack_prefix
+      assert Jason.decode!(last_suffix)["canInvestigate"] == false
+      assert Jason.decode!(slack_suffix)["canInvestigate"] == true
 
-      assert String.contains?(shared_prefix, "Check staging health")
-      assert schema_s / byte_size(slack_json) > 0.50
+      assert String.contains?(slack_prefix, "Check staging health")
+      assert byte_size(slack_prefix) / (byte_size(slack_prefix) + byte_size(slack_suffix)) > 0.40
+    end
+
+    test "RecommendationRenderer.attention_messages produces Anthropic cache breakpoints on owner prefix without leaking untrusted data into system or runtime_trailing on any protocol" do
+      shared = %{
+        "memberIdentity" => %{"email" => "lin@example.com", "handle" => "lin"},
+        "member" => [
+          %{"kind" => "duty", "text" => "Owns billing reliability and alert triage"}
+        ],
+        "standingMemory" => [
+          %{"kind" => "preference", "origin" => "owner", "text" => "Keep updates concise"}
+        ],
+        "notebook" => "# Notebook\n\n- Track invoice reconciliation\n",
+        "desktopFocus" => [%{"status" => "draft_ready", "title" => "Billing patch"}],
+        "matters" => [
+          %{"id" => "m1", "subject" => "Invoice #404", "state" => "active"}
+        ],
+        "conversation" => [
+          %{"role" => "user", "sentAt" => "2026-12-22T07:50:00Z", "text" => "Watch invoice #404"}
+        ]
+      }
+
+      input_a = Map.put(shared, "candidates", [%{"id" => "cand-a", "title" => "First candidate"}])
+
+      input_b =
+        Map.put(shared, "candidates", [%{"id" => "cand-b", "title" => "Second candidate"}])
+
+      input_a_r2 =
+        input_a
+        |> Map.put("research", [%{"source" => "pool", "query" => "invoice", "matches" => []}])
+        |> Map.put("investigationRound", 2)
+
+      msgs_a =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_a,
+          "en",
+          "UTC",
+          @now,
+          allow_investigate: true
+        )
+
+      msgs_b =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_b,
+          "en",
+          "UTC",
+          DateTime.add(@now, 180, :second),
+          allow_investigate: true
+        )
+
+      msgs_r2 =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_a_r2,
+          "en",
+          "UTC",
+          DateTime.add(@now, 300, :second),
+          allow_investigate: false
+        )
+
+      # Anthropic: system and prefix user message carry 1h ephemeral cache_control;
+      # trailing suffix user message has no cache_control and no runtime_trailing.
+      anthropic_cfg =
+        SalixVerifiedKernel.Provider.Request.config(%{"model" => "claude-sonnet-5-6"}, "", "")
+
+      anth_a =
+        SalixVerifiedKernel.Provider.Request.body(
+          "anthropic",
+          anthropic_cfg,
+          msgs_a,
+          [],
+          "complete"
+        )
+
+      anth_b =
+        SalixVerifiedKernel.Provider.Request.body(
+          "anthropic",
+          anthropic_cfg,
+          msgs_b,
+          [],
+          "complete"
+        )
+
+      anth_r2 =
+        SalixVerifiedKernel.Provider.Request.body(
+          "anthropic",
+          anthropic_cfg,
+          msgs_r2,
+          [],
+          "complete"
+        )
+
+      assert [
+               %{
+                 "type" => "text",
+                 "text" => sys_text,
+                 "cache_control" => %{"type" => "ephemeral", "ttl" => "1h"}
+               }
+             ] = anth_a["system"]
+
+      assert [
+               %{
+                 "role" => "user",
+                 "content" => [
+                   %{
+                     "type" => "text",
+                     "text" => anth_prefix_a,
+                     "cache_control" => %{"type" => "ephemeral", "ttl" => "1h"}
+                   }
+                 ]
+               },
+               %{
+                 "role" => "user",
+                 "content" => anth_suffix_a
+               } = anth_suffix_msg_a
+             ] = anth_a["messages"]
+
+      assert is_binary(anth_suffix_a)
+      refute Map.has_key?(anth_suffix_msg_a, "runtime_trailing")
+      refute Jason.encode!(anth_suffix_msg_a) =~ "cache_control"
+      refute Jason.encode!(anth_a) =~ "runtime_trailing"
+
+      # System prompt never contains untrusted owner or candidate data.
+      for secret <- ["lin@example.com", "Invoice #404", "First candidate", "Billing patch"] do
+        refute sys_text =~ secret
+      end
+
+      assert anth_prefix_a =~ "lin@example.com"
+      assert anth_suffix_a =~ "First candidate"
+
+      # System and messages[0] (prefix) stay byte-for-byte identical across candidates, minutes, and rounds.
+      assert anth_a["system"] == anth_b["system"]
+      assert anth_a["system"] == anth_r2["system"]
+      assert hd(anth_a["messages"]) == hd(anth_b["messages"])
+      assert hd(anth_a["messages"]) == hd(anth_r2["messages"])
+
+      # Chat protocol: valid structure, no runtime_trailing leakage, byte-identical prefix message.
+      chat_cfg =
+        SalixVerifiedKernel.Provider.Request.config(%{"model" => "deepseek-chat"}, "", "")
+
+      chat_a =
+        SalixVerifiedKernel.Provider.Request.body("chat", chat_cfg, msgs_a, [], "complete")
+
+      chat_b =
+        SalixVerifiedKernel.Provider.Request.body("chat", chat_cfg, msgs_b, [], "complete")
+
+      chat_r2 =
+        SalixVerifiedKernel.Provider.Request.body("chat", chat_cfg, msgs_r2, [], "complete")
+
+      assert [
+               %{"role" => "system", "content" => chat_sys_a},
+               %{"role" => "user", "content" => chat_prefix_a},
+               %{"role" => "user", "content" => chat_suffix_a}
+             ] = chat_a["messages"]
+
+      assert [
+               %{"role" => "system", "content" => ^chat_sys_a},
+               %{"role" => "user", "content" => ^chat_prefix_a},
+               %{"role" => "user", "content" => _}
+             ] = chat_b["messages"]
+
+      assert [
+               %{"role" => "system", "content" => ^chat_sys_a},
+               %{"role" => "user", "content" => ^chat_prefix_a},
+               %{"role" => "user", "content" => _}
+             ] = chat_r2["messages"]
+
+      assert chat_suffix_a =~ "First candidate"
+      refute Jason.encode!(chat_a) =~ "runtime_trailing"
+
+      # Responses protocol: valid structure, no runtime_trailing leakage, byte-identical prefix message.
+      resp_cfg = SalixVerifiedKernel.Provider.Request.config(%{"model" => "gpt-5"}, "", "")
+
+      resp_a =
+        SalixVerifiedKernel.Provider.Request.body("responses", resp_cfg, msgs_a, [], "complete")
+
+      resp_b =
+        SalixVerifiedKernel.Provider.Request.body("responses", resp_cfg, msgs_b, [], "complete")
+
+      resp_r2 =
+        SalixVerifiedKernel.Provider.Request.body("responses", resp_cfg, msgs_r2, [], "complete")
+
+      assert is_binary(resp_a["instructions"])
+      assert resp_a["instructions"] == resp_b["instructions"]
+      assert resp_a["instructions"] == resp_r2["instructions"]
+
+      assert [
+               %{"role" => "user", "content" => resp_prefix_a},
+               %{"role" => "user", "content" => resp_suffix_a}
+             ] = resp_a["input"]
+
+      assert [
+               %{"role" => "user", "content" => ^resp_prefix_a},
+               %{"role" => "user", "content" => _}
+             ] = resp_b["input"]
+
+      assert [
+               %{"role" => "user", "content" => ^resp_prefix_a},
+               %{"role" => "user", "content" => _}
+             ] = resp_r2["input"]
+
+      assert resp_suffix_a =~ "First candidate"
+      refute Jason.encode!(resp_a) =~ "runtime_trailing"
     end
 
     test "screen_batch pins one timestamp across all LLM calls in opts[:now]" do
@@ -1444,7 +1647,7 @@ defmodule CommaWeb.ProactivePipelineClockTest do
   end
 
   describe "ProactiveCheck.Pipeline.screen_batch bounded warm-up and per-item timeouts" do
-    test "releases tail after 6s warm-up cap while keeping in-flight #1 alive, preserving concurrency bound and input order" do
+    test "releases tail after 15s warm-up cap while keeping in-flight #1 alive, preserving concurrency bound and input order" do
       test_pid = self()
       calls = :atomics.new(5, [])
 
@@ -1475,11 +1678,11 @@ defmodule CommaWeb.ProactivePipelineClockTest do
           {:started, "1", pid} -> pid
         end
 
-      # Before the 6s warm-up cap, only matter #1 is running.
-      SystemsClock.run_for(5_000)
+      # Before the 15s warm-up cap, only matter #1 is running.
+      SystemsClock.run_for(14_000)
       refute_received {:started, _, _}
 
-      # At 6s, warm-up expires: #1 stays in flight (not killed, not re-run) while #2 and #3 start
+      # At 15s, warm-up expires: #1 stays in flight (not killed, not re-run) while #2 and #3 start
       # (total in-flight == concurrency 3; #4 and #5 remain queued).
       SystemsClock.run_for(1_000)
 
@@ -1522,6 +1725,109 @@ defmodule CommaWeb.ProactivePipelineClockTest do
       for idx <- 1..5 do
         assert :atomics.get(calls, idx) == 1
       end
+    end
+
+    test "resets 15s warm-up window after non-LLM pre-screen and exits warm-up after 4 leading local matters" do
+      test_pid = self()
+
+      muted = fn id ->
+        mk_item(id)
+        |> Map.put("url", "https://acme.slack.com/archives/C0MUTED99/p179750000#{id}")
+        |> Map.put("facts", %{"channelId" => "C0MUTED99", "channelName" => "noisy"})
+      end
+
+      scope_rules = %{
+        "slack_channel:C0MUTED99" => %{
+          "mode" => "muted",
+          "label" => "#noisy",
+          "updated_at_ms" => @now_ms
+        }
+      }
+
+      # 1. Matter #1 spends 5s in with_evidence then settles locally (scope_muted);
+      # matter #2 (first LLM) still gets a full 15s warm-up window (t=5s..20s).
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 3,
+        screen_timeout_ms: 30_000,
+        sources: %{
+          with_evidence: fn matter ->
+            if matter["id"] == "1", do: SystemsClock.sleep(5_000)
+            matter
+          end
+        },
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          send(test_pid, {:reset_started, id, self()})
+
+          receive do
+            :release -> quiet_answer(id)
+          end
+        end
+      }
+
+      task =
+        Task.async(fn ->
+          Pipeline.screen_batch(
+            [muted.("1"), mk_item("2"), mk_item("3")],
+            %{scope_rules: scope_rules},
+            ports
+          )
+        end)
+
+      SystemsClock.run_for(5_000)
+
+      p2 =
+        receive do
+          {:reset_started, "2", pid} -> pid
+        end
+
+      # 14s into #2's warm-up (t=19s), #3 is still held back.
+      SystemsClock.run_for(14_000)
+      refute_received {:reset_started, "3", _}
+
+      # At 15s into #2's warm-up (t=20s), #3 is released while #2 stays alive.
+      SystemsClock.run_for(1_000)
+
+      p3 =
+        receive do
+          {:reset_started, "3", pid} -> pid
+        end
+
+      assert Process.alive?(p2)
+      Enum.each([p2, p3], &send(&1, :release))
+
+      {pairs, metas} = Task.await(task, :infinity)
+      assert Enum.map(pairs, fn {m, _} -> m["id"] end) == ~w(1 2 3)
+      assert Enum.map(metas, & &1.stage) == [:scope_muted, :llm_screen, :llm_screen]
+
+      # 2. Four leading locally-settled matters exhaust @max_warmup_matters and open concurrency.
+      cap_task =
+        Task.async(fn ->
+          Pipeline.screen_batch(
+            [muted.("1"), muted.("2"), muted.("3"), muted.("4"), mk_item("5"), mk_item("6")],
+            %{scope_rules: scope_rules},
+            %{ports | sources: %{}}
+          )
+        end)
+
+      p5 =
+        receive do
+          {:reset_started, id, pid} when id in ~w(5 6) -> pid
+        end
+
+      p6 =
+        receive do
+          {:reset_started, id, pid} when id in ~w(5 6) -> pid
+        end
+
+      Enum.each([p5, p6], &send(&1, :release))
+      {cap_pairs, cap_metas} = Task.await(cap_task, :infinity)
+      assert Enum.map(cap_pairs, fn {m, _} -> m["id"] end) == ~w(1 2 3 4 5 6)
+
+      assert Enum.map(cap_metas, & &1.stage) ==
+               List.duplicate(:scope_muted, 4) ++ [:llm_screen, :llm_screen]
     end
 
     test "calls, the retry and new matters fit the batch's remaining time" do
@@ -1603,14 +1909,14 @@ defmodule CommaWeb.ProactivePipelineClockTest do
         {:started, "1", _pid} -> :ok
       end
 
-      SystemsClock.run_for(6_000)
+      SystemsClock.run_for(15_000)
 
       p2 =
         receive do
           {:started, "2", pid} -> pid
         end
 
-      SystemsClock.run_for(10_000)
+      SystemsClock.run_for(1_000)
       send(p2, :release)
       SystemsClock.settle()
       SystemsClock.run_for(4_000)
@@ -1658,8 +1964,8 @@ defmodule CommaWeb.ProactivePipelineClockTest do
 
       ref1 = Process.monitor(p1)
 
-      # At 6s, #2 and #3 start while #1 remains stalled.
-      SystemsClock.run_for(6_000)
+      # At 15s, #2 and #3 start while #1 remains stalled.
+      SystemsClock.run_for(15_000)
 
       p2 =
         receive do
@@ -1684,7 +1990,7 @@ defmodule CommaWeb.ProactivePipelineClockTest do
       SystemsClock.settle()
 
       # Advance to #1's 30s per-item timeout: #1 is killed and settles as :model_timed_out.
-      SystemsClock.run_for(24_000)
+      SystemsClock.run_for(15_000)
 
       receive do
         {:DOWN, ^ref1, :process, ^p1, _reason} -> :ok
@@ -1788,7 +2094,7 @@ defmodule CommaWeb.ProactivePipelineClockTest do
           {:abort2_started, "1", pid} -> pid
         end
 
-      SystemsClock.run_for(6_000)
+      SystemsClock.run_for(15_000)
 
       receive do
         {:abort2_started, "2", _pid} -> :ok
@@ -2382,10 +2688,9 @@ defmodule CommaWeb.ProactivePipelineClockTest do
           end
         },
         llm: fn input, _opts ->
-          [_, %{content: json}] =
+          [_, %{content: prefix}, %{runtime_trailing: true}] =
             CommaWeb.RecommendationRenderer.attention_messages(input, "en", "UTC", @now)
 
-          [prefix, _rest] = String.split(json, "\"contentSchema\":", parts: 2)
           [cand] = input["candidates"]
           send(test_pid, {:batch_prefix, cand["id"], prefix, input["matchedPriorAdvice"]})
 
@@ -2544,7 +2849,7 @@ defmodule CommaWeb.ProactivePipelineClockTest do
             %{
               clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
               screen_concurrency: 2,
-              prior_advice_timeout_ms: 10_000,
+              prior_advice_timeout_ms: 20_000,
               sources: %{
                 lookup_prior_advice: fn
                   %{"key" => "src-gh:pr-810"} ->
@@ -2567,8 +2872,8 @@ defmodule CommaWeb.ProactivePipelineClockTest do
         {:lookup_a_started, _pid} -> :ok
       end
 
-      # Advance past the 6s warm-up cap while key A is still blocked; key B starts concurrently and completes.
-      SystemsClock.run_for(6_000)
+      # Advance past the 15s warm-up cap while key A is still blocked; key B starts concurrently and completes.
+      SystemsClock.run_for(15_000)
 
       receive do
         {:conc_result, "conc-b", matched_b} ->
@@ -2577,8 +2882,8 @@ defmodule CommaWeb.ProactivePipelineClockTest do
 
       refute_received {:conc_result, "conc-a", _}
 
-      # Advance to key A's 10s lookup timeout; key A falls back to :not_advised and finishes cleanly.
-      SystemsClock.run_for(4_000)
+      # Advance to key A's 20s lookup timeout; key A falls back to :not_advised and finishes cleanly.
+      SystemsClock.run_for(5_000)
 
       res_timeout = Task.await(timeout_task, :infinity)
       assert length(res_timeout.screened) == 2
@@ -2625,6 +2930,259 @@ defmodule CommaWeb.ProactivePipelineClockTest do
 
       refute Process.alive?(cache_pid)
       refute Process.alive?(task_sup)
+    end
+
+    test "passive repo relationships cap investigation to 1 round while direct relationships keep full max_rounds" do
+      test_pid = self()
+
+      mk_github_matter = fn id, rel ->
+        %{
+          "id" => id,
+          "sourceId" => "src-gh",
+          "toolkit" => "github",
+          "url" => "https://github.com/acme/repo/pull/#{id}",
+          "title" => "Item #{id}",
+          "excerpt" => "Context for #{id}",
+          "relationship" => rel,
+          "arrivedAt" => @now
+        }
+      end
+
+      matters = [
+        mk_github_matter.("passive-ci", "failed_in_your_repo"),
+        mk_github_matter.("passive-pr", "open_in_your_repo"),
+        mk_github_matter.("direct-review", "review_requested_from_you"),
+        mk_github_matter.("direct-assigned", "assigned_to_you"),
+        mk_github_matter.("direct-mention", "mentioned_you"),
+        mk_github_matter.("direct-authored", "authored_by_you")
+      ]
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        sources: %{
+          research_env: fn _matter -> %{pool_items: []} end,
+          run_research: fn queries, _env, _opts ->
+            send(test_pid, {:research_ran, queries})
+
+            Enum.map(queries, fn q ->
+              %{"source" => q["source"], "query" => q["query"], "matches" => []}
+            end)
+          end
+        },
+        llm: fn input, opts ->
+          [cand] = input["candidates"]
+          id = cand["id"]
+          allow_inv? = Keyword.get(opts, :allow_investigate)
+          round = Map.get(input, "investigationRound", 1)
+          send(test_pid, {:llm_call, id, round, allow_inv?})
+
+          if id == "direct-review" and allow_inv? do
+            {:ok,
+             %{
+               "id" => id,
+               "decision" => "investigate",
+               "queries" => [%{"source" => "pool", "query" => "q-#{round}"}]
+             }}
+          else
+            {:ok,
+             %{
+               "id" => id,
+               "decision" => "briefing",
+               "role" => "reference",
+               "link" => "subscribed",
+               "code" => false,
+               "cost" => "",
+               "due" => nil,
+               "reversible" => true,
+               "repeats" => false,
+               "reason" => "No owner action needed"
+             }}
+          end
+        end
+      }
+
+      result = Pipeline.run(matters, %{statements: [], allow_investigate: true}, ports)
+      meta_by_id = Map.new(result.meta, &{&1.id, &1})
+
+      # Passive repo items never enter multi-round investigation.
+      for id <- ~w(passive-ci passive-pr) do
+        assert meta_by_id[id].rounds == 1
+        assert meta_by_id[id].queries == []
+        assert_received {:llm_call, ^id, 1, false}
+      end
+
+      # Direct GitHub relationships retain full ProactiveResearch.max_rounds() (3).
+      assert meta_by_id["direct-review"].rounds == CommaWeb.ProactiveResearch.max_rounds()
+
+      assert length(meta_by_id["direct-review"].queries) ==
+               CommaWeb.ProactiveResearch.max_rounds() - 1
+
+      assert_received {:llm_call, "direct-review", 1, true}
+      assert_received {:llm_call, "direct-review", 2, true}
+      assert_received {:llm_call, "direct-review", 3, false}
+
+      for id <- ~w(direct-assigned direct-mention direct-authored) do
+        assert_received {:llm_call, ^id, 1, true}
+      end
+    end
+
+    test "grouped matters via ProactiveMatters.group/1 keep full max_rounds whenever any member is direct regardless of order" do
+      test_pid = self()
+
+      t1 = DateTime.to_iso8601(@now)
+      t2 = DateTime.to_iso8601(DateTime.add(@now, 60, :second))
+
+      # Group 1: direct -> passive (newest item is passive open_in_your_repo, so lead relationship is passive)
+      g1_direct = %{
+        "id" => "g1-direct",
+        "sourceId" => "src-slack",
+        "toolkit" => "slack",
+        "url" => "https://acme.slack.com/archives/C1/p1700000001000000",
+        "title" => "Please review https://github.com/acme/repo/pull/501",
+        "excerpt" => "Can you take a look?",
+        "relationship" => "mentioned_you",
+        "facts" => %{"updated_at" => t1},
+        "arrivedAt" => @now
+      }
+
+      g1_passive = %{
+        "id" => "g1-passive",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => "https://github.com/acme/repo/pull/501",
+        "title" => "PR #501",
+        "excerpt" => "Updated PR",
+        "relationship" => "open_in_your_repo",
+        "facts" => %{"updated_at" => t2},
+        "arrivedAt" => DateTime.add(@now, 60, :second)
+      }
+
+      # Group 2: passive -> direct (newest item is direct review_requested_from_you)
+      g2_passive = %{
+        "id" => "g2-passive",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => "https://github.com/acme/repo/pull/502",
+        "title" => "PR #502",
+        "excerpt" => "Opened PR",
+        "relationship" => "open_in_your_repo",
+        "facts" => %{"updated_at" => t1},
+        "arrivedAt" => @now
+      }
+
+      g2_direct = %{
+        "id" => "g2-direct",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => "https://github.com/acme/repo/pull/502",
+        "title" => "PR #502 review",
+        "excerpt" => "Review requested",
+        "relationship" => "review_requested_from_you",
+        "facts" => %{"updated_at" => t2},
+        "arrivedAt" => DateTime.add(@now, 60, :second)
+      }
+
+      # Group 3: passive + passive (both members are passive repo relationships)
+      g3_passive_a = %{
+        "id" => "g3-passive-a",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => "https://github.com/acme/repo/actions/runs/503",
+        "title" => "CI failed on main (attempt 1)",
+        "excerpt" => "First failure",
+        "relationship" => "failed_in_your_repo",
+        "facts" => %{"updated_at" => t1},
+        "arrivedAt" => @now
+      }
+
+      g3_passive_b = %{
+        "id" => "g3-passive-b",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => "https://github.com/acme/repo/actions/runs/503",
+        "title" => "CI failed on main (attempt 2)",
+        "excerpt" => "Second failure",
+        "relationship" => "failed_in_your_repo",
+        "facts" => %{"updated_at" => t2},
+        "arrivedAt" => DateTime.add(@now, 60, :second)
+      }
+
+      grouped =
+        CommaWeb.ProactiveMatters.group([
+          g1_direct,
+          g1_passive,
+          g2_passive,
+          g2_direct,
+          g3_passive_a,
+          g3_passive_b
+        ])
+
+      assert length(grouped) == 3
+      [m_g1, m_g2, m_g3] = grouped
+      assert m_g1["id"] == "g1-passive"
+      assert m_g1["relationship"] == "open_in_your_repo"
+      assert m_g2["id"] == "g2-direct"
+      assert m_g3["id"] == "g3-passive-b"
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        sources: %{
+          research_env: fn _matter -> %{pool_items: []} end,
+          run_research: fn queries, _env, _opts ->
+            Enum.map(queries, fn q ->
+              %{"source" => q["source"], "query" => q["query"], "matches" => []}
+            end)
+          end
+        },
+        llm: fn input, opts ->
+          [cand] = input["candidates"]
+          id = cand["id"]
+          allow_inv? = Keyword.get(opts, :allow_investigate)
+          round = Map.get(input, "investigationRound", 1)
+          send(test_pid, {:grouped_llm, id, round, allow_inv?})
+
+          if allow_inv? do
+            {:ok,
+             %{
+               "id" => id,
+               "decision" => "investigate",
+               "queries" => [%{"source" => "pool", "query" => "#{id}-r#{round}"}]
+             }}
+          else
+            {:ok,
+             %{
+               "id" => id,
+               "decision" => "briefing",
+               "role" => "reference",
+               "link" => "subscribed",
+               "code" => false,
+               "cost" => "",
+               "due" => nil,
+               "reversible" => true,
+               "repeats" => false,
+               "reason" => "Done"
+             }}
+          end
+        end
+      }
+
+      result = Pipeline.run(grouped, %{statements: [], allow_investigate: true}, ports)
+      meta_by_id = Map.new(result.meta, &{&1.id, &1})
+
+      max_r = CommaWeb.ProactiveResearch.max_rounds()
+
+      # Both mixed groups retain full max_rounds regardless of member arrival order.
+      assert meta_by_id["g1-passive"].rounds == max_r
+      assert meta_by_id["g2-direct"].rounds == max_r
+      assert_received {:grouped_llm, "g1-passive", 1, true}
+      assert_received {:grouped_llm, "g2-direct", 1, true}
+
+      # Pure passive + passive group is capped at 1 direct round.
+      assert meta_by_id["g3-passive-b"].rounds == 1
+      assert meta_by_id["g3-passive-b"].queries == []
+      assert_received {:grouped_llm, "g3-passive-b", 1, false}
     end
   end
 end

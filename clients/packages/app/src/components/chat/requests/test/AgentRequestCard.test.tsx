@@ -1,4 +1,5 @@
 import type {
+  AgentBrowserControlRequest,
   AgentLocationRequest,
   AgentOAuthRequest,
   AgentPhoneRequest,
@@ -812,5 +813,106 @@ describe("AgentRequestCard (task_create)", () => {
       />
     );
     expect(receipt().textContent).toContain("No task was created");
+  });
+});
+
+describe("AgentRequestCard (browser_control)", () => {
+  const asked = (
+    extra: Partial<AgentBrowserControlRequest> = {}
+  ): AgentBrowserControlRequest => ({
+    id: "cap-browser",
+    type: "browser_control",
+    status: "pending",
+    outcome: null,
+    expiresAt: NOW + 86_400_000,
+    createdAt: NOW - 1_000,
+    sourceMessageId: "msg-1",
+    browser: {
+      agentId: "agt-1",
+      sessionId: "ses-1",
+      url: "https://appstoreconnect.apple.com/access/integrations/api",
+      title: "App Store Connect",
+    },
+    ...extra,
+  });
+
+  it("opens the cloud browser from the inline card and shows returned/closed receipts", async () => {
+    const onOpenBrowser = vi.fn();
+    const { rerender } = render(
+      <AgentRequestCard
+        conversationId="cnv-1"
+        groupId="grp-1"
+        onOpenBrowser={onOpenBrowser}
+        request={asked()}
+      />
+    );
+    expect(screen.getByTestId("agent-request-card").textContent).toContain(
+      "Sign in on appstoreconnect.apple.com"
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Open browser" }));
+    expect(onOpenBrowser).toHaveBeenCalledExactlyOnceWith({
+      agentId: "agt-1",
+      sessionId: "ses-1",
+    });
+
+    rerender(
+      <AgentRequestCard
+        browserOpen
+        conversationId="cnv-1"
+        groupId="grp-1"
+        onOpenBrowser={onOpenBrowser}
+        request={asked()}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Show browser" })).toBeInTheDocument();
+
+    rerender(
+      <AgentRequestCard
+        conversationId="cnv-1"
+        groupId="grp-1"
+        request={asked({ status: "completed", outcome: "returned" })}
+      />
+    );
+    expect(receipt().textContent).toContain("Control returned");
+
+    rerender(
+      <AgentRequestCard
+        conversationId="cnv-1"
+        groupId="grp-1"
+        request={asked({ status: "completed", outcome: "closed" })}
+      />
+    );
+    expect(receipt().textContent).toContain("Browser closed");
+  });
+
+  it("renders the live AgentBrowserPanel inline when matching binding is closed and pops out to floating", async () => {
+    const onPlace = vi.fn();
+    render(
+      <AgentRequestCard
+        conversationId="cnv-1"
+        groupId="grp-1"
+        inlineBrowser={{
+          workspaceId: "wsp-1",
+          binding: {
+            agent_id: "agt-1",
+            session_id: "ses-1",
+            status: "ready",
+            control: "handoff_pending",
+            busy: false,
+            updated_at: "2026-12-23T12:00:00Z",
+          },
+          place: "closed",
+          canDock: true,
+          onRefresh: vi.fn(),
+          onPlace,
+        }}
+        request={asked()}
+      />
+    );
+    const inlineCard = screen.getByTestId("agent-browser-inline-card");
+    expect(inlineCard).toBeInTheDocument();
+    expect(inlineCard.querySelector('[data-place="inline"]')).not.toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Pop out" }));
+    expect(onPlace).toHaveBeenCalledExactlyOnceWith("floating");
   });
 });

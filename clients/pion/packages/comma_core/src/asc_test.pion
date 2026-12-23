@@ -69,7 +69,7 @@ test "ASC a tab selected during a default app write reads the new app, not the o
   debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok.replace("\"default_app_id\":\"a\"", "\"default_app_id\":\"b\"")), "expected pending request")
   h.answer_id(old_summary, 200, [], asc_lines.to_bytes())
   let path = asc_base + "app-review?app_id=b&platform=IOS"
-  debug_assert(h.respond("GET", path, 200, "{}"), "new view reads b")
+  debug_assert(h.respond("GET", path, 200, "{\"submissions\":[]}"), "new view reads b")
   debug_assert(h.core.asc().read_at.is_some() && h.core.asc().summary is None, "no stale lines")
   h.cmd(CoreCmd::Asc("w", "en", "refresh", "app-review"))
   debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok.replace("\"default_app_id\":\"a\"", "\"default_app_id\":\"b\"")), "expected pending request")
@@ -167,4 +167,356 @@ test "ASC a changed default drops the cached summary and rejects the old app eve
   debug_assert(h.core.asc().summary is None, "discard cached A")
   debug_assert(h.respond("GET", asc_base + "summary?app_id=b", 200, asc_lines), "server returned A for B")
   debug_assert(h.core.asc().summary is None && h.core.asc().problem == Some(comma_protocol::AscProblem::LoadFailed), "reject mismatched response")
+}
+
+test "ASC detail refresh keeps good data only while the same app and workspace own the read" {
+  let h = asc_host()
+  let cmd = fn(op : String) { h.cmd(CoreCmd::Asc("w", "en", op, "iap")) }
+  cmd("show")
+  let path = asc_base + "iap?app_id=a"
+  let data = "{\"subscription_groups\":[],\"in_app_purchases\":[]}"
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", path, 200, data), "loaded")
+  let saved = h.core.asc().detail
+  debug_assert(saved is Some(comma_protocol::AscDetail::Purchases(_)), "decoded")
+  for code in [500, 200] {
+    cmd("refresh")
+    debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", path, code, "{}"), "failed or malformed")
+    debug_assert(h.core.asc().stale && h.core.asc().detail == saved, "retain previous")
+  }
+  cmd("refresh")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "refresh")
+  let old = asc_pending_id(h, "iap?app_id=a")
+  h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
+  debug_assert(h.respond("POST", asc_base + "default-app", 200, "{}"), "change")
+  h.answer_id(old, 200, [], data.to_bytes())
+  debug_assert(h.core.asc().detail is None, "late IAP dropped")
+  let changed = asc_ok.replace("\"default_app_id\":\"a\"", "\"default_app_id\":\"b\"")
+  debug_assert(h.respond("GET", asc_base + "status", 200, changed), "B")
+  h.core.current_workspace = Some("other")
+  debug_assert(h.respond("GET", asc_base + "iap?app_id=b", 200, data), "late workspace")
+  debug_assert(h.core.asc().detail is None, "workspace isolation")
+}
+
+test "ASC app info with a null new-territories flag still shows the page" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-info"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  let body = "{\"app_id\":\"a\",\"app_infos\":[{\"id\":\"i\",\"app_store_state\":\"READY_FOR_SALE\",\"primary_category\":\"GAMES\",\"secondary_category\":null,\"age_rating_declaration\":null}],\"availability\":{\"id\":null,\"available_in_new_territories\":null,\"available_territory_count\":0,\"total_territory_count\":0,\"unavailable_territories\":[]},\"price_schedule\":null}"
+  debug_assert(h.respond("GET", asc_base + "app-info?app_id=a", 200, body), "info")
+  debug_assert(h.core.asc().detail.is_some(), "problem load failed: \{h.core.asc().problem == Some(comma_protocol::AscProblem::LoadFailed)}")
+}
+
+test "ASC reconnect for a vendor number names why, so the server starts a task" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "sales-reports"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  let mut path = ""
+  for r in h.waiting() { path = r.req.path }
+  debug_assert(h.respond("GET", path, 200, "{\"vendor_available\":false,\"reason\":\"sales_vendor_unavailable\"}"), "sales " + path)
+  h.cmd(CoreCmd::Asc("w", "en", "connect", "vendor_number"))
+  let mut said = ""
+  for r in h.waiting() { if r.req.path == asc_base + "connect" { said = r.req.body.unwrap_or("") } }
+  // The server's answer for a connected account and no reason (app_store_connect_studio.ex connect/4).
+  debug_assert(h.respond("POST", asc_base + "connect", 200, "{\"status\":\"connected\"}"), "connect")
+  let v = h.core.asc()
+  debug_assert(said.contains("vendor_number"), "body [\{said}] task \{v.task.is_some()} failed [\{v.failed_action}] reading \{v.reading}")
+}
+
+test "ASC changing view clears loaded purchases before the next status" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "iap"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "iap?app_id=a", 200, "{\"subscription_groups\":[],\"in_app_purchases\":[]}"), "iap")
+  debug_assert(h.core.asc().detail.is_some(), "loaded")
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-info"))
+  debug_assert(h.core.asc().detail is None, "no purchases on app info")
+}
+
+let asc_xc_json : String = "{\"app_id\":\"a\",\"configured\":true,\"ci_product_name\":\"Orchard\",\"workflows\":[{\"id\":\"wf1\",\"name\":\"Release\",\"description\":\"Ship\",\"is_enabled\":true,\"clean\":false}],\"build_runs\":[{\"id\":\"r1\",\"number\":10,\"execution_progress\":\"COMPLETE\",\"completion_status\":\"FAILED\",\"workflow_id\":\"wf1\",\"workflow_name\":\"Release\",\"git_reference\":\"main\",\"git_reference_kind\":\"BRANCH\"}],\"git_references\":[{\"id\":\"g1\",\"name\":\"main\",\"kind\":\"BRANCH\"}]}"
+let asc_xc_build_json : String = "{\"build_run\":{\"id\":\"r1\"},\"actions\":[{\"id\":\"a1\",\"name\":\"Archive\",\"action_type\":\"ARCHIVE\",\"completion_status\":\"FAILED\",\"issues\":[{\"id\":\"i1\",\"issue_type\":\"ERROR\",\"message\":\"Sign failed\",\"file_path\":\"App.swift\",\"line_number\":7}],\"test_results\":[]}]}"
+
+test "ASC xcode cloud caches build details, retries errors, and clears on app or workspace change" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "xcode-cloud"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "xcode-cloud?app_id=a", 200, asc_xc_json), "xc")
+  h.cmd(CoreCmd::Asc("w", "en", "xc-build", "r1"))
+  h.cmd(CoreCmd::Asc("w", "en", "xc-build", "r1"))
+  let mut asked = 0
+  for r in h.waiting() { if r.req.path == asc_base + "xcode-cloud/builds/r1?app_id=a" { asked += 1 } }
+  debug_assert(asked == 1, "single flight build detail")
+  debug_assert(h.respond("GET", asc_base + "xcode-cloud/builds/r1?app_id=a", 500, "{}"), "detail failed")
+  debug_assert(h.core.asc().xc_details == [("r1", comma_protocol::AscXcBuildState::Error)], "scoped error")
+  debug_assert(h.core.asc().status.is_some() && h.core.asc().detail.is_some(), "view kept")
+  h.cmd(CoreCmd::Asc("w", "en", "xc-build-retry", "r1"))
+  debug_assert(h.respond("GET", asc_base + "xcode-cloud/builds/r1?app_id=a", 200, asc_xc_build_json), "detail ok")
+  debug_assert(h.core.asc().xc_details.length() == 1 && h.core.asc().xc_details[0].1 is comma_protocol::AscXcBuildState::Ready(_), "cached ready")
+  h.cmd(CoreCmd::Asc("w", "en", "xc-build", "r1"))
+  debug_assert(!h.has_request("GET", asc_base + "xcode-cloud/builds/r1"), "cache hit")
+  h.cmd(CoreCmd::Asc("w", "en", "xc-build", "r2"))
+  let late = asc_pending_id(h, "xcode-cloud/builds/r2?app_id=a")
+  h.cmd(CoreCmd::SelectWorkspace("other"))
+  h.answer_id(late, 200, [], asc_xc_build_json.to_bytes())
+  debug_assert(h.core.asc().xc_details.is_empty(), "cleared on workspace switch")
+}
+
+test "ASC xcode cloud start build guards reentrancy, rolls back on error, and refreshes on success" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "xcode-cloud"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "xcode-cloud?app_id=a", 200, asc_xc_json), "xc")
+  let body = "{\"action\":\"start\",\"workflow_id\":\"wf1\",\"git_reference_id\":\"g1\",\"clean\":true}"
+  h.cmd(CoreCmd::Asc("w", "en", "xc-builds", body))
+  h.cmd(CoreCmd::Asc("w", "en", "xc-builds", body))
+  let mut posts = 0
+  for r in h.waiting() { if r.req.method == "POST" && r.req.path == asc_base + "xcode-cloud/builds" { posts += 1 } }
+  debug_assert(posts == 1 && h.core.asc().acting == "xc-builds", "anti-reentrancy")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::XcodeCloud(opt)) else { panic("optimistic xc") }
+  debug_assert(opt.build_runs.length() == 2 && opt.build_runs[0].id == "pending-wf1" && opt.build_runs[0].git_reference == "main", "pending row")
+  debug_assert(h.respond("POST", asc_base + "xcode-cloud/builds", 500, "{}"), "refused")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::XcodeCloud(rolled)) else { panic("rolled back") }
+  debug_assert(rolled.build_runs.length() == 1 && h.core.asc().acting == "" && h.core.asc().failed_action == "xc-builds", "reverted")
+  h.cmd(CoreCmd::Asc("w", "en", "xc-builds", body))
+  debug_assert(h.respond("POST", asc_base + "xcode-cloud/builds", 200, "{\"action\":\"start\",\"build_run_id\":\"r11\"}"), "started")
+  debug_assert(h.core.asc().action_done == "xc-started" && h.core.asc().reading, "toast and refresh")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "refresh status")
+  debug_assert(h.respond("GET", asc_base + "xcode-cloud?app_id=a", 200, asc_xc_json), "refresh xc")
+  debug_assert(!h.core.asc().reading && h.core.asc().action_done == "xc-started", "done")
+}
+
+test "ASC app clips edit applies optimistic update and rolls back on failure" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-clips"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  let clips_json = "{\"app_id\":\"a\",\"app_clips\":[{\"id\":\"c1\",\"bundle_id\":\"org.example.clip\",\"default_experiences\":[{\"id\":\"e1\",\"action\":\"OPEN\",\"localizations\":[{\"id\":\"l1\",\"locale\":\"en-US\",\"subtitle\":\"Old\"}]}]}]}"
+  debug_assert(h.respond("GET", asc_base + "app-clips?app_id=a", 200, clips_json), "clips")
+  let edit = "{\"experience_id\":\"e1\",\"localization_id\":\"l1\",\"locale\":\"en-US\",\"subtitle\":\"New sub\",\"clip_action\":\"PLAY\"}"
+  h.cmd(CoreCmd::Asc("w", "en", "clip-edit", edit))
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppClips(opt)) else { panic("opt clips") }
+  debug_assert(opt[0].default_experiences[0].action == "PLAY" && opt[0].default_experiences[0].localizations[0].subtitle == "New sub", "optimistic clip")
+  debug_assert(h.respond("POST", asc_base + "app-clips", 500, "{}"), "refused")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppClips(rb)) else { panic("rb clips") }
+  debug_assert(rb[0].default_experiences[0].action == "OPEN" && rb[0].default_experiences[0].localizations[0].subtitle == "Old" && h.core.asc().failed_action == "clip-edit", "rolled back clip")
+}
+
+test "ASC xcode cloud allows build detail reads during start POST and drops stale retry answers" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "xcode-cloud"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "xcode-cloud?app_id=a", 200, asc_xc_json), "xc")
+  let body = "{\"action\":\"start\",\"workflow_id\":\"wf1\",\"git_reference_id\":\"g1\",\"clean\":true}"
+  h.cmd(CoreCmd::Asc("w", "en", "xc-builds", body))
+  debug_assert(h.core.asc().acting == "xc-builds", "POST in flight")
+  h.cmd(CoreCmd::Asc("w", "en", "xc-build", "r1"))
+  debug_assert(h.has_request("GET", asc_base + "xcode-cloud/builds/r1?app_id=a"), "detail read sent while acting")
+  let stale_id = asc_pending_id(h, "xcode-cloud/builds/r1?app_id=a")
+  h.cmd(CoreCmd::Asc("w", "en", "xc-build-retry", "r1"))
+  let retry_id = asc_pending_id(h, "xcode-cloud/builds/r1?app_id=a")
+  h.answer_id(stale_id, 200, [], asc_xc_build_json.to_bytes())
+  debug_assert(h.core.asc().xc_details == [("r1", comma_protocol::AscXcBuildState::Loading)], "stale retry answer ignored")
+  h.answer_id(retry_id, 200, [], asc_xc_build_json.to_bytes())
+  debug_assert(h.core.asc().xc_details.length() == 1 && h.core.asc().xc_details[0].1 is comma_protocol::AscXcBuildState::Ready(_), "retry landed ready")
+  debug_assert(h.respond("POST", asc_base + "xcode-cloud/builds", 200, "{\"action\":\"start\",\"build_run_id\":\"r11\"}"), "POST finished")
+  debug_assert(h.core.asc().action_done == "xc-started" && h.core.asc().reading, "refresh after POST")
+}
+
+test "ASC show and refresh preserve unconsumed action result and monotonic action_seq" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "xcode-cloud"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "xcode-cloud?app_id=a", 200, asc_xc_json), "xc")
+  let body = "{\"action\":\"start\",\"workflow_id\":\"wf1\",\"git_reference_id\":\"g1\",\"clean\":true}"
+  h.cmd(CoreCmd::Asc("w", "en", "xc-builds", body))
+  debug_assert(h.respond("POST", asc_base + "xcode-cloud/builds", 200, "{\"action\":\"start\",\"build_run_id\":\"r11\"}"), "first start ok")
+  let s1 = h.core.asc().action_seq
+  debug_assert(s1 == 1 && h.core.asc().action_done == "xc-started" && h.core.asc().failed_action == "", "seq 1 success")
+  // Switch view before the UI consumes the result: show must keep action_done and action_seq.
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.core.asc().action_done == "xc-started" && h.core.asc().action_seq == s1, "show keeps success")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "aso"))
+  debug_assert(h.core.asc().action_done == "xc-started" && h.core.asc().action_seq == s1, "refresh keeps success")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status after switch")
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a", 200, "{}"), "aso")
+  // Second consecutive same-named success bumps action_seq to 2.
+  h.cmd(CoreCmd::Asc("w", "en", "show", "xcode-cloud"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status xc")
+  debug_assert(h.respond("GET", asc_base + "xcode-cloud?app_id=a", 200, asc_xc_json), "xc again")
+  h.cmd(CoreCmd::Asc("w", "en", "xc-builds", body))
+  debug_assert(h.core.asc().action_done == "" && h.core.asc().action_seq == s1, "new write clears text but keeps seq")
+  debug_assert(h.respond("POST", asc_base + "xcode-cloud/builds", 200, "{\"action\":\"start\",\"build_run_id\":\"r12\"}"), "second start ok")
+  debug_assert(h.core.asc().action_done == "xc-started" && h.core.asc().action_seq == 2, "seq 2 success")
+  // Failure also bumps action_seq and survives show before sync.
+  h.cmd(CoreCmd::Asc("w", "en", "xc-builds", body))
+  debug_assert(h.respond("POST", asc_base + "xcode-cloud/builds", 500, "{}"), "start failed")
+  debug_assert(h.core.asc().failed_action == "xc-builds" && h.core.asc().action_done == "" && h.core.asc().action_seq == 3, "seq 3 failure")
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.core.asc().failed_action == "xc-builds" && h.core.asc().action_seq == 3, "show keeps failure")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "aso"))
+  debug_assert(h.core.asc().failed_action == "xc-builds" && h.core.asc().action_seq == 3, "refresh keeps failure")
+}
+
+test "ASC show and refresh clear default-app and connect failed_action while keeping clip-edit" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a", 200, "{}"), "aso")
+  // default-app failure is visible first, then cleared by explicit show.
+  h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
+  debug_assert(h.respond("POST", asc_base + "default-app", 500, "{}"), "default-app failed")
+  debug_assert(h.core.asc().failed_action == "default-app", "default-app error visible")
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-review"))
+  debug_assert(h.core.asc().failed_action == "", "show clears default-app failed_action")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status review")
+  debug_assert(h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, "{\"submissions\":[]}"), "review")
+  // connect failure is visible first, then cleared by explicit refresh.
+  h.cmd(CoreCmd::Asc("w", "en", "connect", ""))
+  debug_assert(h.respond("POST", asc_base + "connect", 500, "{}"), "connect failed")
+  debug_assert(h.core.asc().failed_action == "connect", "connect error visible")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "app-review"))
+  debug_assert(h.core.asc().failed_action == "", "refresh clears connect failed_action")
+  // clip-edit failure survives both show and refresh for workspace toast delivery.
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-clips"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status clips")
+  let clips_json = "{\"app_id\":\"a\",\"app_clips\":[{\"id\":\"c1\",\"bundle_id\":\"org.example.clip\",\"default_experiences\":[{\"id\":\"e1\",\"action\":\"OPEN\",\"localizations\":[{\"id\":\"l1\",\"locale\":\"en-US\",\"subtitle\":\"Old\"}]}]}]}"
+  debug_assert(h.respond("GET", asc_base + "app-clips?app_id=a", 200, clips_json), "clips")
+  let edit = "{\"experience_id\":\"e1\",\"localization_id\":\"l1\",\"locale\":\"en-US\",\"subtitle\":\"New\",\"clip_action\":\"PLAY\"}"
+  h.cmd(CoreCmd::Asc("w", "en", "clip-edit", edit))
+  debug_assert(h.respond("POST", asc_base + "app-clips", 500, "{}"), "clip-edit failed")
+  debug_assert(h.core.asc().failed_action == "clip-edit" && h.core.asc().action_seq == 1, "clip-edit error seq 1")
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.core.asc().failed_action == "clip-edit" && h.core.asc().action_seq == 1, "show keeps clip-edit failure")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "aso"))
+  debug_assert(h.core.asc().failed_action == "clip-edit" && h.core.asc().action_seq == 1, "refresh keeps clip-edit failure")
+}
+
+let asc_review_json : String = "{\"app_id\":\"a\",\"submissions\":[{\"id\":\"s1\",\"platform\":\"IOS\",\"state\":\"READY_FOR_REVIEW\",\"submitted_date\":null,\"unresolved_issues\":false,\"app_store_version\":{\"id\":\"v1\",\"version_string\":\"2.4.0\",\"app_store_state\":\"PREPARE_FOR_SUBMISSION\"},\"items\":[{\"id\":\"i1\",\"state\":\"READY_FOR_REVIEW\",\"item_type\":\"appStoreVersion\",\"target_id\":\"v1\"},{\"id\":\"i2\",\"state\":\"READY_FOR_REVIEW\",\"item_type\":\"inAppPurchase\",\"target_id\":\"p1\"}]}],\"review_detail\":{\"id\":\"d1\",\"version_id\":\"v1\",\"contact_first_name\":\"Lin\",\"contact_last_name\":\"Chen\",\"contact_phone\":\"+1 415 555 0100\",\"contact_email\":\"lin@example.com\",\"demo_account_required\":false,\"demo_account_name\":null,\"has_demo_password\":false,\"notes\":\"\"}}"
+
+test "ASC app review submit, cancel, remove_item optimistic rollback, update_review_detail and invalid payload guard" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-review"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, asc_review_json), "review")
+  // Invalid payloads must send zero POST requests.
+  for bad in ["{\"action\":\"nope\"}", "{\"action\":\"submit\"}", "{\"action\":\"remove_item\",\"submission_id\":\"s1\"}",
+    "{\"action\":\"update_review_detail\"}", "{\"action\":\"update_review_detail\",\"review_detail_id\":\"d1\"}",
+    "{\"action\":\"update_review_detail\",\"review_detail_id\":\"d1\",\"notes\":null}"] {
+    h.cmd(CoreCmd::Asc("w", "en", "review-act", bad))
+  }
+  let mut posts = 0
+  for r in h.waiting() { if r.req.method == "POST" && r.req.path == asc_base + "app-review" { posts += 1 } }
+  debug_assert(posts == 0 && h.core.asc().acting == "", "invalid payloads rejected")
+  // remove_item applies optimistically, blocks reentrancy, and rolls back on failure.
+  let rm = "{\"action\":\"remove_item\",\"submission_id\":\"s1\",\"item_id\":\"i2\"}"
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", rm))
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", rm))
+  posts = 0
+  for r in h.waiting() { if r.req.method == "POST" && r.req.path == asc_base + "app-review" { posts += 1 } }
+  debug_assert(posts == 1 && h.core.asc().acting == "review-act", "single in-flight remove")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(opt)) else { panic("opt review") }
+  debug_assert(opt.submissions[0].items.length() == 1 && opt.submissions[0].items[0].id == "i1", "item removed optimistically")
+  debug_assert(h.respond("POST", asc_base + "app-review", 500, "{}"), "remove refused")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(rb)) else { panic("rb review") }
+  debug_assert(rb.submissions[0].items.length() == 2 && h.core.asc().failed_action == "review-act" && h.core.asc().action_seq == 1, "item rolled back")
+  // remove_item success -> review-removed + refresh.
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", rm))
+  debug_assert(h.respond("POST", asc_base + "app-review", 200, "{\"action\":\"remove_item\"}"), "remove ok")
+  debug_assert(h.core.asc().action_done == "review-removed" && h.core.asc().action_seq == 2 && h.core.asc().reading, "removed toast and refresh")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, asc_review_json), "refresh 1")
+  // submit -> optimistic WAITING_FOR_REVIEW + rollback on 500 + survives delayed/failed refresh -> review-submitted.
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", "{\"action\":\"submit\",\"submission_id\":\"s1\"}"))
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(sub_opt)) else { panic("sub opt") }
+  debug_assert(sub_opt.submissions[0].state == "WAITING_FOR_REVIEW" && !sub_opt.submissions[0].unresolved_issues, "submit optimistic")
+  debug_assert(h.respond("POST", asc_base + "app-review", 500, "{}"), "submit fail")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(sub_rb)) else { panic("sub rb") }
+  debug_assert(sub_rb.submissions[0].state == "READY_FOR_REVIEW", "submit rolled back")
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", "{\"action\":\"submit\",\"submission_id\":\"s1\"}"))
+  debug_assert(h.respond("POST", asc_base + "app-review", 200, "{\"action\":\"submit\"}"), "submit ok")
+  debug_assert(h.core.asc().action_done == "review-submitted" && h.core.asc().action_seq == 4, "submitted toast")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(sub_hold)) else { panic("sub hold") }
+  debug_assert(sub_hold.submissions[0].state == "WAITING_FOR_REVIEW", "submit stays waiting while refresh pending")
+  debug_assert(h.respond("GET", asc_base + "status", 500, "{}"), "refresh failed")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(sub_kept)) else { panic("sub kept") }
+  debug_assert(sub_kept.submissions[0].state == "WAITING_FOR_REVIEW", "submit stays waiting after failed refresh")
+  // cancel -> optimistic CANCELING + rollback on 500 -> review-withdrawn.
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", "{\"action\":\"cancel\",\"submission_id\":\"s1\"}"))
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(cn_opt)) else { panic("cn opt") }
+  debug_assert(cn_opt.submissions[0].state == "CANCELING" && !cn_opt.submissions[0].unresolved_issues, "cancel optimistic")
+  debug_assert(h.respond("POST", asc_base + "app-review", 500, "{}"), "cancel fail")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(cn_rb)) else { panic("cn rb") }
+  debug_assert(cn_rb.submissions[0].state == "WAITING_FOR_REVIEW", "cancel rolled back")
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", "{\"action\":\"cancel\",\"submission_id\":\"s1\"}"))
+  debug_assert(h.respond("POST", asc_base + "app-review", 200, "{\"action\":\"cancel\"}"), "cancel ok")
+  debug_assert(h.core.asc().action_done == "review-withdrawn" && h.core.asc().action_seq == 6, "withdrawn toast")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, asc_review_json), "refresh 3")
+  // update_review_detail -> optimistic merge (incl. demo password) + rollback on 500 + blank strings ignored -> review-saved.
+  let upd = "{\"action\":\"update_review_detail\",\"review_detail_id\":\"d1\",\"contact_email\":\"  new@example.com  \",\"demo_account_required\":true,\"demo_account_password\":\"secret\",\"notes\":\"   \"}"
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", upd))
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(ud_opt)) else { panic("ud opt") }
+  guard ud_opt.review_detail is Some(ud_d) else { panic("ud d") }
+  debug_assert(ud_d.contact_email == "new@example.com" && ud_d.demo_account_required && ud_d.has_demo_password && ud_d.notes == "", "detail merged optimistically")
+  debug_assert(h.respond("POST", asc_base + "app-review", 500, "{}"), "save fail")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(ud_rb)) else { panic("ud rb") }
+  guard ud_rb.review_detail is Some(rb_d) else { panic("rb d") }
+  debug_assert(rb_d.contact_email == "lin@example.com" && !rb_d.demo_account_required && !rb_d.has_demo_password, "detail rolled back")
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", upd))
+  debug_assert(h.respond("POST", asc_base + "app-review", 200, "{\"action\":\"update_review_detail\"}"), "save ok")
+  debug_assert(h.core.asc().action_done == "review-saved" && h.core.asc().action_seq == 8, "saved toast")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, asc_review_json), "refresh 4")
+  // Validation guards: whitespace-only id, 129-char id, whitespace-only update, and last-item remove guard.
+  let mut long_id = ""
+  for _i in 0..<129 { long_id = long_id + "a" }
+  for bad in [
+    "{\"action\":\"submit\",\"submission_id\":\"   \"}",
+    "{\"action\":\"submit\",\"submission_id\":\"" + long_id + "\"}",
+    "{\"action\":\"submit\",\"submission_id\":\"a b\"}",
+    "{\"action\":\"submit\",\"submission_id\":\"-abc\"}",
+    "{\"action\":\"update_review_detail\",\"review_detail_id\":\"d1\",\"notes\":\"  \\u3000  \"}",
+    "{\"action\":\"remove_item\",\"submission_id\":\"stale-sub\",\"item_id\":\"i2\"}",
+  ] {
+    h.cmd(CoreCmd::Asc("w", "en", "review-act", bad))
+    debug_assert(h.core.asc().acting == "", "invalid review-act rejected: [\{bad}]")
+  }
+  // Valid ASCII id with underscore, dot, and hyphen passes validation.
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", "{\"action\":\"submit\",\"submission_id\":\"sub_1.a-2\"}"))
+  debug_assert(h.core.asc().acting == "review-act", "valid ASCII id accepted")
+  debug_assert(h.respond("POST", asc_base + "app-review", 500, "{}"), "reset valid id probe")
+  let one_item_json = "{\"app_id\":\"a\",\"submissions\":[{\"id\":\"s1\",\"platform\":\"IOS\",\"state\":\"READY_FOR_REVIEW\",\"submitted_date\":\"\",\"unresolved_issues\":false,\"app_store_version\":{\"id\":\"v1\",\"version_string\":\"2.4.0\",\"app_store_state\":\"PREPARE_FOR_SUBMISSION\"},\"items\":[{\"id\":\"i1\",\"state\":\"READY_FOR_REVIEW\",\"item_type\":\"appStoreVersion\",\"target_id\":\"v1\"}]}],\"review_detail\":{\"id\":\"d1\",\"version_id\":\"v1\",\"contact_first_name\":\"Lin\",\"contact_last_name\":\"Chen\",\"contact_phone\":\"+1 415 555 0100\",\"contact_email\":\"lin@example.com\",\"demo_account_required\":false,\"demo_account_name\":\"\",\"has_demo_password\":false,\"notes\":\"Keep\"}}"
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "app-review"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, one_item_json), "reload 1 item")
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", "{\"action\":\"update_review_detail\",\"review_detail_id\":\"d1\",\"contact_phone\":\"+1 415 555 0199\",\"notes\":\"   \"}"))
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::AppReview(nk)) else { panic("nk") }
+  guard nk.review_detail is Some(nk_d) else { panic("nk d") }
+  debug_assert(nk_d.contact_phone == "+1 415 555 0199" && nk_d.notes == "Keep", "blank notes does not wipe existing notes optimistically")
+  debug_assert(h.respond("POST", asc_base + "app-review", 200, "{\"action\":\"update_review_detail\"}"), "mixed save ok")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, one_item_json), "reload after mixed save")
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", "{\"action\":\"remove_item\",\"submission_id\":\"s1\",\"item_id\":\"i1\"}"))
+  debug_assert(h.core.asc().acting == "", "last item remove rejected in core")
+  // Unloaded payload (None) must fail closed for remove_item.
+  h.cmd(CoreCmd::Asc("w", "zh", "show", "app-review"))
+  debug_assert(h.core.asc().detail is None, "detail cleared before reload")
+  h.cmd(CoreCmd::Asc("w", "zh", "review-act", "{\"action\":\"remove_item\",\"submission_id\":\"s1\",\"item_id\":\"i2\"}"))
+  debug_assert(h.core.asc().acting == "", "remove_item rejected when payload is None")
+}
+
+test "ASC show and refresh clear default-app and connect failed_action while keeping review-act" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-review"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, asc_review_json), "review")
+  h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
+  debug_assert(h.respond("POST", asc_base + "default-app", 500, "{}"), "default-app fail")
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-review"))
+  debug_assert(h.core.asc().failed_action == "", "show clears default-app")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, asc_review_json), "reload")
+  h.cmd(CoreCmd::Asc("w", "en", "connect", ""))
+  debug_assert(h.respond("POST", asc_base + "connect", 500, "{}"), "connect fail")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "app-review"))
+  debug_assert(h.core.asc().failed_action == "", "refresh clears connect")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "app-review?app_id=a&platform=IOS", 200, asc_review_json), "reload 2")
+  h.cmd(CoreCmd::Asc("w", "en", "review-act", "{\"action\":\"submit\",\"submission_id\":\"s1\"}"))
+  debug_assert(h.respond("POST", asc_base + "app-review", 500, "{}"), "review-act fail")
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.core.asc().failed_action == "review-act" && h.core.asc().action_seq == 1, "show keeps review-act failure")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "aso"))
+  debug_assert(h.core.asc().failed_action == "review-act" && h.core.asc().action_seq == 1, "refresh keeps review-act failure")
 }

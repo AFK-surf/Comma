@@ -11,7 +11,7 @@ defmodule SalixStore.CredentialRedaction do
   a signed/secret query or fragment value.
   """
 
-  @credential_assignment ~r/(?<![A-Za-z0-9])(?:authorization|(?:(?:app|client|signing)[_-]?)?secret|verification[_-]?token|encrypt[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|private[_-]?key|set-cookie|cookie|password)["'`]?\s*[:=]\s*["'`]?[^\s"'`,;}\]]/i
+  @credential_assignment ~r/(?<![A-Za-z0-9])(?:authorization|(?:(?:app|client|signing)[_-]?)?secret|verification[_-]?token|encrypt[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|private[_-]?key|set-cookie|cookie|password)["'`]?\s*[:=]\s*["'`]?(?:(?:Bearer|Basic|Token)[ \t]+|(?!\b(?:Bearer|Basic|Token)(?:\z|[\s"'`,;}\]。，、；：！？（）【】「」『』《》“”‘’])))((?:\[Bearer-credential withheld\]|\[REDACTED\]|\$?\{\{[ \t]*[^\s}]+[ \t]*\}\}|\$\{[^\s}]+\})(?=\)?\.?(?:\z|[\s"'`,;}\]。，、；：！？（）【】「」『』《》“”‘’]))|[^\s"'`,;}\]。，、；：！？（）【】「」『』《》“”‘’]+)/iu
   @credential_url_keys ~w(
     authorization auth token access_token refresh_token id_token oauth_token jwt
     api_key apikey key secret app_secret client_secret signing_secret
@@ -24,10 +24,15 @@ defmodule SalixStore.CredentialRedaction do
   # Owner decision: Slack Triage receipts and the source reader withhold Bearer
   # spans before hashing, so message text never rejects a run for Bearer.
   # Bearer elsewhere in a bundle and every other literal keep rejecting.
-  @bearer_credential ~r/\bBearer\s+\S+/i
+  @bearer_credential ~r/\bBearer[ \t]+["'`]?((?:\[Bearer-credential withheld\]|\[REDACTED\]|\$?\{\{[ \t]*[^\s}]+[ \t]*\}\}|\$\{[^\s}]+\})(?=\)?\.?(?:\z|[\s"'`,;}\]。，、；：！？（）【】「」『』《》“”‘’]))|[^\s"'`,;}\]。，、；：！？（）【】「」『』《》“”‘’]+)/iu
+  @html_inline_tag ~r/<\/?(?:code|span|em|strong|b|i|u|s|del|ins|mark|small|sub|sup|kbd|samp|var|a)(?:\s[^>]*)?\/?>/i
+  @html_block_tag ~r/<\/?(?:p|br|div|pre|ul|ol|li|blockquote|h[1-6]|table|thead|tbody|tr|th|td|hr|input)(?:\s[^>]*)?\/?>/i
   @bearer_withheld "[Bearer-credential withheld]"
-  @credential_literal_patterns [
-    @bearer_credential,
+  # Exempt documentation/template placeholders (e.g. `<GARDEN_TOKEN>`, `${TOKEN}`,
+  # `{{TOKEN}}`, `$TOKEN`, `...`, `[REDACTED]`) so guides are not wiped while
+  # every real token, secret, or mixed placeholder+secret string still matches.
+  @placeholder_value ~r/\A(?:<[A-Za-z][A-Za-z0-9_-]*>|\$\{[A-Za-z_][A-Za-z0-9_-]*\}|\$?\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\}|\$[A-Z][A-Z0-9_]+|\.{3}|…|\[(?i:REDACTED|Bearer-credential withheld)\])\z/u
+  @non_bearer_literal_patterns [
     ~r/\bxox[baprs]-[A-Za-z0-9-]+\b/i,
     ~r/\bsk-(?:live|test)-[A-Za-z0-9_-]+\b/i,
     ~r/\bsk-[A-Za-z0-9_-]{12,}\b/,
@@ -50,19 +55,31 @@ defmodule SalixStore.CredentialRedaction do
   # rejects; rewriting must never split another pattern's match.
   @spec withhold_bearer_credentials(binary()) :: binary()
   def withhold_bearer_credentials(text) when is_binary(text) do
-    if non_bearer_credential?(text),
-      do: text,
-      else: Regex.replace(@bearer_credential, text, @bearer_withheld)
+    if non_bearer_credential?(text) do
+      text
+    else
+      Regex.replace(@bearer_credential, text, fn match, token ->
+        if placeholder_value?(token), do: match, else: @bearer_withheld
+      end)
+    end
   end
 
   @doc "True when any string nested in `value` carries a credential."
   @spec contains_credential?(term()) :: boolean()
   def contains_credential?(value) do
     Enum.any?(collect_strings(value), fn text ->
-      Regex.match?(@credential_assignment, text) or
-        Enum.any?(@credential_literal_patterns, &Regex.match?(&1, text)) or
-        credential_url?(text)
+      non_bearer_credential?(text) or has_non_placeholder_match?(@bearer_credential, text)
     end)
+  end
+
+  @doc "True when rendered HTML carries a credential in raw attributes/URLs or visible text."
+  @spec contains_html_credential?(binary()) :: boolean()
+  def contains_html_credential?(html) when is_binary(html) do
+    raw = String.replace(html, "&amp;", "&")
+
+    Enum.any?(@non_bearer_literal_patterns, &Regex.match?(&1, raw)) or
+      credential_url?(raw) or
+      contains_credential?(normalize_markdown_html(html))
   end
 
   @doc """
@@ -104,9 +121,20 @@ defmodule SalixStore.CredentialRedaction do
   def sanitize_url(value, _extra_keys), do: value
 
   defp non_bearer_credential?(text) do
-    Regex.match?(@credential_assignment, text) or
-      Enum.any?(tl(@credential_literal_patterns), &Regex.match?(&1, text)) or
+    has_non_placeholder_match?(@credential_assignment, text) or
+      Enum.any?(@non_bearer_literal_patterns, &Regex.match?(&1, text)) or
       credential_url?(text)
+  end
+
+  defp has_non_placeholder_match?(regex, text) do
+    regex
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.any?(fn [value] -> not placeholder_value?(value) end)
+  end
+
+  defp placeholder_value?(value) do
+    trimmed = value |> String.replace(~r/(?<!\.)\.\z/, "") |> String.trim_trailing(")")
+    Regex.match?(@placeholder_value, trimmed)
   end
 
   defp collect_strings(value) when is_map(value),
@@ -140,6 +168,19 @@ defmodule SalixStore.CredentialRedaction do
   defp credential_query_key?(key, extra) do
     normalized = normalize_key(key)
     normalized in @credential_url_keys or normalized in extra
+  end
+
+  defp normalize_markdown_html(html) do
+    html
+    |> String.replace(@html_inline_tag, "")
+    |> String.replace(@html_block_tag, "\n")
+    |> String.replace("&lt;", "<")
+    |> String.replace("&gt;", ">")
+    |> String.replace("&quot;", "\"")
+    |> String.replace("&lbrace;", "{")
+    |> String.replace("&rbrace;", "}")
+    |> String.replace(~r/&#39;|&#x27;|&apos;/i, "'")
+    |> String.replace("&amp;", "&")
   end
 
   defp normalize_key(key) do

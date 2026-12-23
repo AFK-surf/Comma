@@ -1,6 +1,6 @@
 import { useCall, useTopic } from "@comma/core-client";
 import type { SessionBrowserBinding } from "@comma/core/contract";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 /**
  * The ready browser, if any, that this conversation's participant runs, as the
@@ -35,14 +35,17 @@ export function useSessionBrowser(
     document.addEventListener("visibilitychange", seen);
     return () => document.removeEventListener("visibilitychange", seen);
   }, []);
-  const target =
-    enabled && workspaceId && conversationId && participant
-      ? {
-          workspace: workspaceId,
-          conversation: conversationId,
-          participant,
-        }
-      : null;
+  const target = useMemo(
+    () =>
+      enabled && workspaceId && conversationId && participant
+        ? {
+            workspace: workspaceId,
+            conversation: conversationId,
+            participant,
+          }
+        : null,
+    [conversationId, enabled, participant, workspaceId]
+  );
   const { value } = useTopic(
     target && !hidden ? { topic: "sessionBrowser", ...target } : null,
     { lingerMs: 0 }
@@ -54,10 +57,11 @@ export function useSessionBrowser(
   }>();
   if (value && target && (last?.scope !== scope || last.browser !== value.browser))
     setLast({ scope, browser: value.browser });
+  const refresh = useCallback(() => {
+    if (target) void call("sessionBrowser.refresh", target).catch(() => {});
+  }, [call, target]);
   return {
     browser: target && last?.scope === scope ? (last.browser ?? undefined) : undefined,
-    refresh: () => {
-      if (target) void call("sessionBrowser.refresh", target).catch(() => {});
-    },
+    refresh,
   };
 }

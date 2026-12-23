@@ -343,7 +343,7 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.filter(&SalixAgent.GroupTriagePolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.InspectorPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.map(&SalixAgent.InspectorPolicy.describe(&1, ctx))
-      |> reject_unconfigured_capabilities(ctx)
+      |> reject_unconfigured_capabilities(role, ctx)
       |> Enum.filter(
         &WorkspacePolicy.allowed_tool?(workspace_grants, &1["__workspace_capability__"])
       )
@@ -755,8 +755,9 @@ defmodule SalixAgent.ToolDisclosure do
   # (bare runtimes/tests), a blank tenant in ctx, or a transient store error
   # keeps the family visible — suppression must never depend on store uptime,
   # and the tools themselves error politely when actually unconfigured.
-  defp reject_unconfigured_capabilities(candidates, ctx) do
+  defp reject_unconfigured_capabilities(candidates, role, ctx) do
     tenant = tenant_id(ctx)
+    role_ctx = Map.put(ctx, :role, normalize_role(role))
 
     candidates =
       if tenant == "" do
@@ -769,7 +770,7 @@ defmodule SalixAgent.ToolDisclosure do
     candidates
     |> maybe_reject_family("group.", fn -> group_search_configured?(ctx) end)
     |> maybe_reject_family("knowledge.", fn ->
-      SalixAgent.Tools.WorkspaceKnowledge.available?(ctx)
+      SalixAgent.Tools.WorkspaceKnowledge.available?(role_ctx)
     end)
     |> maybe_reject_family("swarm.", fn -> Map.get(ctx, :cross_swarm_ask) == true end)
     |> maybe_reject_family("cxo.", fn ->

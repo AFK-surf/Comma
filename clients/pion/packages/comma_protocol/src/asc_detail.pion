@@ -1,0 +1,295 @@
+// The part of a view response displayed by the sidebar, decoded once per read.
+import "json"
+
+#derive(Eq)
+pub struct AscInfo {
+  app_id : String
+  listing : Option[(String, String, String)]
+  availability : Option[(Int, Int, Bool)]
+  pricing : Option[(String, Int)]
+}
+
+#derive(Eq)
+pub struct AscProduct {
+  name : String
+  product_id : String
+  kind : String
+  state : String
+}
+
+#derive(Eq)
+pub struct AscGroup {
+  title : String
+  subscriptions : Bool
+  products : Array[AscProduct]
+}
+
+#derive(Eq)
+pub struct AscDay {
+  date : String
+  units : Int
+  proceeds : Array[(String, Double)]
+}
+
+#derive(Eq)
+pub struct AscClipLoc { id : String; locale : String; subtitle : String }
+#derive(Eq)
+pub struct AscClipExp { id : String; action : String; header_image_url : String; localizations : Array[AscClipLoc] }
+#derive(Eq)
+pub struct AscClip { id : String; bundle_id : String; default_experiences : Array[AscClipExp] }
+#derive(Eq)
+pub struct AscXcWorkflow { id : String; name : String; description : String; is_enabled : Bool; clean : Bool }
+#derive(Eq)
+pub struct AscXcRef { id : String; name : String; kind : String }
+#derive(Eq)
+pub struct AscXcCounts { errors : Int; test_failures : Int; warnings : Int; analyzer_warnings : Int }
+#derive(Eq)
+pub struct AscXcCommit { sha : String; message : String; author : String; html_url : String }
+#derive(Eq)
+pub struct AscXcIssue { id : String; issue_type : String; message : String; file_path : String; line_number : Option[Int] }
+#derive(Eq)
+pub struct AscXcTestResult { id : String; class_name : String; name : String; status : String; message : String; file_path : String; line_number : Option[Int] }
+#derive(Eq)
+pub struct AscXcAction { id : String; name : String; action_type : String; completion_status : String; issues : Array[AscXcIssue]; test_results : Array[AscXcTestResult] }
+#derive(Eq)
+pub struct AscXcBuild { build_run_id : String; actions : Array[AscXcAction] }
+#derive(Eq)
+pub enum AscXcBuildState { Loading; Ready(AscXcBuild); Error }
+#derive(Eq)
+pub struct AscXcRun {
+  id : String; number : Option[Int]; execution_progress : String; completion_status : String
+  workflow_id : String; workflow_name : String; git_reference : String; git_reference_kind : String
+  created_date : String; started_date : String; finished_date : String
+  issue_counts : AscXcCounts; source_commit : Option[AscXcCommit]
+}
+#derive(Eq)
+pub struct AscXcodeCloud { configured : Bool; product_name : String; workflows : Array[AscXcWorkflow]; build_runs : Array[AscXcRun]; git_references : Array[AscXcRef] }
+#derive(Eq)
+pub struct AscReviewVersion { id : String; version_string : String; app_store_state : String }
+#derive(Eq)
+pub struct AscReviewItem { id : String; state : String; item_type : String; target_id : String }
+#derive(Eq)
+pub struct AscReviewSubmission {
+  id : String; platform : String; state : String; submitted_date : String
+  unresolved_issues : Bool; app_store_version : Option[AscReviewVersion]; items : Array[AscReviewItem]
+}
+#derive(Eq)
+pub struct AscReviewDetail {
+  id : String; version_id : String; contact_first_name : String; contact_last_name : String
+  contact_phone : String; contact_email : String; demo_account_required : Bool
+  demo_account_name : String; has_demo_password : Bool; notes : String
+}
+#derive(Eq)
+pub struct AscAppReview {
+  app_id : String; submissions : Array[AscReviewSubmission]; review_detail : Option[AscReviewDetail]
+}
+
+#derive(Eq)
+pub enum AscDetail {
+  Info(AscInfo)
+  Purchases(Array[AscGroup])
+  Sales(Bool, Array[AscDay], Array[(String, Int)])
+  AppClips(Array[AscClip])
+  XcodeCloud(AscXcodeCloud)
+  AppReview(AscAppReview)
+  Other
+}
+
+fn s_or(v : json::Json, k : String, p : String) -> Result[String, DecodeError] { Ok(nullish_str(v, k, p)?.unwrap_or("")) }
+fn null_obj(v : json::Json, k : String, p : String) -> Result[Option[json::Json], DecodeError] {
+  match v.get(k) { None | Some(json::Json::Null) => Ok(None); Some(j) if j is json::Json::Object(_) => Ok(Some(j)); _ => Err(DecodeError::new(p + "." + k, "expected object or null")) }
+}
+fn null_arr(v : json::Json, k : String, p : String) -> Result[Array[json::Json], DecodeError] {
+  match v.get(k) { None | Some(json::Json::Null) => Ok([]); _ => req_array(v, k, p) }
+}
+fn null_int(v : json::Json, k : String, p : String) -> Result[Option[Int], DecodeError] {
+  match nullish_int(v, k, p)? { Some(n) => Ok(Some(n.to_int())); None => Ok(None) }
+}
+fn null_bool(v : json::Json, k : String, p : String) -> Result[Bool, DecodeError] {
+  match v.get(k) { None | Some(json::Json::Null) => Ok(false); _ => req_bool(v, k, p) }
+}
+
+fn asc_app_clips(v : json::Json) -> Result[Array[AscClip], DecodeError] {
+  let clips : Array[AscClip] = []
+  for i, c in req_array(v, "app_clips", "$")? {
+    let pc = "$.app_clips[" + i.to_string() + "]"; let exps : Array[AscClipExp] = []
+    for j, e in req_array(c, "default_experiences", pc)? {
+      let pe = pc + ".default_experiences[" + j.to_string() + "]"; let locs : Array[AscClipLoc] = []
+      for k, l in req_array(e, "localizations", pe)? {
+        let pl = pe + ".localizations[" + k.to_string() + "]"
+        locs.push(AscClipLoc::{ id: req_str(l, "id", pl)?, locale: s_or(l, "locale", pl)?, subtitle: s_or(l, "subtitle", pl)? })
+      }
+      exps.push(AscClipExp::{ id: req_str(e, "id", pe)?, action: s_or(e, "action", pe)?, header_image_url: s_or(e, "header_image_url", pe)?, localizations: locs })
+    }
+    clips.push(AscClip::{ id: req_str(c, "id", pc)?, bundle_id: s_or(c, "bundle_id", pc)?, default_experiences: exps })
+  }
+  Ok(clips)
+}
+
+fn asc_xcode_cloud(v : json::Json) -> Result[AscXcodeCloud, DecodeError] {
+  if !req_bool(v, "configured", "$")? { return Ok(AscXcodeCloud::{ configured: false, product_name: "", workflows: [], build_runs: [], git_references: [] }) }
+  let workflows : Array[AscXcWorkflow] = []
+  for i, w in null_arr(v, "workflows", "$")? {
+    let p = "$.workflows[" + i.to_string() + "]"
+    workflows.push(AscXcWorkflow::{ id: req_str(w, "id", p)?, name: s_or(w, "name", p)?, description: s_or(w, "description", p)?, is_enabled: null_bool(w, "is_enabled", p)?, clean: null_bool(w, "clean", p)? })
+  }
+  let git_references : Array[AscXcRef] = []
+  for i, g in null_arr(v, "git_references", "$")? {
+    let p = "$.git_references[" + i.to_string() + "]"; let id = req_str(g, "id", p)?; let name = s_or(g, "name", p)?
+    if name != "" { git_references.push(AscXcRef::{ id, name, kind: s_or(g, "kind", p)? }) }
+  }
+  let build_runs : Array[AscXcRun] = []
+  for i, r in null_arr(v, "build_runs", "$")? {
+    let p = "$.build_runs[" + i.to_string() + "]"
+    let issue_counts = match null_obj(r, "issue_counts", p)? {
+      None => AscXcCounts::{ errors: 0, test_failures: 0, warnings: 0, analyzer_warnings: 0 }
+      Some(ic) => AscXcCounts::{ errors: null_int(ic, "errors", p)?.unwrap_or(0), test_failures: null_int(ic, "testFailures", p)?.unwrap_or(0), warnings: null_int(ic, "warnings", p)?.unwrap_or(0), analyzer_warnings: null_int(ic, "analyzerWarnings", p)?.unwrap_or(0) }
+    }
+    let source_commit = match null_obj(r, "source_commit", p)? {
+      None => None
+      Some(cm) => Some(AscXcCommit::{ sha: s_or(cm, "sha", p)?, message: s_or(cm, "message", p)?, author: s_or(cm, "author", p)?, html_url: s_or(cm, "html_url", p)? })
+    }
+    build_runs.push(AscXcRun::{ id: req_str(r, "id", p)?, number: null_int(r, "number", p)?, execution_progress: s_or(r, "execution_progress", p)?, completion_status: s_or(r, "completion_status", p)?, workflow_id: s_or(r, "workflow_id", p)?, workflow_name: s_or(r, "workflow_name", p)?, git_reference: s_or(r, "git_reference", p)?, git_reference_kind: s_or(r, "git_reference_kind", p)?, created_date: s_or(r, "created_date", p)?, started_date: s_or(r, "started_date", p)?, finished_date: s_or(r, "finished_date", p)?, issue_counts, source_commit })
+  }
+  Ok(AscXcodeCloud::{ configured: true, product_name: s_or(v, "ci_product_name", "$")?, workflows, build_runs, git_references })
+}
+
+pub fn decode_asc_xc_build(v : json::Json, build_id : String) -> Result[AscXcBuild, DecodeError] {
+  if !(v is json::Json::Object(_)) { return Err(DecodeError::new("$", "expected build")) }
+  let build_run_id = match null_obj(v, "build_run", "$")? {
+    None => build_id
+    Some(br) => { let id = s_or(br, "id", "$.build_run")?; if id != "" && id != build_id { return Err(DecodeError::new("$.build_run.id", "wrong build")) }; if id == "" { build_id } else { id } }
+  }
+  let actions : Array[AscXcAction] = []
+  for i, a in req_array(v, "actions", "$")? {
+    let p = "$.actions[" + i.to_string() + "]"; let issues : Array[AscXcIssue] = []; let test_results : Array[AscXcTestResult] = []
+    for j, iss in null_arr(a, "issues", p)? {
+      let pi = p + ".issues[" + j.to_string() + "]"
+      issues.push(AscXcIssue::{ id: req_str(iss, "id", pi)?, issue_type: s_or(iss, "issue_type", pi)?, message: s_or(iss, "message", pi)?, file_path: s_or(iss, "file_path", pi)?, line_number: null_int(iss, "line_number", pi)? })
+    }
+    for j, tr in null_arr(a, "test_results", p)? {
+      let pt = p + ".test_results[" + j.to_string() + "]"
+      test_results.push(AscXcTestResult::{ id: req_str(tr, "id", pt)?, class_name: s_or(tr, "class_name", pt)?, name: s_or(tr, "name", pt)?, status: s_or(tr, "status", pt)?, message: s_or(tr, "message", pt)?, file_path: s_or(tr, "file_path", pt)?, line_number: null_int(tr, "line_number", pt)? })
+    }
+    actions.push(AscXcAction::{ id: req_str(a, "id", p)?, name: s_or(a, "name", p)?, action_type: s_or(a, "action_type", p)?, completion_status: s_or(a, "completion_status", p)?, issues, test_results })
+  }
+  Ok(AscXcBuild::{ build_run_id, actions })
+}
+
+fn asc_info(v : json::Json) -> Result[AscInfo, DecodeError] {
+  let rows = req_array(v, "app_infos", "$")?
+  let listing = if rows.is_empty() { None } else {
+    let r = rows[0]
+    Some((nullish_str(r, "app_store_state", "$")?.unwrap_or(""),
+      nullish_str(r, "primary_category", "$")?.unwrap_or(""),
+      nullish_str(r, "secondary_category", "$")?.unwrap_or("")))
+  }
+  let availability = match v.get("availability") {
+    None | Some(json::Json::Null) => None
+    Some(a) => Some((req_int(a, "available_territory_count", "$")?.to_int(),
+      req_int(a, "total_territory_count", "$")?.to_int(), match a.get("available_in_new_territories") {
+        None | Some(json::Json::Null) => false
+        _ => req_bool(a, "available_in_new_territories", "$")?
+      }))
+  }
+  let pricing = match v.get("price_schedule") {
+    None | Some(json::Json::Null) => None
+    Some(p) => Some((nullish_str(p, "base_territory", "$")?.unwrap_or(""), req_int(p, "manual_price_count", "$")?.to_int()))
+  }
+  Ok(AscInfo::{ app_id: opt_str(v, "app_id", "$")?.unwrap_or(""), listing, availability, pricing })
+}
+
+fn asc_products(v : json::Json, subscriptions : Bool, title : String) -> Result[AscGroup, DecodeError] {
+  let key = if subscriptions { "subscriptions" } else { "in_app_purchases" }
+  let kind = if subscriptions { "subscription_period" } else { "in_app_purchase_type" }
+  let products : Array[AscProduct] = []
+  for p in req_array(v, key, "$")? {
+    let _ = req_str(p, "id", key)?
+    products.push(AscProduct::{
+      name: nullish_str(p, "name", key)?.unwrap_or(""), product_id: nullish_str(p, "product_id", key)?.unwrap_or(""),
+      kind: nullish_str(p, kind, key)?.unwrap_or(""), state: nullish_str(p, "state", key)?.unwrap_or("") })
+  }
+  Ok(AscGroup::{ title, subscriptions, products })
+}
+
+fn asc_app_review(v : json::Json, app : String) -> Result[AscAppReview, DecodeError] {
+  let submissions : Array[AscReviewSubmission] = []
+  for i, s in req_array(v, "submissions", "$")? {
+    let ps = "$.submissions[" + i.to_string() + "]"
+    let state = s_or(s, "state", ps)?
+    let app_store_version = match null_obj(s, "app_store_version", ps)? {
+      None => None
+      Some(ver) => {
+        let pv = ps + ".app_store_version"
+        Some(AscReviewVersion::{ id: req_str(ver, "id", pv)?, version_string: s_or(ver, "version_string", pv)?, app_store_state: s_or(ver, "app_store_state", pv)? })
+      }
+    }
+    let items : Array[AscReviewItem] = []
+    for j, it in null_arr(s, "items", ps)? {
+      let pi = ps + ".items[" + j.to_string() + "]"
+      items.push(AscReviewItem::{ id: req_str(it, "id", pi)?, state: s_or(it, "state", pi)?, item_type: s_or(it, "item_type", pi)?, target_id: s_or(it, "target_id", pi)? })
+    }
+    let unresolved = null_bool(s, "unresolved_issues", ps)? || state == "UNRESOLVED_ISSUES"
+    submissions.push(AscReviewSubmission::{
+      id: req_str(s, "id", ps)?, platform: s_or(s, "platform", ps)?, state,
+      submitted_date: s_or(s, "submitted_date", ps)?, unresolved_issues: unresolved, app_store_version, items,
+    })
+  }
+  let review_detail = match null_obj(v, "review_detail", "$")? {
+    None => None
+    Some(d) => {
+      let pd = "$.review_detail"
+      Some(AscReviewDetail::{
+        id: req_str(d, "id", pd)?, version_id: s_or(d, "version_id", pd)?,
+        contact_first_name: s_or(d, "contact_first_name", pd)?, contact_last_name: s_or(d, "contact_last_name", pd)?,
+        contact_phone: s_or(d, "contact_phone", pd)?, contact_email: s_or(d, "contact_email", pd)?,
+        demo_account_required: null_bool(d, "demo_account_required", pd)?,
+        demo_account_name: s_or(d, "demo_account_name", pd)?,
+        has_demo_password: null_bool(d, "has_demo_password", pd)?, notes: s_or(d, "notes", pd)?,
+      })
+    }
+  }
+  let raw_app = s_or(v, "app_id", "$")?
+  Ok(AscAppReview::{ app_id: if raw_app == "" { app } else { raw_app }, submissions, review_detail })
+}
+
+pub fn decode_asc_detail(v : json::Json, name : String, app : String) -> Result[AscDetail, DecodeError] {
+  if !(v is json::Json::Object(_)) { return Err(DecodeError::new("$", "expected view")) }
+  if opt_str(v, "app_id", "$")? is Some(id) && id != app { return Err(DecodeError::new("$.app_id", "wrong app")) }
+  match name {
+    "app-info" => Ok(AscDetail::Info(asc_info(v)?))
+    "iap" => {
+      let groups : Array[AscGroup] = []
+      for g in req_array(v, "subscription_groups", "$")? {
+        let group = asc_products(g, true, nullish_str(g, "reference_name", "$")?.unwrap_or(""))?
+        if !group.products.is_empty() { groups.push(group) }
+      }
+      let items = asc_products(v, false, "")?
+      if !items.products.is_empty() { groups.push(items) }
+      Ok(AscDetail::Purchases(groups))
+    }
+    "sales-reports" => {
+      let vendor = req_bool(v, "vendor_available", "$")?
+      let days : Array[AscDay] = []
+      let countries : Array[(String, Int)] = []
+      for d in opt_array(v, "daily_series", "$")?.unwrap_or([]) {
+        let proceeds : Array[(String, Double)] = []
+        if opt_obj(d, "proceeds_by_currency", "$")? is Some(j) && j is json::Json::Object(m) {
+          for code in m.keys() { proceeds.push((code, req_num(j, code, "$")?)) }
+        }
+        days.push(AscDay::{ date: req_str(d, "date", "$")?, units: req_int(d, "units", "$")?.to_int(), proceeds })
+      }
+      if opt_obj(v, "units_by_country", "$")? is Some(j) && j is json::Json::Object(m) {
+        for code in m.keys() {
+          let units = req_int(j, code, "$")?.to_int()
+          if units > 0 { countries.push((code, units)) }
+        }
+      }
+      Ok(AscDetail::Sales(vendor, days, countries))
+    }
+    "app-clips" => Ok(AscDetail::AppClips(asc_app_clips(v)?))
+    "xcode-cloud" => Ok(AscDetail::XcodeCloud(asc_xcode_cloud(v)?))
+    "app-review" => Ok(AscDetail::AppReview(asc_app_review(v, app)?))
+    _ => Ok(AscDetail::Other)
+  }
+}

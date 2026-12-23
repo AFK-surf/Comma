@@ -474,6 +474,95 @@ defmodule SalixIM.PresendLevel2VerificationTest do
       assert err_rep =~ "unknown_delivery_outcome_do_not_retry"
     end
 
+    test "scope[:tool_call_id] populates Level 2 operation_ref for Slack outbound send APIs" do
+      connect = %{
+        "connect_id" => "cn_slack_tcid",
+        "provider" => "slack",
+        "status" => "connected",
+        "bot_token" => "xoxb-test",
+        "workspace_id" => "T01"
+      }
+
+      FakeIMApi.route("POST", "/api/chat.postMessage", 200, %{
+        "ok" => true,
+        "channel" => "C0OUT",
+        "ts" => "1734163000.000100"
+      })
+
+      FakeIMApi.route("POST", "/api/users.info", 200, %{
+        "ok" => true,
+        "user" => %{
+          "id" => "U0OUT",
+          "name" => "lin",
+          "real_name" => "Lin Chen",
+          "deleted" => false,
+          "profile" => %{"email" => "lin@example.com"}
+        }
+      })
+
+      FakeIMApi.route("POST", "/api/conversations.open", 200, %{
+        "ok" => true,
+        "channel" => %{"id" => "D0OUT"}
+      })
+
+      assert {:ok, _} =
+               Slack.call(
+                 %{agent_id: nil, tool_call_id: "call_reply_1"},
+                 "t1",
+                 connect,
+                 "slack.reply_message",
+                 %{
+                   "channel" => "C0OUT",
+                   "thread_ts" => "1734160000.000100",
+                   "text" => "Reply with tool_call_id"
+                 }
+               )
+
+      assert {:ok, _} =
+               Slack.call(
+                 %{agent_id: nil, tool_call_id: "call_chan_1"},
+                 "t1",
+                 connect,
+                 "slack.post_channel_message",
+                 %{
+                   "channel" => "C0OUT",
+                   "text" => "Channel post with tool_call_id"
+                 }
+               )
+
+      assert {:ok, _} =
+               Slack.call(
+                 %{agent_id: nil, tool_call_id: "call_dm_1"},
+                 "t1",
+                 connect,
+                 "slack.send_dm",
+                 %{
+                   "user_id" => "U0OUT",
+                   "recipient" => "lin@example.com",
+                   "text" => "DM with tool_call_id"
+                 }
+               )
+
+      op_refs =
+        FakeIMApi.requests()
+        |> Enum.filter(&(&1.path == "/api/chat.postMessage"))
+        |> Enum.map(fn req ->
+          meta =
+            case req.body["metadata"] do
+              raw when is_binary(raw) -> Jason.decode!(raw)
+              map when is_map(map) -> map
+            end
+
+          meta["event_payload"]["operation_ref"]
+        end)
+
+      assert op_refs == [
+               PersonalMessages.operation_ref("call_reply_1"),
+               PersonalMessages.operation_ref("call_chan_1"),
+               PersonalMessages.operation_ref("call_dm_1")
+             ]
+    end
+
     test "P1-4 & P1-5 & P2-3: Feishu/Lark forward_message 504, exposed schema, and token-fetch 504 not misclassified" do
       for {provider, provider_mod} <- [{"feishu", Feishu}, {"lark", Lark}] do
         FakeIMApi.reset()

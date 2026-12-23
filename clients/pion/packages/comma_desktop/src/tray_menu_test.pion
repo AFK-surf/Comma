@@ -234,3 +234,25 @@ test "the tray's panel: a click outside it, said by the host as its window_blur,
   debug_assert(!host.on_activate(ev, 5000L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "the tray icon closes the open panel")
   debug_assert(!host.on_activate(ev, 5000L + TRAY_RECLICK_DEBOUNCE_MS - 1L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "never reopened by the same click")
 }
+
+test "the tray's panel is opened with its card's corner radius on Windows, which gives such a panel the system's acrylic; without one elsewhere" {
+  for c in [(comma_app_state::Platform::Windows, true), (comma_app_state::Platform::MacOS, false), (comma_app_state::Platform::Linux, false)] {
+    let (platform, rounded) = c
+    let specs : Array[String] = []
+    let ports = TrayPanelPorts::{
+      open: fn(spec : String) { specs.push(spec); 42 },
+      set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+      set_visible: fn(_wid : Int, _on : Bool) { () },
+      focus_no_activate: fn(_wid : Int) { () },
+      close: fn(_wid : Int) { () },
+      is_open: fn(_wid : Int) { true },
+      set_hit_rects: fn(_wid : Int, _rects : Array[(Double, Double, Double, Double)]) { () },
+      ignores_mouse: fn(_wid : Int, _on : Bool) { () },
+    }
+    let host = TrayMenuHost::new(ports~)
+    let ev = hostapi::TrayActivate::{ kind: "click", x: 1800.0, y: 1040.0, w: 24.0, h: 24.0, work_x: 0.0, work_y: 0.0, work_w: 1920.0, work_h: 1032.0, scale: 1.0 }
+    let m = comma_app_state::AppModel::new(platform~)
+    debug_assert(host.on_activate(ev, 1000L, m, comma_app::tray_menu_extras_default, fn(_cmd : comma_core::CoreCmd) { () }), "opens")
+    debug_assert(specs.length() == 1 && specs[0].contains("\"cornerRadius\":8") == rounded && specs[0].contains("cornerRadius") == rounded, "cornerRadius as the platform asks: \{specs[0]}")
+  }
+}

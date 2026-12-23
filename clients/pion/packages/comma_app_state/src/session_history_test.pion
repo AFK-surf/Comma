@@ -373,3 +373,82 @@ test "session_history: 1000-record unsorted projection, tool folding, and timeli
   debug_assert(axis_gap.folds.length() == 1, "10s quiet gap after final model folded")
   debug_assert(axis_gap.duration < axis_gap.model_end - axis_gap.model_start, "folded duration shorter than raw span")
 }
+
+test "session_mini_timeline filters trailing 3-minute window, keeps crossing spans, clamps positions and repacks tracks" {
+  let now = 1720000300000L
+  let win_start = now - session_mini_window_ms // 1720000120000
+  let recs = [
+    // Wholly before the 3-minute window: excluded.
+    mk_sh_rec("1", "user", "input", win_start - 10000L, summary="old"),
+    // Starts before window, ends inside window: kept and clamped at 0.0.
+    mk_sh_rec("2", "assistant", "model", win_start - 5000L, duration_ms=15000L, execution=Some(SessionHistoryExecution::{
+      id: "m_cross",
+      lane: "model",
+      started_at_ms: win_start - 5000L,
+      first_token_at_ms: None,
+      observed_at_ms: win_start + 10000L,
+      completed_at_ms: Some(win_start + 10000L),
+      duration_ms: 15000L,
+      live: false,
+    })),
+    // Overlapping model span inside window: kept on a second track.
+    mk_sh_rec("3", "assistant", "model", win_start + 5000L, duration_ms=20000L, execution=Some(SessionHistoryExecution::{
+      id: "m_overlap",
+      lane: "model",
+      started_at_ms: win_start + 5000L,
+      first_token_at_ms: None,
+      observed_at_ms: win_start + 25000L,
+      completed_at_ms: Some(win_start + 25000L),
+      duration_ms: 20000L,
+      live: false,
+    })),
+    // Tool event inside window: lane 2.
+    mk_sh_rec("4", "tool", "success", win_start + 90000L, call_id="c1", is_tool_event=true, tool_name="fs.read_file", duration_ms=500L, execution=Some(SessionHistoryExecution::{
+      id: "c1",
+      lane: "tool",
+      started_at_ms: win_start + 90000L,
+      first_token_at_ms: None,
+      observed_at_ms: win_start + 90500L,
+      completed_at_ms: Some(win_start + 90500L),
+      duration_ms: 500L,
+      live: false,
+    })),
+    // Wholly after window: excluded.
+    mk_sh_rec("5", "user", "input", now + 5000L, summary="future"),
+  ]
+  let entries = project_session_history_entries(recs)
+  let mini = session_mini_timeline(entries, now)
+  debug_assert(mini.start_ms == win_start.to_double() && mini.end_ms == now.to_double(), "fixed 3-minute window bounds")
+  debug_assert(mini.spans.length() == 3, "only intersecting spans kept: " + mini.spans.length().to_string())
+  debug_assert(mini.tracks[1] == 2 && mini.tracks[2] == 1, "overlapping model spans packed onto 2 tracks")
+  debug_assert(session_mini_position((win_start - 5000L).to_double(), mini.start_ms) == 0.0, "left edge clamped")
+  debug_assert(session_mini_position((now + 5000L).to_double(), mini.start_ms) == 1.0, "right edge clamped")
+  let mid = session_mini_position((win_start + 90000L).to_double(), mini.start_ms)
+  debug_assert((mid - 0.5).abs() < 0.0001, "midpoint maps to 0.5")
+}
+
+test "session_history_preview signal updates, clears immediately, and resets on forget" {
+  let m = AppModel::new()
+  let panel = SessionHistoryRichFeed::{
+    conversation: "t-1",
+    participant: "p-panel",
+    records: [mk_sh_rec("1", "user", "input", 1720000000000L, summary="panel")],
+    recent_records: [],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "live",
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "",
+  }
+  let prev = SessionHistoryRichFeed::{ ..panel, participant: "p-prev" }
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::SessionHistoryRich(Some(panel)))))
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::SessionHistoryPreview(Some(prev)))))
+  debug_assert(m.more.session_history_rich.get() is Some(_) && m.more.session_history_preview.get() is Some(_), "both populated independently")
+  m.act(AppAction::More(MoreAct::Do(MoreCmd::ClearSessionHistoryPreview)))
+  debug_assert(m.more.session_history_preview.get() is None && m.more.session_history_rich.get() is Some(_), "clearing preview keeps panel intact")
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::SessionHistoryPreview(Some(prev)))))
+  m.more.forget(false)
+  debug_assert(m.more.session_history_preview.get() is None, "forget clears preview")
+}

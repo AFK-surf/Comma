@@ -661,6 +661,18 @@ fn Core::remembered_run(self : Core, c : ChatState) -> Option[comma_protocol::Ta
   None
 }
 
+// The detail read saves the whole transcript. A stream or command may be the only
+// source of a run, so persist a changed one even if the next detail omits it.
+fn Core::save_changed_run(self : Core, c : ChatState, v : json::Json) -> Unit {
+  if v.get("run") is Some(raw) {
+    if c.saved_run is Some(old) && comma_protocol::encode(old) == comma_protocol::encode(raw) { return }
+    c.saved_run = Some(raw)
+    if c.kind == "agent_task" && c.history_known && c.conv_status != "archived" {
+      self.keep_chat(c)
+    }
+  }
+}
+
 // (a run its detail or a command's answer said: shown and remembered; none said changes nothing)
 fn Core::took_shown_run(self : Core, c : ChatState, run : Option[comma_protocol::TaskRunInfo]) -> Unit {
   match run {
@@ -686,9 +698,13 @@ fn Core::took_shown_snapshot(self : Core, c : ChatState, v : json::Json) -> Unit
     None => (None, [])
   }
   match run {
-    Some(r) => self.remember_run(c, r)
+    Some(r) => {
+      self.remember_run(c, r)
+      self.save_changed_run(c, v)
+    }
     None => ()
   }
+  c.received_statuses = true
   let next = TaskShown::{ line, participants, bound, workers, run }
   if next != c.shown {
     self.set_shown(c, next)
@@ -714,7 +730,9 @@ pub fn Core::task_command_answered(self : Core, conv : String, inst : Int, answe
           }
           if at >= c.conv_updated {
             c.conv_updated = at
-            self.took_shown_run(c, comma_protocol::conversation_run(v))
+            let run = comma_protocol::conversation_run(v)
+            self.took_shown_run(c, run)
+            if run.is_some() { self.save_changed_run(c, v) }
           }
         }
         None => ()

@@ -12,28 +12,70 @@ import "ui"
 import "view"
 
 ///|
-/// Comma's input in `parent` editing `field`, of `size` (sm `min-h-9 px-3 py-2`, md `min-h-10 px-3.5 py-2`, its words
-/// text-sm `text-primary`, `placeholder:text-placeholder`); `leading` / `trailing` icons (`text-quaternary`, sm 16 at
-/// `left-3`, md 20 at `left-3.5`, the words moved to `pl-9` / `pl-10`); `lines` > 1 a text area of that many lines;
-/// Enter gives its words to `submitted` (single line); with none, in a `dialog_node`'s body, Enter runs the dialog's
-/// return-keycap action as it would outside the field. That tie is made as the input is made in the dialog's own build:
-/// an input made later in a `show` of the body's has none, and gives `submitted` itself. `secret`: its words shown as
-/// dots and kept off the clipboard (`type="password"`). `flat`: the filter field a searchable surface opens with
-/// (menu/styles.ts menuFilterFieldClasses: `rounded-none border-0 border-b-0-5 border-primary bg-transparent
-/// shadow-none ring-0`, no focus ring: a plain row flush with the surface, closed by a hairline). `quiet`: focused by a
-/// press it keeps its resting edge, its focused edge and ring shown only for focus by the keyboard (InputBase's
-/// `suppressFocusRing`, `data-[focus-visible]`). The field's node.
+/// Shared dimensions for bordered and flat `ControlSize` inputs (`ControlSm` 28px/r6, `ControlMd` 32px/r8; `flat` keeps
+/// the original 36/40px flush row geometry).
+pub struct ControlMetrics {
+  pub height : Double
+  pub px : Double
+  pub py : Double
+  pub corner : Double
+  pub icon_side : Double
+  pub icon_room : Double
+}
+
+///|
+/// Resolve `ControlMetrics` for `self`; `flat=true` keeps the original 36/40px row geometry.
+pub fn ControlSize::metrics(self : ControlSize, flat~ : Bool = false) -> ControlMetrics {
+  let sm = self == ControlSize::ControlSm
+  if flat {
+    ControlMetrics::{
+      height: if sm { tw(9.0) } else { tw(10.0) },
+      px: if sm { tw(3.0) } else { tw(3.5) },
+      py: tw(2.0),
+      corner: 0.0,
+      icon_side: tw(4.0),
+      icon_room: if sm { tw(9.0) } else { tw(10.0) },
+    }
+  } else {
+    ControlMetrics::{
+      height: if sm { tw(7.0) } else { tw(8.0) },
+      px: if sm { tw(2.5) } else { tw(3.0) },
+      py: if sm { tw(1.0) } else { comma_tokens::space_sm },
+      corner: if sm { comma_tokens::radius_sm } else { comma_tokens::radius_md },
+      icon_side: if sm { tw(3.5) } else { tw(4.0) },
+      icon_room: if sm { tw(7.5) } else { tw(9.0) },
+    }
+  }
+}
+
+///|
+/// Comma's input in `parent` editing `field`, of `size` (sm `min-h-7 px-2.5 py-1 rounded-sm`, md `min-h-8 px-3 py-1.5
+/// rounded-md`, aligned with the compact button ladder; its words text-sm `text-primary`, `placeholder:text-placeholder`);
+/// `leading` / `trailing` icons (`text-quaternary`, sm 14 at `left-2.5` with `pl-[30px]`, md 16 at `left-3` with `pl-9`);
+/// `lines` > 1 a text area of that many lines keeping `py-2`; `min_height`: optional floor above the control size height;
+/// `read_only`: keeps normal readable surface and selectable text while blocking edits, IME composition, submissions, and
+/// Cut/Paste menu items; `placeholder_by`: reactive placeholder replacing `placeholder`; Enter gives its words to
+/// `submitted` (single line); with none, in a `dialog_node`'s body, Enter runs the dialog's return-keycap action as it
+/// would outside the field. That tie is made as the input is made in the dialog's own build: an input made later in a
+/// `show` of the body's has none, and gives `submitted` itself. `secret`: its words shown as dots and kept off the
+/// clipboard (`type="password"`). `flat`: the filter field a searchable surface opens with (keeps 36/40px flush row
+/// geometry, menu/styles.ts menuFilterFieldClasses: `rounded-none border-0 border-b-0-5 border-primary bg-transparent
+/// shadow-none ring-0`, no focus ring). `quiet`: focused by a press it keeps its resting edge, its focused edge and ring
+/// shown only for focus by the keyboard (InputBase's `suppressFocusRing`, `data-[focus-visible]`). The field's node.
 pub fn input_node(
   parent : view::View,
   field : ui::Field,
   placeholder~ : String = "",
+  placeholder_by? : () -> String,
   label~ : String = "",
   size~ : ControlSize = ControlSize::ControlMd,
+  min_height~ : Double = 0.0,
   leading? : comma_icons::Icon,
   trailing? : comma_icons::Icon,
   lines~ : Int = 1,
   invalid~ : () -> Bool = fn() { false },
   disabled~ : () -> Bool = fn() { false },
+  read_only~ : () -> Bool = fn() { false },
   edited~ : (String) -> Unit = fn(_s : String) { () },
   max_length? : Int,
   submitted? : (String) -> Unit,
@@ -43,14 +85,38 @@ pub fn input_node(
   quiet~ : Bool = false,
 ) -> view::View {
   let in_dialog = match dialog_enters.try_untracked(parent) { Some(d) => d; None => None }
-  let sm = size == ControlSize::ControlSm
-  let height = if sm { tw(9.0) } else { tw(10.0) }
-  let px = if sm { tw(3.0) } else { tw(3.5) }
-  let icon_side = tw(4.0)
-  let icon_room = if sm { tw(9.0) } else { tw(10.0) }
+  let m = size.metrics(flat=flat)
+  let height = if min_height > m.height { min_height } else { m.height }
+  let px = m.px
+  let py = if lines > 1 { tw(2.0) } else { m.py }
+  let corner = m.corner
+  let icon_side = m.icon_side
+  let icon_room = m.icon_room
+  let clean_text : signals::Ref[String] = signals::ref_new(signals::untracked(fn() { field.text() }))
+  let clean_sel : signals::Ref[(Int, Int)] = signals::ref_new(signals::untracked(fn() { field.selection() }))
   let typed : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let typed_ready : signals::Signal[Bool] = signals::signal(false)
   let _ = parent.box(fn(f : view::View) -> Unit {
+    f.reacts(
+      fn() {
+        let composing = field.composing()
+        let text = if composing { "" } else { field.text() }
+        (read_only() && !disabled(), composing, text)
+      },
+      fn(state : (Bool, Bool, String)) -> Unit {
+        if state.1 {
+          if state.0 {
+            let was = clean_text.v
+            let sel = clean_sel.v
+            field.set(was, caret=sel.1)
+            field.set_selection(sel.0, sel.1)
+          }
+        } else {
+          clean_text.v = state.2
+          clean_sel.v = signals::untracked(fn() { field.selection() })
+        }
+      },
+    )
     let writing = fn() {
       let _ = typed_ready.get()
       match typed.v {
@@ -68,7 +134,7 @@ pub fn input_node(
     .cursor(view::Live::By(fn() { Some(if disabled() { view::Cursor::NotAllowed } else { view::Cursor::IBeam }) }))
     face(
       f,
-      fn() { if flat { 0.0 } else { comma_tokens::radius_md } },
+      fn() { if flat { 0.0 } else { corner } },
       fn() { let c = colors(); if flat { 0L } else if disabled() { c.bg_disabled } else { c.bg_primary } },
       edge=fn() {
         let c = colors()
@@ -116,20 +182,35 @@ pub fn input_node(
       .shrink(view::Live::Is(1.0))
       .basis(view::Live::Is(Some(0.0)))
       .min_width(view::Live::Is(Some(0.0)))
-      .padding(view::Live::Is((pl, tw(2.0), pr, tw(2.0))))
+      .padding(view::Live::Is((pl, py, pr, py)))
       let t = ui::field(
         inner,
         field,
         placeholder=placeholder,
+        placeholder_by?=placeholder_by,
         label=label,
         min_lines=lines,
         max_lines=if lines > 1 { lines * 4 } else { 1 },
         enter_sends=lines == 1,
         secret=secret,
         max_length=match max_length { Some(n) => n; None => 0 },
-        edited=fn(s : String) { if !disabled() { edited(s) } },
+        edited=fn(s : String) { if !disabled() && !read_only() { edited(s) } },
+        edit=fn(e : ui::FieldEdit) {
+          if read_only() && !disabled() {
+            if e.now != e.was || e.removed_spans.length() > 0 || field.composing() {
+              field.set(e.was, caret=e.was_selection.1)
+              field.set_selection(e.was_selection.0, e.was_selection.1)
+            } else {
+              clean_text.v = e.now
+              clean_sel.v = signals::untracked(fn() { field.selection() })
+            }
+          } else if !field.composing() {
+            clean_text.v = e.now
+            clean_sel.v = signals::untracked(fn() { field.selection() })
+          }
+        },
         submitted=fn(s : String) {
-          if disabled() {
+          if disabled() || read_only() {
             return
           }
           match submitted {
@@ -157,7 +238,7 @@ pub fn input_node(
       typed.v = Some(t)
       typed_ready.set(true)
       if !secret {
-        field_edit_menu_on(t, field, disabled~)
+        field_edit_menu_on(t, field, disabled~, read_only~)
       }
     })
   })
@@ -249,7 +330,7 @@ fn edit_layer_of(v : view::View) -> Option[Layer] {
 /// or the menu key at its foot; each row as the field's own keys do it (Copy and Cut write the clipboard, Paste reads
 /// it), those it cannot do now off (Copy and Cut with nothing picked). In `layer`, else its window's
 /// (`edit_menus_in`); none there, no menu. `disabled`: none while it holds.
-pub fn field_edit_menu_on(f : view::View, field : ui::Field, layer? : Layer, disabled~ : () -> Bool = fn() { false }) -> Unit {
+pub fn field_edit_menu_on(f : view::View, field : ui::Field, layer? : Layer, disabled~ : () -> Bool = fn() { false }, read_only~ : () -> Bool = fn() { false }) -> Unit {
   let cm = ContextMenu::new()
   let made = signals::ref_new(false)
   let open_at = fn(x : Double, y : Double) {
@@ -265,18 +346,30 @@ pub fn field_edit_menu_on(f : view::View, field : ui::Field, layer? : Layer, dis
         Some(l) => {
           made.v = true
           context_menu_node(l, f, cm, fn() {
+            let ro = read_only()
             let can = field.edit_menu_actions()
             let words = (edit_words.v)()
+            let action_of = fn(id : String) {
+              if id == "copy" { ui::EditAction::Copy } else if id == "cut" { ui::EditAction::Cut } else if id == "paste" { ui::EditAction::Paste } else { ui::EditAction::SelectAll }
+            }
             let act = fn(id : String) {
-              let a = if id == "copy" { ui::EditAction::Copy } else if id == "cut" { ui::EditAction::Cut } else if id == "paste" { ui::EditAction::Paste } else { ui::EditAction::SelectAll }
+              let a = action_of(id)
+              if ro && (a == ui::EditAction::Cut || a == ui::EditAction::Paste) {
+                return
+              }
               cm.close()
               field.focus()
               field.perform_edit_action(a)
             }
-            text_edit_menu_entries(act, copy=words[0], paste=words[1], cut=words[2], select_all=words[3], disabled=fn(id : String) {
-              let a = if id == "copy" { ui::EditAction::Copy } else if id == "cut" { ui::EditAction::Cut } else if id == "paste" { ui::EditAction::Paste } else { ui::EditAction::SelectAll }
-              !can.contains(a)
-            })
+            let is_off = fn(id : String) { !can.contains(action_of(id)) }
+            if ro {
+              [
+                preset_row("copy", words[0], act, is_off),
+                preset_row("select-all", words[3], act, is_off, divided=true),
+              ]
+            } else {
+              text_edit_menu_entries(act, copy=words[0], paste=words[1], cut=words[2], select_all=words[3], disabled=is_off)
+            }
           }, label=(edit_words.v)()[4])
         }
         None => return

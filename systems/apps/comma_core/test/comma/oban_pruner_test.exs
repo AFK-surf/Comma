@@ -67,6 +67,71 @@ defmodule Comma.ObanPrunerTest do
     assert Repo.aggregate(Oban.Job, :count) >= @fresh
   end
 
+  test "an incomplete unique check over a day of finished jobs uses the partial inserted_at index" do
+    now = SystemsClock.utc_now()
+    young = now |> DateTime.add(-3_600) |> DateTime.to_naive()
+    older = now |> DateTime.add(-1_800) |> DateTime.to_naive()
+
+    Repo.query!(
+      """
+      INSERT INTO public.oban_jobs
+        (state, queue, worker, args, attempt, max_attempts, inserted_at, scheduled_at,
+         attempted_at, completed_at)
+      SELECT 'completed', 'comma_notifications', 'Comma.Workers.NativePush',
+             jsonb_build_object(
+               'target_id', 't-' || (n % 100),
+               'mode', 'task',
+               'conversation_id', 'c-' || (n % 10),
+               'successor', false
+             ),
+             1, 3, $1::timestamp, $1::timestamp, $1::timestamp, $1::timestamp
+      FROM generate_series(1, $2) AS n
+      """,
+      [young, @fresh]
+    )
+
+    Repo.query!(
+      """
+      INSERT INTO public.oban_jobs
+        (state, queue, worker, args, attempt, max_attempts, inserted_at, scheduled_at)
+      SELECT 'scheduled', 'comma_notifications', 'Comma.Workers.NativePush',
+             jsonb_build_object('target_id', 's-' || n, 'mode', 'task', 'conversation_id', 'c-s'),
+             0, 3, $1::timestamp - make_interval(secs => n), $1::timestamp + interval '1 hour'
+      FROM generate_series(1, 5_000) AS n
+      """,
+      [older]
+    )
+
+    Repo.query!("ANALYZE public.oban_jobs")
+    states = Oban.Job.unique_states(:incomplete) |> Enum.map(&to_string/1)
+    since = now |> DateTime.add(-60, :second) |> DateTime.to_naive()
+
+    args = %{
+      "target_id" => "t-42",
+      "mode" => "task",
+      "conversation_id" => "c-2",
+      "successor" => false
+    }
+
+    unique_query =
+      import_query(states, since, args)
+
+    plan = explain_json(unique_query)
+    assert plan =~ "oban_jobs_incomplete_inserted_at_index"
+    refute plan =~ "oban_jobs_args_index"
+    refute plan =~ "Seq Scan"
+
+    scans = table_scans()
+
+    {:ok, %Oban.Job{conflict?: false}} =
+      Oban.insert(Comma.Oban, Comma.Workers.NativePush.new(args))
+
+    {:ok, %Oban.Job{conflict?: true}} =
+      Oban.insert(Comma.Oban, Comma.Workers.NativePush.new(args))
+
+    assert table_scans() == scans
+  end
+
   # Sequential reads of public.oban_jobs in this test's transaction.
   defp table_scans do
     %{rows: [[scans]]} =
@@ -76,5 +141,25 @@ defmodule Comma.ObanPrunerTest do
       """)
 
     scans
+  end
+
+  defp import_query(states, since, args) do
+    import Ecto.Query
+
+    from(j in Oban.Job,
+      where:
+        j.state in ^states and j.inserted_at >= ^since and
+          fragment("? @> ?", j.args, ^args) and true,
+      limit: 1
+    )
+  end
+
+  defp explain_json(query) do
+    {sql, params} = Repo.to_sql(:all, query)
+
+    %{rows: [[plan]]} =
+      Repo.query!("EXPLAIN (FORMAT JSON) " <> sql, params, prepare: :unnamed)
+
+    Jason.encode!(plan)
   end
 end

@@ -192,13 +192,21 @@ defmodule SalixIM.PhotonIMessage do
          "data" => %{"object" => %{"platform" => "imessage", "id" => id} = message}
        }}
       when is_binary(id) ->
+        failure = if is_map(message["failure"]), do: message["failure"], else: %{}
+        failure_title = bounded_failure_text(failure["title"])
+        failure_detail = bounded_failure_text(failure["detail"])
+
         {:failed,
          %{
            message_id: id,
            space_id: get_in(message, ["space", "id"]),
            content_type: get_in(message, ["content", "type"]),
-           failure_code: get_in(message, ["failure", "code"]),
-           failure_message: get_in(message, ["failure", "message"]),
+           failure_code: failure["code"],
+           failure_status: failure["status"],
+           failure_title: failure_title,
+           failure_detail: failure_detail,
+           failure_message:
+             failure_detail || failure_title || bounded_failure_text(failure["message"]),
            message_transport: message_transport(message)
          }}
 
@@ -208,6 +216,15 @@ defmodule SalixIM.PhotonIMessage do
   end
 
   def webhook_event(_raw_body), do: :ignore
+
+  defp bounded_failure_text(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> String.slice(trimmed, 0, 240)
+    end
+  end
+
+  defp bounded_failure_text(_value), do: nil
 
   @doc "The received Message a verified webhook body carries, or nil."
   def webhook_message(raw_body) when is_binary(raw_body) do
@@ -1449,6 +1466,24 @@ defmodule SalixIM.PhotonIMessage do
         "Do not retry the reaction or reconnect. You can send an ordinary text answer.",
       problem
     )
+  end
+
+  # A 2xx replay can return a Message that already settled as failed.
+  defp sent({:ok, %{"id" => id, "status" => "failed"} = message})
+       when is_binary(id) and id != "" do
+    problem = if is_map(message["failure"]), do: message["failure"], else: %{}
+    status = problem["status"]
+
+    if is_integer(status) and status in 400..499 and status != 408 do
+      rejected(
+        "imessage_send_rejected",
+        "Photon refused this iMessage send (#{problem["code"] || status}). Nothing was sent. " <>
+          "Do not retry the same send. Check the provider reason before changing the connection.",
+        problem
+      )
+    else
+      unknown({:error, {:photon, status || :failed, problem}})
+    end
   end
 
   # A clear 4xx means Photon refused the request before acceptance.

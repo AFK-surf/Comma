@@ -4,8 +4,8 @@
 #   PIONC=<pionc2> [PION_QBE=… PION_RT_LIB=…] [INVAR_DIR=<invar checkout at the pin>] \
 #     clients/pion/packages/comma_web/scripts/build-web.sh <out_dir> [--channel staging|prod|dev] [--serve <port>] [--no-compress-report]
 #
-# Invar's own web build (`scripts/invar web build`, release: pionc --release --target wasm32 with wasm-opt -Oz, every
-# Wasm import checked against the JS runtime, the JS glue minified when esbuild is on PATH) makes comma_web.wasm and
+# Invar's own web build (`scripts/invar web build`, release: pionc --release --target wasm32 with optional wasm-opt -Oz, every
+# Wasm import checked against the JS runtime, the JS glue minified with an explicit esbuild) makes comma_web.wasm and
 # copies Invar's host (host.js, host_webgpu.js, pion_host_bridge.mjs, pion_wasm_rt_web.min.mjs) and its licences. Then this script puts
 # in Comma's pages (web/index.html, web/task-panel.html), JS bridges, faces (Inter, Geist Mono: WOFF2, OFL), brand
 # favicon, pdfjs-dist, and web-mesh wasm32, and prints each file's size raw, gzip -9 and brotli -q 11.
@@ -102,6 +102,11 @@ if [ "$have" != "$rev" ]; then
   echo "INVAR_DIR is at $have, clients/pion pins $rev" >&2
   exit 1
 fi
+
+# Only use optimizers the caller selects. Invar and pionc otherwise search PATH
+# and the user's MoonBit installation, even for a release build.
+if [ -z "${PION_WASM_OPT:-}" ]; then export PION_NO_WASM_OPT=1; fi
+if [ -z "${INVAR_ESBUILD:-}" ]; then export INVAR_WEB_JS_MINIFY=0; fi
 
 # The wasm, Invar's host and its licences.
 python3 "$invar/scripts/invar" web build --pkg "$pkg" --out "$out" --release --title Comma --json > "$out/.invar-web-build.json" || {

@@ -21,7 +21,7 @@ An Agent holds `model` or follows its role's Platform Model tier; an unset tier 
 
 ## Free Comma Router models
 
-Comma Admin Billing holds a database list of at most 100 provider/SKU pairs (empty by default; saves need confirmation, reason, and audit; no file or env configuration). A matching Router main-model call needs no credit balance, ignores the spend cap, and records `charge_status = free_router_model`. Workers, tools, compute, and storage keep their rules. List changes affect later admissions only.
+Comma Admin Billing holds a database list of at most 100 provider/SKU pairs (empty by default; saves need confirmation, reason, and audit; no file or env configuration). A matching Router main-model or `comma_proactive` judgment call (admitted by the hosted model policy, with no explicit settlement, on an active non-metered-IM-guest Workspace) needs no credit balance, ignores the spend cap, and records `charge_status = free_router_model`. Workers, tools, compute, and storage keep their rules. List changes affect later admissions only.
 
 ## Hosted model allowance
 

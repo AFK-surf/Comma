@@ -1817,7 +1817,8 @@ defmodule SalixIM.ConversationDelivery do
        when is_binary(reply_id) do
     if match?({:ok, _}, SalixIM.TaskMessageText.plain_text(content)) do
       "- If you can send this complete Worker message as written to the original Comma chat, set task_message_text.message_id to " <>
-        id <> " and set task_message_text.insert_at to the number of content blocks before it."
+        id <>
+        " and set task_message_text.insert_at to a content block index from 0 to length(content) (not a character offset)."
     end
   end
 

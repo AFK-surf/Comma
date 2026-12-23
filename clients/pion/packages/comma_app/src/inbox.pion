@@ -576,7 +576,7 @@ fn filter_option_look(r : view::View, it : headless::MenuItem, o : FilterOption)
     })
   })
   let _ = r.box(fn(n : view::View) -> Unit {
-    let _ = n.shrink(view::Live::Is(0.0)).words(view::Live::Is(count_words("inbox_filter_notification_count", o.count)), look=comma_ui::words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+    let _ = n.shrink(view::Live::Is(0.0)).words(view::Live::Is(count_words("inbox_filter_notification_count", o.count)), look=comma_ui::words_in(comma_tokens::type_mini, tabular=true)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
   })
 }
 
@@ -662,15 +662,13 @@ fn inbox_filter_menu(
   }
   let h = f.layer.holder(filt)
   // (its panels close with it, however it closes)
-  let subs : Array[signals::Signal[Bool]] = []
+  let subs : Array[comma_ui::SubmenuGroup] = []
   let unreg = register_menu(fn() { open.get() }, close)
   let _ = h.owns(unreg)
   h.reacts(fn() { open.get() }, fn(o : Bool) {
     on_menu_open(o)
     if !o {
-      for sb in subs {
-        sb.set(false)
-      }
+      comma_ui::close_submenus(subs)
     }
   }, at_start=false)
   comma_ui::escape_closes(h, fn() { open.get() }, close)
@@ -682,23 +680,20 @@ fn inbox_filter_menu(
     filter_surface(p, e)
     subs.clear()
     let _ = headless::menu(p, in_node=true, label=fn() { msg("inbox_filters_actions") }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+      let level = comma_ui::SubmenuGroup::new(p, subs)
       for x in signals::untracked(fn() { inbox_filter_sections(m) }) {
         let sec = x
-        let sub_open : signals::Signal[Bool] = signals::signal(false)
-        subs.push(sub_open)
-        let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::set_submenu_open(subs, sub_open, v) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+        let entry = level.entry()
         let _ = p.box(fn(g : view::View) -> Unit {
           let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
-          let trigger = menu.sub_trigger(g, sub, fn() { sec.label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-            comma_ui::menu_row_look(r, it, comma_ui::menu_item(sec.label, fn() { () }, icon=ic(sec.icon)), chevron=true)
+          let trigger = menu.sub_trigger(g, entry.sub, fn() { sec.label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
+            comma_ui::menu_row_look(r, it, comma_ui::menu_item(sec.label, fn() { () }, icon=ic(sec.icon)), chevron=true, group=level, entry=entry)
           })
-          let sh = f.layer.holder(trigger)
-          comma_ui::show_submenu(sh, subs, sub_open, fn(sp : view::View) -> Unit {
-            let se = comma_ui::opening(sp, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+          entry.panel(f.layer, trigger, fn(sp : view::View, se : comma_ui::Eased) -> Unit {
             let _ = sp.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=0.0)
             let _ = sp.width(view::Live::Is(Some(comma_ui::tw(72.0))))
             filter_surface(sp, se)
-            filter_options_panel(sp, sub, m, sec)
+            filter_options_panel(sp, entry.sub, m, sec)
           })
         })
       }
@@ -1545,7 +1540,7 @@ pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int)
           let a = text::plain("\{i}")
           let b = text::plain(" / \{total}")
           [text::Run::{ ..a, color: comma_ui::colors().text_secondary }, b]
-        }), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+        }), look=comma_ui::words_in(comma_tokens::type_small, tabular=true)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
       })
       let _ = s.box(fn(pill : view::View) -> Unit {
         let _ = pill.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0))

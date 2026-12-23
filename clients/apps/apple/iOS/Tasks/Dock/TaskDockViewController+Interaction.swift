@@ -8,8 +8,22 @@ extension TaskDockViewController {
     /// The strip-above-the-sheet tap only sees touches outside the panel, so it never competes with the
     /// header's buttons or the card's own controls.
     func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard recognizer === outsideTap else { return true }
-        return state.detailsOpen && !panel.frame.contains(touch.location(in: view))
+        if recognizer === outsideTap {
+            return state.detailsOpen && !panel.frame.contains(touch.location(in: view))
+        }
+        if recognizer === panGesture, recognizer.state == .possible {
+            let activeFirstTouch: Bool
+            if let existing = panStartTouch {
+                activeFirstTouch = existing.phase == .began || existing.phase == .moved || existing.phase == .stationary
+            } else {
+                activeFirstTouch = false
+            }
+            if !activeFirstTouch {
+                panStartTouch = touch
+                panStartLocation = touch.location(in: panel)
+            }
+        }
+        return true
     }
 
     func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
@@ -17,10 +31,16 @@ extension TaskDockViewController {
         // The open details own every touch until they close.
         if state.detailsOpen { return false }
         // The grabber and header own the drag; the transcript keeps its own scrolling.
+        // Use the touch-down origin rather than the post-movement location so a fast downward
+        // flick from the status subtitle still begins inside the header band.
         let location = pan.location(in: panel)
+        let translation = pan.translation(in: panel)
+        let origin = (pan === panGesture ? panStartLocation : nil)
+            ?? CGPoint(x: location.x - translation.x, y: location.y - translation.y)
         let velocity = pan.velocity(in: panel)
-        if progress > 0.5, case .leading(let width, _) = placement, location.x > width { return false }
-        return (location.y <= Self.barHeight || (placement.isLeading && progress <= 0.5)) && (placement.isLeading
+        if progress > 0.5, case .leading(let width, _) = placement, origin.x > width { return false }
+        let headerLimit = Self.barHeight + (placement.isLeading ? state.topInset : 0)
+        return (origin.y <= headerLimit || (placement.isLeading && progress <= 0.5)) && (placement.isLeading
             ? abs(velocity.x) >= abs(velocity.y) : abs(velocity.y) >= abs(velocity.x))
     }
 
@@ -46,6 +66,8 @@ extension TaskDockViewController {
             // Rubber-band past either end, like a sheet at its detent limits.
             apply(raw > 1 ? 1 + (raw - 1) * 0.12 : raw < 0 ? raw * 0.12 : raw)
         case .ended, .cancelled, .failed:
+            panStartTouch = nil
+            panStartLocation = nil
             let velocity = openingComponent(pan.velocity(in: view)) / travel
             // Where a flick would carry the sheet, with UIScrollView's normal deceleration rate, as the
             // router chat decides; the spring then carries on at the finger's speed.
@@ -170,6 +192,11 @@ extension TaskDockViewController {
         dismissing = false
         settled = false
         panel.alpha = 1
+        shadow.alpha = 1
+        if browserResizeDeferred {
+            browserResizeDeferred = false
+            resizeForBrowser()
+        }
     }
 
     private func settle() {
@@ -193,14 +220,20 @@ extension TaskDockViewController {
 extension TaskDockViewController {
     func updateInsets() {
         if state.browserInline != placement.isLeading { state.browserInline = placement.isLeading }
-        let trailingInset = view.window?.safeAreaInsets.right ?? view.safeAreaInsets.right
-        if state.browserTrailingInset != trailingInset { state.browserTrailingInset = trailingInset }
+        let browserInsets = Self.resolveBrowserSideInsets(
+            safeInsets: safeInsets,
+            layoutDirection: view.effectiveUserInterfaceLayoutDirection
+        )
+        if state.browserLeadingInset != browserInsets.leading { state.browserLeadingInset = browserInsets.leading }
+        if state.browserTrailingInset != browserInsets.trailing { state.browserTrailingInset = browserInsets.trailing }
         let topInset = placement.isLeading ? (view.window?.safeAreaInsets.top ?? view.safeAreaInsets.top) : 0
         if state.topInset != topInset { state.topInset = topInset }
         let inset = max(keyboardOverlap, safeBottom)
         if state.bottomInset != inset { state.bottomInset = inset }
         if state.keyboardOverlap != keyboardOverlap { state.keyboardOverlap = keyboardOverlap }
-        if state.sideInset != safeSides { state.sideInset = safeSides }
+        let sideInsets = safeSideInsets
+        if state.leadingInset != sideInsets.leading { state.leadingInset = sideInsets.leading }
+        if state.trailingInset != sideInsets.trailing { state.trailingInset = sideInsets.trailing }
         let actionsByComposer = usesVerticalBar && !placement.isLeading
         if state.actionsByComposer != actionsByComposer { state.actionsByComposer = actionsByComposer }
     }

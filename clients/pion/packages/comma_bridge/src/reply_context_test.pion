@@ -1,0 +1,11 @@
+import "comma_app_state"
+
+test "reply context without a Home conversation or an open task releases the loading state" {
+  let (_, _, b) = ctw_rig()
+  let mut seq = 0
+  for thread in ["home", "home", "closed-task"] {
+    seq += 1
+    b.more_effect(comma_app_state::MoreCmd::MessageContext(thread, "old"))
+    debug_assert(b.model.change_of("reply-context:" + thread) == "failed:" + seq.to_string() + ":old", "unavailable context is retryable")
+  }
+}

@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Per-identity input durability under response loss, retries and movement.*)
 (* PgSpec maps InternalSessionStore.PG: lock_agent holds the Agent row     *)
-(* FOR SHARE through the Session write. Takeover needs a conflicting lock.*)
+(* FOR KEY SHARE through the Session write. Takeover needs FOR UPDATE.   *)
 (* PgStageCommit checks current authority in the same atomic transition   *)
 (* as inputs, dedupe and source progress. FenceRead is only an early      *)
 (* routing observation. RpcDeliver_Safety also checks NoStaleCommit.      *)

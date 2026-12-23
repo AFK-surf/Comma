@@ -1,6 +1,8 @@
 defmodule Comma.AuthChallenges do
   @moduledoc "Passwordless email login challenges for Comma users."
 
+  require Logger
+
   alias Comma.Accounts
   alias Comma.Accounts.Email
   alias Comma.Auth.{Abuse, Registration}
@@ -461,10 +463,23 @@ defmodule Comma.AuthChallenges do
     case observe(:redis_challenge, fn ->
            store().reserve(challenge, ttl_seconds(), request_limit_options(ip_fingerprint))
          end) do
-      :ok -> :ok
-      {:error, :rate_limited, _retry_after} = error -> error
-      {:error, :provider_unavailable, _retry_after} = error -> error
-      {:error, _internal_reason} -> {:error, :auth_unavailable}
+      :ok ->
+        :ok
+
+      {:error, :rate_limited, _retry_after} = error ->
+        error
+
+      {:error, :provider_unavailable, _retry_after} = error ->
+        Logger.warning("Email delivery blocked by open circuit",
+          event: :email_delivery_failed,
+          operation: :login_code,
+          outcome: :circuit_open
+        )
+
+        error
+
+      {:error, _internal_reason} ->
+        {:error, :auth_unavailable}
     end
   end
 

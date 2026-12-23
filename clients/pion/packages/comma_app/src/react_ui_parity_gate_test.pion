@@ -127,15 +127,15 @@ test "parity gate: Home's task panel sits 8 over the composer, their left edges 
     let m = comma_app_state::AppModel::new(chat~)
     let t = gate_page(m)
     let (px, py, _pw, ph) = gate_rect(t, view::Role::Group, msg("chat_task_panel_label"))
-    // (the composer's shell: 38 high, its add button 30 across in its middle, `px-xs`)
+    // (the composer's shell: 37 high at 2x, its add button 30 across in its middle, `px-xs` inside a 0.5px border)
     let (ax, ay, _aw, ah) = gate_rect(t, view::Role::Button, msg("ui_ai_add_attachment"))
-    let shell_top = ay - (38.0 - ah) / 2.0
-    let shell_left = ax - comma_tokens::space_xs - comma_tokens::border_width_default
+    let shell_top = ay - (37.0 - ah) / 2.0
+    let shell_left = ax - comma_tokens::space_xs - comma_tokens::border_width_0_5
     let gap = shell_top - (py + ph)
     debug_assert(gap >= 6.0 && gap <= 10.0, "the task panel's foot to the composer's top: \{gap} (React: 8, margin-block-end md), chat of \{chat.length()}")
     debug_assert((px - shell_left).abs() < 0.5, "the panel and the composer start at one left edge: \{px} vs \{shell_left}")
-    // (2-column Home at 1440px without permanently docked right deck rail: panel 558, Add attachment 563)
-    debug_assert(px == 558.0 && ax == 563.0, "2-column Home left edges: panel \{px} (558), Add attachment \{ax} (563)")
+    // (2-column Home at 1440px without permanently docked right deck rail: panel 558, Add attachment 562.5 at 2x)
+    debug_assert(px == 558.0 && ax == 562.5, "2-column Home left edges: panel \{px} (558), Add attachment \{ax} (562.5)")
     t.dispose()
   }
 }
@@ -562,7 +562,7 @@ test "parity gate: ChatTaskPanel running popover has header + close X, survives 
   t.dispose()
 }
 
-test "parity gate: Settings Team Members search input is 36px (ControlSm), window gutter is 4px, and web sign-in shows 64x64 app icon" {
+test "parity gate: Settings Team Members search input is 28px (ControlSm), window gutter is 4px, and web sign-in shows 64x64 app icon" {
   let m = comma_app_state::AppModel::new(tasks=[])
   // (4px window gutter on right and bottom of `.comma-content` panel in a 1440x900 window: right=1436, bottom=896)
   let ht = gate_page(m)
@@ -581,7 +581,7 @@ test "parity gate: Settings Team Members search input is 36px (ControlSm), windo
   let t = gate_page(m)
   gate_more(m, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team", name: "Acme Studio", slug: "acme", role: "owner", can_manage: true, member_count: 1, seat_limit: 10 }))
   t.run_for(400.0)
-  // (TeamSettingsMembersTab.tsx: InputField `fieldSize="sm"` -> min-h-9 = 36px; outer box wraps the text field)
+  // (Pion uses the compact 28/32px control ladder requested by Zanwei; Electron InputBase.tsx remains min-h-9/min-h-10)
   let (sx, sy, _sw, sh) = gate_rect(t, view::Role::TextField, msg("team_settings_member_search"))
   let mut search_box_h = 0.0
   for b in t.boxes_held() {
@@ -589,7 +589,7 @@ test "parity gate: Settings Team Members search input is 36px (ControlSm), windo
       search_box_h = b.h
     }
   }
-  debug_assert((search_box_h - 36.0).abs() < 0.5, "Members search input is 36px (ControlSm): \{search_box_h}")
+  debug_assert((search_box_h - 28.0).abs() < 0.5, "Members search input is 28px (ControlSm): \{search_box_h}")
   t.dispose()
   // (01-login-web: 64x64 rounded app icon; channel-specific prod/staging/dev icon registration via MoreFeed::Channel)
   let lm = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)

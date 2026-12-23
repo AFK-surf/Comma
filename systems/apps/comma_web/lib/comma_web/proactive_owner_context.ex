@@ -26,6 +26,22 @@ defmodule CommaWeb.ProactiveOwnerContext do
 
   @max_standing_memory_items 24
   @max_standing_memory_bytes 2_048
+  @max_desktop_focus_items 8
+  @max_desktop_focus_bytes 1_200
+  @desktop_focus_accepted_window_ms 72 * 3_600_000
+  @desktop_focus_dismissed_window_ms 24 * 3_600_000
+  @desktop_focus_title_max_bytes 120
+  @desktop_focus_url_max_bytes 512
+  @desktop_focus_remote_anchors ~w(slack github github_run linear feishu lark gmail outlook)
+  @desktop_focus_https_re ~r/https:\/\/[A-Za-z0-9._~:\/?#\[\]@!$&'()*+,;=%-]+/i
+  @desktop_focus_any_scheme_re ~r/[A-Za-z][A-Za-z0-9+.-]{1,20}:\/\//
+  @desktop_focus_bare_uri_re ~r/(?<![A-Za-z0-9+.-])(?:mailto|file|javascript|data|blob|about|tel|urn|view-source|chrome|edge|sms|facetime|itms|vscode|cursor|obsidian):[^\s]/iu
+  @desktop_focus_tilde_path_re ~r/(?<![A-Za-z0-9._-])~\/[^\s]*/u
+  @desktop_focus_win_path_re ~r/(?<![A-Za-z0-9._-])[A-Za-z]:[\\\/][^\s]*/u
+  @desktop_focus_unc_path_re ~r/(?<![A-Za-z0-9._-])\\\\[^\s\\]+\\[^\s]*/u
+  @desktop_focus_unix_root_path_re ~r/(?<![A-Za-z0-9._-])\/(?:Users|home|tmp|var|etc|opt|private|Volumes|data|root|mnt|srv|proc|sys|dev|Library|Applications|System|Desktop|Documents|Downloads)(?:\/|\b)/iu
+  @desktop_focus_unix_multi_path_re ~r/(?<![A-Za-z0-9._-])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]+/u
+  @desktop_focus_url_ws_ctrl_re ~r/[\s\x00-\x1F\x7F]/u
   @max_tr_background_bytes 1_600
   @max_tr_portrait_bytes 760
   @max_tr_standing_memory_bytes 760
@@ -64,6 +80,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
             active_home_keys: MapSet.new(),
             statements: [],
             standing_memory: [],
+            desktop_focus: [],
             notebook: nil,
             worker_anchors: MapSet.new(),
             github_anchors: MapSet.new(),
@@ -85,6 +102,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
           active_home_keys: MapSet.t(),
           statements: [map()],
           standing_memory: [map()],
+          desktop_focus: [map()],
           notebook: String.t() | nil,
           worker_anchors: MapSet.t(),
           github_anchors: MapSet.t(),
@@ -96,17 +114,21 @@ defmodule CommaWeb.ProactiveOwnerContext do
             optional(:memory) => source_status(),
             optional(:pool) => source_status(),
             optional(:station_tasks) => source_status(),
-            optional(:standing_memory) => source_status()
+            optional(:standing_memory) => source_status(),
+            optional(:desktop_focus) => source_status()
           }
         }
 
   @doc "Loads all read-only owner context for one screening pass."
-  @spec load(map(), map(), String.t(), map(), map(), DateTime.t()) :: t()
-  def load(workspace, ctx, home, profile, conversation, %DateTime{} = at) do
+  @spec load(map(), map(), String.t(), map(), map(), DateTime.t(), keyword()) :: t()
+  def load(workspace, ctx, home, profile, conversation, %DateTime{} = at, opts \\ []) do
     personal? = ProactiveOwner.single_owner_workspace?(workspace, profile.user_id)
     known = ProactiveCheck.matters(conversation, profile.user_id, at)
     active_home_keys = active_home_notify_keys(conversation, profile.user_id)
     statements = MemberPortrait.statements(workspace)
+
+    {desktop_focus, desktop_focus_status} =
+      load_desktop_focus(workspace, profile.user_id, conversation, profile, at, opts)
 
     notebook =
       ProactiveNotebook.context(workspace, profile.user_id, ctx.agent_id, %{
@@ -114,7 +136,8 @@ defmodule CommaWeb.ProactiveOwnerContext do
         home: home,
         conversation: conversation,
         profile: profile,
-        portrait: statements
+        portrait: statements,
+        desktop_focus: desktop_focus
       })
 
     worker_anchors = ProactiveCheck.active_worker_anchors(ctx.group_id)
@@ -138,7 +161,8 @@ defmodule CommaWeb.ProactiveOwnerContext do
       memory: Map.get(research_snapshot, :memory_docs_status, :skipped),
       pool: Map.get(research_snapshot, :pool_docs_status, {:ok, 0}),
       station_tasks: Map.get(research_snapshot, :station_docs_status, :skipped),
-      standing_memory: standing_memory_status
+      standing_memory: standing_memory_status,
+      desktop_focus: desktop_focus_status
     }
 
     degraded =
@@ -162,6 +186,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       active_home_keys: active_home_keys,
       statements: statements,
       standing_memory: standing_memory,
+      desktop_focus: desktop_focus,
       notebook: notebook,
       worker_anchors: worker_anchors,
       github_anchors: github_anchors,
@@ -182,6 +207,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       locale: resolve_home_locale(owner_ctx.group_id, owner_ctx.home, history, owner_ctx.locale),
       statements: owner_ctx.statements,
       standing_memory: owner_ctx.standing_memory,
+      desktop_focus: owner_ctx.desktop_focus,
       known: owner_ctx.known,
       active_home_keys: owner_ctx.active_home_keys,
       notebook: owner_ctx.notebook,
@@ -651,6 +677,673 @@ defmodule CommaWeb.ProactiveOwnerContext do
     _ -> {[], {:error, :standing_memory_unavailable}}
   catch
     :exit, _ -> {[], {:error, :standing_memory_unavailable}}
+  end
+
+  @doc """
+  Read-only projection of the owner's recent desktop collaboration focus
+  (active remote drafts, 72h accepted desktop tasks, and 24h explicit
+  dismissals) for cloud screening and `/Comma/Notebook.md`.
+
+  Strictly fail-closed on multi-member workspaces, missing profiles, or DB
+  errors, and excludes local notes (`desktop_note`), `notion`, `drive`,
+  non-`https://` URLs, revoked sources/toolkits, muted scopes, draft bodies,
+  and artifact bytes.
+  """
+  @spec desktop_focus(map(), String.t(), map(), map() | nil, DateTime.t(), keyword()) :: [map()]
+  def desktop_focus(
+        workspace,
+        owner,
+        conversation,
+        profile,
+        at \\ SystemsClock.utc_now(),
+        opts \\ []
+      ) do
+    {entries, _status} = load_desktop_focus(workspace, owner, conversation, profile, at, opts)
+    entries
+  end
+
+  @doc false
+  def project_desktop_focus(
+        tr_entries,
+        readable_drafts,
+        owner,
+        profile,
+        conversation,
+        at,
+        opts \\ []
+      )
+
+  def project_desktop_focus(
+        tr_entries,
+        readable_drafts,
+        owner,
+        profile,
+        conversation,
+        %DateTime{} = at,
+        opts
+      )
+      when is_map(tr_entries) and is_list(readable_drafts) and is_binary(owner) and
+             is_map(profile) and is_map(conversation) and is_list(opts) do
+    statuses_filter = normalize_desktop_focus_statuses(opts)
+
+    if valid_desktop_focus_profile?(profile) and not empty_statuses_filter?(statuses_filter) do
+      now_ms = DateTime.to_unix(at, :millisecond)
+      max_items = positive_int_opt(opts, :max_items, @max_desktop_focus_items)
+      max_bytes = positive_int_opt(opts, :max_bytes, @max_desktop_focus_bytes)
+
+      enabled_sources_by_id =
+        case Keyword.fetch(opts, :enabled_source_subjects) do
+          {:ok, map} when is_map(map) ->
+            map
+
+          _ ->
+            case Keyword.get(opts, :workspace) do
+              ws when is_map(ws) ->
+                resolve_enabled_source_subjects(ws, owner, profile, opts)
+
+              _ ->
+                profile_inline_source_subjects(profile)
+            end
+        end
+
+      enabled_toolkits =
+        enabled_sources_by_id
+        |> Map.values()
+        |> Enum.map(&elem(&1, 0))
+        |> MapSet.new()
+
+      scope_rules = SalixIM.MailInteraction.active_scope_rules(conversation, owner, now_ms)
+
+      drafts_by_id =
+        Enum.reduce(readable_drafts, %{}, fn row, acc ->
+          if is_map(row) and is_binary(Map.get(row, :id)),
+            do: Map.put(acc, row.id, row),
+            else: acc
+        end)
+
+      tr_entries
+      |> Enum.reduce([], fn {key, entry}, acc ->
+        case project_desktop_focus_entry(
+               key,
+               entry,
+               drafts_by_id,
+               owner,
+               enabled_toolkits,
+               enabled_sources_by_id,
+               scope_rules,
+               now_ms
+             ) do
+          nil -> acc
+          projected -> [projected | acc]
+        end
+      end)
+      |> Enum.sort_by(fn {sort_ts_ms, key, _item} -> {-sort_ts_ms, key} end)
+      |> Enum.map(&elem(&1, 2))
+      |> filter_desktop_focus_statuses(statuses_filter)
+      |> Enum.take(max_items)
+      |> bound_json_bytes(max_bytes)
+    else
+      []
+    end
+  end
+
+  def project_desktop_focus(
+        _tr_entries,
+        _readable_drafts,
+        _owner,
+        _profile,
+        _conversation,
+        _at,
+        _opts
+      ),
+      do: []
+
+  defp load_desktop_focus(workspace, owner, conversation, profile, %DateTime{} = at, opts)
+       when is_map(workspace) and is_binary(owner) and is_map(conversation) and is_list(opts) do
+    if ProactiveOwner.single_owner_workspace?(workspace, owner) and
+         valid_desktop_focus_profile?(profile) do
+      list_readable_by_ids_fn =
+        Keyword.get(opts, :list_readable_by_ids_fn, &Comma.ProactiveDrafts.list_readable_by_ids/4)
+
+      try do
+        statuses_filter = normalize_desktop_focus_statuses(opts)
+        tr_entries = SalixIM.MailInteraction.tr_entries(conversation)
+
+        if not empty_statuses_filter?(statuses_filter) and
+             has_remote_desktop_focus_entries?(tr_entries, owner) do
+          now_ms = DateTime.to_unix(at, :millisecond)
+
+          enabled_sources_by_id =
+            resolve_enabled_source_subjects(workspace, owner, profile, opts)
+
+          enabled_toolkits =
+            enabled_sources_by_id
+            |> Map.values()
+            |> Enum.map(&elem(&1, 0))
+            |> MapSet.new()
+
+          scope_rules = SalixIM.MailInteraction.active_scope_rules(conversation, owner, now_ms)
+
+          candidate_draft_ids =
+            collect_candidate_draft_ids(
+              tr_entries,
+              owner,
+              enabled_toolkits,
+              scope_rules,
+              candidate_draft_mode(statuses_filter)
+            )
+
+          readable_drafts =
+            if candidate_draft_ids == [] do
+              []
+            else
+              list_readable_by_ids_fn.(owner, workspace["id"], candidate_draft_ids, at)
+            end
+
+          project_opts =
+            opts
+            |> Keyword.take([:statuses, :max_items, :max_bytes])
+            |> Keyword.put(:enabled_source_subjects, enabled_sources_by_id)
+
+          projected =
+            project_desktop_focus(
+              tr_entries,
+              readable_drafts,
+              owner,
+              profile,
+              conversation,
+              at,
+              project_opts
+            )
+
+          {projected, {:ok, length(projected)}}
+        else
+          {[], {:ok, 0}}
+        end
+      rescue
+        _ -> {[], {:error, :desktop_focus_unavailable}}
+      catch
+        :exit, _ -> {[], {:error, :desktop_focus_unavailable}}
+      end
+    else
+      {[], :skipped}
+    end
+  end
+
+  defp load_desktop_focus(_workspace, _owner, _conversation, _profile, _at, _opts),
+    do: {[], :skipped}
+
+  defp normalize_desktop_focus_statuses(opts) do
+    case Keyword.fetch(opts, :statuses) do
+      :error ->
+        :all
+
+      {:ok, nil} ->
+        :all
+
+      {:ok, statuses} when is_list(statuses) ->
+        {:only, statuses |> Enum.filter(&(is_binary(&1) and &1 != "")) |> MapSet.new()}
+
+      {:ok, _malformed} ->
+        {:only, MapSet.new()}
+    end
+  end
+
+  defp empty_statuses_filter?({:only, allowed}), do: MapSet.size(allowed) == 0
+  defp empty_statuses_filter?(_), do: false
+
+  defp filter_desktop_focus_statuses(items, :all), do: items
+
+  defp filter_desktop_focus_statuses(items, {:only, allowed}),
+    do: Enum.filter(items, &MapSet.member?(allowed, &1["status"]))
+
+  defp positive_int_opt(opts, key, default) do
+    case Keyword.get(opts, key) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> default
+    end
+  end
+
+  defp candidate_draft_mode(:all), do: :all
+
+  defp candidate_draft_mode({:only, allowed}) do
+    cond do
+      MapSet.member?(allowed, "draft_ready") -> :all
+      MapSet.member?(allowed, "draft_steered") -> :steered_only
+      true -> :none
+    end
+  end
+
+  defp has_remote_desktop_focus_entries?(tr_entries, owner) when is_map(tr_entries) do
+    Enum.any?(tr_entries, fn {_key, entry} ->
+      is_map(entry) and entry["owner_id"] == owner and
+        desktop_focus_anchor_type(get_in(entry, ["tr", "anchor"])) in @desktop_focus_remote_anchors
+    end)
+  end
+
+  defp collect_candidate_draft_ids(_tr_entries, _owner, _enabled_toolkits, _scope_rules, :none),
+    do: []
+
+  defp collect_candidate_draft_ids(tr_entries, owner, enabled_toolkits, scope_rules, draft_mode) do
+    tr_entries
+    |> Enum.reduce([], fn {_key, entry}, acc ->
+      with true <- is_map(entry) and entry["owner_id"] == owner,
+           anchor_type when anchor_type in @desktop_focus_remote_anchors <-
+             desktop_focus_anchor_type(get_in(entry, ["tr", "anchor"])),
+           toolkit = CommaWeb.ProactiveAnchorRead.toolkit(anchor_type),
+           true <- MapSet.member?(enabled_toolkits, toolkit),
+           url when is_binary(url) <- valid_desktop_focus_url(entry["source_url"]),
+           false <- desktop_focus_muted?(entry, scope_rules),
+           view = SalixIM.MailInteraction.tr_view(entry),
+           true <- not view["accepted"] and not view["dismissed"],
+           true <-
+             draft_mode == :all or is_integer(get_in(entry, ["tr", "draft", "steered_rev"])),
+           draft_id when is_binary(draft_id) and draft_id != "" <-
+             get_in(entry, ["tr", "draft", "draft_id"]) do
+        [draft_id | acc]
+      else
+        _ -> acc
+      end
+    end)
+    |> Enum.uniq()
+  end
+
+  defp valid_desktop_focus_profile?(profile) when is_map(profile) do
+    id = Map.get(profile, :id)
+    is_binary(id) and id != "" and is_list(Map.get(profile, :sources))
+  end
+
+  defp valid_desktop_focus_profile?(_profile), do: false
+
+  defp resolve_enabled_source_subjects(workspace, owner, profile, opts) do
+    resolver = Keyword.get(opts, :resolve_source_subject_fn, &default_resolve_source_subject/3)
+    allowed_ids = allowed_profile_source_ids(profile)
+
+    profile
+    |> Map.get(:sources, [])
+    |> List.wrap()
+    |> Enum.reduce(%{}, fn
+      %{"enabled" => true, "connectionId" => id} = src, acc when is_binary(id) and id != "" ->
+        tk = src["toolkit"] || src["appId"]
+
+        if is_binary(tk) and tk != "" and
+             (is_nil(allowed_ids) or MapSet.member?(allowed_ids, id)) do
+          case resolver.(workspace, owner, src) do
+            {:ok, subj} when is_binary(subj) and subj != "" ->
+              Map.put(acc, id, {tk, subj})
+
+            subj when is_binary(subj) and subj != "" ->
+              Map.put(acc, id, {tk, subj})
+
+            _ ->
+              acc
+          end
+        else
+          acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp default_resolve_source_subject(
+         workspace,
+         owner,
+         %{"kind" => "composio", "toolkit" => tk} = src
+       )
+       when is_binary(tk) and tk != "" do
+    with {:ok, identity} <-
+           CommaWeb.RecommendationComposioMemberSource.mail_identity(workspace, owner, src),
+         subj when is_binary(subj) and subj != "" <-
+           Comma.ProactiveRootIdentity.subject(tk, identity) do
+      {:ok, subj}
+    else
+      _ -> :error
+    end
+  end
+
+  defp default_resolve_source_subject(
+         workspace,
+         owner,
+         %{"kind" => "managed_oauth", "appId" => tk} = src
+       )
+       when is_binary(tk) and tk != "" do
+    with {:ok, identity} <- CommaWeb.RecommendationMemberIdentity.resolve(workspace, owner, src),
+         subj when is_binary(subj) and subj != "" <-
+           Comma.ProactiveRootIdentity.subject(tk, identity) do
+      {:ok, subj}
+    else
+      _ -> :error
+    end
+  end
+
+  defp default_resolve_source_subject(_workspace, _owner, _src), do: :error
+
+  defp profile_inline_source_subjects(profile) when is_map(profile) do
+    allowed_ids = allowed_profile_source_ids(profile)
+
+    profile
+    |> Map.get(:sources, [])
+    |> List.wrap()
+    |> Enum.reduce(%{}, fn
+      %{"enabled" => true, "connectionId" => id} = src, acc when is_binary(id) and id != "" ->
+        tk = src["toolkit"] || src["appId"]
+        subj = src["subject"] || src["account_subject"]
+
+        if is_binary(tk) and tk != "" and is_binary(subj) and subj != "" and
+             (is_nil(allowed_ids) or MapSet.member?(allowed_ids, id)) do
+          Map.put(acc, id, {tk, subj})
+        else
+          acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp allowed_profile_source_ids(%Comma.Data.RecommendationProfile{} = profile) do
+    profile |> MemberSourceItems.enabled_source_ids() |> MapSet.new()
+  end
+
+  defp allowed_profile_source_ids(_profile), do: nil
+
+  defp source_refs_authorized?(refs, root_toolkit, enabled_sources_by_id, incomplete? \\ false)
+
+  defp source_refs_authorized?(_refs, _root_toolkit, _enabled_sources_by_id, true), do: false
+
+  defp source_refs_authorized?(refs, root_toolkit, enabled_sources_by_id, false)
+       when is_list(refs) and refs != [] and is_binary(root_toolkit) do
+    all_valid? =
+      Enum.all?(refs, fn
+        %{"id" => id, "toolkit" => tk, "subject" => subj}
+        when is_binary(id) and is_binary(tk) and is_binary(subj) ->
+          id != "" and tk != "" and subj != "" and
+            id != "desktop_note" and tk != "desktop_note" and subj != "desktop_note" and
+            Map.get(enabled_sources_by_id, id) == {tk, subj}
+
+        _ ->
+          false
+      end)
+
+    all_valid? and Enum.any?(refs, &(&1["toolkit"] == root_toolkit))
+  end
+
+  defp source_refs_authorized?(_refs, _root_toolkit, _enabled_sources_by_id, _incomplete?),
+    do: false
+
+  defp project_desktop_focus_entry(
+         key,
+         entry,
+         drafts_by_id,
+         owner,
+         enabled_toolkits,
+         enabled_sources_by_id,
+         scope_rules,
+         now_ms
+       )
+       when is_binary(key) and is_map(entry) do
+    with true <- entry["owner_id"] == owner,
+         anchor_type when anchor_type in @desktop_focus_remote_anchors <-
+           desktop_focus_anchor_type(get_in(entry, ["tr", "anchor"])),
+         toolkit = CommaWeb.ProactiveAnchorRead.toolkit(anchor_type),
+         true <- MapSet.member?(enabled_toolkits, toolkit),
+         url when is_binary(url) <- valid_desktop_focus_url(entry["source_url"]),
+         false <- desktop_focus_muted?(entry, scope_rules),
+         {status, clean_title, ts_ms, kind} <-
+           classify_desktop_focus_state(
+             entry,
+             toolkit,
+             drafts_by_id,
+             enabled_sources_by_id,
+             now_ms
+           ) do
+      item =
+        %{
+          "status" => status,
+          "title" => clean_title,
+          "url" => url,
+          "toolkit" => toolkit,
+          "updatedAt" => ts_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+        }
+        |> then(fn map ->
+          if is_binary(kind) and kind != "", do: Map.put(map, "kind", kind), else: map
+        end)
+
+      {ts_ms, key, item}
+    else
+      _ -> nil
+    end
+  end
+
+  defp project_desktop_focus_entry(
+         _key,
+         _entry,
+         _drafts_by_id,
+         _owner,
+         _enabled_toolkits,
+         _enabled_sources_by_id,
+         _scope_rules,
+         _now_ms
+       ),
+       do: nil
+
+  defp desktop_focus_anchor_type(anchor) when is_binary(anchor) do
+    case String.split(anchor, ":", parts: 2) do
+      [type, rest] when rest != "" -> type
+      _ -> nil
+    end
+  end
+
+  defp desktop_focus_anchor_type(_anchor), do: nil
+
+  defp valid_desktop_focus_url(url) when is_binary(url) do
+    trimmed = String.trim(url)
+
+    cond do
+      trimmed == "" or byte_size(trimmed) > @desktop_focus_url_max_bytes ->
+        nil
+
+      Regex.match?(@desktop_focus_url_ws_ctrl_re, trimmed) ->
+        nil
+
+      true ->
+        case URI.parse(trimmed) do
+          %URI{scheme: "https", host: host, userinfo: nil}
+          when is_binary(host) and host != "" ->
+            trimmed
+
+          _ ->
+            nil
+        end
+    end
+  end
+
+  defp valid_desktop_focus_url(_url), do: nil
+
+  defp desktop_focus_muted?(entry, scope_rules)
+       when is_map(scope_rules) and map_size(scope_rules) > 0 do
+    case SalixIM.ProactiveScope.key_from_entry(entry) do
+      scope_key when is_binary(scope_key) ->
+        match?(%{"mode" => "muted"}, Map.get(scope_rules, scope_key))
+
+      _ ->
+        case get_in(entry, ["tr", "anchor"]) do
+          "feishu:oc_" <> rest when rest != "" ->
+            match?(%{"mode" => "muted"}, Map.get(scope_rules, "feishu_chat:oc_" <> rest))
+
+          "lark:oc_" <> rest when rest != "" ->
+            match?(%{"mode" => "muted"}, Map.get(scope_rules, "lark_chat:oc_" <> rest))
+
+          _ ->
+            false
+        end
+    end
+  end
+
+  defp desktop_focus_muted?(_entry, _scope_rules), do: false
+
+  defp classify_desktop_focus_state(
+         entry,
+         toolkit,
+         drafts_by_id,
+         enabled_sources_by_id,
+         now_ms
+       ) do
+    view = SalixIM.MailInteraction.tr_view(entry) || %{}
+    epoch = entry["message_id"]
+    tr = entry["tr"] || %{}
+    receipt = entry["acceptance_receipt"]
+
+    cond do
+      not view["accepted"] and not view["dismissed"] ->
+        classify_desktop_focus_draft(
+          entry,
+          tr,
+          epoch,
+          toolkit,
+          drafts_by_id,
+          enabled_sources_by_id,
+          now_ms
+        )
+
+      view["accepted"] == true and is_binary(entry["task_id"]) and
+        String.trim(entry["task_id"]) != "" and is_map(receipt) and
+        not is_nil(epoch) and receipt["intent_epoch"] == epoch and
+        is_integer(receipt["at"]) and now_ms - receipt["at"] >= 0 and
+        now_ms - receipt["at"] <= @desktop_focus_accepted_window_ms and
+          source_refs_authorized?(
+            tr["source_refs"],
+            toolkit,
+            enabled_sources_by_id,
+            tr["source_refs_incomplete"] == true
+          ) ->
+        with title when is_binary(title) <- clean_desktop_focus_title(entry["subject"]) do
+          {"accepted_task", title, receipt["at"], nil}
+        else
+          _ -> nil
+        end
+
+      not view["accepted"] and not is_nil(epoch) and tr["dismissed"] == epoch and
+        tr["saved"] != epoch and is_integer(entry["dismissed_at"]) and
+        now_ms - entry["dismissed_at"] >= 0 and
+        now_ms - entry["dismissed_at"] <= @desktop_focus_dismissed_window_ms and
+          source_refs_authorized?(
+            tr["source_refs"],
+            toolkit,
+            enabled_sources_by_id,
+            tr["source_refs_incomplete"] == true
+          ) ->
+        with title when is_binary(title) <- clean_desktop_focus_title(entry["subject"]) do
+          {"dismissed", title, entry["dismissed_at"], nil}
+        else
+          _ -> nil
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  defp classify_desktop_focus_draft(
+         entry,
+         tr,
+         epoch,
+         toolkit,
+         drafts_by_id,
+         enabled_sources_by_id,
+         now_ms
+       ) do
+    with draft_id when is_binary(draft_id) <- get_in(tr, ["draft", "draft_id"]),
+         %{} = row <- Map.get(drafts_by_id, draft_id),
+         true <- Map.get(row, :id) == draft_id,
+         true <- Map.get(row, :root_key) == entry["thread_id"],
+         true <- not is_nil(epoch) and Map.get(row, :intent_epoch) == epoch,
+         contributing_refs = contributing_sources_to_refs(Map.get(row, :contributing_sources)),
+         true <- source_refs_authorized?(contributing_refs, toolkit, enabled_sources_by_id),
+         true <-
+           source_refs_authorized?(
+             tr["source_refs"],
+             toolkit,
+             enabled_sources_by_id,
+             tr["source_refs_incomplete"] == true
+           ),
+         ts_ms when is_integer(ts_ms) and ts_ms <= now_ms <- entry["changed_at"],
+         title when is_binary(title) <- resolve_draft_focus_title(row, entry) do
+      steered_rev = get_in(tr, ["draft", "steered_rev"])
+      row_rev = Map.get(row, :draft_rev)
+
+      status =
+        if is_integer(steered_rev) and is_integer(row_rev) and row_rev >= steered_rev,
+          do: "draft_steered",
+          else: "draft_ready"
+
+      {status, title, ts_ms, Map.get(row, :artifact_kind)}
+    else
+      _ -> nil
+    end
+  end
+
+  defp contributing_sources_to_refs(sources) when is_list(sources) do
+    Enum.map(sources, fn
+      %{"source_id" => id, "toolkit" => tk, "account_subject" => subj} ->
+        %{"id" => id, "toolkit" => tk, "subject" => subj}
+
+      other ->
+        other
+    end)
+  end
+
+  defp contributing_sources_to_refs(_sources), do: []
+
+  defp resolve_draft_focus_title(row, entry) do
+    case Map.get(row, :title) do
+      t when is_binary(t) ->
+        if String.trim(t) == "",
+          do: clean_desktop_focus_title(entry["subject"]),
+          else: clean_desktop_focus_title(t)
+
+      _ ->
+        clean_desktop_focus_title(entry["subject"])
+    end
+  end
+
+  defp clean_desktop_focus_title(title) when is_binary(title) do
+    if String.valid?(title) do
+      trimmed =
+        title
+        |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
+        |> String.replace(~r/\s+/u, " ")
+        |> String.trim()
+
+      cond do
+        trimmed == "" ->
+          nil
+
+        unsafe_desktop_focus_title?(trimmed) ->
+          nil
+
+        true ->
+          Comma.ProactiveText.slice_utf8(trimmed, @desktop_focus_title_max_bytes)
+      end
+    else
+      nil
+    end
+  end
+
+  defp clean_desktop_focus_title(_title), do: nil
+
+  defp unsafe_desktop_focus_title?(title) do
+    probe = Regex.replace(@desktop_focus_https_re, title, " ")
+
+    Regex.match?(@desktop_focus_any_scheme_re, probe) or
+      Regex.match?(@desktop_focus_bare_uri_re, probe) or
+      Regex.match?(@desktop_focus_tilde_path_re, probe) or
+      Regex.match?(@desktop_focus_win_path_re, probe) or
+      Regex.match?(@desktop_focus_unc_path_re, probe) or
+      Regex.match?(@desktop_focus_unix_root_path_re, probe) or
+      Regex.match?(@desktop_focus_unix_multi_path_re, probe)
   end
 
   @doc """

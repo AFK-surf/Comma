@@ -88,6 +88,7 @@ defmodule Comma.IMGuestTest do
     }
 
     assert {:ok, false} = RouterModels.free_call?(fact)
+    assert {:ok, false} = RouterModels.free_call?(Map.put(fact, :model_purpose, :proactive))
   end
 
   test "zero trial credits refuse admission and never turn into unlimited free access" do

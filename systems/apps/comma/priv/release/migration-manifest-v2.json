@@ -7361,6 +7361,22 @@
       ]
     },
     {
+      "id": "billing-20261211000101",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261211000101,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261211000101_seed_gpt61_terra_fable5_and_grok47_pricing.exs",
+      "checksum": "sha256:1d761d4bfa25931e64e05e1927cf87e4b0bb819ccb97b0e0e3dc04083c1b5b57",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.meter_pricing_catalog/openai:gpt-6.1-terra=prices-seeded",
+        "billing_core.meter_pricing_catalog/anthropic:claude-fable-5-1-and-5-2=prices-seeded",
+        "billing_core.meter_pricing_catalog/x-ai:grok-4.7=prices-seeded"
+      ]
+    },
+    {
       "id": "comma-20261130040000",
       "owner": "comma_core",
       "store": "postgres",
@@ -9080,6 +9096,42 @@
         "postgres.constraint/slack_router_thread_participations_valid_status=allows-yielded"
       ],
       "repair": "rerun_step"
+    },
+    {
+      "id": "comma-20261222204500",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261222204500,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261222204500_index_incomplete_oban_jobs_inserted_at.exs",
+      "checksum": "sha256:66644cc030d175fd762c433a1931d1917433c96b65d3f73f6f27fe9e2f9c6bba",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.index/public.oban_jobs_incomplete_inserted_at_index=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261223071500",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261223071500,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261223071500_index_agent_session_history_summaries.exs",
+      "checksum": "sha256:86b3f34d2a2ff13da8a23b9ac900f5180ed838783235022113ed2b2d69f8f948",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.index/agent_session_history_summaries=valid"
+      ],
+      "repair": "concurrent_index_retry"
     }
   ],
   "orderingConstraints": [

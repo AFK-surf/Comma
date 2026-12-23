@@ -126,7 +126,20 @@ test "dropdown: sm vs md heights, placeholder, keyboard selection, Escape cancel
   })
   let (_, _, _, h_sm) = rect_of(t, view::Role::Button, "Theme")
   let (_, _, _, h_md) = rect_of(t, view::Role::Button, "LockedSelect: LockedOption")
-  debug_assert(h_sm < h_md, "sm dropdown is shorter than md dropdown: \{h_sm} vs \{h_md}")
+  debug_assert((h_sm - 28.0).abs() < 0.01 && (h_md - 32.0).abs() < 0.01, "dropdown heights sm=28 md=32, got \{h_sm} vs \{h_md}")
+  let r_sm = rect_of(t, view::Role::Button, "Theme")
+  let r_md = rect_of(t, view::Role::Button, "LockedSelect: LockedOption")
+  let mut rad_sm = -1.0
+  let mut rad_md = -1.0
+  for d in t.drawn() {
+    if (d.x - r_sm.0).abs() < 0.5 && (d.y - r_sm.1).abs() < 0.5 && (d.w - r_sm.2).abs() < 0.5 && (d.h - r_sm.3).abs() < 0.5 && d.ground != 0L {
+      rad_sm = d.radius
+    }
+    if (d.x - r_md.0).abs() < 0.5 && (d.y - r_md.1).abs() < 0.5 && (d.w - r_md.2).abs() < 0.5 && (d.h - r_md.3).abs() < 0.5 && d.ground != 0L {
+      rad_md = d.radius
+    }
+  }
+  debug_assert((rad_sm - 6.0).abs() < 0.01 && (rad_md - 8.0).abs() < 0.01, "dropdown radii sm=6 md=8, got \{rad_sm} vs \{rad_md}")
   debug_assert(t.find("Choose theme") is Some(_), "placeholder shown when nothing chosen")
   // Disabled dropdown cannot open
   let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "LockedSelect: LockedOption")

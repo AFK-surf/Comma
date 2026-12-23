@@ -115,10 +115,12 @@ pub fn tray_popup_frame(
 ///|
 /// JSON spec passed to `ui::window_open_here` for the borderless clear non-activating tray panel. A click outside it
 /// (another app, the desktop, the menu bar elsewhere) is said as its `window_blur` (`"dismissOnOutsideClick"`), which
-/// hides it (`TrayMenuHost::on_blur`); a click in it or on the tray icon is not outside.
-pub fn tray_menu_spec(x : Double, y : Double, w : Double, h : Double) -> String {
+/// hides it (`TrayMenuHost::on_blur`); a click in it or on the tray icon is not outside. `corner_radius` (Windows): the
+/// Windows host lets a panel take the system's blurred backdrop (`hostapi::set_window_backdrop_rect`) only where it is
+/// opened with one; it cuts the panel's clear corners, outside the card.
+pub fn tray_menu_spec(x : Double, y : Double, w : Double, h : Double, corner_radius~ : Double = 0.0) -> String {
   let n = fn(d : Double) { d.to_string() }
-  "{\"what\":\"" + TRAY_MENU_WHAT + "\",\"role\":\"tray_menu\",\"title\":\"Comma\",\"panel\":true,\"visible\":false,\"ignoresMouseEvents\":true,\"clear\":true,\"noActivate\":true,\"dismissOnOutsideClick\":true,\"minW\":1,\"minH\":1,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+  "{\"what\":\"" + TRAY_MENU_WHAT + "\",\"role\":\"tray_menu\",\"title\":\"Comma\",\"panel\":true,\"visible\":false,\"ignoresMouseEvents\":true,\"clear\":true,\"noActivate\":true,\"dismissOnOutsideClick\":true,\"minW\":1,\"minH\":1" + (if corner_radius > 0.0 { ",\"cornerRadius\":" + n(corner_radius) } else { "" }) + ",\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
 }
 
 ///|
@@ -556,7 +558,7 @@ pub fn TrayMenuHost::on_activate(
   let (x, y, w, h) = frame
   let mut just_opened = false
   if self.wid <= 0 || !(self.ports.is_open)(self.wid) {
-    self.wid = (self.ports.open)(tray_menu_spec(x, y, w, h))
+    self.wid = (self.ports.open)(tray_menu_spec(x, y, w, h, corner_radius=if m.platform == comma_app_state::Platform::Windows { comma_app::TRAY_CARD_RADIUS_WINDOWS } else { 0.0 }))
     just_opened = true
   }
   if self.wid <= 0 {

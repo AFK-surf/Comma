@@ -46,8 +46,7 @@ const surfaces: Record<string, string> = {
 
 function nodes(page: Page, reply: string) {
   const content = page.getByRole("region", { name: "Content" });
-  const header = page.locator("header");
-  const browser = page.getByRole("region", { name: "Agent browser" });
+  const browser = page.getByRole("region", { name: "Cloud browser" });
   return {
     "home.headline": page.locator('[data-testid="chat-empty"] h2'),
     "sidebar.panel": page.getByTestId("chat-sidebar"),
@@ -63,7 +62,9 @@ function nodes(page: Page, reply: string) {
     "hover.card": page.locator('[data-slot="hover-card"]:has(ul)'),
     "task.row": page.getByText(task.title, { exact: true }),
     "task.archive_menu": page.getByRole("menuitem", { name: "Archive task" }),
-    "browser.open": header.getByRole("button", { name: "Browser", exact: true }),
+    "browser.open": page
+      .getByTestId("task-panel-popover")
+      .getByTestId("task-panel-browser-button"),
     "browser.panel": browser,
     "browser.canvas": browser.locator("canvas"),
     "browser.take_control": browser.getByRole("button", { name: "Take control" }),
@@ -208,9 +209,19 @@ for (const { id, env, fixture, steps, reducedMotionCheck } of specs) {
       const [path, ready] = routes[mode];
       await app.open(page, `/#${path}`);
       const ui: Nodes = nodes(page, assistantReply);
-      await expect(ui[ready]!).toBeVisible();
       const clock = testClock();
-      await clock.advanceFrames(20);
+      if (mode === "task_agent_browser") {
+        await clock.advanceFrames(20);
+        const toggle = page.getByTestId("task-panel-toggle");
+        if (await toggle.isVisible()) {
+          await toggle.click();
+          await clock.advanceFrames(2);
+        }
+        await expect(ui[ready]!).toBeVisible();
+      } else {
+        await expect(ui[ready]!).toBeVisible();
+        await clock.advanceFrames(20);
+      }
       if (mode === "home_inline_task") {
         // React Aria first needs to see the pointer move inside the page.
         const chip = await rect(ui["task.chip"]!);

@@ -4,6 +4,13 @@ import Foundation
 /// The Workspace and its Router chat: the core resolves them (`chat.resolveWorkspaceChat`), the task list follows the
 /// Workspace in focus (`tasks.focus`).
 extension CommaStore {
+    private struct CachedWorkspaceChat: Codable, Equatable {
+        let workspaceID: String
+        let groupID: String
+        let conversationID: String
+        let workspaceName: String
+    }
+
     /// How many times a Workspace still being made is asked about again before the app says it could not.
     private static let maxResolutions = 30
 
@@ -11,8 +18,37 @@ extension CommaStore {
         session.map { "comma.selected-workspace." + configuration.baseURL.absoluteString + "." + $0.user.id }
     }
 
+    private var cachedWorkspaceChatKey: String? {
+        session.map { "comma.cached-workspace-chat." + configuration.baseURL.absoluteString + "." + $0.user.id }
+    }
+
     func rememberWorkspace(_ workspace: Workspace) {
         if let key = workspacePreferenceKey { workspacePreferences.set(workspace.id, forKey: key) }
+    }
+
+    private func rememberWorkspaceChat(_ workspace: Workspace, chat: String) {
+        guard let key = cachedWorkspaceChatKey else { return }
+        let entry = CachedWorkspaceChat(
+            workspaceID: workspace.id,
+            groupID: workspace.groupID,
+            conversationID: chat,
+            workspaceName: workspace.name
+        )
+        if let data = try? JSONEncoder().encode(entry) {
+            workspacePreferences.set(data, forKey: key)
+        }
+    }
+
+    private func loadCachedWorkspaceChat() -> CachedWorkspaceChat? {
+        guard let key = cachedWorkspaceChatKey,
+              let data = workspacePreferences.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(CachedWorkspaceChat.self, from: data)
+    }
+
+    private func clearCachedWorkspaceChat(matching workspaceID: String? = nil) {
+        guard let key = cachedWorkspaceChatKey else { return }
+        if let workspaceID, let cached = loadCachedWorkspaceChat(), cached.workspaceID != workspaceID { return }
+        workspacePreferences.removeObject(forKey: key)
     }
 
     /// Finds the account's Workspace and its Router chat once signed in: the one chosen last on this phone, else the
@@ -22,6 +58,14 @@ extension CommaStore {
         resolving?.cancel()
         followProfile()
         let preferred = workspacePreferenceKey.flatMap { workspacePreferences.string(forKey: $0) }
+        if workspace == nil, router.pane == nil,
+           let cached = loadCachedWorkspaceChat(),
+           preferred == nil || preferred == cached.workspaceID {
+            let cachedWorkspace = Workspace(id: cached.workspaceID, groupID: cached.groupID, name: cached.workspaceName)
+            let pane = ConversationPane(kind: .router, workspace: cachedWorkspace, conversationID: cached.conversationID, store: self)
+            router.install(pane)
+            pane.open()
+        }
         resolving = Task { [weak self] in
             guard let self else { return }
             defer { if self.boundary == current, !Task.isCancelled { self.resolving = nil } }
@@ -81,10 +125,12 @@ extension CommaStore {
                     guard boundary == current, !Task.isCancelled else { return }
                     guard selected else {
                         if workspace == nil {
-                            if preferred != nil {
+                            if let rejected = preferred {
+                                clearCachedWorkspaceChat(matching: rejected)
                                 preferred = nil
                                 continue
                             }
+                            clearCachedWorkspaceChat(matching: id)
                             productFailed = true; tasksLoaded = true; taskListFailed = true
                         }
                         return
@@ -110,11 +156,18 @@ extension CommaStore {
                 wait = seconds
             case "hidden":
                 // The Workspace chosen last is no longer this account's: the default one, then.
-                guard preferred != nil else {
-                    productFailed = true; tasksLoaded = true; taskListFailed = true
-                    return
+                if let hiddenID = preferred {
+                    clearCachedWorkspaceChat(matching: hiddenID)
+                    preferred = nil
+                    continue
                 }
-                preferred = nil
+                clearCachedWorkspaceChat()
+                if workspace == nil {
+                    router.pane?.close()
+                    router.reset()
+                }
+                productFailed = true; tasksLoaded = true; taskListFailed = true
+                return
             default:
                 // The core's session lifecycle hears the same refusal and ends the session.
                 return
@@ -125,12 +178,21 @@ extension CommaStore {
 
     /// Shows `value` and its Router chat `chat`; a Task of the Workspace before closes.
     private func install(_ value: Workspace, chat: String) {
+        let reuseRouterPane = router.pane?.workspace.id == value.id
+            && router.pane?.workspace.groupID == value.groupID
+            && router.pane?.conversationID == chat
+            && router.pane?.closed == false
+        if reuseRouterPane {
+            router.pane?.updateWorkspace(value)
+        }
         if workspace?.id != value.id || router.pane?.conversationID != chat {
-            closeTask()
-            router.pane?.close()
-            let pane = ConversationPane(kind: .router, workspace: value, conversationID: chat, store: self)
-            router.install(pane)
-            pane.open()
+            if !reuseRouterPane {
+                closeTask()
+                router.pane?.close()
+                let pane = ConversationPane(kind: .router, workspace: value, conversationID: chat, store: self)
+                router.install(pane)
+                pane.open()
+            }
             routines.reset()
             skills.reset()
             mentionModels.reset()
@@ -146,6 +208,7 @@ extension CommaStore {
         let changed = workspace?.id != value.id
         workspace = value
         rememberWorkspace(value)
+        rememberWorkspaceChat(value, chat: chat)
         if changed {
             closeMiniApps()
             if !preservesIncomingShare { miniAppPresentation = nil }

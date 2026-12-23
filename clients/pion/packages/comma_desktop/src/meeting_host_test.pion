@@ -1027,6 +1027,9 @@ test "Meeting recorder Part 2B offscreen 2x light & dark screenshots (when COMMA
   if out_dir == "" {
     return
   }
+  let was = comma_ui::lines_as_web_on()
+  let was_dark = comma_ui::dark_override()
+  comma_ui::set_lines_as_web(true)
   let inter = ui::env("COMMA_FONT")
   let mono = ui::env("COMMA_MONO")
   if inter != "" {
@@ -1066,6 +1069,8 @@ test "Meeting recorder Part 2B offscreen 2x light & dark screenshots (when COMMA
     comma_app::meeting_level_unwired()
     debug_assert(ok2, "rendered settings-recording shot " + mode)
   }
+  comma_ui::set_lines_as_web(was)
+  comma_ui::set_dark(was_dark)
 }
 
 test "R2 P1 #4 (Astra adversarial 1): Sign-out cancels active capture on next normal frame and drops stale async replies across sessions" {

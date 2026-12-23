@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Observation
 import CommaCore
 
@@ -46,11 +47,49 @@ final class HomeTaskPager {
     /// The room between the section title and the switcher while the list rests at its top, where an empty or failed
     /// list centres what it says. A row is never shorter than the list's 44pt minimum.
     var emptyHeight: CGFloat { max(0, visibleHeight - rowsAbove.reduce(0) { $0 + ($1 > 0 ? max($1, 44) : 0) }) }
-    @ObservationIgnored private var tracking = false
+    private(set) var tracking = false
     /// The finger's part of the strip lately, for its speed as the finger lets go.
     @ObservationIgnored private var trail: [(time: CFTimeInterval, place: CGFloat)] = []
     /// Advances with each settle, so only the latest one hands its status over and puts the list's rows back.
     @ObservationIgnored private var settles = 0
+    /// Touches currently down on an interactive overlay row; while non-empty, `rest()` defers dismissing the strip
+    /// so a press that crosses `arrivals` still completes on the same `Button` without dropping the tap.
+    @ObservationIgnored private var activeOverlayTouches: Set<ObjectIdentifier> = []
+    /// The `settles` token whose `rest()` was deferred while `activeOverlayTouches` was non-empty.
+    @ObservationIgnored private var deferredRestSettle: Int?
+
+    var isHoldingOverlayTouch: Bool { !activeOverlayTouches.isEmpty }
+
+    func beginOverlayTouch(_ id: ObjectIdentifier) {
+        activeOverlayTouches.insert(id)
+        #if GESTURE_FIXTURE
+        HomePagerProbe.shared.recordTouchDown(moving: moving, arrivals: arrivals)
+        #endif
+    }
+
+    func endOverlayTouch(_ id: ObjectIdentifier) {
+        activeOverlayTouches.remove(id)
+        #if GESTURE_FIXTURE
+        HomePagerProbe.shared.recordTouchUp(moving: moving, arrivals: arrivals)
+        #endif
+        flushDeferredRestIfIdle()
+    }
+
+    func clearOverlayTouches(_ ids: Set<ObjectIdentifier>? = nil) {
+        if let ids {
+            activeOverlayTouches.subtract(ids)
+        } else {
+            activeOverlayTouches.removeAll()
+        }
+        flushDeferredRestIfIdle()
+    }
+
+    private func flushDeferredRestIfIdle() {
+        guard activeOverlayTouches.isEmpty, let deferred = deferredRestSettle else { return }
+        deferredRestSettle = nil
+        guard settles == deferred, !tracking, moving else { return }
+        rest()
+    }
 
     static let order = TaskBucket.homeStatuses
     /// The share of a page the finger turns itself as it goes from one status to the next; a page following the
@@ -88,10 +127,14 @@ final class HomeTaskPager {
             tracking = true
             trail = []
             settles += 1
+            deferredRestSettle = nil
             if pending == nil { pending = shown }
             if !moving, let page = Self.page(of: shown) {
                 let top = currentRowsTop
                 instantly { base = page; slack = 0; displayed = pending; liveRowsTop = top; moving = true }
+                #if GESTURE_FIXTURE
+                HomePagerProbe.shared.recordMoving(true)
+                #endif
             }
         }
         let chosen = Self.page(of: pending) ?? position.rounded()
@@ -127,6 +170,9 @@ final class HomeTaskPager {
         if !moving {
             let top = currentRowsTop
             instantly { base = from; slack = 0; displayed = old; liveRowsTop = top; moving = true }
+            #if GESTURE_FIXTURE
+            HomePagerProbe.shared.recordMoving(true)
+            #endif
         }
         pending = new
         turns += 1
@@ -140,28 +186,60 @@ final class HomeTaskPager {
         settle(to: page, speed: 0)
     }
 
-    /// The list has taken `pending`: the strip, at rest over it, makes way once the list has drawn its new rows,
-    /// which it does a frame or so after everything else.
+    /// Commits the pending status immediately when a row on the settling strip is tapped: cancels the in-flight
+    /// spring completion so `arrivals` never fires twice, snaps the strip to `pending` while keeping `moving == true`
+    /// synchronously so `HomeView` suppresses its list crossfade during `query.select`, and dismisses the strip on
+    /// the next turn via `rest()`.
+    func commit() {
+        guard moving else { return }
+        settles += 1
+        tracking = false
+        activeOverlayTouches.removeAll()
+        deferredRestSettle = nil
+        if let page = Self.page(of: pending) {
+            instantly { base = page; slack = 0 }
+        }
+        rest()
+    }
+
+    /// The list has taken `pending`: the strip, at rest over it, makes way on the next turn after the list has
+    /// swapped its rows without animation, without holding up taps. If a finger is already down on an overlay row,
+    /// dismissal waits until that touch ends so the button still receives `touchesEnded`.
     func rest() {
         let settle = settles
+        if !activeOverlayTouches.isEmpty {
+            deferredRestSettle = settle
+            return
+        }
+        deferredRestSettle = nil
         Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
             guard let self, self.settles == settle, !self.tracking else { return }
+            guard self.activeOverlayTouches.isEmpty else {
+                self.deferredRestSettle = settle
+                return
+            }
             self.instantly { self.moving = false; self.pending = nil; self.displayed = nil }
+            #if GESTURE_FIXTURE
+            HomePagerProbe.shared.recordMoving(false)
+            #endif
         }
     }
 
-    /// Springs the strip to `page`, starting at `speed` pages per second, and once it rests hands its status over.
+    /// Springs the strip to `page`, starting at `speed` pages per second, and once it logically rests hands its status over.
     private func settle(to page: CGFloat, speed: CGFloat) {
         let base = base
         let remaining = page - base - slack
         settles += 1
+        deferredRestSettle = nil
         let settle = settles
         let spring = CommaMotion.settle(velocity: abs(remaining) > 0.001 ? Double(speed / remaining) : 0)
-        withAnimation(spring, completionCriteria: .removed) { slack = page - base } completion: { [weak self] in
+        withAnimation(spring, completionCriteria: .logicallyComplete) { slack = page - base } completion: { [weak self] in
             guard let self, self.settles == settle, !self.tracking else { return }
             self.instantly { self.base = page; self.slack = 0 }
             self.arrivals += 1
+            #if GESTURE_FIXTURE
+            HomePagerProbe.shared.recordArrival(moving: self.moving, held: self.isHoldingOverlayTouch, arrivals: self.arrivals)
+            #endif
         }
     }
 
@@ -196,13 +274,26 @@ final class HomeTaskPager {
 }
 
 /// The moving strip: each status's rows drawn where the list draws its own, side by side in the switcher's order,
-/// the chosen status's alone visible. A picture only; the list's rows take over when the strip settles.
+/// the chosen status's alone visible. While settling after a tap, the target page's rows accept taps directly so
+/// opening a task never waits for the spring tail; the list's rows take over once the strip rests.
 struct HomeTaskPages: View {
     let store: CommaStore
     let query: HomeTaskQuery
     let pager: HomeTaskPager
     /// The list's `emptyHeight`, so a page with nothing to show centres it as the list does.
     let emptyHeight: CGFloat
+    var openTask: (TaskBucket, TaskSummary) -> Void = { _, _ in }
+
+    static func isPageInteractive(
+        moving: Bool,
+        tracking: Bool,
+        rowsY: CGFloat,
+        bucket: TaskBucket,
+        pending: TaskBucket?,
+        displayed: TaskBucket?
+    ) -> Bool {
+        moving && !tracking && rowsY >= -0.5 && bucket == pending && displayed == bucket
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -213,7 +304,23 @@ struct HomeTaskPages: View {
                 let clipTop = max(0, rowsY)
                 ZStack(alignment: .topLeading) {
                     ForEach(Array(HomeTaskPager.order.enumerated()), id: \.element) { index, bucket in
-                        HomeTaskPage(store: store, query: query, bucket: bucket, emptyHeight: emptyHeight)
+                        let interactive = Self.isPageInteractive(
+                            moving: pager.moving,
+                            tracking: pager.tracking,
+                            rowsY: rowsY,
+                            bucket: bucket,
+                            pending: pager.pending,
+                            displayed: pager.displayed
+                        )
+                        HomeTaskPage(
+                            store: store,
+                            query: query,
+                            pager: pager,
+                            bucket: bucket,
+                            emptyHeight: emptyHeight,
+                            interactive: interactive,
+                            openTask: { openTask(bucket, $0) }
+                        )
                             .frame(width: step, alignment: .top)
                             // Only the chosen status's rows show: a finger resting off its middle never shows the
                             // next status's rows beside them, and the page left behind fades as it slides away.
@@ -232,9 +339,10 @@ struct HomeTaskPages: View {
                 .mask(alignment: .top) {
                     Rectangle().padding(.top, clipTop).ignoresSafeArea(edges: .bottom)
                 }
+                .onDisappear { pager.clearOverlayTouches() }
             }
         }
-        .allowsHitTesting(false)
+        .allowsHitTesting(pager.moving && !pager.tracking)
         .accessibilityHidden(true)
     }
 }
@@ -243,8 +351,11 @@ struct HomeTaskPages: View {
 private struct HomeTaskPage: View {
     let store: CommaStore
     let query: HomeTaskQuery
+    let pager: HomeTaskPager
     let bucket: TaskBucket
     let emptyHeight: CGFloat
+    let interactive: Bool
+    let openTask: (TaskSummary) -> Void
 
     /// Enough rows to fill the screen below the section title.
     private static let rowLimit = 16
@@ -259,18 +370,25 @@ private struct HomeTaskPage: View {
         VStack(spacing: 0) {
             if !store.tasksLoaded {
                 TaskSkeletonRows(padded: true)
+                    .allowsHitTesting(false)
             } else if store.taskListFailed, store.tasks.isEmpty {
                 TaskListFailedState(store: store, minHeight: emptyHeight)
+                    .allowsHitTesting(false)
             } else if rows.isEmpty, !filling {
                 let reason: HomeTaskEmptyState.Reason = store.tasks.isEmpty
                     ? .noTasks
                     : (query.appliedCount > 0 ? .filtered : .status(bucket))
                 HomeTaskEmptyState(reason: reason, messageComma: {}, clearFilters: {},
                                    lookFurther: store.hasMoreTasks ? {} : nil, minHeight: emptyHeight)
+                    .allowsHitTesting(false)
             } else {
                 ForEach(rows.prefix(Self.rowLimit)) { task in
-                    TaskListRow(task: task, pinned: store.pinnedTaskIDs.contains(task.id)) {}
-                        .padding(ListRowInset.task.edges)
+                    TaskListRow(task: task, pinned: store.pinnedTaskIDs.contains(task.id)) {
+                        if interactive { openTask(task) }
+                    }
+                    .padding(ListRowInset.task.edges)
+                    .allowsHitTesting(interactive)
+                    .gesture(OverlayTouchHold(enabled: interactive, pager: pager))
                 }
                 if store.hasMoreTasks, rows.count < Self.rowLimit, filling || !rows.isEmpty {
                     Group {
@@ -283,8 +401,95 @@ private struct HomeTaskPage: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .padding(.vertical, 8)
+                    .allowsHitTesting(false)
                 }
             }
         }
+    }
+}
+
+
+/// Passive recognizer that tracks active touches on an interactive overlay row so `HomeTaskPager.rest()` never
+/// unmounts the button tree while a finger is down across `arrivals`.
+private final class OverlayTouchWatcher: UIGestureRecognizer {
+    weak var pager: HomeTaskPager?
+    private var owned: Set<ObjectIdentifier> = []
+
+    init(pager: HomeTaskPager) {
+        self.pager = pager
+        super.init(target: nil, action: nil)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if owned.insert(id).inserted {
+                pager?.beginOverlayTouch(id)
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if owned.remove(id) != nil {
+                pager?.endOverlayTouch(id)
+            }
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if owned.remove(id) != nil {
+                pager?.endOverlayTouch(id)
+            }
+        }
+    }
+
+    override func reset() {
+        releaseAll()
+        super.reset()
+    }
+
+    func releaseAll() {
+        guard !owned.isEmpty else { return }
+        let ids = owned
+        owned.removeAll()
+        pager?.clearOverlayTouches(ids)
+    }
+}
+
+/// Attaches `OverlayTouchWatcher` simultaneously alongside `TaskListRow`'s `Button` without blocking taps.
+private struct OverlayTouchHold: UIGestureRecognizerRepresentable {
+    let enabled: Bool
+    let pager: HomeTaskPager
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> OverlayTouchWatcher {
+        let watcher = OverlayTouchWatcher(pager: pager)
+        watcher.delegate = context.coordinator
+        watcher.isEnabled = enabled
+        return watcher
+    }
+
+    func updateUIGestureRecognizer(_ watcher: OverlayTouchWatcher, context: Context) {
+        watcher.pager = pager
+        watcher.isEnabled = enabled
+        if !enabled { watcher.releaseAll() }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool { true }
     }
 }

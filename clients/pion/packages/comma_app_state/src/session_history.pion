@@ -74,6 +74,7 @@ pub struct SessionHistoryRichFeed {
   pub conversation : String
   pub participant : String
   pub records : Array[SessionHistoryRichRecord]
+  pub recent_records : Array[SessionHistoryRichRecord]
   pub live_records : Array[SessionHistoryRichRecord]
   pub clock_offset_ms : Int64
   // "closed" | "connecting" | "reconnecting" | "live"
@@ -216,6 +217,7 @@ pub fn lift_session_history_feed(f : SessionHistoryFeed) -> SessionHistoryRichFe
     conversation: f.conversation,
     participant: f.participant,
     records: rows,
+    recent_records: [],
     live_records: [],
     clock_offset_ms: 0L,
     stream_status: "closed",
@@ -762,6 +764,72 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
   })
 }
 
+fn sh_pack_tracks(spans : Array[SessionTimelineSpan], lane_indices : Array[Array[Int]]) -> Array[Int] {
+  let tracks : Array[Int] = [1, 1, 1]
+  for lane in 0..<3 {
+    let indices = lane_indices[lane]
+    let sorted_idx = sh_sorted_view(indices, fn(ia, ib) {
+      let a = spans[ia]
+      let b = spans[ib]
+      if a.start_ms < b.start_ms { -1 } else if a.start_ms > b.start_ms { 1 }
+      else if a.end_ms < b.end_ms { -1 } else if a.end_ms > b.end_ms { 1 } else { 0 }
+    })
+    let ends : Array[(Double, Bool)] = []
+    for idx in sorted_idx {
+      let sp = spans[idx]
+      let mut found = -1
+      for t_i, e in ends {
+        if e.0 < sp.start_ms || (e.0 == sp.start_ms && !e.1) {
+          found = t_i
+          break
+        }
+      }
+      if found < 0 {
+        found = ends.length()
+        ends.push((sp.end_ms, sp.start_ms == sp.end_ms))
+      } else {
+        ends[found] = (sp.end_ms, sp.start_ms == sp.end_ms)
+      }
+      if found != 0 {
+        spans[idx] = SessionTimelineSpan::{ ..sp, track: found }
+      }
+    }
+    tracks[lane] = if ends.length() > 1 { ends.length() } else { 1 }
+  }
+  tracks
+}
+
+///|
+/// Trailing window length for `SessionHistoryMiniTimeline` (3 minutes = 180,000 ms).
+pub let session_mini_window_ms : Int64 = 180000L
+
+///|
+/// Normalized `[0, 1]` position of `time_ms` inside `[win_start, win_start + 180_000]`.
+pub fn session_mini_position(time_ms : Double, win_start : Double) -> Double {
+  let raw = (time_ms - win_start) / session_mini_window_ms.to_double()
+  if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+///|
+/// Project `entries` onto the trailing 3-minute mini timeline window `[now_ms - 180_000, now_ms]`
+/// (`SessionHistoryMiniTimeline.tsx` + `sessionHistoryTimelineModel.ts`).
+pub fn session_mini_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) -> SessionTimelineModel {
+  let win_start = (now_ms - session_mini_window_ms).to_double()
+  let win_end = now_ms.to_double()
+  let full = session_timeline(entries, now_ms)
+  let spans : Array[SessionTimelineSpan] = []
+  let lane_indices : Array[Array[Int]] = [[], [], []]
+  for sp in full.spans {
+    if sp.end_ms < win_start || sp.start_ms > win_end {
+      continue
+    }
+    lane_indices[sp.lane].push(spans.length())
+    spans.push(SessionTimelineSpan::{ ..sp, track: 0 })
+  }
+  let tracks = sh_pack_tracks(spans, lane_indices)
+  SessionTimelineModel::{ spans, tracks, start_ms: win_start, end_ms: win_end }
+}
+
 ///|
 /// Build the 3-swim-lane timeline model (`sessionHistoryTimelineModel.ts` `sessionTimeline`, P2-220).
 /// Lane 0 = input/other, Lane 1 = model/thinking, Lane 2 = tool.
@@ -818,37 +886,7 @@ pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) ->
     }
   }
   // Stable interval partitioning per lane.
-  let tracks : Array[Int] = [1, 1, 1]
-  for lane in 0..<3 {
-    let indices = lane_indices[lane]
-    let sorted_idx = sh_sorted_view(indices, fn(ia, ib) {
-      let a = spans[ia]
-      let b = spans[ib]
-      if a.start_ms < b.start_ms { -1 } else if a.start_ms > b.start_ms { 1 }
-      else if a.end_ms < b.end_ms { -1 } else if a.end_ms > b.end_ms { 1 } else { 0 }
-    })
-    let ends : Array[(Double, Bool)] = []
-    for idx in sorted_idx {
-      let sp = spans[idx]
-      let mut found = -1
-      for t_i, e in ends {
-        if e.0 < sp.start_ms || (e.0 == sp.start_ms && !e.1) {
-          found = t_i
-          break
-        }
-      }
-      if found < 0 {
-        found = ends.length()
-        ends.push((sp.end_ms, sp.start_ms == sp.end_ms))
-      } else {
-        ends[found] = (sp.end_ms, sp.start_ms == sp.end_ms)
-      }
-      if found != 0 {
-        spans[idx] = SessionTimelineSpan::{ ..sp, track: found }
-      }
-    }
-    tracks[lane] = if ends.length() > 1 { ends.length() } else { 1 }
-  }
+  let tracks = sh_pack_tracks(spans, lane_indices)
   if spans.length() == 0 {
     return SessionTimelineModel::{ spans, tracks, start_ms: 0.0, end_ms: 1.0 }
   }

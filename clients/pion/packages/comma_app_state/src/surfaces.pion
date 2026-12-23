@@ -2722,6 +2722,8 @@ pub enum AskKind {
   AskPhone(Bool)
   AskPlugin(String, String)
   AskTaskCreate(String, String, String)
+  // Cloud browser handoff (`browser_control`): agent_id, session_id, url
+  AskBrowserControl(String, String, String)
 }
 
 ///|
@@ -2858,6 +2860,7 @@ pub fn AgentAsk::end(self : AgentAsk, now_ms : Int64) -> AskEnd {
       AskKind::AskPhone(_) => "allowed"
       AskKind::AskPlugin(_, _) => "installed"
       AskKind::AskTaskCreate(_, _, _) => "created"
+      AskKind::AskBrowserControl(_, _, _) => "returned"
       _ => "connected"
     }
     if self.outcome == granted {

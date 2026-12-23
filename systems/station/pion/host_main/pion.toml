@@ -1,0 +1,17 @@
+[package]
+name = "host_main"
+version = "0.1.0"
+
+[dependencies]
+host_runtime = { path = "../host_runtime" }
+net = { workspace = true }
+
+[link.linux]
+c_sources = ["native/control.c"]
+
+[link.macos]
+c_sources = ["native/control.c"]
+
+[link.windows]
+c_sources = ["native/control.c"]
+libs = ["ws2_32", "kernel32"]

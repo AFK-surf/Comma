@@ -3337,6 +3337,7 @@ describe("AppSettingsRoute", () => {
         screen.getByText("This shortcut is already used by another command.")
       ).toBeVisible();
 
+      await waitFor(() => expect(shortcut).toHaveAccessibleName(/Space$/));
       await user.click(shortcut);
       await user.click(screen.getByRole("button", { name: "Clear shortcut" }));
       await flush();

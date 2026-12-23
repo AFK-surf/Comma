@@ -551,12 +551,12 @@ defmodule CommaWeb.ProactiveCheck.Screening do
         "gate" => %{
           "type" => "choice",
           "instructions" =>
-            "Classify whether this arrival is unambiguously passive noise unrelated to the user's portrait, notebook, or standing memory that needs no Home interruption, or whether it must escalate to the full attention model. Escalate for any login or verification code, direct human request, security/billing/account/order/verification notice, deadline, personal obligation, anything touching a product, project, personal interest, or open item in portrait, notebook, or standing memory, or any uncertainty.",
+            "Classify whether this arrival is routine passive noise needing no Home interruption, or must escalate to the full attention model. Escalate for login/verification codes, direct human requests, security/billing/account/order/verification notices, deadlines, personal obligations, main/release/production incidents or blockers affecting the user's duties or open items, or genuine uncertainty. Do not escalate merely because a repo, product, or project name appears in portrait or notebook when relationship is passive (e.g. failed_in_your_repo, open_in_your_repo, posted_where_your_work_is) and the item is routine feature-branch CI, an unaddressed PR by someone else, or routine status chatter.",
           "criteria" => %{
             "quiet" =>
-              "Passive noise or generic promotions unrelated to the user's duties, interests, portrait, notebook, or standing memory that needs no action or Home notice",
+              "Passive noise, generic promotions, or passive-relationship repo/channel routine (someone else's feature-branch CI, unaddressed PR, routine status update or chatter) needing no owner action or Home notice even if the repo/project appears in portrait",
             "escalate" =>
-              "May need action, reply, code, or account/billing/verification attention; relates to a duty, interest, preference, or open item in portrait, notebook, or standing memory; or is uncertain"
+              "Needs owner action, reply, review, code, or security/billing/account/verification attention; affects main/release/production health or an active obligation/deadline/open item in portrait, notebook, or standing memory; or is genuinely uncertain"
           }
         },
         "role" => %{
@@ -583,7 +583,8 @@ defmodule CommaWeb.ProactiveCheck.Screening do
               "Ambiguous ownership where asking the owner once whether to take it is warranted",
             "signal" =>
               "High-value non-urgent update that changes action or lets the owner drop a matter",
-            "briefing" => "Stay silent with no Home notification",
+            "briefing" =>
+              "Stay silent with no Home notification (including passive-repo routine CI/PRs by others or channel status updates needing no owner action)",
             "resolved" =>
               "The asked matter itself was already answered, resolved, recovered, or closed in thread context (not merely an unrelated merge or update)",
             "unclear" =>
@@ -980,7 +981,8 @@ defmodule CommaWeb.ProactiveCheck.Screening do
         matters \\ [],
         notebook \\ nil,
         member_identity \\ nil,
-        standing_memory \\ []
+        standing_memory \\ [],
+        desktop_focus \\ []
       ) do
     effective_notebook = notebook_for_items(notebook, items)
     matched_prior = matched_prior_advice(matters, items, notebook: effective_notebook)
@@ -991,12 +993,13 @@ defmodule CommaWeb.ProactiveCheck.Screening do
       "memberIdentity" => member_identity,
       "member" => CommaWeb.MemberPortrait.view(statements),
       "standingMemory" => standing_memory,
+      "desktopFocus" => desktop_focus,
       "matters" => Enum.map(matters, &model_matter/1),
       "matchedPriorAdvice" => matched_prior,
       "notebook" => effective_notebook
     }
     |> Map.reject(fn {key, value} ->
-      key in ~w(memberIdentity member standingMemory matters matchedPriorAdvice notebook) and
+      key in ~w(memberIdentity member standingMemory desktopFocus matters matchedPriorAdvice notebook) and
         value in [[], %{}, nil, ""]
     end)
   end
@@ -1730,14 +1733,16 @@ defmodule CommaWeb.ProactiveCheck.Screening do
       if stale? or byte_size(text) > budget or text == "" do
         {rows, budget}
       else
+        sent_at = message_sent_at(message)
+
         row =
           %{
             "from" => if(message["actor_type"] == "user", do: "member", else: "comma"),
             "text" => text
           }
           |> then(fn map ->
-            if is_integer(age_ms),
-              do: Map.put(map, "minutesAgo", max(div(age_ms, 60_000), 0)),
+            if is_binary(sent_at),
+              do: Map.put(map, "sentAt", sent_at),
               else: map
           end)
 
@@ -1746,6 +1751,22 @@ defmodule CommaWeb.ProactiveCheck.Screening do
     end)
     |> elem(0)
   end
+
+  defp message_sent_at(%{"created_at" => at}) when is_integer(at) do
+    case DateTime.from_unix(at, :millisecond) do
+      {:ok, dt} -> dt |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+      _ -> nil
+    end
+  end
+
+  defp message_sent_at(%{"created_at" => at}) when is_binary(at) do
+    case DateTime.from_iso8601(at) do
+      {:ok, dt, _offset} -> dt |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+      _ -> nil
+    end
+  end
+
+  defp message_sent_at(_message), do: nil
 
   defp message_age_ms(%{"created_at" => at}, now_ms) when is_integer(at), do: now_ms - at
 

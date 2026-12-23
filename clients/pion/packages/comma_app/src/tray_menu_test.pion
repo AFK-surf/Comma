@@ -970,3 +970,297 @@ test "tray panel beside the main window: hidden while the system turns dark, it 
   ui::window_close_here(wid)
   t.dispose()
 }
+
+// The system's blurred backdrop as a Windows host gives it: `takes` its answer to a rect (transparency effects off, a
+// remote session: false), `calls` what it was asked: the native window it acted on, the Pion window current then, and
+// the rect. The native window (`hostapi::window_current`, win_app.c's `win_active`) is the panel only while the panel
+// draws a frame, the main window (0) otherwise, whatever `ui::as_window` says.
+struct TrayAcrylicHost {
+  calls : Array[(Int, Int, (Double, Double, Double, Double, Double))]
+  mut takes : Bool
+  before : hostapi::Host
+}
+
+fn TrayAcrylicHost::install(takes : Bool) -> TrayAcrylicHost {
+  let before = hostapi::host()
+  let a = TrayAcrylicHost::{ calls: [], takes, before }
+  hostapi::set_host(hostapi::Host::{
+    ..before,
+    set_window_backdrop_rect: Some(fn(x : Double, y : Double, w : Double, h : Double, r : Double) -> Bool {
+      a.calls.push((hostapi::window_current(), ui::current_window_id(), (x, y, w, h, r)))
+      !(w > 0.0 && h > 0.0) || a.takes
+    }),
+    window_backdrop_supported: Some(fn() { a.takes }),
+  })
+  a
+}
+
+fn tray_windows_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, version="1.0.24")
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Lin's Workspace" }))
+  m
+}
+
+// The card in window `wid`: what is drawn on the ground `card_bg`, as (x, y, w, h, radius) of the first.
+fn tray_card_in(wid : Int, card_bg : Int64) -> Option[(Double, Double, Double, Double, Double)] {
+  let mut found : Option[(Double, Double, Double, Double, Double)] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, x, y, _a) { if found is None && c.ground == card_bg { found = Some((x, y, c.w, c.h, c.radius)) } })
+      None => ()
+    }
+  })
+  found
+}
+
+let tray_let_go : (Double, Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0, 0.0)
+
+// The tray's panel beside the main window, as comma_desktop opens it, over a host that `takes` the backdrop or not.
+struct TrayAcrylicPanel {
+  t : ui::Tester
+  host : TrayAcrylicHost
+  wid : Int
+  shown : signals::Signal[Bool]
+  rev : signals::Signal[Int]
+  cap : signals::Signal[Double]
+  mut now : Double
+}
+
+fn TrayAcrylicPanel::open(m : comma_app_state::AppModel, takes : Bool, pad~ : Double = TRAY_SHADOW_PAD) -> TrayAcrylicPanel {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(None)
+  ui::set_pointing(None)
+  let shown = signals::signal(true)
+  let rev = signals::signal(0)
+  let cap = signals::signal(0.0)
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=3, fanout_limit=0)
+  let host = TrayAcrylicHost::install(takes)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_menu_tree(root, m, tray_test_extras, fn(_a : TrayMenuAction) { () }, shadow_pad=pad, max_height=fn() { cap.get() }, visible=fn() { shown.get() }, open_rev=fn() { rev.get() })
+    }
+  })
+  let wid = ui::window_open_here("tray")
+  debug_assert(wid > 0, "the tray panel opens")
+  TrayAcrylicPanel::{ t, host, wid, shown, rev, cap, now: 0.0 }
+}
+
+fn TrayAcrylicPanel::frame(self : TrayAcrylicPanel) -> Unit {
+  self.now += 16.0
+  self.t.in_window(self.wid, fn() { let _ = ui::window_frame(self.wid, 320.0, 900.0, 2.0, self.now) })
+}
+
+// A frame of the main window alone, the panel drawing none (`Tester::frame` draws every window's).
+fn TrayAcrylicPanel::main_frame(self : TrayAcrylicPanel) -> Unit {
+  self.now += 16.0
+  let _ = ui::window_frame(0, 400.0, 300.0, 1.0, self.now)
+}
+
+// Every call reached the tray's own native window, none the main window's.
+fn TrayAcrylicPanel::own_only(self : TrayAcrylicPanel) -> Unit {
+  for c in self.host.calls {
+    debug_assert(c.0 == self.wid && c.1 == self.wid, "asked with native window \{c.0}, Pion window \{c.1} in place, not the tray's \{self.wid}")
+  }
+}
+
+fn TrayAcrylicPanel::close(self : TrayAcrylicPanel) -> Unit {
+  self.own_only()
+  ui::window_close_here(self.wid)
+  hostapi::set_host(self.host.before)
+  self.t.dispose()
+}
+
+test "windows tray acrylic: its first frame has the backdrop under exactly the card and the card a film, asked once, in its own window" {
+  let p = TrayAcrylicPanel::open(tray_windows_model(), true)
+  p.main_frame()
+  p.frame()
+  debug_assert(p.host.calls.length() == 1, "asked once by the first frame: \{p.host.calls.length()}")
+  let card = tray_card_in(p.wid, 0xFCFCFCD1L)
+  guard card is Some(c) else { panic("no film card in the first frame") }
+  debug_assert(p.host.calls[0].2 == c, "the backdrop is the card's rect and radius")
+  debug_assert(c.0 == TRAY_SHADOW_PAD && c.1 == TRAY_SHADOW_PAD && c.2 == TRAY_MENU_WIDTH_WINDOWS && c.4 == 8.0, "inside the shadow's gutter, 288 wide, 8 round")
+  let grounds = tray_grounds_in(p.wid)
+  debug_assert(!grounds.contains(0xFFFFFFFFL), "no solid card under the film")
+  debug_assert(grounds.contains(0x00000014L), "separators are a share of black")
+  // (more frames, the main window's too: nothing asked again)
+  for _ in 0..<4 { p.frame(); p.main_frame() }
+  debug_assert(p.host.calls.length() == 1, "an unchanged card is not asked for again: \{p.host.calls.length()}")
+  p.close()
+}
+
+test "windows tray acrylic: a refused backdrop leaves the solid card as it was, light and dark, and the host's rect let go" {
+  for dark in [false, true] {
+    let p = TrayAcrylicPanel::open(tray_windows_model(), false)
+    p.t.set_dark(dark)
+    p.main_frame()
+    p.frame()
+    p.frame()
+    let solid = tray_menu_skin(comma_app_state::Platform::Windows, dark)
+    let grounds = tray_grounds_in(p.wid)
+    debug_assert(grounds.contains(solid.card_bg) && grounds.contains(solid.sep_color), "the solid card and separators, dark \{dark}")
+    debug_assert(solid.card_bg == (if dark { 0x1F1F1FFFL } else { 0xFFFFFFFFL }), "the solid card's own colour")
+    debug_assert(!grounds.contains(tray_acrylic_skin(solid).card_bg), "no film without the blur, dark \{dark}")
+    let n = p.host.calls.length()
+    debug_assert(n >= 2 && p.host.calls[n - 1].2 == tray_let_go, "let go after the refusal")
+    for _ in 0..<4 { p.frame() }
+    debug_assert(p.host.calls.length() == n, "a refused rect is not asked for on every frame")
+    p.close()
+  }
+}
+
+test "windows tray acrylic: hidden from the main window, nothing is asked in its place; the tray's next frame opens it afresh, in the system's new dark" {
+  let p = TrayAcrylicPanel::open(tray_windows_model(), true)
+  p.main_frame()
+  p.frame()
+  let first = p.host.calls[0].2
+  // (the second click on the tray icon, handled with the main window in place)
+  p.shown.set(false)
+  p.main_frame()
+  p.t.set_dark(true)
+  p.main_frame()
+  p.main_frame()
+  debug_assert(p.host.calls.length() == 1, "hidden: no call, the main window's material kept: \{p.host.calls.length()}")
+  p.shown.set(true)
+  p.rev.set(1)
+  debug_assert(p.host.calls.length() == 1, "opening asks in the tray's frame, not before")
+  p.frame()
+  debug_assert(p.host.calls.length() == 2 && p.host.calls[1].2 == first, "the same rect asked again as it opens: \{p.host.calls.length()}")
+  let grounds = tray_grounds_in(p.wid)
+  debug_assert(grounds.contains(0x202020D1L) && !grounds.contains(0xFCFCFCD1L) && !grounds.contains(0x1F1F1FFFL), "the dark film in its first frame")
+  p.close()
+}
+
+test "windows tray acrylic: a frame the tray draws once hidden lets go of the backdrop, once" {
+  let p = TrayAcrylicPanel::open(tray_windows_model(), true)
+  p.main_frame()
+  p.frame()
+  p.shown.set(false)
+  debug_assert(p.host.calls.length() == 1, "not let go as the signal is set")
+  p.frame()
+  p.frame()
+  debug_assert(p.host.calls.length() == 2 && p.host.calls[1].2 == tray_let_go, "let go in the tray's own frame, once: \{p.host.calls.length()}")
+  p.close()
+}
+
+test "windows tray acrylic: the backdrop follows the card's height, once for each change" {
+  let p = TrayAcrylicPanel::open(tray_windows_model(), true)
+  p.main_frame()
+  p.frame()
+  let was = p.host.calls[0].2
+  p.cap.set(120.0)
+  p.frame()
+  p.frame()
+  debug_assert(p.host.calls.length() == 2, "one call for one change: \{p.host.calls.length()}")
+  let now = p.host.calls[1].2
+  debug_assert(now.3 == 120.0 && now.3 < was.3 && now.0 == was.0 && now.1 == was.1 && now.2 == was.2, "the capped card's rect: \{now.3}")
+  debug_assert(tray_card_in(p.wid, 0xFCFCFCD1L) == Some(now), "the card is where the backdrop is")
+  p.close()
+}
+
+test "windows tray acrylic: laid out again while the main window is in place, nothing is asked there; the tray's next frame asks for the new rect" {
+  let p = TrayAcrylicPanel::open(tray_windows_model(), true)
+  p.main_frame()
+  p.frame()
+  p.cap.set(120.0)
+  // (`ui::as_window` puts the tray's Pion state in place, not its native window)
+  ui::as_window(p.wid, fn() {
+    guard ui::view_tree() is Some(tr) else { panic("the tray has a tree") }
+    tr.bring_to(p.now)
+  })
+  debug_assert(p.host.calls.length() == 1, "nothing asked in the main window's place: \{p.host.calls.length()}")
+  p.frame()
+  debug_assert(p.host.calls.length() == 2 && p.host.calls[1].2.3 == 120.0, "the capped card's rect asked in the tray's own frame: \{p.host.calls.length()}")
+  p.frame()
+  debug_assert(p.host.calls.length() == 2, "once")
+  p.close()
+}
+
+test "windows tray acrylic: the material lost and back while the menu is open turns it solid and back" {
+  let p = TrayAcrylicPanel::open(tray_windows_model(), true)
+  p.main_frame()
+  p.frame()
+  p.host.takes = false
+  p.frame()
+  p.frame()
+  debug_assert(tray_grounds_in(p.wid).contains(0xFFFFFFFFL) && !tray_grounds_in(p.wid).contains(0xFCFCFCD1L), "solid once the material is lost")
+  debug_assert(p.host.calls[p.host.calls.length() - 1].2 == tray_let_go, "and let go")
+  p.host.takes = true
+  p.frame()
+  p.frame()
+  debug_assert(tray_grounds_in(p.wid).contains(0xFCFCFCD1L), "a film again once it is back")
+  p.close()
+}
+
+test "tray acrylic: never asked for on macOS or Linux, nor where the menu is drawn inside another window" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(None)
+  for c in [(comma_app_state::Platform::MacOS, TRAY_SHADOW_PAD), (comma_app_state::Platform::Linux, TRAY_SHADOW_PAD), (comma_app_state::Platform::Windows, 0.0)] {
+    let (platform, pad) = c
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform~, version="1.0.24")
+    let p = TrayAcrylicPanel::open(m, true, pad~)
+    p.main_frame()
+    p.frame()
+    p.shown.set(false)
+    p.frame()
+    p.t.set_dark(true)
+    p.main_frame()
+    p.shown.set(true)
+    p.rev.set(1)
+    p.frame()
+    p.frame()
+    debug_assert(p.host.calls.length() == 0, "not asked: \{p.host.calls.length()}")
+    debug_assert(tray_grounds_in(p.wid).contains(tray_menu_skin(platform, true).card_bg), "its own solid card")
+    p.close()
+  }
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Linux] {
+    for dark in [false, true] {
+      let s = tray_menu_skin(platform, dark)
+      let a = tray_acrylic_skin(s)
+      debug_assert(!a.acrylic && a.card_bg == s.card_bg && a.row_hover_bg == s.row_hover_bg && a.text_muted == s.text_muted, "another platform's skin is left as it is")
+    }
+  }
+}
+
+// WCAG contrast of `ink` on the acrylic card over a backdrop of one grey `behind`, `overs` laid on the card in order
+// between them (a hovered row's ground, then its pill's).
+fn tray_contrast(ink : Int64, overs : Array[Int64], card : Int64, behind : Double) -> Double {
+  let part = fn(c : Int64, shift : Int) -> Double { ((c >> shift) & 0xFFL).to_double() / 255.0 }
+  let lay = fn(c : Int64, under : (Double, Double, Double)) -> (Double, Double, Double) {
+    let a = part(c, 0)
+    (part(c, 24) * a + under.0 * (1.0 - a), part(c, 16) * a + under.1 * (1.0 - a), part(c, 8) * a + under.2 * (1.0 - a))
+  }
+  let lin = fn(v : Double) -> Double { if v <= 0.04045 { v / 12.92 } else { dmath::pow((v + 0.055) / 1.055, 2.4) } }
+  let lum = fn(c : (Double, Double, Double)) -> Double { 0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2) }
+  let mut ground = lay(card, (behind, behind, behind))
+  for over in overs {
+    ground = lay(over, ground)
+  }
+  let a = lum(lay(ink, ground))
+  let b = lum(ground)
+  if a > b { (a + 0.05) / (b + 0.05) } else { (b + 0.05) / (a + 0.05) }
+}
+
+test "windows tray acrylic: its words read at 4.5:1 or more over a black, a grey and a white desktop, hovered or not" {
+  for dark in [false, true] {
+    let s = tray_acrylic_skin(tray_menu_skin(comma_app_state::Platform::Windows, dark))
+    for behind in [0.0, 0.5, 1.0] {
+      for c in [
+        ("words", s.text_primary, []),
+        ("words, hovered", s.text_primary, [s.row_hover_bg]),
+        ("second words", s.text_muted, []),
+        ("shortcut", s.text_shortcut, []),
+        ("shortcut, hovered", s.text_shortcut, [s.row_hover_bg]),
+        ("error", s.text_error, []),
+        ("error, hovered", s.text_error, [s.row_hover_danger_bg]),
+        ("pill", s.text_muted, [s.capsule_bg]),
+        ("pill, its row hovered", s.text_muted, [s.row_hover_bg, s.capsule_bg]),
+        ("error pill", s.text_error, [s.capsule_err_bg]),
+        ("error pill, its row hovered", s.text_error, [s.row_hover_bg, s.capsule_err_bg]),
+      ] {
+        let (what, ink, overs) = c
+        let r = tray_contrast(ink, overs, s.card_bg, behind)
+        debug_assert(r >= 4.5, "\{what}, dark \{dark}, behind \{behind}: \{r}")
+      }
+    }
+  }
+}

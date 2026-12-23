@@ -114,7 +114,7 @@ Quick Control Computer ends its Workspace and `generation` text call after 60 s 
 Unused calls end after 15 s idle or on close. Full-display captures can include the [overlay](../clients/apps/electron/src/main/quick-cua.ts).
 
 Set or clear `quickControlComputerShortcut` in Settings > Debug or Keyboard Shortcuts (macOS ⌥Space, Windows Alt+Space).
-Windows uses Skydive. On macOS, select it in Debug > Quick Control Computer (`quickControlComputerEngine: "skydive"`).
+macOS and Windows default to Skydive. On macOS, select Live Control in Debug > Quick Control Computer.
 [SkydiveHost](architecture/DOMAIN_CONCEPTS.md#skydivehost) connects directly to ChatGPT.
 Set `quickControlComputerDryRun` and `quickControlComputerReasoning` (low, medium (default), high) there for the next session.
 Takeover pauses input. Resume captures a fresh frame and preserves Dry Run.

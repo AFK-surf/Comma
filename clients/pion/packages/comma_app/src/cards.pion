@@ -950,10 +950,7 @@ fn secret_input_node(
   edited~ : (String) -> Unit = fn(_s : String) { () },
   submitted~ : (String) -> Unit = fn(_s : String) { () },
 ) -> Unit {
-  let height = comma_ui::tw(9.0)
-  let px = comma_ui::tw(3.0)
-  let icon_side = comma_ui::tw(4.0)
-  let icon_room = comma_ui::tw(9.0)
+  let m = comma_ui::ControlSize::ControlSm.metrics()
   let revealed : signals::Signal[Bool] = signals::signal(false)
   let typed : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = parent.box(fn(f : view::View) -> Unit {
@@ -966,11 +963,11 @@ fn secret_input_node(
     let _ = f
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .min_height(view::Live::Is(Some(height)))
+    .min_height(view::Live::Is(Some(m.height)))
     .min_width(view::Live::Is(Some(0.0)))
     comma_ui::face(
       f,
-      fn() { comma_tokens::radius_md },
+      fn() { m.corner },
       fn() { comma_ui::colors().bg_primary },
       edge=fn() {
         let c = comma_ui::colors()
@@ -987,7 +984,7 @@ fn secret_input_node(
       .shrink(view::Live::Is(1.0))
       .basis(view::Live::Is(Some(0.0)))
       .min_width(view::Live::Is(Some(0.0)))
-      .padding(view::Live::Is((px, comma_ui::tw(2.0), icon_room, comma_ui::tw(2.0))))
+      .padding(view::Live::Is((m.px, m.py, m.icon_room, m.py)))
       inner.switch_by(fn() { revealed.get() }, fn(slot : view::View, shown : Bool) -> Unit {
         let _ = slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let t = ui::field(
@@ -1014,12 +1011,12 @@ fn secret_input_node(
       })
     })
     let _ = f.box(fn(s : view::View) -> Unit {
-      let _ = s.over(view::Live::Is(true), edges=(None, Some(0.0), Some(px), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = s.over(view::Live::Is(true), edges=(None, Some(0.0), Some(m.px), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       let _ = plain_button(s, fn() { if revealed.get() { msg("agent_request_hide_value") } else { msg("agent_request_show_value") } }, fn() {
         comma_ui::cause(fn() { revealed.set(!signals::untracked(fn() { revealed.get() })) })
       }, fn(b : view::View) {
-        let _ = b.width(view::Live::Is(Some(icon_side))).height(view::Live::Is(Some(icon_side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = comma_ui::icon_node(b, ic("EyeIcon"), icon_side, fn() { comma_ui::colors().text_quaternary })
+        let _ = b.width(view::Live::Is(Some(m.icon_side))).height(view::Live::Is(Some(m.icon_side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_ui::icon_node(b, ic("EyeIcon"), m.icon_side, fn() { comma_ui::colors().text_quaternary })
       }, hover_ground=false)
     })
   })
@@ -1287,6 +1284,12 @@ fn ask_receipt_words(a : comma_app_state::AgentAsk, end : comma_app_state::AskEn
           }
           (msg(if made == "request" { "agent_request_task_create_request_sent" } else if made == "together" { "agent_request_task_create_together_started" } else { "agent_request_task_create_created" }), note.join(" / "), "", false)
         }
+        comma_app_state::AskKind::AskBrowserControl(_, _, _) =>
+          if a.outcome == "closed" {
+            (msg("agent_request_browser_closed"), "", "XIcon", true)
+          } else {
+            (msg("agent_request_browser_returned"), "", "", false)
+          }
         _ =>
           (
             match a.account {
@@ -1305,6 +1308,7 @@ fn ask_receipt_words(a : comma_app_state::AgentAsk, end : comma_app_state::AskEn
         comma_app_state::AskKind::AskPhone(_) => (msg("agent_request_phone_denied"), "", "XIcon", true)
         comma_app_state::AskKind::AskPlugin(_, _) => (named("agent_request_plugin_declined"), "", "XIcon", true)
         comma_app_state::AskKind::AskTaskCreate(_, _, _) => (msg("agent_request_task_create_cancelled"), "", "XIcon", true)
+        comma_app_state::AskKind::AskBrowserControl(_, _, _) => (msg("agent_request_browser_closed"), "", "XIcon", true)
         _ => (named("agent_request_declined"), "", "XIcon", true)
       }
     comma_app_state::AskEnd::AskExpired =>
@@ -1313,6 +1317,7 @@ fn ask_receipt_words(a : comma_app_state::AgentAsk, end : comma_app_state::AskEn
         comma_app_state::AskKind::AskPhone(_) => (msg("agent_request_expired"), "", "ClockIcon", true)
         comma_app_state::AskKind::AskPlugin(_, _) => (msg("agent_request_expired"), msg("agent_request_plugin_expired_note"), "ClockIcon", true)
         comma_app_state::AskKind::AskTaskCreate(_, _, _) => (msg("agent_request_expired"), msg("agent_request_task_create_expired_note"), "ClockIcon", true)
+        comma_app_state::AskKind::AskBrowserControl(_, _, _) => (msg("agent_request_expired"), "", "ClockIcon", true)
         _ => (msg("agent_request_expired"), msg("agent_request_expired_note"), "ClockIcon", true)
       }
     comma_app_state::AskEnd::AskCancelled => (msg("agent_request_cancelled"), "", "ReloadIcon", true)
@@ -1384,11 +1389,38 @@ fn ask_fields(
   })
 }
 
+fn card_browser_site_label(url : String) -> String {
+  let trimmed = url.trim()
+  if trimmed == "" {
+    return ""
+  }
+  let mut rest = trimmed
+  if rest.starts_with("https://") {
+    rest = rest.slice(8, rest.length())
+  } else if rest.starts_with("http://") {
+    rest = rest.slice(7, rest.length())
+  }
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+  }
+  let host = rest.slice(0, end)
+  if host.starts_with("www.") && host.length() > 4 {
+    host.slice(4, host.length())
+  } else {
+    host
+  }
+}
+
 ///|
 /// An Agent's request in `parent` (AgentRequestCard): while it waits, its card (the head with its mark, what it asks,
 /// its note, and its foot: the time left or what is under way, then its actions); once it ended, or its time is up,
 /// its receipt.
-pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a : comma_app_state::AgentAsk) -> view::View {
+pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a : comma_app_state::AgentAsk, allow_pop_out~ : Bool = true) -> view::View {
   let ask = fn(act : comma_app_state::AskAct) { m.act(comma_app_state::AppAction::Ask(act)) }
   // (what was done on this card here, told to its readers only as it changes)
   let local_kept = parent.keyed_by(fn() { [(a.id, m.ask_local(a.id))] }, fn(x : (String, comma_app_state::AskLocal)) { x.0 })
@@ -1577,6 +1609,93 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
             let _ = comma_ui::button_node(f, fn() { msg(if browser { "agent_request_reopen" } else { "plugins_add_to_comma" }) }, fn() { ask(comma_app_state::AskAct::AskInstall(a)) }, hierarchy=if browser { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, size=comma_ui::Size::Small, disabled=fn() { a.busy || (a.activity != "idle" && !browser) })
           })
         }
+        comma_app_state::AskKind::AskBrowserControl(agent_id, session_id, url) => {
+          let find_binding = fn(st : comma_app_state::AgentBrowserState) -> Option[comma_app_state::AgentBrowserBinding] {
+            if agent_id == "" || session_id == "" {
+              return None
+            }
+            match st.header_binding {
+              Some(h) if h.agent_id == agent_id && h.session_id == session_id && h.workspace_id != "" => Some(h)
+              _ => match st.binding {
+                Some(b) if b.agent_id == agent_id && b.session_id == session_id && b.workspace_id != "" => Some(b)
+                _ => None
+              }
+            }
+          }
+          let opened_binding : signals::Ref[Option[comma_app_state::AgentBrowserBinding]] = signals::ref_new(None)
+          card.reacts(
+            fn() { find_binding(m.agent_browser.get()) },
+            fn(found : Option[comma_app_state::AgentBrowserBinding]) -> Unit {
+              match found {
+                Some(b) => {
+                  if opened_binding.v != Some(b) {
+                    opened_binding.v = Some(b)
+                    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenInline(b)))
+                  }
+                }
+                None => ()
+              }
+            },
+          )
+          card.owns(fn() {
+            match opened_binding.v {
+              Some(b) => {
+                opened_binding.v = None
+                m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseInline(b)))
+              }
+              None => ()
+            }
+          })
+          // 0 = inline live browser, 1 = popped out in floating/docked host, 2 = closed or waiting for binding
+          let browser_mode = fn() -> Int {
+            let st = m.agent_browser.get()
+            let same = match st.binding {
+              Some(b) => b.agent_id == agent_id && b.session_id == session_id
+              None => false
+            }
+            if same && st.place == comma_app_state::AgentBrowserPlace::Inline {
+              0
+            } else if same && (st.place == comma_app_state::AgentBrowserPlace::Floating || st.place == comma_app_state::AgentBrowserPlace::Docked) {
+              1
+            } else {
+              2
+            }
+          }
+          let site = card_browser_site_label(url)
+          card.switch_by(browser_mode, fn(body : view::View, mode : Int) -> Unit {
+            if mode == 0 {
+              let panel_layer = match layer_over(body, chat_layer()) {
+                Some(l) => l
+                None => comma_ui::Layer::new()
+              }
+              agent_browser_panel_in(body, panel_layer, m, comma_app_state::AgentBrowserPlace::Inline, allow_pop_out~)
+            } else {
+              ask_head(body, a, if a.reason != "" { a.reason } else { msg("agent_request_browser_body") })
+              ask_foot(body, fn(l : view::View) {
+                if site != "" {
+                  let _ = words_node(l, fn() { site }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                }
+              }, fn(f : view::View) {
+                let _ = comma_ui::button_node(
+                  f,
+                  fn() { msg(if mode == 1 { "agent_request_browser_focus" } else { "agent_request_browser_open" }) },
+                  fn() {
+                    if mode == 1 {
+                      m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Inline)))
+                    } else {
+                      match find_binding(signals::untracked(fn() { m.agent_browser.get() })) {
+                        Some(b) => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenInline(b)))
+                        None => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+                      }
+                    }
+                  },
+                  hierarchy=comma_ui::Hierarchy::Primary,
+                  size=comma_ui::Size::Small,
+                )
+              })
+            }
+          })
+        }
       }
     })
     slot.show(fn() { !open() }, fn(r : view::View) -> Unit {
@@ -1599,13 +1718,13 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
 
 ///|
 /// The card `c` in a chat, `m` holding what was done to it.
-pub fn card_node(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card) -> view::View {
+pub fn card_node(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card, allow_pop_out~ : Bool = true) -> view::View {
   match c {
     comma_app_state::Card::Question(_, _, _, _) => question_card(parent, m, c)
     comma_app_state::Card::Options(_, _, _) => options_card(parent, m, c)
     comma_app_state::Card::Stages(_, _, _, _) => stages_card(parent, c)
     comma_app_state::Card::Request(_, _, _, _) => request_card(parent, m, c)
-    comma_app_state::Card::Agent(a) => agent_request_card(parent, m, a)
+    comma_app_state::Card::Agent(a) => agent_request_card(parent, m, a, allow_pop_out~)
     comma_app_state::Card::MiniApp(mc) => mini_app_message_card(parent, m, mc)
     comma_app_state::Card::MacAppItem(mi) => mac_app_item_card(parent, m, mi)
     comma_app_state::Card::UiFailed(_, kind) => ui_failed_card(parent, m, c, kind == "load")

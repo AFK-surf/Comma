@@ -121,7 +121,12 @@ describe("the call's playout", () => {
     // 40 ms queued, nothing more: silent until 80 ms have passed, then played whole rather than kept.
     expect(b.heard.every((s) => s === 0)).toBe(true);
     b.render(60);
-    expect(b.heard.filter((s) => s !== 0).length).toBe(ms(40));
+    const first = b.heard.findIndex((s) => s !== 0);
+    expect(first).toBe(ms(80) - 1);
+    expect(b.heard[first + ms(40) - 1]).toBeCloseTo(0.5);
+    b.render(20);
+    // Once the real 40 ms has played, the bridge lasts at most one frame.
+    expect(b.heard.filter((s) => s !== 0).length).toBe(ms(60));
   });
 
   it("plays frames that come late within its cushion without a gap or an underrun", () => {
@@ -144,11 +149,46 @@ describe("the call's playout", () => {
     expect(a.stats().at(-1)?.bufferMs ?? 80).toBe(80);
   });
 
-  it("fades out when the queue runs dry, waits for a cushion 40 ms larger, and never jumps", () => {
+  it("bridges repeated short stalls without silence or growing the cushion", () => {
+    const a = playout();
+    for (let i = 0; i < 6; i++) {
+      a.speak(96, i % 2 === 0 ? 0.5 : -0.5);
+      a.render(106);
+    }
+    a.render(500);
+    expect.soft(longestGap(a.heard)).toBe(0);
+    expect.soft(largestStep(a.heard)).toBeLessThan(0.01);
+    expect.soft(a.stats().at(-1)).toMatchObject({ underruns: 5, bufferMs: 80 });
+  });
+
+  it("fades the bridge on clear without replaying or delaying a mark", () => {
+    const a = playout();
+    a.speak(96);
+    a.mark("end");
+    a.render(101);
+    expect(a.played()).toEqual(["end"]);
+    a.clear();
+    a.render(30);
+    expect(largestStep(a.heard)).toBeLessThan(0.01);
+    expect(a.heard.at(-1)).toBe(0);
+    expect(a.played()).toEqual(["end"]);
+  });
+
+  it("limits the wait for a small frame after a longer stall", () => {
+    const a = playout();
+    a.speak(96);
+    a.render(160);
+    a.speak(20);
+    a.mark("late");
+    a.render(64);
+    expect(a.played()).toEqual(["late"]);
+  });
+
+  it("fades out when the queue runs dry, raises the next startup cushion by 40 ms, and never jumps", () => {
     const a = playout();
     a.speak(100);
     a.render(100);
-    // A 60 ms stall: the run ran dry, faded over 5 ms instead of stopping dead.
+    // A 60 ms stall: the run ran dry, faded over one frame instead of stopping dead.
     a.render(60);
     a.speak(200);
     a.render(1_100);
@@ -170,7 +210,7 @@ describe("the call's playout", () => {
     expect(a.stats().at(-1)?.bufferMs).toBe(80);
   });
 
-  it("raises the cushion by 40 ms per stall up to 240 ms, and lowers it after 10 calm seconds at a pause", () => {
+  it("raises the cushion by 40 ms per stall up to 240 ms, and lowers it after 10 calm seconds", () => {
     const a = playout();
     a.speak(100);
     for (let i = 0; i < 6; i++) {

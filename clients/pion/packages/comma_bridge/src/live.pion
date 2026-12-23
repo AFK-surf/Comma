@@ -757,6 +757,30 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
         name: if title != "" { title } else { prompt },
       }
     }
+    comma_protocol::AgentRequestKind::BrowserControl(agent_id, session_id, url, title) => {
+      if r.status == "pending" && r.id != self.last_refreshed_browser_req_id {
+        let needs_refresh = match self.ports.core.session_browser() {
+          Some(b) => b.agent_id != agent_id || b.session_id != session_id || b.control != "handoff_pending"
+          None => true
+        }
+        if needs_refresh {
+          self.last_refreshed_browser_req_id = r.id
+          (self.ports.dispatch)(comma_core::CoreCmd::RefreshSessionBrowser)
+        }
+      }
+      let site = bridge_browser_site_label(url)
+      let heading = if site != "" {
+        comma_app::msg("agent_request_browser_title_site", args=[("site", site)])
+      } else {
+        comma_app::msg("agent_request_browser_title")
+      }
+      let body = if title != "" && title != site { title } else { comma_app::msg("agent_request_browser_body") }
+      comma_app_state::AgentAsk::{
+        ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskBrowserControl(agent_id, session_id, url), heading, reason=body),
+        icon: "GlobeIcon",
+        name: heading,
+      }
+    }
   }
   let mut failure = ""
   for f in cards.request_failures {

@@ -1,0 +1,90 @@
+// P-401: Dictation mid-stream microphone failure must emit SavedInterrupted (not Saved)
+// and transition dictation out of listening into VoiceUnavailable("interrupted").
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+test "P-401 dictation mid-stream read failure emits SavedInterrupted and exits to interrupted" (w : World) {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let tmp = test_tmp_dir()
+  let wav_path = tmp + "/p401-dictation-interrupted.wav"
+  comma_wav_discard(0, wav_path.as_cstr())
+
+  let reads = signals::ref_new(0)
+  let closes = signals::ref_new(0)
+  let io = RecordMicIO::{
+    open: fn(_dev : String, _rate : Int, _ch : Int) { 1 },
+    rate: fn(_h : Int) { 16000 },
+    channels: fn(_h : Int) { 1 },
+    read: fn(_h : Int, out : Ptr, max_frames : Int, _timeout_ms : Int) {
+      let n = reads.v
+      reads.v = n + 1
+      if n == 0 {
+        let frames = if max_frames > 320 { 320 } else { max_frames }
+        for i in 0..<frames {
+          // Write a non-zero 16-bit LE PCM sample (0x1000 = 4096) so the recording has valid audio.
+          let off = i.to_int64() * 2L
+          ptr_write_u8(out, off, 0x00)
+          ptr_write_u8(out, off + 1L, 0x10)
+        }
+        frames
+      } else {
+        -1
+      }
+    },
+    close: fn(_h : Int) { closes.v = closes.v + 1 },
+  }
+
+  let events : Array[AudioEv] = []
+  let ctl = AtomicInt::new(0)
+  record_with(w, "mic-1", wav_path, 0, ctl, ui::EventQueue::new(), fn(ev : AudioEv) { events.push(ev) }, io)
+
+  debug_assert(closes.v == 1, "mic handle closed once: \{closes.v}")
+  let mut got_started = false
+  let mut got_saved = false
+  let mut interrupted : Option[(String, Int64, ImmArray[Byte], String)] = None
+  for ev in events {
+    match ev {
+      AudioEv::Started(16000, 1) => got_started = true
+      AudioEv::Saved(_, _, _) => got_saved = true
+      AudioEv::SavedInterrupted(p, ms, bytes, why) => interrupted = Some((p, ms, bytes, why))
+      _ => ()
+    }
+  }
+  debug_assert(got_started, "emitted Started(16000, 1)")
+  debug_assert(!got_saved, "must not emit Saved after mid-stream failure")
+  let ev = match interrupted {
+    Some((p, ms, bytes, why)) => {
+      debug_assert(p == wav_path, "kept partial wav path")
+      debug_assert(ms > 0L, "duration > 0 ms: \{ms}")
+      debug_assert(bytes.length() > 44, "partial wav bytes include header and samples: \{bytes.length()}")
+      debug_assert(why == "the microphone stopped", "failure reason preserved: " + why)
+      AudioEv::SavedInterrupted(p, ms, bytes, why)
+    }
+    None => abort("expected AudioEv::SavedInterrupted after mid-stream read error")
+  }
+
+  // Feed the emitted event into a dictation AudioHost and verify VoiceUnavailable("interrupted") exits listening.
+  let (_, bridge) = test_bridge()
+  let (rec_w, _rec_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let audio = AudioHost::new(bridge, rec_w, tmp)
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  debug_assert(audio.start(device="mic-1", dictation=true), "starts dictation")
+  audio.heard(AudioEv::Started(16000, 1))
+  bridge.model.ui.voice.set(comma_app_state::VoiceState::VoiceListening)
+  bridge.model.more.dictation.set(comma_app_state::Dictation::Listening("", ""))
+
+  audio.heard(ev)
+  debug_assert(audio.phase.get() == RecPhase::RecIdle, "audio phase returns to idle")
+  debug_assert(audio.last_said == "interrupted: the microphone stopped", "last_said records interruption: " + audio.last_said)
+  debug_assert(bridge.model.ui.voice.get() == comma_app_state::VoiceState::VoiceIdle, "voice exits listening state")
+  debug_assert(bridge.model.more.dictation.get() == comma_app_state::Dictation::DictationFailed("interrupted"), "dictation transitions to interrupted failure via VoiceUnavailable(\"interrupted\")")
+
+  t.dispose()
+  rec_w.close()
+  comma_wav_discard(0, wav_path.as_cstr())
+}

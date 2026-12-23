@@ -11,6 +11,7 @@ import "view"
 
 fn main() -> Unit {
   host_web::install()
+  comma_ui::set_lines_as_web(true)
   comma_app::order_names_as_host()
   set_web_drop_limit()
   let d = ui::env("dark")

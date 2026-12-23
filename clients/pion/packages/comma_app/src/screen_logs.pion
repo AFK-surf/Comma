@@ -1,0 +1,415 @@
+import "comma_app_state"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "text"
+import "view"
+
+pub struct ScreenLogLine {
+  pub seq : Int64
+  pub at : String
+  pub level : String
+  pub app : String
+  pub text : String
+  pub crash : Bool
+}
+
+pub enum ScreenLogEvent {
+  LogStart
+  LogBatch(Array[ScreenLogLine], Int64)
+}
+
+struct LogBook {
+  limit : Int
+  mut stream : Int
+  mut last : Int64
+  mut dropped : Int64
+  mut crash : Bool
+  mut paused : Bool
+  shown : Array[ScreenLogLine]
+  held : Array[ScreenLogLine]
+  revision : signals::Signal[Int]
+}
+
+fn log_book(limit~ : Int = 1000) -> LogBook {
+  LogBook::{ limit, stream: 0, last: -1L, dropped: 0L, crash: false, paused: false, shown: [], held: [], revision: signals::signal(0) }
+}
+
+fn LogBook::draw(self : LogBook) -> Unit {
+  self.revision.set(self.revision.untracked() + 1)
+}
+
+fn LogBook::clear(self : LogBook) -> Unit {
+  self.held.clear()
+  self.shown.clear()
+  self.crash = false
+  self.dropped = 0L
+  self.draw()
+}
+
+fn LogBook::keep(self : LogBook, lines : Array[ScreenLogLine], line : ScreenLogLine) -> Unit {
+  if lines.length() == self.limit { let _ = lines.remove(0) }
+  lines.push(line)
+}
+
+fn LogBook::receive(self : LogBook, event : ScreenLogEvent) -> Unit {
+  match event {
+    LogStart => {
+      self.stream += 1
+      self.last = -1L
+      self.clear()
+    }
+    LogBatch(lines, dropped) => {
+      self.dropped += dropped
+      for line in lines {
+        if line.seq <= self.last { continue }
+        self.last = line.seq
+        self.crash = self.crash || line.crash
+        self.keep(if self.paused { self.held } else { self.shown }, line)
+      }
+    }
+  }
+}
+
+fn LogBook::pause(self : LogBook) -> Unit {
+  self.paused = !self.paused
+  if !self.paused {
+    for line in self.held { self.keep(self.shown, line) }
+    self.held.clear()
+  }
+  self.draw()
+}
+
+fn ScreenLogLine::words(self : ScreenLogLine) -> String {
+  (if self.at == "" { "" } else { self.at + " " }) + (if self.level == "" { "" } else { self.level + " " }) + self.app + ":" + (if self.text == "" { "" } else { " " + self.text })
+}
+
+fn LogBook::recent(self : LogBook) -> String {
+  let n = self.shown.length() + self.held.length()
+  let out : Array[String] = []
+  for i in (if n > 100 { n - 100 } else { 0 })..<n {
+    let line = if i < self.shown.length() { self.shown[i] } else { self.held[i - self.shown.length()] }
+    out.push(line.words())
+  }
+  out.join("\n")
+}
+
+// Per port (never shared between accounts). A filter has its own station sequence.
+// Keep the newest eight streams in read order, including collapsed and unmounted panels.
+pub struct ScreenLogTails {
+  entries : Array[((String, String, String, String), String, LogBook)]
+}
+
+pub fn ScreenLogTails::new() -> ScreenLogTails {
+  ScreenLogTails::{ entries: [] }
+}
+
+fn ScreenLogTails::remember(self : ScreenLogTails, key : (String, String, String, String), mode : String, book : LogBook) -> Unit {
+  for i, e in self.entries {
+    if e.0 == key && e.1 == mode { let _ = self.entries.remove(i); break }
+  }
+  if self.entries.length() == 8 { let _ = self.entries.remove(0) }
+  self.entries.push((key, mode, book))
+}
+
+fn ScreenLogTails::recent(self : ScreenLogTails, key : (String, String, String, String)) -> String {
+  for i in 0..<self.entries.length() {
+    let e = self.entries[self.entries.length() - 1 - i]
+    if e.0 == key { return e.2.recent() }
+  }
+  ""
+}
+
+fn ScreenLogTails::clear(self : ScreenLogTails, key : (String, String, String, String)) -> Unit {
+  for e in self.entries { if e.0 == key { e.2.clear() } }
+}
+
+struct LogSource {
+  tails : ScreenLogTails
+  screen : String
+  now : (String) -> ScreenNow
+  instance : () -> String
+  start : (String, String, (ScreenLogEvent) -> Unit, (Bool, String) -> Unit) -> (() -> Unit)
+  mut stop : () -> Unit
+  mut recent : () -> String
+}
+
+let log_sources : Map[String, LogSource] = Map::new()
+let logs_pref : String = "remoteScreenLogsOpen"
+
+pub fn bind_screen_logs(slot : view::View, tails : ScreenLogTails, device : String, screen : String, now : (String) -> ScreenNow, instance : () -> String, start : (String, String, (ScreenLogEvent) -> Unit, (Bool, String) -> Unit) -> (() -> Unit)) -> Unit {
+  let source = LogSource::{ tails, screen, now, instance, start, stop: fn() { () }, recent: fn() { "" } }
+  match log_sources.get(device) { Some(old) => (old.stop)(); None => () }
+  log_sources.set(device, source)
+  let _ = slot.owns(fn() {
+    (source.stop)()
+    match log_sources.get(device) {
+      Some(s) if physical_equal(s, source) => log_sources.remove(device)
+      _ => ()
+    }
+  })
+}
+
+fn screen_recent_logs(device : String, screen : String) -> String {
+  match log_sources.get(device) { Some(s) if s.screen == screen => (s.recent)(); _ => "" }
+}
+
+// Each opening owns its callbacks and both timers. A stopped call cannot affect its successor.
+fn screen_logs(col : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort, free : () -> Bool) -> Unit {
+  let source = match log_sources.get(s.device) {
+    Some(x) if x.screen == s.screen && physical_equal(x.now, port.now) => x
+    _ => return
+  }
+  let workspace = f.model.ui.workspace_id.untracked()
+  let instance = fn() { if f.model.ui.workspace_id.get() == workspace { (source.instance)() } else { "" } }
+  let disabled = signals::signal(false)
+  let unavailable = signals::signal(false)
+  let opened = signals::signal(signals::untracked(fn() { f.model.pref_on(logs_pref, true) }))
+  col.reacts(fn() { f.model.pref_on(logs_pref, true) }, fn(on : Bool) {
+    if on && !opened.untracked() { unavailable.set(false) }
+    opened.set(on)
+  })
+  let mode = signals::signal("app")
+  let book = log_book()
+  let status = signals::signal("")
+  let stopped = signals::signal("")
+  let visible = fn() { !disabled.get() && instance() != "" }
+  let epoch = signals::ref_new(0)
+  let close : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let timer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let draw : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let pending = signals::ref_new(false)
+  let cancel = fn() {
+    epoch.v += 1
+    (timer.v)()
+    (draw.v)()
+    pending.v = false
+    (close.v)()
+    close.v = fn() { () }
+  }
+  source.stop = fn() { cancel(); disabled.set(true) }
+  let identity = fn() { (workspace, s.device, s.screen, signals::untracked(instance)) }
+  source.recent = fn() { if !unavailable.untracked() && signals::untracked(visible) { source.tails.recent(identity()) } else { "" } }
+  let tries = signals::ref_new(0)
+  let start : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  start.v = fn() {
+    cancel()
+    let id = epoch.v
+    let target = signals::untracked(instance)
+    if target == "" || !opened.untracked() || disabled.untracked() || unavailable.untracked() { return }
+    if stopped.untracked() == "" { status.set(msg("remote_screen_connecting")) }
+    let key = identity()
+    let filter = mode.untracked()
+    let tail = log_book(limit=500)
+    close.v = (source.start)(target, filter, fn(event) {
+      if epoch.v != id || signals::untracked(instance) != target || mode.untracked() != filter || !opened.untracked() { return }
+      tail.receive(event)
+      source.tails.remember(key, filter, tail)
+      if event is LogStart { tries.v = 0; stopped.set(""); status.set("") }
+      book.receive(event)
+      if !pending.v {
+        pending.v = true
+        draw.v = ui::after(col, 100.0, fn() {
+          if epoch.v == id { pending.v = false; book.draw() }
+        })
+      }
+    }, fn(unsupported, why) {
+      if epoch.v != id { return }
+      cancel()
+      if unsupported { stopped.set(""); unavailable.set(true); return }
+      book.draw()
+      if why != "" {
+        status.set("")
+        stopped.set(msg("remote_screen_logs_stopped", args=[("why", why)]))
+      }
+      let delay = if tries.v == 0 { 1000.0 } else if tries.v == 1 { 3000.0 } else { 10000.0 }
+      tries.v += 1
+      timer.v = ui::after(col, delay, fn() { (start.v)() })
+    })
+  }
+  let previous_instance = signals::ref_new("")
+  col.reacts(fn() { (instance(), opened.get(), mode.get()) }, fn(k : (String, Bool, String)) {
+    if k.0 != "" && k.0 != previous_instance.v {
+      previous_instance.v = k.0
+      unavailable.set(false)
+      stopped.set("")
+      book.clear()
+    }
+    tries.v = 0
+    if k.0 == "" || !k.1 { cancel() } else { (start.v)() }
+  })
+  let _ = col.owns(fn() { cancel(); start.v = fn() { () } })
+  col.show(visible, fn(box : view::View) {
+    let _ = box.shrink(view::Live::Is(0.0)).presses(view::Live::By(free))
+    log_drawer(box, f, book, opened, mode, status, stopped, unavailable, fn() { source.tails.clear(identity()) })
+  })
+}
+
+fn log_rule(parent : view::View) -> Unit {
+  let _ = parent.box(fn(rule : view::View) {
+    let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+  })
+}
+
+fn log_note(parent : view::View, note : () -> String) -> Unit {
+  parent.show(fn() { note() != "" }, fn(row : view::View) {
+    log_rule(row)
+    let _ = row.box(fn(p : view::View) {
+      let _ = p.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
+      let _ = words_node(p, note, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    })
+  })
+}
+
+fn log_drawer(box : view::View, f : Frame, book : LogBook, opened : signals::Signal[Bool], mode : signals::Signal[String], status : signals::Signal[String], stopped : signals::Signal[String], unavailable : signals::Signal[Bool], clear : () -> Unit) -> Unit {
+  let _ = box.ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+  log_rule(box)
+  let flip = fn() {
+    let value = if opened.untracked() { "false" } else { "true" }
+    f.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(logs_pref, value))))
+  }
+  let _ = box.box(fn(bar : view::View) {
+    let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_5xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_lg, 0.0)))
+    let label = fn() { msg("remote_screen_logs") }
+    let toggle = comma_ui::plain_button_node(bar, label, flip, fn(b : view::View) {
+      let _ = b.row(view::Live::Is(true)).height(view::Live::Is(Some(screen_bar_button))).gap(view::Live::Is(comma_tokens::space_xs))
+        .lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_sm, 0.0)))
+      b.switch_by(fn() { opened.get() }, fn(a : view::View, open : Bool) {
+        let _ = comma_ui::icon_node(a, ic(if open { "ChevronDownSmallIcon" } else { "ChevronRightSmallIcon" }), comma_tokens::space_xl, fn() { comma_ui::colors().text_secondary })
+      })
+      let _ = words_node(b, label, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+      b.show(fn() { let _ = book.revision.get(); book.crash }, fn(slot : view::View) {
+        let _ = comma_ui::badge_node(slot, fn() { msg("remote_screen_logs_crashed") }, tone=comma_ui::Tone::Error, dot=true, size=comma_ui::BadgeSize::BadgeSm)
+      })
+    }, radius=fn() { comma_tokens::radius_sm }, hover_fill=fn() { comma_ui::colors().sidebar_bg_item })
+    let _ = toggle.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), expanded=opened.get())) }))
+    comma_ui::tooltip_node(f.layer, toggle, label, side=view::Side::Top)
+    let _ = bar.box(fn(gap : view::View) { let _ = gap.grow(view::Live::Is(1.0)) })
+    bar.show(fn() { opened.get() && !unavailable.get() }, fn(g : view::View) {
+      let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let track = g.box(fn(group : view::View) {
+        let _ = group.row(view::Live::Is(true)).says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("remote_screen_logs_filter"))) }))
+      })
+      let seg = comma_ui::segmented_indicator_node(track, fn() { mode.get() }, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().sidebar_bg_item })
+      for key in ["app", "all"] {
+        let name = fn() { msg(if key == "app" { "remote_screen_logs_app" } else { "remote_screen_logs_all" }) }
+        let b = comma_ui::button_node(track, name, fn() {
+          if key != mode.untracked() { mode.set(key) }
+        }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
+        seg.register(key, b)
+        comma_ui::tooltip_node(f.layer, b, name, side=view::Side::Top)
+      }
+      g.switch_by(fn() { let _ = book.revision.get(); book.paused }, fn(a : view::View, paused : Bool) {
+        let _ = screen_action(a, f.layer, if paused { "PlayIcon" } else { "PauseIcon" }, fn() { msg(if paused { "remote_screen_logs_resume" } else { "remote_screen_logs_pause" }) }, fn() { book.pause() }, pressed=fn() { paused })
+      })
+      let _ = screen_action(g, f.layer, "TrashCanIcon", fn() { msg("remote_screen_logs_clear") }, fn() { book.clear(); clear() })
+      let _ = screen_action(g, f.layer, "CopyIcon", fn() { msg("remote_screen_logs_copy") }, fn() {
+        let words : Array[String] = []
+        for line in book.shown { words.push(line.words()) }
+        ui::clipboard_set_then(words.join("\n"), fn(ok : Bool) {
+          if ok { f.model.say("", said="remote_screen_logs_copied", tone=comma_app_state::NoticeTone::NoticeDone, key="remote-screen-logs-copied") }
+        })
+      }, disabled=fn() { let _ = book.revision.get(); book.shown.length() == 0 })
+    })
+  })
+  box.show(fn() { opened.get() }, fn(body : view::View) {
+    let viewport = body.box(fn(v : view::View) {
+      let _ = v.height(view::Live::Is(Some(comma_tokens::space_11xl * 1.5))).shrink(view::Live::Is(0.0))
+    })
+    viewport.switch_by(fn() {
+      let _ = book.revision.get()
+      if unavailable.get() { -2 } else if book.shown.length() == 0 { -1 } else { book.stream }
+    }, fn(slot : view::View, stream : Int) {
+      if stream < 0 {
+        let _ = slot.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
+        let _ = words_node(slot, fn() {
+          if stream == -2 { msg("remote_screen_logs_unavailable") } else if stopped.get() != "" { "" } else if status.get() == "" { msg("remote_screen_logs_empty") } else { status.get() }
+        }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      } else {
+        log_window(slot, book, f.layer)
+      }
+    })
+    log_note(body, fn() { stopped.get() })
+    log_note(body, fn() {
+      let _ = book.revision.get()
+      if book.paused && book.held.length() > 0 { msg("remote_screen_logs_held", args=[("count", book.held.length().to_string())]) } else { "" }
+    })
+    log_note(body, fn() {
+      let _ = book.revision.get()
+      if book.dropped > 0L { msg("remote_screen_logs_dropped", args=[("count", book.dropped.to_string())]) } else { "" }
+    })
+  })
+}
+
+fn log_short_time(at : String) -> String {
+  if at.length() < 8 { return at }
+  for i in 0..<(at.length() - 7) {
+    if at.code_unit_at(i + 2) != 58 || at.code_unit_at(i + 5) != 58 { continue }
+    let mut ok = true
+    for j in [0, 1, 3, 4, 6, 7] {
+      let c = at.code_unit_at(i + j)
+      if c < 48 || c > 57 { ok = false }
+    }
+    if !ok { continue }
+    let mut end = i + 8
+    if end < at.length() && at.code_unit_at(end) == 46 {
+      for k in (i + 9)..<at.length() {
+        let c = at.code_unit_at(k)
+        if c < 48 || c > 57 || k >= i + 12 { break }
+        end = k + 1
+      }
+    }
+    return at.slice(i, end)
+  }
+  at
+}
+
+// A stream owns its sequence space. Keep mounted rows by sequence until a new stream begins.
+fn log_window(slot : view::View, book : LogBook, layer : comma_ui::Layer) -> Unit {
+  let _ = ui::words_picked(slot)
+  let scroll = view::Scroll::list()
+  let place : view::ListPlace[String] = view::ListPlace::new()
+  let _ = slot.fill().clips(view::Live::Is(true))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::ScrollArea, label=msg("remote_screen_logs"))) }))
+  let rows : Map[String, ScreenLogLine] = Map::new()
+  let keys = signals::computed(fn(_was : Option[Array[String]]) {
+    let _ = book.revision.get()
+    let out : Array[String] = []
+    rows.clear()
+    for line in book.shown {
+      let key = line.seq.to_string()
+      out.push(key)
+      rows.set(key, line)
+    }
+    out
+  })
+  let follow = signals::signal(true)
+  let previous = signals::ref_new(0.0)
+  slot.reacts(fn() { scroll.drawn(slot.tree) }, fn(at : Double) {
+    follow.set(previous.v - at < comma_tokens::space_md)
+  }, at_start=false)
+  slot.reacts(fn() { scroll.reach() }, fn(end : Double) {
+    previous.v = end
+    if follow.untracked() { place.to_end(glide=false) }
+  })
+  let _ = slot.scrolls_window(scroll, fn() { keys.get() }, fn(row : view::View, key : String) {
+    let line = match rows.get(key) { Some(x) => x; None => return }
+    let _ = row.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+    let level = ascii_lower(line.level)
+    let at = log_short_time(line.at)
+    if line.at != "" { comma_ui::tooltip_node(layer, row, fn() { line.at }) }
+    let _ = row.words_runs(view::Live::By(fn() {
+      let c = comma_ui::colors()
+      let ink = if line.crash || ["e", "error", "fault", "fatal"].contains(level) { c.text_error_primary }
+        else if ["w", "warn", "warning"].contains(level) { c.text_warning_primary }
+        else { c.text_primary }
+      [text::span(at + " " + line.app + " ", mono=true, color=if line.crash { ink } else { c.text_tertiary }), text::span(line.text, mono=true, color=ink)]
+    }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true, weight=if line.crash { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }))
+    if line.crash {
+      let _ = row.ground(view::Live::By(fn() { comma_ui::colors().utility_error_50 }))
+    }
+  }, est=comma_tokens::space_xl, place~, at_once=true, follows=fn() { follow.get() },
+    slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true,
+    head=fn(h : view::View) { let _ = gap_node(h, h=comma_tokens::space_xs) },
+    foot=fn(f : view::View) { let _ = gap_node(f, h=comma_tokens::space_xs) })
+}

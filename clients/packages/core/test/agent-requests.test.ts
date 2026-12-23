@@ -443,6 +443,74 @@ describe("An Agent's requests in a conversation", () => {
     ]);
   });
 
+  it("reads a browser_control request and updates it to returned when settled", async () => {
+    const t = setup();
+    const requests = t.watch({
+      topic: "agentRequests",
+      group: GROUP,
+      conversation: CONVERSATION,
+    });
+    await t.time.pass(100);
+    t.host.api.open(`${BASE}/events`)!.named("snapshot", {
+      data: [
+        {
+          id: "cap-browser",
+          type: "browser_control",
+          status: "pending",
+          outcome: null,
+          expires_at: 2_000,
+          created_at: 1_400,
+          source_message_id: "msg-1",
+          browser: {
+            agent_id: "agt-1",
+            session_id: "ses-1",
+            url: "https://appstoreconnect.apple.com/access/integrations/api",
+            title: "App Store Connect",
+          },
+        },
+      ],
+    });
+    await t.time.pass(100);
+    expect(requests()?.requests).toEqual([
+      {
+        id: "cap-browser",
+        type: "browser_control",
+        status: "pending",
+        outcome: null,
+        expiresAt: 2_000_000,
+        createdAt: 1_400_000,
+        sourceMessageId: "msg-1",
+        browser: {
+          agentId: "agt-1",
+          sessionId: "ses-1",
+          url: "https://appstoreconnect.apple.com/access/integrations/api",
+          title: "App Store Connect",
+        },
+      },
+    ]);
+    t.host.api.open(`${BASE}/events`)!.named("request", {
+      id: "cap-browser",
+      type: "browser_control",
+      status: "completed",
+      outcome: "returned",
+      expires_at: 2_000,
+      created_at: 1_400,
+      source_message_id: "msg-1",
+      browser: {
+        agent_id: "agt-1",
+        session_id: "ses-1",
+        url: "https://appstoreconnect.apple.com/access/integrations/api",
+        title: "App Store Connect",
+      },
+    });
+    await t.time.pass(100);
+    expect(requests()?.requests[0]).toMatchObject({
+      id: "cap-browser",
+      status: "completed",
+      outcome: "returned",
+    });
+  });
+
   it("reads a task_create request and settles it through agentRequests.completeTaskCreate", async () => {
     const t = setup();
     const requests = t.watch({

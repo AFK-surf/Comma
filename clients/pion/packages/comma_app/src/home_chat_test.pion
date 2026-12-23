@@ -348,3 +348,40 @@ test "Chat TaskCard and TaskMention fall back to conversation_ref snapshots and 
   debug_assert(shows(t, "Export fix (live)"), "live Task overrides snapshot once loaded: \{joined(drawn_words(t))}")
   t.dispose()
 }
+
+test "request card: secret_input_node matches input_node ControlSm height and radius" {
+  let req_card = comma_app_state::Card::Request("req-size", "Provide API credentials", "Needed for integration check", [
+    comma_app_state::RequestField::{ name: "api_key", label: "API Key", secret: true, optional: false },
+    comma_app_state::RequestField::{ name: "region", label: "Region", secret: false, optional: true },
+  ])
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{
+      id: "m-req-size",
+      from: "Worker",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [comma_app_state::Part::Card(req_card)],
+    },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let t = page(m, h=1200.0)
+  t.run_for(300.0)
+  let box_for = fn(label : String) -> (Double, Double) {
+    let r = t.get(view::Role::TextField, label=label).rect
+    let mut best_h = 0.0
+    let mut best_r = -1.0
+    for d in t.drawn() {
+      if d.w > 120.0 && d.ground != 0L && d.y <= r.1 && d.y + d.h >= r.1 + r.3 && d.x <= r.0 && d.x + d.w >= r.0 + r.2 {
+        if best_h == 0.0 || d.h < best_h {
+          best_h = d.h
+          best_r = d.radius
+        }
+      }
+    }
+    (best_h, best_r)
+  }
+  let sec = box_for("API Key")
+  let plain = box_for("Region")
+  t.dispose()
+  debug_assert((sec.0 - plain.0).abs() < 0.01 && (sec.0 - 28.0).abs() < 0.01, "secret (\{sec.0}) and plain (\{plain.0}) inputs must both be 28px")
+  debug_assert((sec.1 - plain.1).abs() < 0.01 && (sec.1 - 6.0).abs() < 0.01, "secret (\{sec.1}) and plain (\{plain.1}) inputs must both have radius 6")
+}

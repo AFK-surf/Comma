@@ -93,6 +93,19 @@ test "Team General: overview failure shows reason + Retry; loaded shows locale, 
   t.run_for(200.0)
   debug_assert(settings_subpage_now(comma_app_state::SettingsTab::TeamGeneral) == None, "Alt+Left popped subpage")
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::TeamGeneral), "Settings stayed open after Alt+Left")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_slug") + ": comma.surf/acme-labs")
+  t.run_for(200.0)
+  t.click(view::Role::TextField, label=msg("team_settings_slug"))
+  t.key(ui::key_code_end)
+  t.type_text("x")
+  t.run_for(200.0)
+  let team = m.more.team.get()
+  st_team_feed(m, comma_app_state::TeamFeed::{ ..team, slug_failed: "acme-labsx" })
+  t.run_for(200.0)
+  debug_assert(st_has_word(t, msg("team_settings_slug_check_failed")), "failed check offers a retry")
+  st_team_feed(m, comma_app_state::TeamFeed::{ ..team, slug_check: Some(("acme-labsx", true, "")) })
+  t.run_for(200.0)
+  debug_assert(st_has_word(t, msg("team_settings_slug_available")), "later success clears the hint")
   t.dispose()
 }
 
@@ -369,4 +382,16 @@ test "Team General edit subpage disables Save while same-field write is in-fligh
   }
   debug_assert(sent_after_done, "Save dispatches SaveTeamName once prior write settles")
   t.dispose()
+}
+
+test "Team usage uses the local calendar at both sides of midnight" {
+  comma_app_state::set_local_offset(fn(_ms : Int64) { -480 })
+  let date_only = format_team_day("2026-01-01", false)
+  let west = format_team_day("2026-01-01T00:00:00Z", false)
+  let leap = format_team_day("2024-03-01T08:00:00.000+08:00", true)
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
+  let east = format_team_day("2026-12-31T16:00:00Z", true)
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(date_only == west, "date-only ISO is UTC midnight")
+  debug_assert(west == "Dec 31, 2025" && leap == "2024年2月29日" && east == "2027年1月1日", "calendar rollover")
 }

@@ -127,7 +127,7 @@ defmodule SalixAgent.ExternalToolCall do
       ctx =
         agent_id
         |> tool_context(session_id, provenance, config, opts)
-        |> SessionToolExecution.bind_requester(requester, provenance.requester_origin)
+        |> SessionToolExecution.bind_requester(requester, provenance.requester_acting)
 
       with {:ok, admission} <- admit(agent_id, session_id, call, ctx),
            [result] <- SessionToolDispatch.execute([call], ctx),
@@ -329,11 +329,16 @@ defmodule SalixAgent.ExternalToolCall do
       ids = Enum.uniq(source_message_ids ++ requester)
 
       with {:ok, origins, info} <- resolve_origins(agent_id, session_id, ids, inline) do
+        origins = backfill_origin_source_ids(origins)
+
         {:ok,
          %{
            source_message_ids: source_message_ids,
            trusted_origins: present(source_message_ids, origins),
-           requester_origin: requester |> present(origins) |> List.last(),
+           requester_acting:
+             requester
+             |> present(origins)
+             |> SalixAgent.ToolCallProvenance.activation_acting(),
            inputs: info.inputs
          }}
       end
@@ -350,13 +355,28 @@ defmodule SalixAgent.ExternalToolCall do
        %{
          source_message_ids: ids,
          trusted_origins: List.wrap(context[:trusted_origins]),
-         requester_origin: nil,
+         requester_acting: :none,
          inputs: ids
        }}
     end
   end
 
   defp present(ids, origins), do: ids |> Enum.map(&origins[&1]) |> Enum.filter(&is_map/1)
+
+  defp backfill_origin_source_ids(origins) do
+    Map.new(origins, fn
+      {id, %{} = origin} ->
+        if is_binary(origin["source_message_id"]) and
+             String.trim(origin["source_message_id"]) != "" do
+          {id, origin}
+        else
+          {id, Map.put(origin, "source_message_id", id)}
+        end
+
+      pair ->
+        pair
+    end)
+  end
 
   defp config(agent_id, role, session_id, provenance, platform, opts) do
     case Keyword.get(opts, :config) do

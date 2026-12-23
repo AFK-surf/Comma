@@ -489,6 +489,7 @@ export type MainToCore =
  * or it closed with a WebSocket close code (0 when it never opened) and reason.
  */
 export type VoiceCallSocketEvent =
+  | { kind: "rtt"; ms: number }
   | { kind: "open" }
   | { kind: "message"; text: string }
   | { kind: "closed"; code: number; reason: string };

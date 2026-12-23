@@ -215,6 +215,8 @@ pub struct ScreenConfig {
 /// the pictures leave it out (`cursor`: x, y as 0..1 of the picture, a CSS cursor's name, `none` hidden).
 #derive(Eq)
 pub struct ScreenState {
+  pub apps : Option[Array[String]]
+  pub windows : Option[Int]
   pub alive : Bool
   pub cursor : Option[(Double, Double, String)]
   pub control : Option[Bool]
@@ -251,6 +253,19 @@ fn s_str(v : json::Json, key : String) -> String {
   match v.get(key) {
     Some(json::Json::Str(s)) => s
     _ => ""
+  }
+}
+
+fn s_apps(v : json::Json) -> Option[Array[String]] {
+  let names : Array[String] = []
+  match v.get("apps") {
+    Some(json::Json::Array(items)) => {
+      for item in items {
+        match item { json::Json::Str(name) => names.push(name); _ => return None }
+      }
+      Some(names)
+    }
+    _ => None
   }
 }
 
@@ -312,6 +327,7 @@ pub fn screen_event(kind : Int, payload : Bytes) -> Option[ScreenEvent] {
   }
   if kind == SCREEN_STATE {
     return Some(ScreenEvent::State(ScreenState::{
+      apps: s_apps(v), windows: s_int(v, "windows"),
       alive: s_bool(v, "alive") == Some(true),
       cursor: s_cursor(v),
       control: s_bool(v, "control"),

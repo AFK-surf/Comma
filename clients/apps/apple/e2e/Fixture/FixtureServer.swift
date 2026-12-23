@@ -84,6 +84,10 @@ actor FixtureServer {
         notify_register_dispatch(PerfSignal.releaseEarlier.name, &earlier, .global()) { [weak self] _ in
             Task { await self?.releaseEarlier() }
         }
+        var turnDone: Int32 = 0
+        notify_register_dispatch(PerfSignal.turnHomeToDone.name, &turnDone, .main) { _ in
+            NotificationCenter.default.post(name: HomePagerProbe.turnHomeToDoneNotification, object: nil)
+        }
     }
 
     private func releaseEarlier() {

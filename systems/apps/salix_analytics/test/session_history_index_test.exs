@@ -274,6 +274,61 @@ defmodule SalixAnalytics.SessionHistoryIndexTest do
              Index.search("agt-bf-cap", "ses-bf-cap", ["needle"], 6, 7, 0, 1)
   end
 
+  test "search_page scans bounded seq windows newest first and resumes without gaps or repeats" do
+    docs = [
+      doc(100, "needle oldest"),
+      doc(8_500, "needle middle"),
+      %{doc(16_808, "needle lower edge p0") | "part" => 0},
+      %{doc(16_808, "needle lower edge p1") | "part" => 1},
+      %{doc(16_809, "needle upper edge p0") | "part" => 0},
+      %{doc(16_809, "needle upper edge p1") | "part" => 1},
+      doc(25_000, "needle newest")
+    ]
+
+    assert :ok = Index.transfer("agt-win", "ses-win", docs)
+
+    assert {:ok, page1, {16_809, 0}} =
+             Index.search_page("agt-win", "ses-win", ["needle"], 25_000, 25_001, 0, 10, 0)
+
+    assert Enum.map(page1, &{&1["seq"], &1["part"]}) == [{25_000, 0}, {16_809, 1}, {16_809, 0}]
+
+    assert {:ok, page2, {8_617, 0}} =
+             Index.search_page("agt-win", "ses-win", ["needle"], 25_000, 16_809, 0, 10, 0)
+
+    assert Enum.map(page2, &{&1["seq"], &1["part"]}) == [{16_808, 1}, {16_808, 0}]
+
+    assert {:ok, page3, {425, 0}} =
+             Index.search_page("agt-win", "ses-win", ["needle"], 25_000, 8_617, 0, 10, 0)
+
+    assert Enum.map(page3, &{&1["seq"], &1["part"]}) == [{8_500, 0}]
+
+    assert {:ok, page4, nil} =
+             Index.search_page("agt-win", "ses-win", ["needle"], 25_000, 425, 0, 10, 0)
+
+    assert Enum.map(page4, &{&1["seq"], &1["part"]}) == [{100, 0}]
+  end
+
+  test "summaries PREWHERE still filters stale overwritten tool_name under FINAL", %{
+    database: database
+  } do
+    post!("SYSTEM STOP MERGES #{database}.agent_session_history")
+
+    stale = %{doc(1, "telethon summary") | "kind" => "fact", "tool_name" => "compaction_summary"}
+    fresh = %{doc(2, "telethon summary") | "kind" => "fact", "tool_name" => "compaction_summary"}
+    assert :ok = Index.transfer("agt-sum", "ses-sum", [stale, fresh])
+
+    replaced = %{
+      doc(1, "telethon tool output")
+      | "kind" => "tool_result",
+        "tool_name" => "env.exec"
+    }
+
+    assert :ok = Index.transfer("agt-sum", "ses-sum", [replaced])
+
+    assert {:ok, [%{"seq" => 2}]} =
+             Index.summaries("agt-sum", "ses-sum", "compaction_summary", ["telethon"], 2, 10)
+  end
+
   defp doc(seq, text),
     do: %{
       "seq" => seq,

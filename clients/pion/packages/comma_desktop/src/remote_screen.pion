@@ -50,6 +50,8 @@ import "view"
 pub struct ScreenWay {
   // None while resolving this computer's identity or watching itself.
   audio_source : (String) -> Option[String]
+  // Active account/workspace scope for per-session screen caches (None when signed out).
+  workspace : () -> Option[String]
   open : (String, String, String, String, (Bytes) -> Unit, (String, String) -> Unit) -> Int
   write : (Int, Bytes) -> Unit
   close : (Int) -> Unit
@@ -128,6 +130,9 @@ pub struct ScreenView {
   mut opened : Bool
   mut ended_said : Option[(String, String)]
   mut closed : Bool
+  sidebar : Bool
+  mut probing : Bool
+  mut cancel_probe : Option[() -> Unit]
   mut cancel_wait : () -> Unit
   mut cancel_tick : () -> Unit
   mut input : Option[InputFrame]
@@ -149,6 +154,7 @@ pub struct ScreenView {
   mut let_go : Int
   // The device's instance it first showed (its station's listing), asked for whenever it opens again: another in its
   // place is refused (`409`), not shown as this one.
+  log_instance : signals::Signal[String]
   mut bound_instance : String
   shortcuts : Map[String, Bool]
   // The same instance keeps its last reported pose and lease across reconnects.
@@ -168,6 +174,11 @@ pub struct ScreenView {
   mut chosen_reached : Bool
   // The apps an `app` view shows (a card's: `look`; none the frontmost).
   mut apps : Array[String]
+  // A sidebar opened without an explicit target follows station reports and persists them across remounts by (device, task).
+  mut pin_reported_apps : Bool
+  mut on_pin : (Array[String]) -> Unit
+  showing : signals::Signal[Option[comma_app::ScreenTarget]]
+  takeover : signals::Signal[Bool]
   // A device's view that last ended as not listed (`unsupported`) or with another instance in its place (`409`).
   mut gone : Bool
 }
@@ -175,9 +186,9 @@ pub struct ScreenView {
 ///|
 /// A view of `device`'s `screen` on `way`, not open yet (`mount`); `codecs` what this host decodes, the one it would
 /// rather have first.
-pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen : String, codecs : Array[String]) -> ScreenView {
+pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen : String, codecs : Array[String], sidebar~ : Bool = false) -> ScreenView {
   ScreenView::{
-    device, task, screen, way, codecs, audio: None, audio_asked: false,
+    sidebar, probing: false, cancel_probe: None, device, task, screen, way, codecs, audio: None, audio_asked: false,
     now: signals::signal(if codecs.length() == 0 { comma_app::ScreenNow::ScreenFailed(comma_app::screen_decoder_unsupported) } else { comma_app::ScreenNow::ScreenConnecting }),
     control: signals::signal(false),
     refused: signals::signal(""),
@@ -193,7 +204,7 @@ pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen :
     stream: None, node: None, call: -1, gen: 0, reader: comma_mesh::ScreenFrameReader::new(), picture: (0, 0),
     shown: false, live: false, tries: 0, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
     closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], clicks_before: -1, press_clicks: Map::new(), pending: 0, stalled: 0, codec: "",
-    played: false, failures: 0, let_go: 0, bound_instance: "", pose: signals::signal(""), shortcuts: Map::new(), agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [],
+    played: false, failures: 0, let_go: 0, log_instance: signals::signal(""), bound_instance: "", pose: signals::signal(""), shortcuts: Map::new(), agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [], pin_reported_apps: false, on_pin: fn(_a : Array[String]) { () }, showing: signals::signal(None), takeover: signals::signal(false),
     gone: false, side: 0, orientation: 0, hinge: None, fold: "", chosen_pose: "", chosen_reached: false,
   }
 }
@@ -264,7 +275,7 @@ pub fn ScreenView::mount(self : ScreenView, slot : view::View) -> Unit {
     kc.reacts(fn() { ui::key_catcher_focused(kc) }, fn(on : Bool) { if !on { self.let_go(false) } }, at_start=false)
     // (each view's decoder drawn in its own node: the one before let go with its node)
     kc.switch_by(fn() { self.stream_no.get() }, fn(v : view::View, _n : Int) {
-      let _ = v.fill()
+      let _ = v.fill().alpha(view::Live::By(fn() { if self.locked() { 0.0 } else { 1.0 } }))
       match self.stream {
         Some(s) => self.stage(kc, ui::stream(v, s, fit=ui::Fit::FitContain, closes=false).fill(), frame)
         None => ()
@@ -564,7 +575,8 @@ fn ScreenView::figures_said(self : ScreenView, payload : Bytes) -> Unit {
     Some(vd) => {
       let capture = match vd.get("capture") { Some(json::Json::Str(c)) if c.length() <= 64 => c; _ => now.capture }
       let hardware = match vd.get("hardware") { Some(json::Json::Bool(h)) => Some(h); _ => now.hardware }
-      now = comma_app::ScreenStats::{ ..now, capture, hardware }
+      let encoder = match vd.get("encoder") { Some(json::Json::Str(name)) if name.length() <= 64 => name; _ => now.encoder }
+      now = comma_app::ScreenStats::{ ..now, capture, hardware, encoder }
     }
     None => ()
   }
@@ -663,6 +675,7 @@ pub fn ScreenView::open(self : ScreenView) -> Unit {
 
 /// The open view given up here (its decoder failed, its bytes were not frames): nothing more of it is heard.
 fn ScreenView::drop_call(self : ScreenView) -> Unit {
+  self.stop_probe()
   let call = self.call
   self.gen += 1
   self.call = -1
@@ -747,7 +760,36 @@ fn ScreenView::bytes(self : ScreenView, b : Bytes) -> Unit {
   }
 }
 
+fn ScreenView::locked(self : ScreenView) -> Bool {
+  match self.showing.get() { Some(target) => target.locked(); None => false }
+}
+
+fn ScreenView::stop_probe(self : ScreenView) -> Unit {
+  match self.cancel_probe { Some(cancel) => cancel(); None => () }
+  self.cancel_probe = None
+  self.probing = false
+}
+
+// A locked Mac pins loginwindow at open. Only a locked target or an empty app between
+// lock and unlock starts the next wait. Never interrupt a slow open with another probe.
+fn ScreenView::probe_unlock(self : ScreenView) -> Unit {
+  if self.cancel_probe is Some(_) { return }
+  match self.node {
+    Some(n) => self.cancel_probe = Some(ui::after(n, 5000.0, fn() {
+      self.cancel_probe = None
+      if self.closed || !self.locked() { return }
+      self.want_control = false
+      self.drop_call()
+      self.live = false
+      self.probing = true
+      self.open()
+    }))
+    None => ()
+  }
+}
+
 fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
+  let was_driving = self.control.untracked()
   if ["open", "closed", "book"].contains(st.pose) { self.fold = st.pose }
   self.orientation = st.orientation.unwrap_or(self.orientation)
   if self.touch && self.call >= 0 && (st.pose != "" || st.orientation is Some(_) || st.hinge is Some(_)) {
@@ -762,6 +804,7 @@ fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
       self.pose.set(comma_app_state::duo_posture_shown(self.chosen_pose, self.chosen_reached, self.fold, self.orientation, self.hinge))
     } else { self.pose.set(self.fold) }
   }
+  self.update_log_instance()
   if st.alive {
     self.says = true
   }
@@ -777,6 +820,7 @@ fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
     self.control_in_flight = None
     self.want_control = false
     self.drop_control()
+    self.takeover.set(false)
     self.refused.set(st.refused)
   } else {
     match st.control {
@@ -817,6 +861,35 @@ fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
   if st.agent is Some(_) && st.agent != self.agent.untracked() {
     self.agent.set(st.agent)
   }
+  if self.screen == "app" {
+    // A heartbeat has no target. The station sends apps with each change, and older ones omit the count.
+    match st.apps {
+      Some(apps) => {
+        let target = comma_app::ScreenTarget::{ apps, windows: st.windows.unwrap_or(1) }
+        self.probing = false
+        if self.pin_reported_apps && apps.length() > 0 && !target.locked() {
+          self.apps = apps
+          (self.on_pin)(apps)
+        }
+        self.showing.set(Some(target))
+        if target.locked() {
+          self.probe_unlock()
+        } else { self.stop_probe() }
+        if !target.allows_control(self.takeover.untracked()) {
+          let cancel = was_driving || self.control_in_flight == Some(true) || st.control == Some(true)
+          self.takeover.set(false)
+          self.want_control = false
+          self.drop_control()
+          // Supersede even an outstanding Control request. Its late yes cannot restore input.
+          if cancel && self.switches == Some(true) && self.control_in_flight != Some(false) {
+            self.send_control(false)
+          }
+        }
+      }
+      None => ()
+    }
+    if self.sidebar && self.control.untracked() && self.agent.untracked() == Some(true) { self.takeover.set(true) }
+  }
   if st.ended != "" && st.ended != "finished" {
     self.ended_said = Some((if st.ended_code != "" { st.ended_code } else { "screen_ended" }, st.ended))
   }
@@ -848,6 +921,7 @@ fn ScreenView::frame_done(self : ScreenView, ts : Double) -> Unit {
     if self.touch && self.bound_instance == "" {
       self.bound_instance = match (self.way.listed)(self.call).get("instance") { Some(json::Json::Str(i)) => i; _ => "" }
     }
+    self.update_log_instance()
     self.live = true
     self.shown = true
     self.tries = 0
@@ -902,6 +976,8 @@ fn ScreenView::decoder_failed(self : ScreenView) -> Unit {
 /// The view ended (`code` "" it finished): opened again after a wait where it had shown and trying again can help
 /// (`screenFailureRetries`), else failed.
 fn ScreenView::ended(self : ScreenView, code : String, why : String) -> Unit {
+  let probing = self.probing
+  self.stop_probe()
   self.gen += 1
   self.call = -1
   self.stop_sound()
@@ -912,6 +988,10 @@ fn ScreenView::ended(self : ScreenView, code : String, why : String) -> Unit {
   let (code, why) = match self.ended_said { Some(said) if code == "" => said; _ => (code, why) }
   match self.input { Some(f) => f.drop(); None => () }
   self.held.clear()
+  if probing && comma_app::screen_failure_kind(why) == comma_app::ScreenFailureKind::FailureAppGone {
+    self.probe_unlock()
+    return
+  }
   // (a device not listed, or another instance in its place: not opened again as the one bound, which is refused (`409`))
   self.gone = self.touch && (code == "unsupported" || code == "http_409")
   if self.shown && !self.gone && comma_app::screen_failure_retries(code) && comma_app::screen_failure_retries(why) && self.again_later() {
@@ -939,11 +1019,15 @@ fn ScreenView::again_later(self : ScreenView) -> Bool {
   true
 }
 
-// (failed: nothing waits to open it, and it watches; Try again opens it so)
+// Only a takeover survives an app going away. No input goes out until a retry is granted Control.
 fn ScreenView::fail(self : ScreenView, why : String) -> Unit {
   (self.cancel_wait)()
   self.live = false
-  self.want_control = false
+  self.stop_probe()
+  self.showing.set(None)
+  let keep = self.sidebar && self.takeover.untracked() && comma_app::screen_failure_kind(why) == comma_app::ScreenFailureKind::FailureAppGone
+  self.takeover.set(keep)
+  self.want_control = keep
   self.control_in_flight = None
   self.drop_control()
   self.now.set(comma_app::ScreenNow::ScreenFailed(why))
@@ -990,6 +1074,9 @@ fn ScreenView::tick(self : ScreenView) -> Unit {
 ///|
 /// Try again: a view that failed (or waits to open again) opens now, from its first wait.
 pub fn ScreenView::retry(self : ScreenView) -> Unit {
+  self.showing.set(None)
+  // The card cannot drive an unnamed app until the new stream identifies it.
+  if !self.sidebar && self.screen == "app" && self.apps.length() == 0 { self.want_control = false }
   (self.cancel_wait)()
   self.let_go(false)
   self.drop_call()
@@ -1009,7 +1096,9 @@ pub fn ScreenView::choose(self : ScreenView, on : Bool) -> Unit {
     return
   }
   self.want_control = on
+  if !on { self.takeover.set(false) }
   if on {
+    if self.sidebar && self.screen == "app" && self.agent.untracked() == Some(true) { self.takeover.set(true) }
     // (it drives only once its station says it does)
     self.refused.set("")
   } else {
@@ -1027,8 +1116,20 @@ fn ScreenView::may_switch(self : ScreenView) -> Bool {
 
 // (Control may be asked of it: one not failed that switches and may drive what it shows, a device only as the
 // instance its station listed, bound once it first said how it stands)
+fn ScreenView::target_allows(self : ScreenView) -> Bool {
+  if self.screen != "app" { return true }
+  match self.now.get() {
+    comma_app::ScreenNow::ScreenFailed(why) if comma_app::screen_failure_kind(why) == comma_app::ScreenFailureKind::FailureAppGone => return self.takeover.get()
+    _ => ()
+  }
+  match self.showing.get() {
+    Some(target) => target.allows_control(self.takeover.get())
+    None => self.apps.length() > 0 || self.takeover.get()
+  }
+}
+
 fn ScreenView::may_drive(self : ScreenView) -> Bool {
-  !(self.now.untracked() is comma_app::ScreenNow::ScreenFailed(_)) && self.may_switch() && self.drives_here() && (!self.touch || self.bound_instance != "")
+  !(self.now.untracked() is comma_app::ScreenNow::ScreenFailed(_)) && self.may_switch() && self.target_allows() && self.drives_here() && (!self.touch || self.bound_instance != "")
 }
 
 // (watching now, the wish as it was: what is held let go of first, nothing more sent)
@@ -1040,6 +1141,8 @@ fn ScreenView::drop_control(self : ScreenView) -> Unit {
 
 // (as its station says, with nothing asked of it in flight: what it does, and what is wanted)
 fn ScreenView::said_control(self : ScreenView, b : Bool) -> Unit {
+  if self.screen == "app" && b && !self.want_control { return }
+  if !b { self.takeover.set(false) }
   self.want_control = b
   if b {
     self.control.set(true)
@@ -1082,6 +1185,7 @@ pub fn ScreenView::close(self : ScreenView) -> Unit {
 // A look can be queried before its slot mounts.
 fn screen_look(at : () -> Option[ScreenView]) -> comma_app::ScreenLook {
   comma_app::ScreenLook::{
+    showing: fn() { match at() { Some(v) => v.showing.get(); None => None } },
     now: fn() { match at() { Some(v) => v.now.get(); None => comma_app::ScreenNow::ScreenFailed("unavailable") } },
     ratio: fn() -> Double {
       let v = match at() { Some(v) => v; None => return 0.0 }
@@ -1109,14 +1213,51 @@ fn screen_look(at : () -> Option[ScreenView]) -> comma_app::ScreenLook {
 /// The sidebar's screens shown over `way`, by device: the one mounted last.
 pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = screen_codecs, save~ : (String, Bytes, (Result[String, String]) -> Unit) -> Unit = fn(name : String, b : Bytes, told : (Result[String, String]) -> Unit) { keep_download(name, b, told) }, pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None) -> comma_app::ScreenPort {
   let views : Map[String, ScreenView] = Map::new()
+  // Pinned apps for unnamed "app" sidebar views, kept across unmount/remount by (workspace/account, device, task)
+  // like Electron's remoteScreenStream.ts (cleared on sign-out or when mounting "display").
+  let pinned_apps : Map[String, Array[String]] = Map::new()
   let of = fn(device : String) -> Option[ScreenView] { views.get(device) }
   let now = fn(device : String) { match of(device) { Some(v) => v.now.get(); None => comma_app::ScreenNow::ScreenFailed("no_transport") } }
   let preferences : Map[String, Bool] = Map::new()
+  let tails = comma_app::ScreenLogTails::new()
   comma_app::ScreenPort::{
     mount: fn(slot : view::View, device : String, task : String, screen : String, apps : Array[String]) -> Bool {
       match views.get(device) { Some(old) => old.close(); None => () }
-      let v = ScreenView::new(way, device, task, screen, codecs())
-      v.apps = apps
+      let v = ScreenView::new(way, device, task, screen, codecs(), sidebar=true)
+      let ws_key = match signals::untracked(fn() { (way.workspace)() }) {
+        Some(w) if w != "" => w
+        _ => {
+          pinned_apps.clear()
+          ""
+        }
+      }
+      slot.reacts(fn() { (way.workspace)() }, fn(cur : Option[String]) {
+        match cur {
+          Some(w) if w != "" => ()
+          _ => pinned_apps.clear()
+        }
+      })
+      let pin_key = if ws_key != "" { ws_key + "\n" + device + "\n" + task } else { "" }
+      if screen == "app" && apps.length() == 0 {
+        v.pin_reported_apps = true
+        v.apps = if pin_key != "" { match pinned_apps.get(pin_key) { Some(p) => p.copy(); None => [] } } else { [] }
+        if pin_key != "" {
+          v.on_pin = fn(reported : Array[String]) {
+            match signals::untracked(fn() { (way.workspace)() }) {
+              Some(cur) if cur == ws_key => pinned_apps.set(pin_key, reported.copy())
+              _ => ()
+            }
+          }
+        }
+      } else {
+        // Only switching to "display" clears the unnamed "app" pin; device tabs (android:/simulator:) coexist with the App tab.
+        // Unlike Electron (which clears only in useScreenStreamTarget's toggle), clearing on display mount keeps the sidebar simple.
+        if screen == "display" && pin_key != "" {
+          pinned_apps.remove(pin_key)
+        }
+        v.apps = apps
+        v.pin_reported_apps = false
+      }
       match files {
         Some(io) if !v.touch => {
           let a = ScreenAudio::{ files: io, available: signals::signal(false), muted: signals::signal(false),
@@ -1143,6 +1284,7 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
         }
       })
       v.mount(slot)
+      if v.touch && task == "" { v.bind_logs(slot, now, tails) }
       true
     },
     now,
@@ -1159,7 +1301,7 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
     },
     picture: fn(device : String) {
       match of(device) {
-        Some(v) if v.now.untracked() == comma_app::ScreenNow::ScreenLive && v.picture.0 > 0 && v.picture.1 > 0 => match v.pic { Some(n) => Some((n, v.picture.0, v.picture.1)); None => None }
+        Some(v) if !v.locked() && (v.now.untracked() == comma_app::ScreenNow::ScreenLive || (v.shown && v.now.untracked() == comma_app::ScreenNow::ScreenConnecting && v.log_instance.untracked() != "")) && v.picture.0 > 0 && v.picture.1 > 0 => match v.pic { Some(n) => Some((n, v.picture.0, v.picture.1)); None => None }
         _ => None
       }
     },
@@ -1190,7 +1332,7 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
           }
           let pose = v.pose.get()
           let selected = if pose == "" && comma_core::listed_screen(v.screen, listed).poses.contains("tent") { "coverPortrait" } else { pose }
-          comma_app::ScreenFacts::{ choices, pose: selected, agent: v.agent.get(), phone, can_control: v.drives_here() && (!v.touch || v.bound_instance != "") }
+          comma_app::ScreenFacts::{ showing: v.showing.get(), choices, pose: selected, agent: v.agent.get(), phone, can_control: v.target_allows() && v.drives_here() && (!v.touch || v.bound_instance != "") }
         }
         None => comma_app::screen_facts_none()
       }
@@ -1345,6 +1487,16 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
         resolving.v = devices.local_resolving
       }
       if resolving.v || device == local.v { None } else { Some(core.current_workspace().unwrap_or("") + "\n" + device) }
+    },
+    workspace: fn() {
+      let _ = identity.get()
+      match core.current_workspace() {
+        Some(ws) if ws != "" => {
+          let acct = core.account_key()
+          Some(if acct != "" { acct + "\n" + ws } else { ws })
+        }
+        _ => None
+      }
     },
     quality: Some(comma_app::ScreenQuality::{
       read: fn() {

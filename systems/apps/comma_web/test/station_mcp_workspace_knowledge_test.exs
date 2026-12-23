@@ -232,6 +232,116 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     assert %{"disposition" => "resolved", "state" => "resolved"} = Jason.decode!(resolved_json)
   end
 
+  test "CMFT Worker StationMcp exposes only knowledge__search read-only and rejects knowledge__record and knowledge__resolve",
+       ctx do
+    writer_origin = %{
+      "provider" => "slack",
+      "principal_ref" => %{"connect_id" => "imc1_wk", "subject_id" => "u_writer"},
+      "source_message_id" => "src_wk_router_1"
+    }
+
+    writer_token = sign_token!(ctx, writer_origin, "src_wk_router_1")
+
+    recent_us = (SystemsClock.system_time(:millisecond) - 60_000) * 1_000
+
+    record_args = %{
+      "kind" => "decision",
+      "subject" => "Support escalation owner",
+      "value" => "Escalate billing issues to Morgan",
+      "sources" => [
+        %{"ref" => "https://acme.slack.com/archives/C01OPS/p#{recent_us}"}
+      ]
+    }
+
+    ok_resp =
+      mcp_req(ctx.station, writer_token, %{
+        "jsonrpc" => "2.0",
+        "id" => 10,
+        "method" => "tools/call",
+        "params" => %{"name" => "knowledge__record", "arguments" => record_args}
+      })
+
+    assert ok_resp.status == 200
+    ok_result = Jason.decode!(ok_resp.resp_body)["result"]
+    assert ok_result["isError"] == false
+    [%{"type" => "text", "text" => recorded_json}] = ok_result["content"]
+    entry_id = Jason.decode!(recorded_json)["entry_id"]
+
+    {:ok, %{"agent_id" => worker_agent_id}} =
+      SalixAgent.AgentControl.create(
+        %{"name" => "Worker", "role" => "worker", "group_id" => ctx.project.salix_group_id},
+        ctx.org.salix_tenant_id
+      )
+
+    worker_session_id = SalixStore.Ids.new_session_id()
+
+    {:ok, worker_token, _exp} =
+      CmftMcpToken.sign(%{
+        tenant_id: ctx.org.salix_tenant_id,
+        group_id: ctx.project.salix_group_id,
+        project_id: ctx.project.id,
+        agent_id: worker_agent_id,
+        cft_session_id: worker_session_id,
+        role: "worker",
+        station_id: ctx.station.id,
+        origin: %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => "cnv1_worker_task",
+          "source_message_id" => "src_wk_worker_1"
+        },
+        source_message_ids: ["src_wk_worker_1"]
+      })
+
+    list_resp =
+      mcp_req(ctx.station, worker_token, %{
+        "jsonrpc" => "2.0",
+        "id" => 11,
+        "method" => "tools/list",
+        "params" => %{}
+      })
+
+    assert list_resp.status == 200
+    worker_tools = Jason.decode!(list_resp.resp_body)["result"]["tools"] |> Enum.map(& &1["name"])
+    assert "knowledge__search" in worker_tools
+    refute "knowledge__record" in worker_tools
+    refute "knowledge__resolve" in worker_tools
+
+    search_resp =
+      mcp_req(ctx.station, worker_token, %{
+        "jsonrpc" => "2.0",
+        "id" => 12,
+        "method" => "tools/call",
+        "params" => %{
+          "name" => "knowledge__search",
+          "arguments" => %{"query" => "Support escalation"}
+        }
+      })
+
+    assert search_resp.status == 200
+    search_result = Jason.decode!(search_resp.resp_body)["result"]
+    assert search_result["isError"] == false
+    [%{"type" => "text", "text" => search_json}] = search_result["content"]
+    decoded = Jason.decode!(search_json)
+    assert Enum.any?(decoded["entries"], &(&1["entry_id"] == entry_id))
+
+    for {req_id, tool_name, args} <- [
+          {13, "knowledge__record", record_args},
+          {14, "knowledge__resolve", %{"entry_id" => entry_id}}
+        ] do
+      resp =
+        mcp_req(ctx.station, worker_token, %{
+          "jsonrpc" => "2.0",
+          "id" => req_id,
+          "method" => "tools/call",
+          "params" => %{"name" => tool_name, "arguments" => args}
+        })
+
+      assert resp.status == 200
+      assert %{"error" => %{"code" => -32_602}} = Jason.decode!(resp.resp_body)
+    end
+  end
+
   defp sign_token!(ctx, origin, source_id) do
     {:ok, token, _exp} =
       CmftMcpToken.sign(%{

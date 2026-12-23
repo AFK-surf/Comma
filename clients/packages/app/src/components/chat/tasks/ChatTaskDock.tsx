@@ -187,7 +187,10 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   }, [attentionCards]);
   const opensThread = useCallback(
     (card: ChatAttentionCard) =>
-      card.messageId !== undefined && (!threadsEnabled || card.inFoldedThread === true),
+      card.messageId !== undefined &&
+      (card.kind === "browser"
+        ? card.inFoldedThread === true
+        : !threadsEnabled || card.inFoldedThread === true),
     [threadsEnabled]
   );
   const handleRevealCard = useCallback(

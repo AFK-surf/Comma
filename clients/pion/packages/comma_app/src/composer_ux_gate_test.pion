@@ -108,7 +108,7 @@ test "P1-004: a pasted picture is an 80 × 80 tile in the composer, 5 in from it
   t.run_for(500.0)
   let (sx, sy, sw, sh) = cg_shell(t)
   let tile = t.get(view::Role::Button, label=msg("ui_ai_preview_attachment", args=[("name", "shot.png")])).rect
-  debug_assert(cg_near(tile.0 - sx, 5.0) && cg_near(tile.1 - sy, 5.0), "5/5 in from the shell's corner: \{tile.0 - sx}/\{tile.1 - sy}")
+  debug_assert(cg_near(tile.0 - sx, 4.5) && cg_near(tile.1 - sy, 4.5), "4.5/4.5 in from the shell's corner (space_xs + 0.5px border at 2x): \{tile.0 - sx}/\{tile.1 - sy}")
   debug_assert(cg_near(tile.2, 80.0) && cg_near(tile.3, 80.0), "80 × 80: \{tile.2} × \{tile.3}")
   let mut pictured = false
   for d in t.drawn() {
@@ -117,7 +117,7 @@ test "P1-004: a pasted picture is an 80 × 80 tile in the composer, 5 in from it
     }
   }
   debug_assert(pictured, "its own picture fills it")
-  debug_assert(cg_near(sh, 130.0) && cg_near(sw, bare.2) && cg_near(sy + sh, bare.1 + bare.3), "grown upwards by the row (4 + 80 + 8): \{bare.3} to \{sh}")
+  debug_assert(cg_near(sh, 129.0) && cg_near(sw, bare.2) && cg_near(sy + sh, bare.1 + bare.3), "grown upwards by the row (4 + 80 + 8): \{bare.3} to \{sh}")
   // (the remove button: there for the keyboard and the press, seen only under the pointer)
   let x = t.get(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "shot.png")])).rect
   t.move_to(sx + sw / 2.0, sy - 200.0)
@@ -144,26 +144,26 @@ test "P1-004: a pasted picture is an 80 × 80 tile in the composer, 5 in from it
   // (taken away, the composer is the pill again)
   cg_pasted(m, [])
   t.run_for(600.0)
-  debug_assert(cg_near(cg_shell(t).3, 38.0), "none left: \{cg_shell(t).3}")
+  debug_assert(cg_near(cg_shell(t).3, 37.0), "none left: \{cg_shell(t).3}")
   t.dispose()
 }
 
-test "P1-005: the composer grows with its words to six lines, then scrolls; Shift+Enter shows both lines; back to one line it is the 38 pill" {
+test "P1-005: the composer grows with its words to six lines, then scrolls; Shift+Enter shows both lines; back to one line it is the 37 pill" {
   let (_m, fx, t) = cg_home()
   let in_toolbar = fn(what : String) {
     let (_, sy, _, sh) = cg_shell(t)
-    let foot = sy + sh - 1.0
+    let foot = sy + sh - comma_tokens::border_width_0_5
     for label in [msg("ui_ai_add_attachment"), if t.query(view::Role::Button, label=msg("ui_ai_send_message")) is Some(_) { msg("ui_ai_send_message") } else { msg("ui_ai_voice_input") }] {
       let (_, y, _, h) = t.get(view::Role::Button, label~).rect
       debug_assert(cg_near(h, 30.0) && y >= foot - 36.0 && cg_near(y + h, foot - 3.0), "\{what}: \{label} in the 36 toolbar at the foot: \{y} + \{h} of \{foot}")
     }
   }
   let start = cg_shell(t)
-  debug_assert(cg_near(start.3, 38.0), "one line, 38: \{start.3}")
+  debug_assert(cg_near(start.3, 37.0), "one line, 37: \{start.3}")
   in_toolbar("the pill")
   t.type_text("一二三四五六七八九十")
   t.run_shown(300.0)
-  debug_assert(cg_near(cg_shell(t).3, 38.0), "a short line keeps it: \{cg_shell(t).3}")
+  debug_assert(cg_near(cg_shell(t).3, 37.0), "a short line keeps it: \{cg_shell(t).3}")
   let ten = "一二三四五六七八九十"
   for i in 0..<11 {
     t.type_text(ten)
@@ -181,7 +181,7 @@ test "P1-005: the composer grows with its words to six lines, then scrolls; Shif
   }
   t.run_shown(400.0)
   let full = cg_shell(t)
-  debug_assert((full.3 - 168.0).abs() <= 1.0, "six lines at most: \{full.3}")
+  debug_assert((full.3 - 167.0).abs() <= 1.0, "six lines at most: \{full.3}")
   debug_assert(cg_near(cg_field(t).rect.3, 120.0), "its words' own six lines: \{cg_field(t).rect.3}")
   in_toolbar("full")
   // (past six lines its words scroll under the wheel: the caret's line, at the end, goes out of sight)
@@ -213,7 +213,7 @@ test "P1-005: the composer grows with its words to six lines, then scrolls; Shif
   let mut between = 0
   for i, h in heights {
     debug_assert(i == 0 || h >= heights[i - 1] - 0.5, "never back on its way: \{heights[i]}")
-    if h > 39.0 && h < 87.0 {
+    if h > 38.0 && h < 86.0 {
       between += 1
     }
   }
@@ -222,12 +222,12 @@ test "P1-005: the composer grows with its words to six lines, then scrolls; Shif
   t2.run_shown(300.0)
   debug_assert(cg_field(t2).value == "first\nsecond" && cg_sends(fx2).length() == 0, "a new line, nothing sent: \{cg_field(t2).value}")
   let two = cg_shell(t2)
-  debug_assert(cg_near(two.3, 88.0) && cg_near(cg_field(t2).rect.3, 40.0), "two lines, both in sight: \{two.3}, \{cg_field(t2).rect.3}")
+  debug_assert(cg_near(two.3, 87.0) && cg_near(cg_field(t2).rect.3, 40.0), "two lines, both in sight: \{two.3}, \{cg_field(t2).rect.3}")
   for i in 0..<7 {
     t2.backspace()
   }
   t2.run_shown(300.0)
-  debug_assert(cg_field(t2).value == "first" && cg_near(cg_shell(t2).3, 38.0), "one line again: \{cg_field(t2).value}, \{cg_shell(t2).3}")
+  debug_assert(cg_field(t2).value == "first" && cg_near(cg_shell(t2).3, 37.0), "one line again: \{cg_field(t2).value}, \{cg_shell(t2).3}")
   t2.key(ui::key_enter)
   t2.run_shown(200.0)
   debug_assert(cg_sends(fx2) == ["first"], "Enter alone sends")

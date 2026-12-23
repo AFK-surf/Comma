@@ -353,55 +353,67 @@ defmodule SalixVerifiedKernel.AgentLoop.TerminalReply do
     end
   end
 
+  @no_waiting_person_refusal "No person is waiting for a reply in this activation (for example, their request was already answered or handed off to a Task), so end_turn cannot carry reply. Omit reply to finish, or send a message directly with call and then call end_turn without reply."
+
   defp terminal_decision_refusal(scope) do
     base = "A terminal decision reply must go to a person waiting in this activation."
 
-    if not is_map(scope) do
-      base
-    else
-      targets = if is_list(key(scope, "targets")), do: key(scope, "targets"), else: []
+    cond do
+      not is_map(scope) ->
+        @no_waiting_person_refusal
 
-      {_seen, formatted} =
-        Enum.reduce_while(targets, {[], []}, fn target, {seen, acc} ->
-          if length(acc) >= 3 do
-            {:halt, {seen, acc}}
-          else
-            tool = key(target, "tool")
-            params = key(target, "params")
+      Map.has_key?(scope, "targets") and key(scope, "targets") == [] and
+          key(scope, "telegram") in [nil, []] ->
+        @no_waiting_person_refusal
 
-            with true <- is_binary(tool) and String.valid?(tool),
-                 true <- is_map(params) and not is_struct(params),
-                 false <- Enum.any?(seen, &(&1 === params)),
-                 {:ok, json} <- encode_json(params) do
-              {:cont, {[params | seen], acc ++ ["#{tool} with params #{json}"]}}
+      true ->
+        targets = if is_list(key(scope, "targets")), do: key(scope, "targets"), else: []
+
+        {_seen, formatted} =
+          Enum.reduce_while(targets, {[], []}, fn target, {seen, acc} ->
+            if length(acc) >= 3 do
+              {:halt, {seen, acc}}
             else
-              _ -> {:cont, {seen, acc}}
+              tool = key(target, "tool")
+              params = key(target, "params")
+
+              with true <- is_binary(tool) and String.valid?(tool),
+                   true <- is_map(params) and not is_struct(params),
+                   false <- Enum.any?(seen, &(&1 === params)),
+                   {:ok, json} <- encode_json(params) do
+                {:cont, {[params | seen], acc ++ ["#{tool} with params #{json}"]}}
+              else
+                _ -> {:cont, {seen, acc}}
+              end
             end
-          end
-        end)
+          end)
 
-      kept =
-        Enum.reduce_while(formatted, [], fn item, acc ->
-          candidate = acc ++ [item]
+        kept =
+          Enum.reduce_while(formatted, [], fn item, acc ->
+            candidate = acc ++ [item]
 
+            label =
+              if length(candidate) == 1,
+                do: " Valid reply target: ",
+                else: " Valid reply targets: "
+
+            full = base <> label <> Enum.join(candidate, "; ") <> "."
+
+            if byte_size(full) <= 450 do
+              {:cont, candidate}
+            else
+              {:halt, acc}
+            end
+          end)
+
+        if kept == [] do
+          base
+        else
           label =
-            if length(candidate) == 1, do: " Valid reply target: ", else: " Valid reply targets: "
+            if length(kept) == 1, do: " Valid reply target: ", else: " Valid reply targets: "
 
-          full = base <> label <> Enum.join(candidate, "; ") <> "."
-
-          if byte_size(full) <= 450 do
-            {:cont, candidate}
-          else
-            {:halt, acc}
-          end
-        end)
-
-      if kept == [] do
-        base
-      else
-        label = if length(kept) == 1, do: " Valid reply target: ", else: " Valid reply targets: "
-        base <> label <> Enum.join(kept, "; ") <> "."
-      end
+          base <> label <> Enum.join(kept, "; ") <> "."
+        end
     end
   end
 

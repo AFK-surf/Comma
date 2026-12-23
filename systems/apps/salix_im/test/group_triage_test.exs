@@ -89,7 +89,7 @@ defmodule SalixIM.GroupTriageTest do
   # The model behind the release's evaluator, answering a set text.
   defmodule ReviewModel do
     @moduledoc false
-    def resolve(_agent), do: {:ok, %{}}
+    def resolve(_agent), do: {:ok, %{"credential_scope" => "tenant"}}
 
     def complete(_messages, _tools, _opts) do
       {:final, SystemsRuntime.fetch_env!(:salix_im, :review_model_text)}

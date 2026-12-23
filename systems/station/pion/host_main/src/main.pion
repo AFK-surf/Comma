@@ -1,0 +1,129 @@
+import "host_runtime"
+import "net"
+
+extern "C" fn open_control(name : Ptr) -> Int = "station_open"
+extern "C" fn read_byte() -> Int = "station_byte"
+extern "C" fn send_line(text : Ptr, n : Int) -> Int = "station_send"
+
+fn say(text : String) -> Bool {
+  let line = text + "\n"
+  send_line(line.as_cstr(), line.length()) == 1
+}
+
+fn flag(args : Array[String], key : String) -> String {
+  let mut i = 2
+  while i + 1 < args.length() {
+    if args[i] == "--" { break }
+    if args[i] == key { return args[i + 1] }
+    i = i + 1
+  }
+  ""
+}
+
+struct Client {
+  fd : Int
+  input : StringBuilder
+  output : net::WriteQueue
+  until : Int64
+}
+
+fn handle(w : World, p : net::Poller, client : Client, port : String) -> Bool {
+  let fd = client.fd
+  if !net::wq_is_empty(client.output) {
+    return net::wq_flush(w, fd, client.output) >= 0 && !net::wq_is_empty(client.output)
+  }
+  let n = tcp_read_nb(w, fd, client.input, 8192)
+  if n == net::IO_AGAIN { return true }
+  if n <= 0 { return false }
+  let raw = client.input.to_string()
+  if raw.length() > 8192 { return false }
+  if !raw.contains("\r\n\r\n") { return true }
+  let status = if host_runtime::health(raw, port) { "200 OK" } else { "403 Forbidden" }
+  let line = "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+  net::wq_send(w, fd, client.output, line) >= 0 && !net::wq_is_empty(client.output) && net::poller_mod(w, p, fd, net::EV_WRITE)
+}
+
+fn serve(w : World, p : net::Poller, pipe : Bool, port : String) -> Int {
+  let mcp = if pipe { tcp_listen(w, "127.0.0.1", 0) } else { 3 }
+  let admin = if pipe { tcp_listen(w, "127.0.0.1", 0) } else { 4 }
+  if !pipe && !net::poller_add(w, p, 5, net::EV_READ) { return 1 }
+  for fd in [mcp, admin] {
+    if fd < 0 || !tcp_set_nonblock(w, fd, true) || !net::poller_add(w, p, fd, net::EV_READ) { return 1 }
+  }
+  let actual = tcp_local_port(w, admin).to_string()
+  let authority = if pipe { port } else { actual }
+  if !say("{\"ready\":true,\"version\":\"0.1.0\",\"engine\":\"pion\"}") ||
+  !say("{\"serving\":\"admin\",\"port\":" + actual + "}") ||
+  !say("{\"serving\":\"mcp\",\"port\":" + tcp_local_port(w,mcp).to_string() + "}") { return 1 }
+  let mut pending = StringBuilder::new()
+  let mut clients : Array[Client] = []
+  while true {
+    // One pipe per station on Windows. Unix sleeps until control or socket activity when idle.
+    let timeout = if pipe { 100 } else if clients.length() > 0 { 500 } else { -1 }
+    let n = net::poller_wait(w, p, timeout)
+    if n < 0 { return 1 }
+    while true {
+      let b = read_byte()
+      if b == -2 { break }
+      if b < 0 { return 0 }
+      if b == 10 {
+        let line = pending.to_string()
+        pending = StringBuilder::new()
+        if line == "{\"op\":\"stop\"}" || line == "{\"op\":\"handover\"}" { return 0 }
+        if line == "{\"op\":\"drain\"}" {
+          // Stay alive until the installer explicitly stops the station.
+          if !say("{\"drained\":\"idle\"}") { return 0 }
+        }
+      } else {
+        pending.write_byte(b as Byte)
+        if pending.length() > 4096 { return 1 }
+      }
+    }
+    let now = clock_now_ms(w)
+    let mut i = 0
+    while i < n {
+      let fd = p.fds[i]
+      if fd == admin || fd == mcp {
+        let socket = tcp_accept_nb(w, fd)
+        if socket >= 0 {
+          if fd == admin && clients.length() < 64 && net::poller_add(w, p, socket, net::EV_READ) {
+            clients.push(Client::{ fd:socket, input:StringBuilder::new(), output:net::write_queue_new(), until:now+3000L })
+          } else { tcp_close(w, socket) }
+        }
+      }
+      i = i + 1
+    }
+    let keep : Array[Client] = []
+    for c in clients {
+      let mut live = now < c.until
+      let mut j = 0
+      while j < n && live {
+        if p.fds[j] == c.fd { live = handle(w, p, c, authority) }
+        j = j + 1
+      }
+      if live { keep.push(c) } else {
+        let _ = net::poller_del(w,p,c.fd)
+        tcp_close(w,c.fd)
+      }
+    }
+    clients = keep
+  }
+  0
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  if args.length() == 2 && args[1] == "--version" {
+    io_println(w, "comma-station-pion 0.1.0 roles:full commands:run")
+    return 0
+  }
+  if args.length() < 2 || args[1] != "run" || flag(args,"--app") == "" || flag(args,"--data") == "" { return 2 }
+  let name = flag(args, "--launcher-pipe")
+  let ports = flag(args, "--launcher-ports").split(",")
+  if name == "" && flag(args, "--launcher-fds") != "3,4,5" { return 2 }
+  if open_control(name.as_cstr()) != 1 { return 1 }
+  match net::poller_new(w) {
+    Err(_) => 1
+    Ok(p) => serve(w, p, name != "", if ports.length() == 2 { ports[1] } else { "" })
+  }
+}

@@ -165,8 +165,7 @@ test "QCC: host registration follows the selected engine and platform availabili
   for windows in [true, false] {
     let platform = if windows { comma_app_state::Platform::Windows } else { comma_app_state::Platform::MacOS }
     let os = if windows { DesktopOs::Windows } else { DesktopOs::MacOS }
-    let fallback = if windows { "skydive" } else { "live_control" }
-    for pair in [("", fallback), ("live_control", "live_control"), ("skydive", "skydive"), ("invalid", fallback)] {
+    for pair in [("", "skydive"), ("live_control", "live_control"), ("skydive", "skydive"), ("invalid", "skydive")] {
       let (saved, expected) = pair
       let r = cc_rig(platform=platform)
       let set = fn(k : String, v : String) {

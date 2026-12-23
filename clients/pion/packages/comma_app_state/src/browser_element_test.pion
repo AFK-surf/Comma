@@ -20,7 +20,7 @@ fn be_element(id~ : String = "i-1", pictured~ : Bool = true, text~ : String = "B
 
 fn be_note(key : String, note : String, element : Option[DraftElement]) -> DraftScreenNote {
   let screen = element is None
-  DraftScreenNote::{ thread: "c-1", key, note, device: if screen { "dev_1" } else { "" }, screen: if screen { "display" } else { "" }, name: if screen { "Desktop" } else { "" }, at_ms: 1796607965000L, element }
+  DraftScreenNote::{ log_key: "", thread: "c-1", key, note, device: if screen { "dev_1" } else { "" }, screen: if screen { "display" } else { "" }, name: if screen { "Desktop" } else { "" }, at_ms: 1796607965000L, element }
 }
 
 test "element selection: one element folded last as composeMessageWithSelections writes it, its id escaped, its rect rounded as JavaScript's" {

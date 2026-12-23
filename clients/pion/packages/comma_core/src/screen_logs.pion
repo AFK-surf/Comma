@@ -1,0 +1,17 @@
+// POST /screens/:id/logs. Like debug, resolve the device and bind its instance, but keep writing open.
+fn screen_logs_path(screen : String, query : Array[(String, String)]) -> Result[String, String] {
+  if query.length() < 2 || query.length() > 3 || query[0].0 != "instance" || query[0].1 == "" || query[1].0 != "mode" ||
+    screen.contains("\t") || screen.contains("\r") || screen.contains("\n") { return Err("invalid log request") }
+  let mode = if query[1].1 == "all" { "all" } else { "app" }
+  let path = "/screens/" + comma_protocol::enc(screen) + "/logs?mode=" + mode + "&instance=" + comma_protocol::enc(query[0].1)
+  if query.length() == 2 { return Ok(path) }
+  if query[2].0 != "app" { return Err("invalid log filter") }
+  let app = query[2].1
+  if app == "" || app.length() > 255 { return Ok(path) }
+  for i in 0..<app.length() {
+    let c = app.code_unit_at(i)
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || (i > 0 && (c == 46 || c == 95 || c == 45)) { continue }
+    return Ok(path)
+  }
+  Ok(path + "&app=" + app)
+}

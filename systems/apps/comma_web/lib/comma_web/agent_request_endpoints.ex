@@ -36,7 +36,7 @@ defmodule CommaWeb.AgentRequestEndpoints do
 
   alias SalixAgent.CapabilityRequests
 
-  @card_types ~w(oauth_authorization location computer_use_start plugin_install task_create)
+  @card_types ~w(oauth_authorization location computer_use_start plugin_install task_create browser_control)
   @max_input_bytes 64 * 1024
 
   def list(conn, group_id, conversation_id) do
@@ -694,6 +694,22 @@ defmodule CommaWeb.AgentRequestEndpoints do
     |> Map.put("task_create", payload)
   end
 
+  defp project(%{"request_type" => "browser_control"} = request) do
+    browser = get_in(request, ["request_payload", "browser_control"]) || %{}
+
+    request
+    |> project_common()
+    |> Map.put(
+      "browser",
+      %{
+        "agent_id" => browser["agent_id"],
+        "session_id" => browser["session_id"]
+      }
+      |> put_present("url", browser["url"])
+      |> put_present("title", browser["title"])
+    )
+  end
+
   defp project(request) do
     oauth = get_in(request, ["request_payload", "oauth_authorization"]) || %{}
     response = request["response_payload"] || %{}
@@ -746,6 +762,8 @@ defmodule CommaWeb.AgentRequestEndpoints do
   defp status(%{"status" => status}) when is_binary(status), do: status
   defp status(_request), do: "pending"
 
+  defp outcome("completed", %{"status" => "returned"}), do: "returned"
+  defp outcome("completed", %{"status" => "closed"}), do: "closed"
   defp outcome("completed", %{"status" => "installed"}), do: "installed"
   defp outcome("completed", %{"status" => "created"}), do: "created"
   defp outcome("completed", %{"status" => "connected"}), do: "connected"

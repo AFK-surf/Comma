@@ -189,7 +189,7 @@ defmodule SalixAgent.Tools.History do
     {before_seq, before_part} = min(before, {floor + 1, 0})
     need = limit + 1 - length(tail)
 
-    with {:ok, {position, hot, resume}} <-
+    with {:ok, {position, hot, hot_resume}} <-
            Hot.snapshot(
              ctx.agent_id,
              ctx.session_id,
@@ -200,17 +200,20 @@ defmodule SalixAgent.Tools.History do
              need
            )
            |> stage(:hot_index_unavailable),
-         {:ok, cold} <-
+         cold_need <- max(need - length(hot), 0),
+         {:ok, cold, cold_resume} <-
            cold(
              ctx,
              terms,
-             cold_ceiling(floor, position, resume),
+             cold_ceiling(floor, position, hot_resume),
              before_seq,
              before_part,
-             need
+             cold_need
            )
            |> stage(:cold_index_unavailable) do
-      {:ok, {position, Enum.sort_by(hot ++ cold, &{&1["seq"], &1["part"]}, :desc), resume}}
+      {:ok,
+       {position, Enum.sort_by(hot ++ cold, &{&1["seq"], &1["part"]}, :desc),
+        hot_resume || cold_resume}}
     end
   end
 
@@ -293,10 +296,33 @@ defmodule SalixAgent.Tools.History do
   defp resume_row(nil), do: nil
   defp resume_row({seq, part}), do: %{"seq" => seq, "part" => part}
 
-  defp cold(_, _, 0, _, _, _), do: {:ok, []}
+  defp cold(_, _, ceiling, _, _, limit) when ceiling <= 0 or limit <= 0, do: {:ok, [], nil}
 
-  defp cold(ctx, q, ceiling, seq, part, limit),
-    do: Worker.cold().search(ctx.agent_id, ctx.session_id, q, ceiling, seq, part, limit)
+  defp cold(ctx, q, ceiling, seq, part, limit) do
+    cold_mod = Worker.cold()
+
+    result =
+      if Code.ensure_loaded?(cold_mod) and function_exported?(cold_mod, :search_page, 8) do
+        cold_mod.search_page(
+          ctx.agent_id,
+          ctx.session_id,
+          q,
+          ceiling,
+          seq,
+          part,
+          limit,
+          Hot.scan_budget_ms()
+        )
+      else
+        cold_mod.search(ctx.agent_id, ctx.session_id, q, ceiling, seq, part, limit)
+      end
+
+    case result do
+      {:ok, rows, resume} -> {:ok, rows, resume}
+      {:ok, rows} -> {:ok, rows, nil}
+      error -> error
+    end
+  end
 
   # When a message happened, as ISO 8601 UTC: the source send time, else its
   # arrival, else when it was recorded (legacy records hold seconds or ms).

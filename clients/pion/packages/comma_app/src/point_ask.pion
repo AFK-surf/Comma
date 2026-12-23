@@ -546,22 +546,6 @@ fn point_morph_look(v : view::View, e : motion::Eased, rise : Double, from_alpha
   }
 }
 
-fn point_dictation_error_text(why : String) -> String {
-  if why == "permission" || why == "mic_denied" {
-    msg("chat_dictation_permission_title")
-  } else if why == "unavailable" {
-    msg("chat_dictation_unavailable")
-  } else if why == "interrupted" {
-    msg("chat_dictation_interrupted")
-  } else if why == "empty" || why == "transcribe:empty" {
-    msg("chat_dictation_empty")
-  } else if why == "failed" || why.starts_with("transcribe:") {
-    msg("chat_dictation_failed")
-  } else {
-    msg("chat_dictation_mic_failed")
-  }
-}
-
 fn point_fill_back_error_message(error : String) -> String {
   match error {
     "window_changed" | "app_not_frontmost" | "app_not_found" => msg("point_to_ask_fill_failed_window")
@@ -798,7 +782,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
         }
         match d {
           comma_app_state::Dictation::DictationFailed(why) => {
-            voice_error.set(point_dictation_error_text(why))
+            voice_error.set(dictation_error_text(why))
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Dismiss)))
           }
           _ => ()

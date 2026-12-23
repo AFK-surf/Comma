@@ -114,10 +114,20 @@ pub fn session_participants_node(parent : view::View, m : comma_app_state::AppMo
       // (`.comma-session-participants`: `flex flex-wrap gap: 8px; padding: 8px 24px`)
       let _ = row.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl, comma_tokens::space_md)))
       let vend = k.1
+      // Shared across buttons in this strip so moving directly from A to B never lets A's close clear B's preview.
+      let preview_owner : signals::Ref[String] = signals::ref_new("")
       for p in k.0 {
         let (h, state, role) = p
         let router = role != "worker"
-        let _ = plain_button(row, fn() { msg("session_history_open", args=[("name", h.name)]) }, fn() { open_history(m, h) }, fn(b : view::View) {
+        let hover_open = signals::signal(false)
+        let my_key = h.conversation + "\u{0}" + h.participant
+        let open_now = fn() {
+          if signals::untracked(fn() { hover_open.get() }) {
+            comma_ui::cause(fn() { hover_open.set(false) })
+          }
+          open_history(m, h)
+        }
+        let b = plain_button(row, fn() { msg("session_history_open", args=[("name", h.name)]) }, open_now, fn(b : view::View) {
           let on = fn() { comma_ui::lit(b, fn() { true }) || b.focus_shown() }
           // (`.comma-session-participant`: `inline-flex items-center gap: 6px; padding: 4px 8px; border-radius: 8px;
           // font-size: 12px; color: text-secondary`, `:hover, :focus-visible`: `bg-secondary text-primary`)
@@ -146,6 +156,43 @@ pub fn session_participants_node(parent : view::View, m : comma_app_state::AppMo
             let _ = dot.width(view::Live::Is(Some(5.0))).height(view::Live::Is(Some(5.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(ink)).alpha(view::Live::Is(if state == "active" { 1.0 } else { 0.35 }))
           })
         })
+        let dispatched : signals::Ref[Bool] = signals::ref_new(false)
+        b.reacts(fn() { hover_open.get() }, fn(open : Bool) {
+          if open && !dispatched.v {
+            dispatched.v = true
+            preview_owner.v = my_key
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistoryPreview(h.conversation, h.participant))))
+          } else if !open && dispatched.v {
+            dispatched.v = false
+            if preview_owner.v == my_key {
+              preview_owner.v = ""
+              m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ClearSessionHistoryPreview)))
+            }
+          }
+        })
+        let _ = b.owns(fn() {
+          if dispatched.v {
+            dispatched.v = false
+            if preview_owner.v == my_key {
+              preview_owner.v = ""
+              m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ClearSessionHistoryPreview)))
+            }
+          }
+        })
+        match layer_over(b, chat_layer()) {
+          Some(layer) =>
+            comma_ui::hover_card_node(
+              layer,
+              b,
+              fn(card : view::View) {
+                session_history_preview_node(card, m, h.conversation, h.participant, h.name, layer=layer, exiting=fn() { !hover_open.get() })
+              },
+              label=h.name,
+              width=comma_tokens::width_xs + comma_tokens::space_xl,
+              open=hover_open,
+            )
+          None => ()
+        }
       }
     })
   })

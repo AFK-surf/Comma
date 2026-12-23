@@ -5,7 +5,9 @@ defmodule SalixIM.QuestionCard do
 
     * `{"type": "options", "options": [{"label", "detail", "recommended"}]}`:
       one to six options, shown in the order given with the recommended one
-      moved last and chosen already, and a button that sends the choice.
+      moved last (highlighted `primary` on Slack one-click buttons for 1-3
+      short single-select options without `detail`, and preselected on radio
+      or dropdown controls), and a button that sends the choice.
     * `{"type": "text", "placeholder": ...}`: a field and a button that sends
       what was written in it.
 
@@ -71,7 +73,7 @@ defmodule SalixIM.QuestionCard do
       "description" =>
         "Optional decision card on this message, for a real choice that blocks progress. " <>
           "type=options: 1-6 options {label, detail?, recommended?}, each a complete answer on its own; " <>
-          "the recommended one is shown last and preselected, so when the text lists the options too, list them in that order. " <>
+          "the recommended one is shown last (highlighted primary on Slack one-click buttons for 1-3 short options without detail, preselected on radio/dropdown controls), so when the text lists the options too, list them in that order. " <>
           "type=text: a field for a value the person must write, with an optional placeholder. " <>
           "assignee names who decides: a Slack user ID (U...), a Feishu or Lark open_id (ou_...) or their email; " <>
           "the card mentions them and waits for them. Without it, the person whose message you answer decides. " <>
@@ -114,12 +116,16 @@ defmodule SalixIM.QuestionCard do
   def normalize(%{"type" => "options"} = question) do
     with {:ok, locale} <- locale(question["locale"]),
          {:ok, assignee} <- assignee(question["assignee"]),
+         {:ok, multiple} <- multiple(question["multiple"]),
          {:ok, options} <- options(question["options"]) do
       shown =
         Enum.reject(options, & &1["recommended"]) ++ Enum.filter(options, & &1["recommended"])
 
-      {:ok,
-       with_assignee(%{"type" => "options", "options" => shown, "locale" => locale}, assignee)}
+      normalized =
+        %{"type" => "options", "options" => shown, "locale" => locale}
+        |> then(&if(multiple, do: Map.put(&1, "multiple", true), else: &1))
+
+      {:ok, with_assignee(normalized, assignee)}
     end
   end
 
@@ -243,6 +249,10 @@ defmodule SalixIM.QuestionCard do
   defp locale(nil), do: {:ok, "en"}
   defp locale(locale) when locale in @locales, do: {:ok, locale}
   defp locale(_locale), do: {:error, "question.locale must be en or zh-CN"}
+
+  defp multiple(nil), do: {:ok, false}
+  defp multiple(value) when is_boolean(value), do: {:ok, value}
+  defp multiple(_other), do: {:error, "question.multiple must be a boolean"}
 
   @doc "One word of a card in its locale."
   @spec label(String.t() | nil, atom()) :: String.t()

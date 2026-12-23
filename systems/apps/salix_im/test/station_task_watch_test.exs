@@ -1590,11 +1590,71 @@ defmodule SalixIM.StationTaskWatchTest do
     assert {:ok, %{"seq" => result_seq}} =
              station_post(ctx, task, worker_pid, "Deep milestone answer.", nil)
 
-    last_seq =
-      Enum.reduce(1..1_060, result_seq, fn _, _acc ->
-        assert {:ok, %{"seq" => seq}} = milestone(ctx, task, worker_pid)
-        seq
-      end)
+    # Append one milestone through the live ConversationServer path, then clone
+    # its persisted row to reach 1,060 milestones before killing and restarting
+    # the owner so Watch recovery reads the same DB shape without 1,060 serial
+    # GenServer calls.
+    assert {:ok, %{"seq" => first_milestone_seq}} = milestone(ctx, task, worker_pid)
+    assert first_milestone_seq == result_seq + 1
+
+    %{
+      rows: [
+        [thread_root_message_id, req_identity_tpl, req_fingerprint, payload_tpl, body_updated_at]
+      ]
+    } =
+      Repo.query!(
+        """
+        SELECT thread_root_message_id, request_identity, request_fingerprint, payload, body_updated_at
+        FROM salix_conversation_messages
+        WHERE group_id = $1 AND conversation_id = $2 AND seq = $3
+        """,
+        [ctx.group_id, task, first_milestone_seq]
+      )
+
+    msg_tpl = :erlang.binary_to_term(payload_tpl, [:safe])
+
+    bulk_rows =
+      for offset <- 2..1_060 do
+        seq = result_seq + offset
+        msg_id = "#{msg_tpl["message_id"]}-bulk-#{offset}"
+        req_id = "#{msg_tpl["client_request_id"]}-bulk-#{offset}"
+        req_identity = if is_binary(req_identity_tpl), do: "#{req_identity_tpl}-bulk-#{offset}"
+
+        msg =
+          msg_tpl
+          |> Map.put("seq", seq)
+          |> Map.put("message_id", msg_id)
+          |> Map.put("client_request_id", req_id)
+          |> then(&if(req_identity, do: Map.put(&1, "request_identity", req_identity), else: &1))
+
+        %{
+          group_id: ctx.group_id,
+          conversation_id: task,
+          seq: seq,
+          message_id: msg_id,
+          thread_root_message_id: thread_root_message_id,
+          request_identity: req_identity,
+          request_fingerprint: req_fingerprint,
+          revision: 1,
+          payload: :erlang.term_to_binary(msg),
+          body_updated_at: body_updated_at
+        }
+      end
+
+    Enum.chunk_every(bulk_rows, 500)
+    |> Enum.each(&Repo.insert_all("salix_conversation_messages", &1))
+
+    last_seq = result_seq + 1_060
+
+    %{num_rows: 1} =
+      Repo.query!(
+        """
+        UPDATE salix_conversations
+        SET message_tail_seq = $3, revision = revision + 1
+        WHERE group_id = $1 AND conversation_id = $2
+        """,
+        [ctx.group_id, task, last_seq]
+      )
 
     assert last_seq == result_seq + 1_060
 

@@ -119,7 +119,11 @@ defmodule SalixAgent.Browser do
               :ok
 
             :expired ->
-              with {:ok, _} <- BrowserBindings.expire(holder), do: Driver.stop(holder)
+              with {:ok, _} <- BrowserBindings.expire(holder) do
+                Driver.stop(holder)
+                SalixAgent.CapabilityRequests.complete_browser_control(holder, "closed")
+                :ok
+              end
           end
         end
     end
@@ -182,8 +186,16 @@ defmodule SalixAgent.Browser do
 
       case result do
         {:ok, value, updates} ->
-          with {:ok, final} <- BrowserBindings.finish(row, updates),
-               do: {:ok, Map.merge(BrowserBindings.public(final), value)}
+          with {:ok, final} <- BrowserBindings.finish(row, updates) do
+            if operation in ["return_control", "close", "clear_storage"] do
+              SalixAgent.CapabilityRequests.complete_browser_control(
+                owner,
+                if(operation == "return_control", do: "returned", else: "closed")
+              )
+            end
+
+            {:ok, Map.merge(BrowserBindings.public(final), value)}
+          end
 
         {:error, reason} when reason in [:browser_outcome_unknown, :browser_driver_unavailable] ->
           {:error, reason}
@@ -249,11 +261,16 @@ defmodule SalixAgent.Browser do
 
   defp dispatch(row, "request_control", _, :agent) do
     with :ok <- Driver.activate(row) do
+      tab = active_tab_info(row)
+
       {:ok,
-       %{
-         "message" =>
-           "Open Browser in Comma and take control. Browser actions remain paused until you return control."
-       }, %{control: "handoff_pending"}}
+       Map.merge(
+         %{
+           "message" =>
+             "Open Browser in Comma and take control. Browser actions remain paused until you return control."
+         },
+         tab
+       ), %{control: "handoff_pending"}}
     end
   end
 
@@ -281,6 +298,37 @@ defmodule SalixAgent.Browser do
       {:ok, value} -> {:ok, value, %{}}
       error -> error
     end
+  end
+
+  defp active_tab_info(row) do
+    case Driver.call(row, "tabs", %{}) do
+      {:ok, %{"tabs" => tabs} = payload} when is_list(tabs) ->
+        active_id = payload["active_tab_id"]
+
+        chosen =
+          Enum.find(tabs, fn tab -> is_map(tab) and tab["tab_id"] == active_id end) ||
+            List.first(tabs)
+
+        %{}
+        |> then(fn map ->
+          url = is_map(chosen) && chosen["url"]
+
+          if is_binary(url) and url != "" and url != "about:blank",
+            do: Map.put(map, "url", url),
+            else: map
+        end)
+        |> then(fn map ->
+          title = is_map(chosen) && chosen["title"]
+          if is_binary(title) and title != "", do: Map.put(map, "title", title), else: map
+        end)
+
+      _ ->
+        %{}
+    end
+  rescue
+    _ -> %{}
+  catch
+    :exit, _ -> %{}
   end
 
   def checkpoint(owner), do: execute(owner, "checkpoint", %{}, :checkpoint)

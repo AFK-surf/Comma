@@ -9463,7 +9463,8 @@ defmodule CommaWeb.ProactiveTrTest do
 
     assert get_in(entry(ctx, mail_key), ["tr", "draft"]) == %{
              "draft_id" => row3.id,
-             "draft_rev" => 2
+             "draft_rev" => 2,
+             "steered_rev" => 2
            }
 
     assert length(get_in(entry(ctx, mail_key), ["tr", "steered"])) == 1

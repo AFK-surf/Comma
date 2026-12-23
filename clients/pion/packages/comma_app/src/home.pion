@@ -362,7 +362,7 @@ fn origin_meta(parent : view::View, m : comma_app_state::AppModel, o : comma_app
     }
     if time != "" {
       let _ = spring_node(row)
-      let _ = words_node(row, fn() { time }, role_of(11.5, 18.0), fn() { comma_ui::colors().text_quaternary })
+      let _ = words_node(row, fn() { time }, role_of(11.5, 18.0), fn() { comma_ui::colors().text_quaternary }, tabular=true)
     }
   })
 }
@@ -2658,7 +2658,7 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
           .lies_along(view::Live::Is(view::Lies::Middle))
           .padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
           comma_ui::face(cnt, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_secondary })
-          let _ = words_node(cnt, fn() { "\{deck_count(m)}" }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+          let _ = words_node(cnt, fn() { "\{deck_count(m)}" }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1, tabular=true)
         })
       })
     })

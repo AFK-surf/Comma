@@ -9,7 +9,7 @@ import { CoreError, type Topic, type Value, topicKey } from "@comma/core-kernel"
 import { Duration, Effect, Option, Queue, Result } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
-import type { SessionBrowserValue } from "./contract.ts";
+import type { SessionBrowserBinding, SessionBrowserValue } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
 
 export const SESSION_BROWSER_POLL_MS = 10_000;
@@ -134,8 +134,29 @@ export class SessionBrowsers {
       const browser = Result.isSuccess(answer)
         ? (answer.success.browsers.find((item) => item.status === "ready") ?? null)
         : null;
-      this.#values.set(topicKey(topic), { browser });
+      const key = topicKey(topic);
+      const prev = this.#values.get(key);
+      if (prev && sameBrowserBinding(prev.browser, browser)) return;
+      this.#values.set(key, { browser });
       ctx.kernel.store.invalidate(topic);
     });
   }
+}
+
+function sameBrowserBinding(
+  a: SessionBrowserBinding | null,
+  b: SessionBrowserBinding | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.agent_id === b.agent_id &&
+    a.session_id === b.session_id &&
+    a.status === b.status &&
+    a.control === b.control &&
+    a.busy === b.busy &&
+    a.shared_storage === b.shared_storage &&
+    a.storage_error === b.storage_error &&
+    a.updated_at === b.updated_at
+  );
 }

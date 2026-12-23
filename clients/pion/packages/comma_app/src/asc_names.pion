@@ -1,0 +1,78 @@
+// Intl.DisplayNames for the two shipped locales. ASC also sends three-letter base territories.
+import "comma_i18n"
+fn asc_region(code : String) -> String {
+  let key = match code {
+    "USA" => "US"
+    "CHN" => "CN"
+    "JPN" => "JP"
+    "GBR" => "GB"
+    "DEU" => "DE"
+    "FRA" => "FR"
+    "KOR" => "KR"
+    "CAN" => "CA"
+    "AUS" => "AU"
+    "HKG" => "HK"
+    "TWN" => "TW"
+    "SGP" => "SG"
+    _ => code
+  }
+  return asc_name(key, [
+    ("AC|AD|AE|AF|AG|AI|AL|AM|AN|AO|AQ|AR", "阿森松岛|安道尔|阿拉伯联合酋长国|阿富汗|安提瓜和巴布达|安圭拉|阿尔巴尼亚|亚美尼亚|库拉索|安哥拉|南极洲|阿根廷", "Ascension Island|Andorra|United Arab Emirates|Afghanistan|Antigua & Barbuda|Anguilla|Albania|Armenia|Curaçao|Angola|Antarctica|Argentina"),
+    ("AS|AT|AU|AW|AX|AZ|BA|BB|BD|BE|BF|BG", "美属萨摩亚|奥地利|澳大利亚|阿鲁巴|奥兰群岛|阿塞拜疆|波斯尼亚和黑塞哥维那|巴巴多斯|孟加拉国|比利时|布基纳法索|保加利亚", "American Samoa|Austria|Australia|Aruba|Åland Islands|Azerbaijan|Bosnia & Herzegovina|Barbados|Bangladesh|Belgium|Burkina Faso|Bulgaria"),
+    ("BH|BI|BJ|BL|BM|BN|BO|BQ|BR|BS|BT|BU", "巴林|布隆迪|贝宁|圣巴泰勒米|百慕大|文莱|玻利维亚|荷属加勒比区|巴西|巴哈马|不丹|缅甸", "Bahrain|Burundi|Benin|St. Barthélemy|Bermuda|Brunei|Bolivia|Caribbean Netherlands|Brazil|Bahamas|Bhutan|Myanmar (Burma)"),
+    ("BV|BW|BY|BZ|CA|CC|CD|CF|CG|CH|CI|CK", "布韦岛|博茨瓦纳|白俄罗斯|伯利兹|加拿大|科科斯（基林）群岛|刚果（金）|中非共和国|刚果（布）|瑞士|科特迪瓦|库克群岛", "Bouvet Island|Botswana|Belarus|Belize|Canada|Cocos (Keeling) Islands|Congo - Kinshasa|Central African Republic|Congo - Brazzaville|Switzerland|Côte d’Ivoire|Cook Islands"),
+    ("CL|CM|CN|CO|CP|CQ|CR|CS|CU|CV|CW|CX", "智利|喀麦隆|中国|哥伦比亚|克利珀顿岛|萨克岛|哥斯达黎加|塞尔维亚|古巴|佛得角|库拉索|圣诞岛", "Chile|Cameroon|China|Colombia|Clipperton Island|Sark|Costa Rica|Serbia|Cuba|Cape Verde|Curaçao|Christmas Island"),
+    ("CY|CZ|DD|DE|DG|DJ|DK|DM|DO|DY|DZ|EA", "塞浦路斯|捷克|德国|德国|迪戈加西亚岛|吉布提|丹麦|多米尼克|多米尼加共和国|贝宁|阿尔及利亚|休达及梅利利亚", "Cyprus|Czechia|Germany|Germany|Diego Garcia|Djibouti|Denmark|Dominica|Dominican Republic|Benin|Algeria|Ceuta & Melilla"),
+    ("EC|EE|EG|EH|ER|ES|ET|EU|EZ|FI|FJ|FK", "厄瓜多尔|爱沙尼亚|埃及|西撒哈拉|厄立特里亚|西班牙|埃塞俄比亚|欧盟|欧元区|芬兰|斐济|福克兰群岛", "Ecuador|Estonia|Egypt|Western Sahara|Eritrea|Spain|Ethiopia|European Union|Eurozone|Finland|Fiji|Falkland Islands"),
+    ("FM|FO|FR|FX|GA|GB|GD|GE|GF|GG|GH|GI", "密克罗尼西亚|法罗群岛|法国|法国|加蓬|英国|格林纳达|格鲁吉亚|法属圭亚那|根西岛|加纳|直布罗陀", "Micronesia|Faroe Islands|France|France|Gabon|United Kingdom|Grenada|Georgia|French Guiana|Guernsey|Ghana|Gibraltar"),
+    ("GL|GM|GN|GP|GQ|GR|GS|GT|GU|GW|GY|HK", "格陵兰|冈比亚|几内亚|瓜德罗普|赤道几内亚|希腊|南乔治亚和南桑威奇群岛|危地马拉|关岛|几内亚比绍|圭亚那|中国香港特别行政区", "Greenland|Gambia|Guinea|Guadeloupe|Equatorial Guinea|Greece|South Georgia & South Sandwich Islands|Guatemala|Guam|Guinea-Bissau|Guyana|Hong Kong SAR China"),
+    ("HM|HN|HR|HT|HU|HV|IC|ID|IE|IL|IM|IN", "赫德岛和麦克唐纳群岛|洪都拉斯|克罗地亚|海地|匈牙利|布基纳法索|加纳利群岛|印度尼西亚|爱尔兰|以色列|马恩岛|印度", "Heard & McDonald Islands|Honduras|Croatia|Haiti|Hungary|Burkina Faso|Canary Islands|Indonesia|Ireland|Israel|Isle of Man|India"),
+    ("IO|IQ|IR|IS|IT|JE|JM|JO|JP|KE|KG|KH", "英属印度洋领地|伊拉克|伊朗|冰岛|意大利|泽西岛|牙买加|约旦|日本|肯尼亚|吉尔吉斯斯坦|柬埔寨", "British Indian Ocean Territory|Iraq|Iran|Iceland|Italy|Jersey|Jamaica|Jordan|Japan|Kenya|Kyrgyzstan|Cambodia"),
+    ("KI|KM|KN|KP|KR|KW|KY|KZ|LA|LB|LC|LI", "基里巴斯|科摩罗|圣基茨和尼维斯|朝鲜|韩国|科威特|开曼群岛|哈萨克斯坦|老挝|黎巴嫩|圣卢西亚|列支敦士登", "Kiribati|Comoros|St. Kitts & Nevis|North Korea|South Korea|Kuwait|Cayman Islands|Kazakhstan|Laos|Lebanon|St. Lucia|Liechtenstein"),
+    ("LK|LR|LS|LT|LU|LV|LY|MA|MC|MD|ME|MF", "斯里兰卡|利比里亚|莱索托|立陶宛|卢森堡|拉脱维亚|利比亚|摩洛哥|摩纳哥|摩尔多瓦|黑山|法属圣马丁", "Sri Lanka|Liberia|Lesotho|Lithuania|Luxembourg|Latvia|Libya|Morocco|Monaco|Moldova|Montenegro|St. Martin"),
+    ("MG|MH|MK|ML|MM|MN|MO|MP|MQ|MR|MS|MT", "马达加斯加|马绍尔群岛|北马其顿|马里|缅甸|蒙古|中国澳门特别行政区|北马里亚纳群岛|马提尼克|毛里塔尼亚|蒙特塞拉特|马耳他", "Madagascar|Marshall Islands|North Macedonia|Mali|Myanmar (Burma)|Mongolia|Macao SAR China|Northern Mariana Islands|Martinique|Mauritania|Montserrat|Malta"),
+    ("MU|MV|MW|MX|MY|MZ|NA|NC|NE|NF|NG|NH", "毛里求斯|马尔代夫|马拉维|墨西哥|马来西亚|莫桑比克|纳米比亚|新喀里多尼亚|尼日尔|诺福克岛|尼日利亚|瓦努阿图", "Mauritius|Maldives|Malawi|Mexico|Malaysia|Mozambique|Namibia|New Caledonia|Niger|Norfolk Island|Nigeria|Vanuatu"),
+    ("NI|NL|NO|NP|NR|NU|NZ|OM|PA|PE|PF|PG", "尼加拉瓜|荷兰|挪威|尼泊尔|瑙鲁|纽埃|新西兰|阿曼|巴拿马|秘鲁|法属波利尼西亚|巴布亚新几内亚", "Nicaragua|Netherlands|Norway|Nepal|Nauru|Niue|New Zealand|Oman|Panama|Peru|French Polynesia|Papua New Guinea"),
+    ("PH|PK|PL|PM|PN|PR|PS|PT|PW|PY|QA|QO", "菲律宾|巴基斯坦|波兰|圣皮埃尔和密克隆群岛|皮特凯恩群岛|波多黎各|巴勒斯坦领土|葡萄牙|帕劳|巴拉圭|卡塔尔|大洋洲边远群岛", "Philippines|Pakistan|Poland|St. Pierre & Miquelon|Pitcairn Islands|Puerto Rico|Palestinian Territories|Portugal|Palau|Paraguay|Qatar|Outlying Oceania"),
+    ("RE|RH|RO|RS|RU|RW|SA|SB|SC|SD|SE|SG", "留尼汪|津巴布韦|罗马尼亚|塞尔维亚|俄罗斯|卢旺达|沙特阿拉伯|所罗门群岛|塞舌尔|苏丹|瑞典|新加坡", "Réunion|Zimbabwe|Romania|Serbia|Russia|Rwanda|Saudi Arabia|Solomon Islands|Seychelles|Sudan|Sweden|Singapore"),
+    ("SH|SI|SJ|SK|SL|SM|SN|SO|SR|SS|ST|SU", "圣赫勒拿|斯洛文尼亚|斯瓦尔巴和扬马延|斯洛伐克|塞拉利昂|圣马力诺|塞内加尔|索马里|苏里南|南苏丹|圣多美和普林西比|俄罗斯", "St. Helena|Slovenia|Svalbard & Jan Mayen|Slovakia|Sierra Leone|San Marino|Senegal|Somalia|Suriname|South Sudan|São Tomé & Príncipe|Russia"),
+    ("SV|SX|SY|SZ|TA|TC|TD|TF|TG|TH|TJ|TK", "萨尔瓦多|荷属圣马丁|叙利亚|斯威士兰|特里斯坦-达库尼亚群岛|特克斯和凯科斯群岛|乍得|法属南部领地|多哥|泰国|塔吉克斯坦|托克劳", "El Salvador|Sint Maarten|Syria|Eswatini|Tristan da Cunha|Turks & Caicos Islands|Chad|French Southern Territories|Togo|Thailand|Tajikistan|Tokelau"),
+    ("TL|TM|TN|TO|TP|TR|TT|TV|TW|TZ|UA|UG", "东帝汶|土库曼斯坦|突尼斯|汤加|东帝汶|土耳其|特立尼达和多巴哥|图瓦卢|台湾|坦桑尼亚|乌克兰|乌干达", "Timor-Leste|Turkmenistan|Tunisia|Tonga|Timor-Leste|Türkiye|Trinidad & Tobago|Tuvalu|Taiwan|Tanzania|Ukraine|Uganda"),
+    ("UK|UM|UN|US|UY|UZ|VA|VC|VD|VE|VG|VI", "英国|美国本土外小岛屿|联合国|美国|乌拉圭|乌兹别克斯坦|梵蒂冈|圣文森特和格林纳丁斯|越南|委内瑞拉|英属维尔京群岛|美属维尔京群岛", "United Kingdom|U.S. Outlying Islands|United Nations|United States|Uruguay|Uzbekistan|Vatican City|St. Vincent & Grenadines|Vietnam|Venezuela|British Virgin Islands|U.S. Virgin Islands"),
+    ("VN|VU|WF|WS|XA|XB|XK|YD|YE|YT|YU|ZA", "越南|瓦努阿图|瓦利斯和富图纳|萨摩亚|伪地区|伪双向语言地区|科索沃|也门|也门|马约特|塞尔维亚|南非", "Vietnam|Vanuatu|Wallis & Futuna|Samoa|Pseudo-Accents|Pseudo-Bidi|Kosovo|Yemen|Yemen|Mayotte|Serbia|South Africa"),
+    ("ZM|ZR|ZW|ZZ", "赞比亚|刚果（金）|津巴布韦|未知地区", "Zambia|Congo - Kinshasa|Zimbabwe|Unknown Region"),
+  ])
+}
+
+fn asc_currency(code : String) -> String {
+  return asc_name(code, [
+    ("AED|AFN|ALL|AMD|ANG|AOA|ARS|AUD|AWG|AZN|BAM|BBD", "阿联酋迪拉姆|阿富汗尼|阿尔巴尼亚列克|亚美尼亚德拉姆|荷属安的列斯盾|安哥拉宽扎|阿根廷比索|澳大利亚元|阿鲁巴弗罗林|阿塞拜疆马纳特|波斯尼亚-黑塞哥维那可兑换马克|巴巴多斯元", "United Arab Emirates Dirham|Afghan Afghani|Albanian Lek|Armenian Dram|Netherlands Antillean Guilder|Angolan Kwanza|Argentine Peso|Australian Dollar|Aruban Florin|Azerbaijani Manat|Bosnia-Herzegovina Convertible Mark|Barbadian Dollar"),
+    ("BDT|BGN|BHD|BIF|BMD|BND|BOB|BRL|BSD|BTN|BWP|BYN", "孟加拉塔卡|保加利亚列弗|巴林第纳尔|布隆迪法郎|百慕大元|文莱元|玻利维亚诺|巴西雷亚尔|巴哈马元|不丹努尔特鲁姆|博茨瓦纳普拉|白俄罗斯卢布", "Bangladeshi Taka|Bulgarian Lev|Bahraini Dinar|Burundian Franc|Bermudan Dollar|Brunei Dollar|Bolivian Boliviano|Brazilian Real|Bahamian Dollar|Bhutanese Ngultrum|Botswanan Pula|Belarusian Ruble"),
+    ("BZD|CAD|CDF|CHF|CLP|CNY|COP|CRC|CUC|CUP|CVE|CZK", "伯利兹元|加拿大元|刚果法郎|瑞士法郎|智利比索|人民币|哥伦比亚比索|哥斯达黎加科朗|古巴可兑换比索|古巴比索|佛得角埃斯库多|捷克克朗", "Belize Dollar|Canadian Dollar|Congolese Franc|Swiss Franc|Chilean Peso|Chinese Yuan|Colombian Peso|Costa Rican Colón|Cuban Convertible Peso|Cuban Peso|Cape Verdean Escudo|Czech Koruna"),
+    ("DJF|DKK|DOP|DZD|EGP|ERN|ETB|EUR|FJD|FKP|GBP|GEL", "吉布提法郎|丹麦克朗|多米尼加比索|阿尔及利亚第纳尔|埃及镑|厄立特里亚纳克法|埃塞俄比亚比尔|欧元|斐济元|福克兰群岛镑|英镑|格鲁吉亚拉里", "Djiboutian Franc|Danish Krone|Dominican Peso|Algerian Dinar|Egyptian Pound|Eritrean Nakfa|Ethiopian Birr|Euro|Fijian Dollar|Falkland Islands Pound|British Pound|Georgian Lari"),
+    ("GHS|GIP|GMD|GNF|GTQ|GYD|HKD|HNL|HRK|HTG|HUF|IDR", "加纳塞地|直布罗陀镑|冈比亚达拉西|几内亚法郎|危地马拉格查尔|圭亚那元|港元|洪都拉斯伦皮拉|克罗地亚库纳|海地古德|匈牙利福林|印度尼西亚卢比", "Ghanaian Cedi|Gibraltar Pound|Gambian Dalasi|Guinean Franc|Guatemalan Quetzal|Guyanaese Dollar|Hong Kong Dollar|Honduran Lempira|Croatian Kuna|Haitian Gourde|Hungarian Forint|Indonesian Rupiah"),
+    ("ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF", "以色列新谢克尔|印度卢比|伊拉克第纳尔|伊朗里亚尔|冰岛克朗|牙买加元|约旦第纳尔|日元|肯尼亚先令|吉尔吉斯斯坦索姆|柬埔寨瑞尔|科摩罗法郎", "Israeli New Shekel|Indian Rupee|Iraqi Dinar|Iranian Rial|Icelandic Króna|Jamaican Dollar|Jordanian Dinar|Japanese Yen|Kenyan Shilling|Kyrgyz Som|Cambodian Riel|Comorian Franc"),
+    ("KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL|LYD|MAD", "朝鲜元|韩元|科威特第纳尔|开曼元|哈萨克斯坦坚戈|老挝基普|黎巴嫩镑|斯里兰卡卢比|利比里亚元|莱索托洛蒂|利比亚第纳尔|摩洛哥迪拉姆", "North Korean Won|South Korean Won|Kuwaiti Dinar|Cayman Islands Dollar|Kazakhstani Tenge|Laotian Kip|Lebanese Pound|Sri Lankan Rupee|Liberian Dollar|Lesotho Loti|Libyan Dinar|Moroccan Dirham"),
+    ("MDL|MGA|MKD|MMK|MNT|MOP|MRU|MUR|MVR|MWK|MXN|MYR", "摩尔多瓦列伊|马达加斯加阿里亚里|马其顿第纳尔|缅甸元|蒙古图格里克|澳门币|毛里塔尼亚乌吉亚|毛里求斯卢比|马尔代夫卢菲亚|马拉维克瓦查|墨西哥比索|马来西亚林吉特", "Moldovan Leu|Malagasy Ariary|Macedonian Denar|Myanmar Kyat|Mongolian Tugrik|Macanese Pataca|Mauritanian Ouguiya|Mauritian Rupee|Maldivian Rufiyaa|Malawian Kwacha|Mexican Peso|Malaysian Ringgit"),
+    ("MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP", "莫桑比克美提卡|纳米比亚元|尼日利亚奈拉|尼加拉瓜科多巴|挪威克朗|尼泊尔卢比|新西兰元|阿曼里亚尔|巴拿马巴波亚|秘鲁索尔|巴布亚新几内亚基那|菲律宾比索", "Mozambican Metical|Namibian Dollar|Nigerian Naira|Nicaraguan Córdoba|Norwegian Krone|Nepalese Rupee|New Zealand Dollar|Omani Rial|Panamanian Balboa|Peruvian Sol|Papua New Guinean Kina|Philippine Peso"),
+    ("PKR|PLN|PYG|QAR|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG", "巴基斯坦卢比|波兰兹罗提|巴拉圭瓜拉尼|卡塔尔里亚尔|罗马尼亚列伊|塞尔维亚第纳尔|俄罗斯卢布|卢旺达法郎|沙特里亚尔|所罗门群岛元|塞舌尔卢比|苏丹镑", "Pakistani Rupee|Polish Zloty|Paraguayan Guarani|Qatari Riyal|Romanian Leu|Serbian Dinar|Russian Ruble|Rwandan Franc|Saudi Riyal|Solomon Islands Dollar|Seychellois Rupee|Sudanese Pound"),
+    ("SEK|SGD|SHP|SLE|SLL|SOS|SRD|SSP|STN|SVC|SYP|SZL", "瑞典克朗|新加坡元|圣赫勒拿群岛磅|塞拉利昂新利昂|塞拉利昂利昂|索马里先令|苏里南元|南苏丹镑|圣多美和普林西比多布拉|萨尔瓦多科朗|叙利亚镑|斯威士兰里兰吉尼", "Swedish Krona|Singapore Dollar|St. Helena Pound|Sierra Leonean Leone|Sierra Leonean Leone (1964—2022)|Somali Shilling|Surinamese Dollar|South Sudanese Pound|São Tomé & Príncipe Dobra|Salvadoran Colón|Syrian Pound|Swazi Lilangeni"),
+    ("THB|TJS|TMT|TND|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD", "泰铢|塔吉克斯坦索莫尼|土库曼斯坦马纳特|突尼斯第纳尔|汤加潘加|土耳其里拉|特立尼达和多巴哥元|新台币|坦桑尼亚先令|乌克兰格里夫纳|乌干达先令|美元", "Thai Baht|Tajikistani Somoni|Turkmenistani Manat|Tunisian Dinar|Tongan Paʻanga|Turkish Lira|Trinidad & Tobago Dollar|New Taiwan Dollar|Tanzanian Shilling|Ukrainian Hryvnia|Ugandan Shilling|US Dollar"),
+    ("UYU|UZS|VES|VND|VUV|WST|XAF|XCD|XCG|XDR|XOF|XPF", "乌拉圭比索|乌兹别克斯坦苏姆|委内瑞拉玻利瓦尔|越南盾|瓦努阿图瓦图|萨摩亚塔拉|中非法郎|东加勒比元|加勒比盾|特别提款权|西非法郎|太平洋法郎", "Uruguayan Peso|Uzbekistani Som|Venezuelan Bolívar|Vietnamese Dong|Vanuatu Vatu|Samoan Tala|Central African CFA Franc|East Caribbean Dollar|Caribbean guilder|Special Drawing Rights|West African CFA Franc|CFP Franc"),
+    ("XSU|YER|ZAR|ZMW|ZWG|ZWL", "苏克雷|也门里亚尔|南非兰特|赞比亚克瓦查|津巴布韦金元|津巴布韦元 (2009)", "Sucre|Yemeni Rial|South African Rand|Zambian Kwacha|Zimbabwean Gold|Zimbabwean Dollar (2009–2024)"),
+  ])
+}
+
+fn asc_name(key : String, names : Array[(String, String, String)]) -> String {
+  for row in names {
+    if !row.0.contains(key) { continue }
+    let keys = row.0.split("|")
+    for i in 0..<keys.length() {
+      if keys[i] == key {
+        let values = if locale() == comma_i18n::Locale::ZhCn { row.1 } else { row.2 }
+        return values.split("|")[i]
+      }
+    }
+  }
+  key
+}

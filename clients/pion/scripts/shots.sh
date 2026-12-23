@@ -11,7 +11,7 @@ fonts="${FONT_DIR:-$out/.fonts}"
 mkdir -p "$fonts"
 for n in InterVariable GeistMono-Variable; do
   if [ ! -f "$fonts/$n.ttf" ]; then
-    python3 -c "from fontTools.ttLib import TTFont; f=TTFont('$here/../packages/ui/src/fonts/$n.woff2'); f.flavor=None; f.save('$fonts/$n.ttf')"
+    python3 -c "from fontTools.ttLib import TTFont; f=TTFont('$here/../packages/ui/src/fonts/$n.woff2', recalcTimestamp=False); f.flavor=None; f.save('$fonts/$n.ttf')"
   fi
 done
 cd "$here"

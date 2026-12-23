@@ -462,6 +462,8 @@ pub enum AgentRequestKind {
   PluginInstall(String, String, String, String)
   // A New task card (`task_create`, agentRequests.ts:173): the prompt, the title ("" none) and what was made once it was
   TaskCreate(String, String, Option[TaskCreateResult])
+  // Cloud browser handoff (`browser_control`, agentRequests.ts): agent_id, session_id, url, title
+  BrowserControl(String, String, String, String)
 }
 
 ///|
@@ -731,6 +733,25 @@ pub fn decode_agent_request(v : json::Json) -> Option[AgentRequest] {
       None => None
     }
     AgentRequestKind::OAuth(bounded(o, "provider", TEXT_MAX)?, bounded(o, "alias", TEXT_MAX)?, bounded(o, "reason", 4000)?, scopes, url, input)
+  } else if ty == "browser_control" {
+    if !outcome_ok(v, ["returned", "closed"]) {
+      return None
+    }
+    let b = v.get("browser")?
+    match b {
+      json::Json::Object(_) => ()
+      _ => return None
+    }
+    let title = okay(nullish_text(b, "title"))?.unwrap_or("")
+    if title.length() > 512 {
+      return None
+    }
+    AgentRequestKind::BrowserControl(
+      bounded(b, "agent_id", TEXT_MAX)?,
+      bounded(b, "session_id", TEXT_MAX)?,
+      okay(nullish_text(b, "url"))?.unwrap_or(""),
+      title,
+    )
   } else {
     return None
   }

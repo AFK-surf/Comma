@@ -5,6 +5,8 @@ defmodule SalixIM.TaskMessageText do
   alias SalixStore.Ids
 
   @refusal "Use task_message_text only for a complete Worker message in this Task's current delivery to its original Comma chat."
+  @invalid_ref "Invalid task_message_text: expected {\"message_id\": \"msg1_...\", \"insert_at\": <content block index 0..length(content)>}."
+  @invalid_blocks "Invalid content with task_message_text: provide a list of text blocks or inline agent_task conversation_ref blocks."
 
   def expand(_scope, _destination, params) when not is_map_key(params, "task_message_text"),
     do: {:ok, params["content"], nil}
@@ -19,9 +21,7 @@ defmodule SalixIM.TaskMessageText do
     context = Provider.current_tool_context()
     blocks = Map.get(params, "content", [])
 
-    with true <- Ids.valid_message_id?(message_id),
-         true <- is_list(blocks) and position in 0..length(blocks),
-         true <- Enum.all?(blocks, &reply_block?/1),
+    with true <- Ids.valid_message_id?(message_id) || {:error, :invalid_ref},
          %{
            "origin" => %{
              "provider" => "internal",
@@ -36,6 +36,11 @@ defmodule SalixIM.TaskMessageText do
            },
            "text" => text
          } <- context["task_text_input"],
+         true <- is_list(blocks) || {:error, :invalid_content_blocks},
+         true <-
+           position in 0..length(blocks) ||
+             {:error, {:invalid_insert_at, position, length(blocks)}},
+         true <- Enum.all?(blocks, &reply_block?/1) || {:error, :invalid_content_blocks},
          {:ok, %{participant_id: ^delegator_id, message_id: ^message_id}} <-
            ConversationSourceIdentity.decode(source_id, task_id),
          {:ok,
@@ -61,9 +66,27 @@ defmodule SalixIM.TaskMessageText do
       content = List.insert_at(blocks, position, %{"type" => "text", "text" => text})
       {:ok, content, {"reply_to_message_id", parent_message_id}}
     else
-      _ -> {:error, @refusal}
+      {:error, {:invalid_insert_at, position, count}} ->
+        {:error,
+         "Invalid task_message_text.insert_at (#{position}): expected a content block index from 0 to #{count} (content has #{count} block(s)), not a character offset."}
+
+      {:error, :invalid_content_blocks} ->
+        {:error, @invalid_blocks}
+
+      {:error, :invalid_ref} ->
+        {:error, @invalid_ref}
+
+      _ ->
+        {:error, @refusal}
     end
   end
+
+  def expand(
+        %{agent: %{"role" => "router"}},
+        %{"kind" => "user_chat"},
+        %{"task_message_text" => _bad_ref}
+      ),
+      do: {:error, @invalid_ref}
 
   def expand(_scope, _destination, _params), do: {:error, @refusal}
 

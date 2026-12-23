@@ -8,6 +8,7 @@
 //! limit of time. The ones whose point is real timing (no gap on the ports, the backoff's gaps) are the side run's
 //! (`cargo test -- --ignored`); run.rs's tests have the same logic on a test's clock.
 
+#[cfg(not(target_os = "linux"))]
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
@@ -25,7 +26,7 @@ const BUILT: &str = env!("CARGO_BIN_EXE_comma-station");
 /// the tests that start it at once all wait for that look.
 fn launcher() -> &'static str {
     static LOOKED_AT: std::sync::Once = std::sync::Once::new();
-    LOOKED_AT.call_once(|| assert!(output(Command::new(BUILT).arg("handoff-version")).status.success()));
+    LOOKED_AT.call_once(|| assert!(output(Command::new(BUILT).env_clear().arg("handoff-version")).status.success()));
     BUILT
 }
 
@@ -79,6 +80,7 @@ impl Station {
     fn command(&self, times: &str) -> Command {
         let mut command = Command::new(launcher());
         command
+            .env_clear().env("HOME", &self.dir).env("PATH", "/usr/bin:/bin")
             .env("COMMA_STATION_NODE", node())
             .env("COMMA_STATION_LAUNCHER_TIMES", times)
             .env_remove("COMMA_STATION_DATA")
@@ -218,6 +220,7 @@ impl Drop for Station {
 
 /// What to wait for a change of, with kqueue: files and directories (written to, an entry made or taken), processes'
 /// ends.
+#[cfg(not(target_os = "linux"))]
 struct Changes {
     kq: OwnedFd,
     watched: Vec<File>,
@@ -225,6 +228,7 @@ struct Changes {
     ended: bool,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Changes {
     fn new() -> Changes {
         // SAFETY: kqueue makes a descriptor, owned from here on (a fork does not copy it).
@@ -309,7 +313,7 @@ fn answered_by(port: u16) -> i32 {
 
 #[test]
 fn handoff_version_is_2() {
-    let out = output(Command::new(launcher()).arg("handoff-version"));
+    let out = output(Command::new(launcher()).env_clear().arg("handoff-version"));
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "2\n");
 }
@@ -511,15 +515,15 @@ fn a_handover_whose_new_node_does_not_take_over_fails_and_a_node_is_started_agai
     // Ready, so the old one hands over and goes; then its agents' side does not start.
     station.conf("version=0.2.0\ntake=failed\n");
     station.signal(libc::SIGUSR2);
-    let why = until("handoff-failed", || station.file("handoff-failed"));
+    let why = station.until("handoff-failed", |station| station.file("handoff-failed"));
     assert!(why.contains("did not take over") && why.contains("a test's"), "{why}");
     let new = *station.started().last().unwrap();
     assert!(station.said(old, "got handover") && station.said(new, "take failed"));
-    until("the new Node ended", || (!alive(new)).then_some(()));
+    station.until("the new Node ended", |_| (!alive(new)).then_some(()));
     assert_eq!(station.station_json().unwrap(), first, "not said handed over");
     // The installer puts the release before back meanwhile; the Node started again is that one, and serves.
     station.conf("version=0.1.0\n");
-    let again = until("station.json of a new start", || station.station_json().filter(|s| *s != first));
+    let again = station.until("station.json of a new start", |station| station.station_json().filter(|s| *s != first));
     assert_eq!(again["version"], "0.1.0");
     let node = *station.started().last().unwrap();
     assert!(node != new && node != old);
@@ -635,7 +639,7 @@ fn with_parent_it_stops_once_the_parent_is_gone() {
     let args = station.run_args().iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(" ");
     let script = format!("\"$0\" {args} --with-parent >/dev/null 2>>'{}' & echo $!; exec sleep 600", log.display());
     let mut shell = spawn(
-        Command::new("/bin/sh")
+        Command::new("/bin/sh").env_clear().env("HOME", &station.dir).env("PATH", "/usr/bin:/bin")
             .args(["-c", &script, launcher()])
             .env("COMMA_STATION_NODE", node())
             .env("COMMA_STATION_LAUNCHER_TIMES", "parent=200")
@@ -655,4 +659,261 @@ fn with_parent_it_stops_once_the_parent_is_gone() {
     ends(launcher);
     assert!(station.said(node, "got stop"));
     ends(node);
+}
+
+#[cfg(target_os = "linux")]
+struct Changes {
+    files: OwnedFd,
+    process: Option<OwnedFd>,
+    ended: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Changes {
+    fn new() -> Self {
+        // SAFETY: successful inotify_init1 returns a fresh owned descriptor.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        assert!(fd >= 0);
+        Self { files: unsafe { OwnedFd::from_raw_fd(fd) }, process: None, ended: false }
+    }
+
+    fn file(&mut self, path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let events = libc::IN_MODIFY | libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_CLOSE_WRITE;
+        // SAFETY: name is NUL terminated and live for the syscall.
+        if unsafe { libc::inotify_add_watch(self.files.as_raw_fd(), name.as_ptr(), events) } < 0 {
+            assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+
+    fn end(&mut self, pid: i32) {
+        // SAFETY: pidfd_open takes a pid and flags and returns a fresh descriptor.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+            self.ended = true;
+        } else {
+            self.process = Some(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        }
+    }
+
+    fn wait(self) {
+        if self.ended { return; }
+        let mut fds = [self.files.as_raw_fd(), self.process.as_ref().map_or(-1, AsRawFd::as_raw_fd)]
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        // SAFETY: both slots are initialized and owned through poll.
+        while unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted);
+        }
+    }
+}
+
+const BREAKER: &str = "engine-circuit-breaker.json";
+const QUICK: &str = "backoff=20,backoff_max=100,stop=2000";
+
+impl Station {
+    fn engine(&self, name: &str) {
+        std::fs::write(self.data.join("config.json"), serde_json::json!({"http":{"port":0},"engine":name}).to_string()).unwrap();
+    }
+
+    fn pion(&self) -> PathBuf {
+        self.app.join("station/comma-station-pion")
+    }
+
+    fn script(&self, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(self.pion(), format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(self.pion(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn stop(&mut self) {
+        self.signal(libc::SIGTERM);
+        assert!(self.wait().success());
+    }
+
+    fn check_node(&mut self) {
+        let pid = answered_by(self.admin());
+        assert!(self.started().contains(&pid));
+    }
+}
+
+#[test]
+fn missing_or_invalid_pion_falls_back() {
+    for (i, script) in ["", "echo malformed", "echo comma-station-pion 1 roles:full commands:runner", "exec sleep 30"].iter().enumerate() {
+        let mut station = Station::new(&format!("bad-pion-{i}"));
+        station.engine("pion");
+        if !script.is_empty() { station.script(script); }
+        station.start(QUICK);
+        station.check_node();
+        station.stop();
+    }
+}
+
+#[test]
+fn strict_rejects_bad_shape_without_echoing_values() {
+    let mut station = Station::new("bad-engine");
+    station.engine("private-value");
+    let child = spawn(station.command(QUICK).env("COMMA_STATION_ENGINE_STRICT","true").args(station.run_args()));
+    station.launcher = Some(child);
+    assert!(!station.wait().success());
+    let log = std::fs::read_to_string(station.dir.join("launcher.log")).unwrap();
+    assert!(log.contains("engine must") && !log.contains("private-value"));
+    station.start(QUICK);
+    station.check_node();
+    station.stop();
+}
+
+#[test]
+fn three_failed_starts_latch_then_node_clears() {
+    let mut station = Station::new("breaker");
+    station.engine(" PioN ");
+    station.script(r#"if [ "$1" = --version ]; then
+  echo probe >> "$HOME/probes"
+  echo comma-station-pion 1 roles:full commands:run
+  exit 0
+fi
+exit 1"#);
+    station.start(QUICK);
+    station.check_node();
+    let record: Value = serde_json::from_str(&station.file(BREAKER).unwrap()).unwrap();
+    assert_eq!(record["crashes"].as_array().unwrap().len(),3);
+    station.stop();
+    station.start(QUICK);
+    station.until("Node after restart", |s| (s.started().len() == 2).then_some(()));
+    assert_eq!(std::fs::read_to_string(station.dir.join("probes")).unwrap(), "probe\n");
+    station.engine("node");
+    station.signal(libc::SIGUSR2);
+    station.until("breaker cleared", |s| s.file(BREAKER).is_none().then_some(()));
+    station.stop();
+}
+
+fn real_station(name: &str) -> Station {
+    let mut station = Station::new(name);
+    std::fs::copy(std::env::var_os("E1_BIN").expect("set E1_BIN to the built station"), station.pion()).unwrap();
+    station.engine("pion");
+    station.conf("version=node");
+    station.start(QUICK);
+    assert_eq!(station.up()["version"], "0.1.0");
+    station
+}
+
+fn health(station: &Station, headers: &str) -> String {
+    use std::io::Write;
+    let ports: Value = serde_json::from_str(&station.file("ports.json").unwrap()).unwrap();
+    let port = ports["admin"].as_u64().unwrap() as u16;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(4))).unwrap();
+    write!(stream, "GET /healthz HTTP/1.1\r\n{headers}\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn real_pion_handover() {
+    let mut station = real_station("real-handover");
+    let first = station.up();
+    assert!(health(&station,"Host: localhost").starts_with("HTTP/1.1 200"));
+    for headers in ["Host: outside.invalid", "Host: localhost\r\nOrigin: http://outside.invalid", "Host: localhost\r\nHost: localhost"] {
+        assert!(health(&station,headers).starts_with("HTTP/1.1 403"));
+    }
+    station.signal(libc::SIGUSR2);
+    station.until("new Pion ready", |s| s.station_json().filter(|v| *v != first && v["version"] == "0.1.0"));
+    assert!(health(&station,"Host: localhost").starts_with("HTTP/1.1 200"));
+    station.stop();
+    assert!(station.file(BREAKER).is_none());
+    let log = std::fs::read_to_string(station.dir.join("launcher.log")).unwrap();
+    assert!(log.contains("handed over and exited with 0") && log.matches("exited with 0").count() == 2);
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn real_pion_crashes() {
+    let mut station = real_station("real-crash");
+    for i in 0..3 {
+        let pid = station.until("Pion took over", |s| {
+            let log = std::fs::read_to_string(s.dir.join("launcher.log")).ok()?;
+            log.lines().filter_map(|l| l.split(" has taken over").next()?.split_whitespace().last()?.parse::<i32>().ok().filter(|_| l.ends_with(" has taken over"))).nth(i)
+        });
+        assert!(health(&station,"Host: localhost").starts_with("HTTP/1.1 200"));
+        assert!(pid > 1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(std::fs::read_link(format!("/proc/{pid}/exe")).unwrap(), station.pion().canonicalize().unwrap());
+        // SAFETY: only this generation of the test's own station.
+        assert_eq!(unsafe { libc::kill(pid,libc::SIGKILL) },0);
+    }
+    station.check_node();
+    let v: Value = serde_json::from_str(&station.file(BREAKER).unwrap()).unwrap();
+    assert_eq!(v["fallbackEngine"],"node");
+    assert_eq!(v["crashes"].as_array().unwrap().len(),3);
+    station.stop();
+}
+
+#[test]
+fn engine_and_path_overrides_select_a_replacement_binary() {
+    let mut station = Station::new("overrides");
+    station.engine("node");
+    let bin = station.app.join("replacement");
+    station.script(r#"if [ "$1" = --version ]; then
+  echo comma-station-pion 1 roles:full commands:run
+  exit 0
+fi
+echo selected > "$HOME/selected"
+exec "$COMMA_STATION_NODE" "$HOME/app/station/main.js" "$@""#);
+    std::fs::rename(station.pion(), &bin).unwrap();
+    let child = spawn(station.command(QUICK).env("COMMA_STATION_ENGINE","PION").env("COMMA_STATION_ENGINE_STRICT","1").env("COMMA_STATION_PION",bin).args(station.run_args()));
+    station.launcher = Some(child);
+    station.up();
+    assert!(station.dir.join("selected").exists());
+    station.stop();
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn real_pion_drains() {
+    let mut station = real_station("real-drain");
+    station.signal(libc::SIGUSR1);
+    station.until("Pion acknowledged drain", |s| s.file("drained").filter(|v| v == "idle\n"));
+    assert!(station.launcher.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert!(health(&station, "Host: localhost").starts_with("HTTP/1.1 200"));
+    station.stop();
+    assert_eq!(station.file("drained").as_deref(), Some("idle\n"));
+    assert!(station.file(BREAKER).is_none());
+}
+
+#[test]
+fn broken_config_is_never_replaced_or_echoed() {
+    let mut station = Station::new("broken-config");
+    let path = station.data.join("config.json");
+    let bytes = br#"{"engine":"node","private-value":"truncated"#;
+    std::fs::write(&path, bytes).unwrap();
+    station.start(QUICK);
+    assert_eq!(station.wait().code(), Some(1));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(station.started().is_empty());
+    let log = std::fs::read_to_string(station.dir.join("launcher.log")).unwrap();
+    assert!(log.contains("config.json:1:") && !log.contains("private-value"));
+}
+
+#[test]
+fn unexpected_zero_and_ready_timeout_preserve_the_node_start_budget() {
+    for (name, action, how) in [("zero", "exit 0", "exited with 0"), ("timeout", "exec sleep 30", "was ended by signal 9")] {
+        let mut station = Station::new(name);
+        station.engine("pion");
+        station.script(&format!(r#"if [ "$1" = --version ]; then
+  echo comma-station-pion 1 roles:full commands:run
+  exit 0
+fi
+{action}"#));
+        station.conf("start=crash\n");
+        let child = spawn(station.command("ready=100,backoff=20,backoff_max=40").env("COMMA_STATION_ENGINE", "").args(station.run_args()));
+        station.launcher = Some(child);
+        assert_eq!(station.wait().code(), Some(1));
+        let record: Value = serde_json::from_str(&station.file(BREAKER).unwrap()).unwrap();
+        let crashes = record["crashes"].as_array().unwrap();
+        assert_eq!(crashes.len(), 3);
+        assert!(crashes.iter().all(|e| e["how"] == how));
+        assert_eq!(station.started().len(), 5);
+    }
 }

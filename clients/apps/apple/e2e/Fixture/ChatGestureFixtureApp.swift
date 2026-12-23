@@ -89,6 +89,10 @@ import notify
                             if let probe {
                                 Text("\(probe.completed)").accessibilityIdentifier("framePacing").accessibilityValue(probe.summary)
                             }
+                            if ProcessInfo.processInfo.arguments.contains("--home-pager-probe") {
+                                Text(verbatim: HomePagerProbe.shared.summary).lineLimit(1)
+                                    .accessibilityIdentifier("homePagerProbe")
+                            }
                         }
                         .allowsHitTesting(false)
                         // Screenshots leave the counters out; the UI tests read them.

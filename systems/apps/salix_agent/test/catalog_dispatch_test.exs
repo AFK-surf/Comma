@@ -184,7 +184,7 @@ defmodule SalixAgent.CatalogDispatchTest do
     assert fallback == profile["id"]
 
     # Another source's key carries no such header.
-    {:ok, _} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
+    {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
 
     assert {:ok, opts} =
              AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), &{:ok, &1}, fn -> false end,
@@ -192,6 +192,186 @@ defmodule SalixAgent.CatalogDispatchTest do
              )
 
     refute Map.has_key?(opts, "default_headers")
+  end
+
+  test "an OpenRouter key carries the Session's x-session-id across protocols and omits it without a Session",
+       %{tenant: tenant} do
+    {:ok, _} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
+    chat_route = route(tenant, "gpt-5.6-sol", true)
+    anthropic_route = route(tenant, "claude-fable-5-2", true)
+
+    assert {:ok, opts} =
+             AccountPool.dispatch(chat_route, &{:ok, &1}, fn -> false end, session_id: "s1")
+
+    assert opts["provider"] == "openrouter"
+    assert opts["protocol"] == "chat_completions"
+    session = opts["default_headers"]["x-session-id"]
+    assert session == SalixAgent.LLM.prompt_cache_key("s1")
+    refute Map.has_key?(opts["default_headers"], "x-opencode-session")
+    refute Map.has_key?(opts, "prompt_cache_key")
+    refute Map.has_key?(opts, "route_session")
+
+    assert {:ok, %{"default_headers" => %{"x-session-id" => ^session}}} =
+             AccountPool.dispatch(chat_route, &{:ok, &1}, fn -> false end, session_id: "s1")
+
+    assert {:ok, %{"default_headers" => %{"x-session-id" => other}}} =
+             AccountPool.dispatch(chat_route, &{:ok, &1}, fn -> false end, session_id: "s2")
+
+    assert other == SalixAgent.LLM.prompt_cache_key("s2")
+    refute other == session
+
+    assert {:ok, anthropic_opts} =
+             AccountPool.dispatch(anthropic_route, &{:ok, &1}, fn -> false end, session_id: "s1")
+
+    assert anthropic_opts["provider"] == "openrouter"
+    assert anthropic_opts["protocol"] == "anthropic"
+    assert anthropic_opts["default_headers"] == %{"x-session-id" => session}
+    refute Map.has_key?(anthropic_opts, "prompt_cache_key")
+    refute Map.has_key?(anthropic_opts, "route_session")
+
+    cfg =
+      SalixVerifiedKernel.Provider.call(
+        :config,
+        {Map.delete(anthropic_opts, "transport"), "", ""}
+      )
+
+    {_url, headers} = SalixVerifiedKernel.Provider.call(:endpoint, {"anthropic", cfg, "complete"})
+    assert {"x-session-id", session} in headers
+
+    body =
+      SalixVerifiedKernel.Provider.body(
+        "anthropic",
+        cfg,
+        [%{role: "user", content: "hello"}],
+        [],
+        "complete"
+      )
+      |> Jason.decode!()
+
+    refute Map.has_key?(body, "x-session-id")
+    refute Map.has_key?(body, "prompt_cache_key")
+
+    for r <- [chat_route, anthropic_route] do
+      assert {:ok, no_session_opts} = AccountPool.dispatch(r, &{:ok, &1})
+      refute Map.has_key?(no_session_opts, "default_headers")
+      refute Map.has_key?(no_session_opts, "prompt_cache_key")
+      refute Map.has_key?(no_session_opts, "route_session")
+
+      assert {:ok, blank_session_opts} =
+               AccountPool.dispatch(r, &{:ok, &1}, fn -> false end, session_id: "")
+
+      refute Map.has_key?(blank_session_opts, "default_headers")
+      refute Map.has_key?(blank_session_opts, "prompt_cache_key")
+      refute Map.has_key?(blank_session_opts, "route_session")
+    end
+  end
+
+  test "catalog dispatch promotes route_session to prompt_cache_key for openai pools and keys without leaking route_session",
+       %{tenant: tenant} do
+    expected = SalixAgent.LLM.prompt_cache_key("ses1_cache")
+
+    grok = subscription(tenant, "grok")
+    codex = subscription(tenant, "codex")
+    copilot = subscription(tenant, "github-copilot")
+    {:ok, openai_key} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+
+    for {model, allow_paid, profile_id} <- [
+          {"grok-4.5", false, grok["id"]},
+          {"gpt-5.6-sol", false, codex["id"]},
+          {"gemini-3.5-flash", false, copilot["id"]},
+          {"gpt-5.6-sol", true, openai_key["id"]}
+        ] do
+      r =
+        tenant
+        |> route(model, allow_paid)
+        |> Map.put("profile_id", profile_id)
+
+      assert {:ok, opts} =
+               AccountPool.dispatch(r, &{:ok, &1}, fn -> false end, session_id: "ses1_cache")
+
+      assert opts["provider"] == "openai"
+      assert opts["prompt_cache_key"] == expected
+      refute Map.has_key?(opts, "route_session")
+
+      assert {:ok, explicit_opts} =
+               AccountPool.dispatch(
+                 Map.put(r, "prompt_cache_key", "explicit-cache-key"),
+                 &{:ok, &1},
+                 fn -> false end,
+                 session_id: "ses1_cache"
+               )
+
+      assert explicit_opts["prompt_cache_key"] == "explicit-cache-key"
+      refute Map.has_key?(explicit_opts, "route_session")
+
+      for blank <- [nil, ""] do
+        assert {:ok, blank_opts} =
+                 AccountPool.dispatch(
+                   Map.put(r, "prompt_cache_key", blank),
+                   &{:ok, &1},
+                   fn -> false end,
+                   session_id: "ses1_cache"
+                 )
+
+        assert blank_opts["prompt_cache_key"] == expected
+        refute Map.has_key?(blank_opts, "route_session")
+      end
+
+      assert {:ok, no_session_opts} = AccountPool.dispatch(r, &{:ok, &1})
+      refute Map.has_key?(no_session_opts, "prompt_cache_key")
+      refute Map.has_key?(no_session_opts, "route_session")
+    end
+  end
+
+  test "catalog dispatch omits prompt_cache_key and route_session on non-openai routes", %{
+    tenant: tenant
+  } do
+    expected = SalixAgent.LLM.prompt_cache_key("ses1_non_openai")
+
+    claude = subscription(tenant, "claude")
+    kimi = subscription(tenant, "kimi-code")
+    {:ok, anthropic_key} = key(tenant, "anthropic", "sk-ant-test-0123456789")
+    {:ok, openrouter_key} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
+    {:ok, opencode_key} = key(tenant, "opencode-go", "oc-go-0123456789abcdef")
+
+    for {model, allow_paid, profile_id, expected_provider} <- [
+          {"claude-fable-5-2", false, claude["id"], "anthropic"},
+          {"kimi-k3", false, kimi["id"], "anthropic"},
+          {"claude-fable-5-2", true, anthropic_key["id"], "anthropic"},
+          {"gpt-5.6-sol", true, openrouter_key["id"], "openrouter"},
+          {"deepseek-v4.1-flash", true, opencode_key["id"], "opencode-go"}
+        ] do
+      r =
+        tenant
+        |> route(model, allow_paid)
+        |> Map.put("profile_id", profile_id)
+
+      assert {:ok, opts} =
+               AccountPool.dispatch(r, &{:ok, &1}, fn -> false end, session_id: "ses1_non_openai")
+
+      assert opts["provider"] == expected_provider
+      refute Map.has_key?(opts, "prompt_cache_key")
+      refute Map.has_key?(opts, "route_session")
+
+      if expected_provider == "opencode-go" do
+        assert opts["default_headers"]["x-opencode-session"] == expected
+      end
+
+      if expected_provider == "openrouter" do
+        assert opts["default_headers"]["x-session-id"] == expected
+      end
+
+      assert {:ok, explicit_opts} =
+               AccountPool.dispatch(
+                 Map.put(r, "prompt_cache_key", "explicit-non-openai-key"),
+                 &{:ok, &1},
+                 fn -> false end,
+                 session_id: "ses1_non_openai"
+               )
+
+      assert explicit_opts["prompt_cache_key"] == "explicit-non-openai-key"
+      refute Map.has_key?(explicit_opts, "route_session")
+    end
   end
 
   test "without pay-per-use an API key never serves the request", %{tenant: tenant} do
@@ -1320,6 +1500,45 @@ defmodule SalixAgent.CatalogDispatchTest do
         assert {:ok, opts} = AccountPool.dispatch(unchecked, no_platform_key)
         assert opts["funding"] == %{"scope" => "tenant", "billing" => billing}
       end
+    end
+
+    test "resolve_config preserves prompt_cache_ttl across platform_only, catalog, and account_pool clauses",
+         %{tenant: tenant} do
+      {:ok, platform_only} =
+        AccountPool.resolve_config(
+          %{
+            "catalog_model" => "claude-sonnet-5-5",
+            "platform_only" => true,
+            "prompt_cache_ttl" => "5m"
+          },
+          tenant
+        )
+
+      assert platform_only["prompt_cache_ttl"] == "5m"
+
+      {:ok, catalog} =
+        AccountPool.resolve_config(
+          %{
+            "catalog_model" => "claude-sonnet-5-5",
+            "allow_paid" => false,
+            "prompt_cache_ttl" => "5m"
+          },
+          tenant
+        )
+
+      assert catalog["prompt_cache_ttl"] == "5m"
+
+      {:ok, pool} =
+        AccountPool.resolve_config(
+          %{
+            "account_pool" => "claude",
+            "model" => "claude-sonnet-5-5",
+            "prompt_cache_ttl" => "5m"
+          },
+          tenant
+        )
+
+      assert pool["prompt_cache_ttl"] == "5m"
     end
 
     test "platform_record_only admits only platform-scoped direct routes and record platform Router keys without tenant fallback",

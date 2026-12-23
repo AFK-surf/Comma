@@ -1030,10 +1030,10 @@ defmodule CommaWeb.RecommendationOAuthSource do
         # not replaced by `open_in_your_repo` and flipped in the item pool.
         {failed_runs, repo_prs} =
           if direct_github_reads_degraded?(warnings) do
-            {github_failed_runs(source, http), []}
+            {github_failed_runs(source, login, http), []}
           else
             RecommendationMemberRead.both(
-              fn -> github_failed_runs(source, http) end,
+              fn -> github_failed_runs(source, login, http) end,
               fn -> github_repo_pull_requests(source, id, http) end
             )
           end
@@ -1183,24 +1183,57 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   # The last day's failed Actions runs of the repositories where the owner's
   # work is reported (`CommaWeb.MemberPortrait.targets/1`), at most three a
-  # repository. A repository the grant cannot read adds nothing.
-  defp github_failed_runs(%{"memberTargets" => %{"repos" => [_ | _] = repos}}, http) do
+  # repository after filtering out merge-queue branches and unrelated feature
+  # branches triggered by others. A repository the grant cannot read adds
+  # nothing.
+  defp github_failed_runs(%{"memberTargets" => %{"repos" => [_ | _] = repos}}, owner_login, http) do
     since = SystemsClock.utc_now() |> DateTime.add(-86_400, :second) |> DateTime.to_date()
 
     repos
     |> RecommendationMemberRead.map(
       fn repo ->
-        http.(
-          "github_runs",
-          {:get, "https://api.github.com/repos/#{repo}/actions/runs",
-           [params: [status: "failure", per_page: 3, created: ">=#{since}"]]}
-        )
+        {repo,
+         http.(
+           "github_runs",
+           {:get, "https://api.github.com/repos/#{repo}/actions/runs",
+            [params: [status: "failure", per_page: 10, created: ">=#{since}"]]}
+         )}
       end,
       3
     )
     |> Enum.flat_map(fn
-      {:ok, %{"workflow_runs" => runs}} when is_list(runs) ->
-        for %{"id" => id, "html_url" => url} = run <- runs, is_integer(id), is_binary(url) do
+      {repo, {:ok, %{"workflow_runs" => runs}}} when is_list(runs) ->
+        classified =
+          Enum.flat_map(runs, fn
+            %{"id" => id, "html_url" => url} = run when is_integer(id) and is_binary(url) ->
+              [{classify_failed_run(run, owner_login), run}]
+
+            _ ->
+              []
+          end)
+
+        repo_default =
+          if needs_repo_default_branch?(classified),
+            do: fetch_github_default_branch(repo, http),
+            else: :not_needed
+
+        classified
+        |> Stream.filter(fn
+          {:keep, _run} ->
+            true
+
+          {:drop, _run} ->
+            false
+
+          {:needs_default_branch, run} ->
+            case repo_default do
+              {:ok, default_branch} -> branch_matches_default?(run["head_branch"], default_branch)
+              :unknown -> true
+              :not_needed -> false
+            end
+        end)
+        |> Enum.take(3)
+        |> Enum.map(fn {_, %{"id" => id, "html_url" => url} = run} ->
           %{
             "id" => id,
             "title" =>
@@ -1210,14 +1243,109 @@ defmodule CommaWeb.RecommendationOAuthSource do
             "updated_at" => run["updated_at"],
             "memberRelation" => "failed_in_your_repo"
           }
-        end
+        end)
 
       _ ->
         []
     end)
   end
 
-  defp github_failed_runs(_source, _http), do: []
+  defp github_failed_runs(_source, _owner_login, _http), do: []
+
+  defp classify_failed_run(run, owner_login) do
+    branch = run["head_branch"]
+    payload_default = get_in(run, ["repository", "default_branch"])
+
+    cond do
+      merge_queue_branch?(branch) ->
+        :drop
+
+      common_primary_or_release_branch?(branch) ->
+        :keep
+
+      owner_triggered_run?(run, owner_login) ->
+        :keep
+
+      is_binary(payload_default) and String.trim(payload_default) != "" ->
+        if branch_matches_default?(branch, payload_default), do: :keep, else: :drop
+
+      is_binary(branch) and String.trim(branch) != "" ->
+        :needs_default_branch
+
+      true ->
+        :drop
+    end
+  end
+
+  defp needs_repo_default_branch?(classified) do
+    classified
+    |> Enum.reduce_while(0, fn
+      {:keep, _}, kept when kept + 1 >= 3 -> {:halt, false}
+      {:keep, _}, kept -> {:cont, kept + 1}
+      {:needs_default_branch, _}, _kept -> {:halt, true}
+      {:drop, _}, kept -> {:cont, kept}
+    end)
+    |> Kernel.==(true)
+  end
+
+  defp fetch_github_default_branch(repo, http) do
+    case http.("github_repo", {:get, "https://api.github.com/repos/#{repo}", []}) do
+      {:ok, %{"default_branch" => branch}} when is_binary(branch) ->
+        case String.trim(branch) do
+          "" -> :unknown
+          trimmed -> {:ok, trimmed}
+        end
+
+      _ ->
+        :unknown
+    end
+  end
+
+  defp merge_queue_branch?(branch) when is_binary(branch) do
+    lower = String.downcase(String.trim(branch))
+    String.starts_with?(lower, "garden-mq/") or String.starts_with?(lower, "gh-readonly-queue/")
+  end
+
+  defp merge_queue_branch?(_), do: false
+
+  @common_primary_branches ~w(main master prod production staging)
+  @common_release_prefixes ~w(release/ releases/ prod/ prod- production/ production- staging/ staging-)
+
+  defp common_primary_or_release_branch?(branch) when is_binary(branch) do
+    lower = String.downcase(String.trim(branch))
+
+    lower in @common_primary_branches or
+      Enum.any?(@common_release_prefixes, &String.starts_with?(lower, &1))
+  end
+
+  defp common_primary_or_release_branch?(_), do: false
+
+  defp branch_matches_default?(branch, default_branch)
+       when is_binary(branch) and is_binary(default_branch) do
+    trimmed_default = String.trim(default_branch)
+
+    trimmed_default != "" and
+      String.downcase(String.trim(branch)) == String.downcase(trimmed_default)
+  end
+
+  defp branch_matches_default?(_, _), do: false
+
+  defp owner_triggered_run?(run, owner_login) when is_binary(owner_login) and owner_login != "" do
+    actors =
+      [get_in(run, ["actor", "login"]), get_in(run, ["triggering_actor", "login"])]
+      |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+
+    case actors do
+      [] ->
+        false
+
+      logins ->
+        owner_down = String.downcase(String.trim(owner_login))
+        Enum.any?(logins, &(String.downcase(String.trim(&1)) == owner_down))
+    end
+  end
+
+  defp owner_triggered_run?(_run, _owner_login), do: false
 
   @repo_prs_max_repos 8
   @repo_prs_per_repo 3
@@ -1894,6 +2022,9 @@ defmodule CommaWeb.RecommendationOAuthSource do
   defp normalize("github_user", %{"id" => id} = body) when is_integer(id), do: {:ok, body}
 
   defp normalize("github_runs", %{"workflow_runs" => runs} = body) when is_list(runs),
+    do: {:ok, body}
+
+  defp normalize("github_repo", %{"default_branch" => branch} = body) when is_binary(branch),
     do: {:ok, body}
 
   defp normalize("github_jobs", %{"jobs" => jobs} = body) when is_list(jobs),

@@ -1,0 +1,154 @@
+// What the mesh in Pion asks of the system beside UDP (`native/mesh_io.c`), and the addresses of the socket
+// (pion-native's `udp`) as the engine says them (`netaddr`).
+
+import "netaddr"
+import "netwatch"
+import "quic"
+import "udp"
+
+extern "C" fn c_backend(dst : Ptr, cap : Int) -> Int = "comma_mio_backend"
+extern "C" fn c_spawn() -> Unit = "comma_mio_spawn"
+extern "C" fn c_random(dst : Ptr, len : Int64) -> Int = "comma_mio_random"
+extern "C" fn c_wall_us() -> Int64 = "comma_mio_wall_us"
+extern "C" fn c_open() -> Int64 = "comma_mio_open"
+extern "C" fn c_free(h : Int64) -> Unit = "comma_mio_free"
+extern "C" fn c_ring(h : Int64) -> Int = "comma_mio_ring"
+extern "C" fn c_wait(h : Int64, timeout_us : Int64) -> Unit = "comma_mio_wait"
+extern "C" fn c_drop(h : Int64, slot : Int) -> Unit = "comma_mio_drop"
+extern "C" fn c_want(h : Int64, slot : Int, want_write : Int) -> Unit = "comma_mio_want"
+extern "C" fn c_ready(h : Int64, slot : Int) -> Int = "comma_mio_ready"
+extern "C" fn c_state(h : Int64, slot : Int) -> Int = "comma_mio_state"
+extern "C" fn c_udp(h : Int64, port : Int, v6 : Int) -> Int = "comma_mio_udp"
+extern "C" fn c_dial(h : Int64, host : Ptr, host_len : Int64, port : Int, limit_ms : Int, look : Int) -> Int = "comma_mio_dial"
+extern "C" fn c_found(h : Int64, slot : Int, n : Int) -> Int64 = "comma_mio_found"
+extern "C" fn c_homeless(h : Int64, slot : Int) -> Int = "comma_mio_homeless"
+extern "C" fn c_read(h : Int64, slot : Int, dst : Ptr, cap : Int64) -> Int64 = "comma_mio_read"
+extern "C" fn c_write(h : Int64, slot : Int, src : Ptr, off : Int64, len : Int64) -> Int64 = "comma_mio_write"
+extern "C" fn c_cast(h : Int64) -> Int = "comma_mio_cast"
+extern "C" fn c_cast_join(h : Int64, slot : Int, via : Int64, join : Int) -> Int = "comma_mio_cast_join"
+extern "C" fn c_cast_send(h : Int64, slot : Int, via : Int64, src : Ptr, len : Int64) -> Int = "comma_mio_cast_send"
+extern "C" fn c_cast_recv(h : Int64, slot : Int, dst : Ptr, cap : Int64, from : Ptr) -> Int64 = "comma_mio_cast_recv"
+
+let readable : Int = 1
+
+/// What the environment's COMMA_MESH_BACKEND says, if it is set (past 16 bytes, no more of it: it names none).
+fn asked_backend() -> Option[String] {
+  let b = Bytes::new(16)
+  let n = c_backend(bytes_data_ptr(b), 16)
+  let _ = b.length()
+  if n < 0 { None } else { Some(b.slice(0, n).to_string()) }
+}
+
+/// Whether that asks for the mesh in Pion: any other name, or none, is the library's.
+fn asks_pion(backend : Option[String]) -> Bool {
+  match backend {
+    Some(name) => name == "pion"
+    None => false
+  }
+}
+
+fn random_bytes(n : Int) -> Bytes {
+  let out = Bytes::new(n)
+  if c_random(bytes_data_ptr(out), n.to_int64()) == 0 {
+    panic("the system gives no randomness")
+  }
+  let _ = out.length()
+  out
+}
+
+struct OsEntropy {
+  unused : Int
+}
+
+impl quic::EntropySource for OsEntropy {
+  fn random_bytes(self : OsEntropy, length : Int) -> Bytes {
+    random_bytes(length)
+  }
+}
+
+fn now_us() -> Int64 {
+  udp::monotonic_ns() / 1000L
+}
+
+/// Starts dialling `host:port` (`look`: only finds its IPv4 addresses): its slot, or -1.
+fn dial_slot(io : Int64, host : String, port : Int, limit_ms : Int, look : Bool) -> Int {
+  let h = host.to_bytes()
+  let slot = c_dial(io, bytes_data_ptr(h), h.length().to_int64(), port, limit_ms, if look { 1 } else { 0 })
+  let _ = h.length()
+  slot
+}
+
+/// The earlier of two times, either of them -1 for never.
+fn sooner(a : Int64, b : Int64) -> Int64 {
+  if a < 0L { b } else if b < 0L || a < b { a } else { b }
+}
+
+fn drop_first[T](q : Array[T], n : Int) -> Unit {
+  if n <= 0 {
+    return
+  }
+  let rest = q.length() - n
+  for i in 0..<rest { q[i] = q[i + n] }
+  while q.length() > rest { let _ = q.pop() }
+}
+
+// ── Addresses ──
+
+/// `a` as the socket takes it: an IPv4 address mapped where the socket is IPv6's and takes both.
+fn to_udp_addr(a : netaddr::SocketAddr, dual : Bool) -> udp::SocketAddr {
+  let ip = match a.ip() {
+    netaddr::IpAddr::V4(v) => {
+      let v4 = udp::IpAddr::V4(v.bits.to_int64())
+      if dual { v4.to_ipv6_mapped() } else { v4 }
+    }
+    netaddr::IpAddr::V6(v) => udp::IpAddr::V6(v.high.to_int64(), v.low.to_int64())
+  }
+  udp::SocketAddr::new(ip, a.port().to_int())
+}
+
+fn from_udp_addr(a : udp::SocketAddr) -> Option[netaddr::SocketAddr] {
+  let ip = match a.ip.to_ipv4_mapped() {
+    Some(v4) => v4
+    None => a.ip
+  }
+  let engine = match ip {
+    udp::IpAddr::V4(v) => netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: v.to_int().to_uint() })
+    udp::IpAddr::V6(hi, lo) => netaddr::IpAddr::V6(netaddr::Ipv6Addr::{ high: hi.to_uint64(), low: lo.to_uint64() })
+  }
+  netaddr::SocketAddr::new(engine, a.port.to_uint())
+}
+
+fn same_addr(a : netaddr::SocketAddr, b : netaddr::SocketAddr) -> Bool {
+  a.port() == b.port() && a.ip().eq(b.ip())
+}
+
+fn has_addr(all : Array[netaddr::SocketAddr], a : netaddr::SocketAddr) -> Bool {
+  for b in all { if same_addr(a, b) { return true } }
+  false
+}
+
+/// Where this machine can be reached on `port`: its networks' addresses, or its loopback's where it has none.
+fn machine_addrs(port : Int, v6 : Bool) -> Array[netaddr::SocketAddr] {
+  let out : Array[netaddr::SocketAddr] = []
+  let state = match netwatch::snapshot() {
+    Ok(s) => s
+    Err(_) => return out
+  }
+  let regular = state.local_addresses.regular
+  for ip in if regular.length() > 0 { regular } else { state.local_addresses.loopback } {
+    let engine = match ip {
+      netwatch::IpAddr::V4(v) => netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: v.to_int().to_uint() })
+      netwatch::IpAddr::V6(hi, lo) => {
+        if !v6 || ip.is_unicast_link_local() {
+          continue
+        }
+        netaddr::IpAddr::V6(netaddr::Ipv6Addr::{ high: hi.to_uint64(), low: lo.to_uint64() })
+      }
+    }
+    match netaddr::SocketAddr::new(engine, port.to_uint()) {
+      Some(a) => out.push(a)
+      None => ()
+    }
+  }
+  out
+}

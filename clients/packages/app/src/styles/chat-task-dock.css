@@ -203,9 +203,10 @@
   align-items: center;
   gap: var(--spacing-xxs);
   block-size: var(--spacing-3xl);
-  padding-inline: var(--spacing-sm);
+  /* The chevron's box is blank at its sides, so its end takes less. */
+  padding-inline: var(--spacing-md) var(--spacing-xxs);
   border: var(--border-width-default) solid var(--comma-chat-dock-attention-border);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-md);
   background: var(--color-bg-primary);
   color: var(--color-text-secondary);
   font-size: var(--text-xs);
@@ -316,7 +317,7 @@
   align-items: center;
   gap: var(--spacing-sm);
   min-block-size: calc(var(--spacing-3xl) + var(--spacing-lg));
-  padding-inline: var(--spacing-md);
+  padding-inline: var(--spacing-md) var(--spacing-xs);
   border: var(--border-width-default) solid var(--color-border-primary);
   border-radius: var(--radius-xl);
   background: var(--color-ai-input-panel-bg-input);

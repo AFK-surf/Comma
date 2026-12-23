@@ -67,6 +67,17 @@ defmodule BillingCore.RepoCharges do
         notify_auto_topup(repo, charge)
         emit_charge_event({:ok, Map.delete(charge, :billing_alert_org_id)}, settled_event)
 
+      {:pending_ingest, pending, settled_event} ->
+        Logger.warning(
+          "billing meter event missing pricing" <>
+            " provider=#{inspect(to_string(settled_event[:provider] || "unknown"))}" <>
+            " sku=#{inspect(to_string(settled_event[:sku] || "unknown"))}" <>
+            " resource_kind=#{inspect(to_string(settled_event[:resource_kind] || "unknown"))}"
+        )
+
+        BillingTelemetry.emit_missing_pricing(settled_event[:surface] || "system", :ingest)
+        {:pending, pending}
+
       other ->
         other
     end
@@ -103,9 +114,9 @@ defmodule BillingCore.RepoCharges do
         {:settled, charge} ->
           {:ok, Map.put(charge, :idempotent, true)}
 
-        {event, pending_id} ->
+        {event, pending_id, existed?} ->
           ensure_account(repo, sql, event)
-          price_and_settle(repo, sql, event, pending_id, nil)
+          price_and_settle(repo, sql, event, pending_id, nil, existed?)
       end
     end
   end
@@ -117,7 +128,7 @@ defmodule BillingCore.RepoCharges do
     end
   end
 
-  defp price_and_settle(repo, sql, event, pending_id, initial_cap) do
+  defp price_and_settle(repo, sql, event, pending_id, initial_cap, existed?) do
     case resolve_pricing(repo, sql, event) do
       {:ok, components, calculated} ->
         result =
@@ -140,7 +151,11 @@ defmodule BillingCore.RepoCharges do
         end
 
       :missing_pricing ->
-        {:pending, insert_pending(repo, sql, event)}
+        pending = insert_pending(repo, sql, Map.delete(event, :pending_reason))
+
+        if existed?,
+          do: {:pending, pending},
+          else: {:pending_ingest, pending, event}
 
       :before_pricing ->
         {:settled, waive(repo, sql, event), event}
@@ -199,8 +214,8 @@ defmodule BillingCore.RepoCharges do
           {:settled, charge} ->
             {:ok, Map.put(charge, :idempotent, true)}
 
-          {event, pending_id} ->
-            price_and_settle(repo, sql, event, pending_id, initial_cap)
+          {event, pending_id, existed?} ->
+            price_and_settle(repo, sql, event, pending_id, initial_cap, existed?)
         end
     end
   end
@@ -747,17 +762,17 @@ defmodule BillingCore.RepoCharges do
 
         cond do
           not Pricing.fenced?(pending) ->
-            {normalize_event!(event), nil}
+            {normalize_event!(event), nil, true}
 
           status == "expired_unpriced" ->
             {:settled, %{id: id, charged_credits: 0, balance_after: nil, status: status}}
 
           true ->
-            {pending |> PricingBackfill.pending_event(event) |> normalize_event!(), id}
+            {pending |> PricingBackfill.pending_event(event) |> normalize_event!(), id, true}
         end
 
       [] ->
-        {normalize_event!(event), nil}
+        {normalize_event!(event), nil, false}
     end
   end
 
@@ -1455,55 +1470,71 @@ defmodule BillingCore.RepoCharges do
   end
 
   defp pricing_row(repo, sql, component, metered_at) do
-    result =
-      sql.query!(
-        repo,
-        """
-        SELECT version, usd_micros_per_unit, meter_unit, effective_at
-        FROM meter_pricing_catalog
-        WHERE resource_kind = $1
-          AND provider = $2
-          AND sku = $3
-          AND component = $4
-          AND effective_at <= $5
-          AND (expires_at IS NULL OR expires_at > $5)
-        ORDER BY effective_at DESC, version DESC
-        LIMIT 1
-        """,
-        catalog_params(component) ++ [metered_at]
-      )
+    Enum.find_value(
+      Pricing.component_candidates(component),
+      :missing_pricing,
+      fn {provider, sku, comp_name} ->
+        candidate = %{component | provider: provider, sku: sku, component: comp_name}
 
-    case result.rows do
-      [[version, usd_micros_per_unit, meter_unit, effective_at] | _] ->
-        {:ok,
-         %{
-           version: version,
-           usd_micros_per_unit: numeric(usd_micros_per_unit),
-           meter_unit: meter_unit,
-           effective_at: effective_at
-         }}
+        result =
+          sql.query!(
+            repo,
+            """
+            SELECT version, usd_micros_per_unit, meter_unit, effective_at
+            FROM meter_pricing_catalog
+            WHERE resource_kind = $1
+              AND provider = $2
+              AND sku = $3
+              AND component = $4
+              AND effective_at <= $5
+              AND (expires_at IS NULL OR expires_at > $5)
+            ORDER BY effective_at DESC, version DESC
+            LIMIT 1
+            """,
+            catalog_params(candidate) ++ [metered_at]
+          )
 
-      [] ->
-        :missing_pricing
-    end
+        case result.rows do
+          [[version, usd_micros_per_unit, meter_unit, effective_at] | _] ->
+            {:ok,
+             %{
+               version: version,
+               usd_micros_per_unit: numeric(usd_micros_per_unit),
+               meter_unit: meter_unit,
+               effective_at: effective_at
+             }}
+
+          [] ->
+            nil
+        end
+      end
+    )
   end
 
   defp charging_start(repo, sql, component) do
-    result =
-      sql.query!(
-        repo,
-        """
-        SELECT MIN(effective_at)
-        FROM meter_pricing_catalog
-        WHERE resource_kind = $1 AND provider = $2 AND sku = $3 AND component = $4
-        """,
-        catalog_params(component)
-      )
+    starts =
+      Pricing.component_candidates(component)
+      |> Enum.flat_map(fn {provider, sku, comp_name} ->
+        candidate = %{component | provider: provider, sku: sku, component: comp_name}
 
-    case result.rows do
-      [[%DateTime{} = start] | _] -> start
-      _ -> nil
-    end
+        result =
+          sql.query!(
+            repo,
+            """
+            SELECT MIN(effective_at)
+            FROM meter_pricing_catalog
+            WHERE resource_kind = $1 AND provider = $2 AND sku = $3 AND component = $4
+            """,
+            catalog_params(candidate)
+          )
+
+        case result.rows do
+          [[%DateTime{} = start] | _] -> [start]
+          _ -> []
+        end
+      end)
+
+    if starts == [], do: nil, else: Enum.min(starts, DateTime)
   end
 
   defp catalog_params(component) do
@@ -1550,13 +1581,21 @@ defmodule BillingCore.RepoCharges do
       ]
     )
 
-    %{
+    pending = %{
       id: pending_id,
       billing_account_id: event.billing_account_id,
       source_key: event.source_key,
       status: "pending",
       expires_at: expires_at
     }
+
+    case Map.get(event, :pending_reason) do
+      reason when is_binary(reason) and reason != "" ->
+        Map.put(pending, :pending_reason, reason)
+
+      _ ->
+        pending
+    end
   end
 
   defp consume_grants(grants, required) do

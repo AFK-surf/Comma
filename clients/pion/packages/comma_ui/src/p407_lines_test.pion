@@ -1,0 +1,287 @@
+// P-407 (Wave P-WEB-LINES-2): mathematical alignment at 1x and 2x against Electron 45.0.0 `theme.css`
+// `--border-width-default` (<2x: 1px, >=2x: 0.5px) border-box and Chromium LayoutNG baselines.
+// 1.5x/3x cases only verify the `default_border_width` threshold and linear-scaling formula (not Chromium subpixel parity).
+// 1. `face()` lifts `border_width_default` to 1.0 below 2x and keeps 0.5 at >= 2x, while literal
+//    `border_width_0_5` stays 0.5 at all scales (preserving `box-shadow: [inset] 0 0 0 0.5px` strokes).
+// 2. `tag_node` includes `default_border_width(b)` in Gray Tag padding so sm/md/lg match Electron `Tag.tsx`.
+// 3. `ai_input_node` includes `default_border_width(shell)` in padding so prompt/placeholder match `AiInputShell.tsx`.
+// 4. `markdown_table_node` matches `MarkdownStream.tsx` outer border padding, rule thickness, and cell padding.
+
+import "comma_tokens"
+import "ui"
+import "view"
+
+fn p407_bw(scale : Double) -> Double {
+  if scale >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }
+}
+
+fn p407_fmt(v : Double) -> String {
+  let scaled = (v * 100.0).round() / 100.0
+  "\{scaled}"
+}
+
+fn p407_check(bad : Array[String], label : String, got : Double, want : Double, tol~ : Double = 0.01) -> Unit {
+  let diff = got - want
+  if diff.abs() > tol {
+    bad.push("\{label}: got=\{p407_fmt(got)} want=\{p407_fmt(want)} diff=\{p407_fmt(diff)}")
+  }
+}
+
+fn p407_edge_of(t : ui::Tester, ground : Int64) -> Option[Double] {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.ground == ground && d.edge.1 != 0L {
+      return Some(d.edge.0)
+    }
+  }
+  None
+}
+
+fn p407_find_line(t : ui::Tester, words : String) -> Option[ui::TextRun] {
+  for r in t.text_runs() {
+    if r.text == words {
+      return Some(r)
+    }
+  }
+  None
+}
+
+test "P-407 face: lifts border_width_default below 2x, keeps border_width_0_5 at 0.5, leaves explicit widths" {
+  let was = wl_kept()
+  set_lines_as_web(true)
+  let bad : Array[String] = []
+  for scale in [1.0, 1.5, 2.0, 3.0] {
+    let want_default = p407_bw(scale)
+    let c = colors()
+    let t = wl_run(fn(root : view::View) {
+      let _ = root.box(fn(a : view::View) {
+        let _ = a.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(24.0)))
+        face(a, fn() { 4.0 }, fn() { c.bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, c.border_primary) })
+      })
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(24.0)))
+        face(b, fn() { 4.0 }, fn() { c.bg_secondary }, edge=fn() { (comma_tokens::border_width_default, c.border_primary) })
+      })
+      let _ = root.box(fn(e : view::View) {
+        let _ = e.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(24.0)))
+        face(e, fn() { 4.0 }, fn() { c.bg_tertiary }, edge=fn() { (2.0, c.border_primary) })
+      })
+    }, scale~)
+    t.draw()
+    match p407_edge_of(t, c.bg_primary) {
+      Some(w) => p407_check(bad, "face(0.5)@\{scale}x", w, comma_tokens::border_width_0_5)
+      None => bad.push("face(0.5)@\{scale}x: missing drawn edge")
+    }
+    match p407_edge_of(t, c.bg_secondary) {
+      Some(w) => p407_check(bad, "face(default)@\{scale}x", w, want_default)
+      None => bad.push("face(default)@\{scale}x: missing drawn edge")
+    }
+    match p407_edge_of(t, c.bg_tertiary) {
+      Some(w) => p407_check(bad, "face(2.0)@\{scale}x", w, 2.0)
+      None => bad.push("face(2.0)@\{scale}x: missing drawn edge")
+    }
+    t.dispose()
+  }
+  was()
+  debug_assert(bad.length() == 0, bad.join("; "))
+}
+
+test "P-407 tag_node: sm/md/lg match Electron Tag.tsx border-box at 1x/2x (3x scaling check)" {
+  let was = wl_kept()
+  set_lines_as_web(true)
+  let bad : Array[String] = []
+  let specs : Array[(String, BadgeSize, Double, Double, Double)] = [
+    ("sm", BadgeSize::BadgeSm, 2.0, 12.0, 16.0),
+    ("md", BadgeSize::BadgeMd, 2.0, 12.0, 18.0),
+    ("lg", BadgeSize::BadgeLg, 4.0, 13.0, 20.0),
+  ]
+  for scale in [1.0, 2.0, 3.0] {
+    for spec in specs {
+      let (name, size, py, font_sz, line_h) = spec
+      for tone_item in [("gray", Tone::Gray), ("brand", Tone::Brand)] {
+        let (tname, tone) = tone_item
+        let bw = if tone == Tone::Gray { p407_bw(scale) } else { 0.0 }
+        for words in ["Label", "标签"] {
+          let holder : Array[view::View] = []
+          let t = wl_run(fn(root : view::View) {
+            holder.push(tag_node(root, fn() { words }, tone~, size~))
+          }, scale~)
+          t.draw()
+          let (_, ty, _, th) = holder[0].placed_now()
+          let want_h = line_h + 2.0 * py + 2.0 * bw
+          let want_top = py + bw
+          let want_base = want_top + wl_chromium(font_sz, line_h, scale)
+          let tag_id = "tag-\{name}-\{tname}-\{words}@\{scale}x"
+          p407_check(bad, "\{tag_id}.h", th, want_h)
+          match p407_find_line(t, words) {
+            Some(l) => {
+              p407_check(bad, "\{tag_id}.line_top", l.top - ty, want_top)
+              p407_check(bad, "\{tag_id}.base", l.base - ty, want_base)
+            }
+            None => bad.push("\{tag_id}: missing words \{words}")
+          }
+          t.dispose()
+        }
+      }
+    }
+  }
+  was()
+  debug_assert(bad.length() == 0, bad.join("; "))
+}
+
+test "P-407 ai_input_node: shell border-box and baselines match AiInputShell.tsx at 1x/2x (3x scaling check)" {
+  let was = wl_kept()
+  set_lines_as_web(true)
+  let bad : Array[String] = []
+  for scale in [1.0, 2.0, 3.0] {
+    let bw = p407_bw(scale)
+    // AiInputShell.tsx: `!isSmall` => px-lg (12) pt-lg (12) pb-md (8) outside border, gap-xs (4), 2x20 prompt + 36 toolbar
+    let want_h = 12.0 + bw + 40.0 + 4.0 + 36.0 + 8.0 + bw
+    let want_top = 12.0 + bw
+    let want_base = want_top + wl_chromium(13.0, 20.0, scale)
+    let want_x = 12.0 + bw
+    for words in ["Ask anything", "输入任务内容"] {
+      for typed in [false, true] {
+        let t = wl_run(fn(root : view::View) {
+          let f = if typed { ui::Field::new(text=words) } else { ui::Field::new() }
+          let _ = ai_input_node(root, f, fn(_s : String) { () }, placeholder=words, attach=fn() { () })
+        }, scale~)
+        t.draw()
+        let c = colors()
+        let mut sx = 0.0
+        let mut sy = 0.0
+        let mut sh = 0.0
+        let mut s_edge = -1.0
+        for d in t.drawn() {
+          if d.alpha > 0.5 && d.ground == c.ai_input_panel_bg_input && d.w > 200.0 {
+            sx = d.x
+            sy = d.y
+            sh = d.h
+            s_edge = d.edge.0
+          }
+        }
+        let mut wx = -1.0
+        for d in t.drawn() {
+          if d.words == words {
+            wx = d.x
+          }
+        }
+        let kind = if typed { "typed" } else { "placeholder" }
+        let id = "ai_input-\{kind}-\{words}@\{scale}x"
+        p407_check(bad, "\{id}.edge", s_edge, bw)
+        p407_check(bad, "\{id}.h", sh, want_h)
+        match p407_find_line(t, words) {
+          Some(l) => {
+            p407_check(bad, "\{id}.line_top", l.top - sy, want_top)
+            p407_check(bad, "\{id}.base", l.base - sy, want_base)
+          }
+          None => bad.push("\{id}: missing words \{words}")
+        }
+        if wx >= 0.0 {
+          p407_check(bad, "\{id}.x", wx - sx, want_x)
+        }
+        t.dispose()
+      }
+    }
+  }
+  was()
+  debug_assert(bad.length() == 0, bad.join("; "))
+}
+
+test "P-407 markdown_table_node: outer border, rules, padding and baselines match MarkdownStream.tsx at 1x/2x (3x scaling check)" {
+  let was = wl_kept()
+  set_lines_as_web(true)
+  let bad : Array[String] = []
+  let src = "| Module | Status | Owner |\n| --- | --- | --- |\n| Web | Done | Lin |\n| 桌面端 | 进行中 | Kai |"
+  for scale in [1.0, 2.0, 3.0] {
+    let bw = p407_bw(scale)
+    let want_head_top = bw + 8.0
+    let want_row1_top = bw + 36.0 + bw + 12.0
+    let want_row2_top = bw + 36.0 + bw + 44.0 + bw + 12.0
+    let want_h = 124.0 + 4.0 * bw
+    let lead = wl_chromium(13.0, 20.0, scale)
+    let t = wl_run(fn(root : view::View) {
+      let _ = root.box(fn(w : view::View) {
+        let _ = w.width(view::Live::Is(Some(520.0)))
+        let _ = markdown_block_node(w, src)
+      })
+    }, scale~)
+    t.draw()
+    let c = colors()
+    let mut tx = 0.0
+    let mut ty = 0.0
+    let mut tw_v = 0.0
+    let mut th = 0.0
+    let mut head_w = 0.0
+    let mut head_x = 0.0
+    let mut outer_edge = -1.0
+    let rule_hs : Array[Double] = []
+    let rule_ws : Array[Double] = []
+    for d in t.drawn() {
+      if d.alpha <= 0.5 { continue }
+      if d.ground == c.markdown_bg_tool && d.w > tw_v {
+        tx = d.x
+        ty = d.y
+        tw_v = d.w
+        th = d.h
+      }
+      if d.ground == c.markdown_bg_table && d.w > head_w {
+        head_x = d.x
+        head_w = d.w
+      }
+      if d.edge.1 == c.markdown_border_table && d.w > 100.0 && d.h > 50.0 {
+        outer_edge = d.edge.0
+      }
+      if d.ground == c.markdown_border_table && d.w > 100.0 && d.h <= 2.5 {
+        rule_hs.push(d.h)
+        rule_ws.push(d.w)
+      }
+    }
+    let id = "md_table@\{scale}x"
+    p407_check(bad, "\{id}.outer_edge", outer_edge, bw)
+    p407_check(bad, "\{id}.h", th, want_h)
+    p407_check(bad, "\{id}.head_x", head_x - tx, bw)
+    p407_check(bad, "\{id}.head_w", head_w, tw_v - 2.0 * bw)
+    if rule_hs.length() != 2 {
+      bad.push("\{id}.rule_count: got=\{rule_hs.length()} want=2")
+    } else {
+      for i, rh in rule_hs {
+        p407_check(bad, "\{id}.rule\{i}.h", rh, bw)
+        p407_check(bad, "\{id}.rule\{i}.w", rule_ws[i], tw_v - 2.0 * bw)
+      }
+    }
+    match p407_find_line(t, "Module") {
+      Some(l0) => {
+        p407_check(bad, "\{id}.head.top", l0.top - ty, want_head_top)
+        p407_check(bad, "\{id}.head.base", l0.base - ty, want_head_top + lead)
+      }
+      None => bad.push("\{id}: missing words Module")
+    }
+    match p407_find_line(t, "Web") {
+      Some(l1) => {
+        p407_check(bad, "\{id}.row1.top", l1.top - ty, want_row1_top)
+        p407_check(bad, "\{id}.row1.base", l1.base - ty, want_row1_top + lead)
+      }
+      None => bad.push("\{id}: missing words Web")
+    }
+    match p407_find_line(t, "桌面端") {
+      Some(l2) => {
+        p407_check(bad, "\{id}.row2.top", l2.top - ty, want_row2_top)
+        p407_check(bad, "\{id}.row2.base", l2.base - ty, want_row2_top + lead)
+      }
+      None => bad.push("\{id}: missing words 桌面端")
+    }
+    let mut mod_x = -1.0
+    for d in t.drawn() {
+      if d.words == "Module" {
+        mod_x = d.x
+      }
+    }
+    if mod_x >= 0.0 {
+      // first:pl-xl (16) inside outer border (bw)
+      p407_check(bad, "\{id}.first_col_x", mod_x - tx, bw + 16.0)
+    }
+    t.dispose()
+  }
+  was()
+  debug_assert(bad.length() == 0, bad.join("; "))
+}

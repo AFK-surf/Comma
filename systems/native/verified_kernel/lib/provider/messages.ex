@@ -486,8 +486,10 @@ defmodule SalixVerifiedKernel.Provider.Messages do
         end
 
       role == "user" ->
+        trailing = field(m, "runtime_trailing") == true
+
         [
-          {false,
+          {trailing,
            %{"role" => role, "content" => Content.input_time(m, Content.convert("anthropic", m))}}
         ]
 

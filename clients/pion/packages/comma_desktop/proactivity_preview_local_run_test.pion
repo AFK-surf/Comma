@@ -1137,6 +1137,9 @@ test "proactivity_preview_window: optional 2x offscreen PNG render when COMMA_WA
   if shot_dir == "" {
     return
   }
+  let was = comma_ui::lines_as_web_on()
+  let was_dark = comma_ui::dark_override()
+  comma_ui::set_lines_as_web(true)
   let inter = ui::env("COMMA_FONT")
   if inter != "" {
     let _ = ui::face_add(hostapi::face_ui, inter, weight=0)
@@ -1210,7 +1213,8 @@ test "proactivity_preview_window: optional 2x offscreen PNG render when COMMA_WA
     )
     debug_assert(ok, "rendered 2x PNG for \{mode}")
   }
-  comma_ui::set_dark(None)
+  comma_ui::set_lines_as_web(was)
+  comma_ui::set_dark(was_dark)
 }
 
 // The system's side of the preview's window as a test scripts it: windows opened, fronted and closed, the closes the

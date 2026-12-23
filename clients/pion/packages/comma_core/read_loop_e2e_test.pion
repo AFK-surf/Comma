@@ -722,3 +722,84 @@ test "Only a missing member stream refreshes a joined Task's memberships" {
     debug_assert(h.has_request("GET", memberships) == (status == 404), "member stream status " + status.to_string())
   }
 }
+
+fn rl_restart_task(h : FakeHost) -> FakeHost {
+  let r = ahead_restart(h)
+  r.cmd(.OpenChat("g_1", "t1"))
+  r
+}
+
+test "task environment: the stream supplies the cold start run even after a run-less snapshot" {
+  let h = fu_host()
+  rl_own_open(h)
+  let id = rl_own_stream(h)
+  h.stream_push_id(id, rl_run_frame(",\"run\":{\"place\":{\"kind\":\"salix\"},\"model\":{\"kind\":\"platform\"}}", ""))
+  h.stream_push_id(id, rl_run_frame("", ""))
+  debug_assert(h.core.task_edit("t1").run.is_none(), "the stream cleared the visible run")
+  let r = rl_restart_task(h)
+  debug_assert(r.core.task_edit("t1").run is Some(run) && run.place == "salix" && run.model_kind == "platform", "before the first response")
+}
+
+test "task environment: the list seeds the initial read but cannot undo a conversation snapshot" {
+  for before in [true, false] {
+    let h = lv_host_with("{\"data\":[" + fu_task("t1", "", "slack", "macos") + "]}")
+    let frame = rl_run_frame(rl_station("one"), "")
+    if before { debug_assert(h.stream_push(OT_GROUP_EVENTS, frame), "list before open") }
+    h.cmd(.OpenChat("g_1", "t1"))
+    if !before { debug_assert(h.stream_push(OT_GROUP_EVENTS, frame), "list during read") }
+    debug_assert(rl_run_of(h) == "one", "visible before detail")
+    debug_assert(ot_serve(h, [ot_msg("u1", 1, "user", "Hi")]) > 0, "detail")
+    h.stream_push_id(rl_own_stream(h), rl_run_frame("", ""))
+    debug_assert(h.core.task_edit("t1").run.is_none(), "cleared")
+    h.cmd(.RefreshChat("t1"))
+    debug_assert(h.stream_push(OT_GROUP_EVENTS, frame), "list during refresh")
+    debug_assert(h.core.task_edit("t1").run.is_none(), "still cleared")
+  }
+}
+
+test "task environment: a switch survives a subsequent detail without run" {
+  let h = fu_host()
+  rl_own_open(h)
+  h.stream_push_id(rl_own_stream(h), rl_run_frame(rl_station("one"), ""))
+  h.cmd(.SetTaskRun("t1", comma_protocol::TaskRunChoice::{ place: "station", device_id: "two", model_kind: "", model: "", provider: "", effort: "" }))
+  debug_assert(h.respond("PUT", ahead_base + "t1/run", 200, td_task("t1", "active", "", rl_station("two"))), "switched")
+  debug_assert(rl_run_of(rl_restart_task(h)) == "two", "persisted before refresh")
+  debug_assert(ot_serve(h, []) > 0, "detail after switch")
+  debug_assert(rl_run_of(rl_restart_task(h)) == "two", "persisted after refresh")
+}
+
+test "task environment: access loss removes the durable run" {
+  for status in [403, 404] {
+    let h = fu_host()
+    rl_own_open(h)
+    h.stream_push_id(rl_own_stream(h), rl_run_frame(rl_station("one"), ""))
+    debug_assert(rl_run_of(rl_restart_task(h)) == "one", "saved")
+    h.cmd(.RefreshChat("t1"))
+    debug_assert(h.respond("GET", ahead_base + "t1", status, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+    debug_assert(h.core.snapshot(h.core.task_key("g_1", "t1")).is_none(), "snapshot gone")
+    debug_assert(rl_restart_task(h).core.task_edit("t1").run.is_none(), "no old run")
+  }
+}
+
+test "task environment: duplicate runs do not rewrite the snapshot" {
+  let h = fu_host()
+  rl_own_open(h)
+  let frame = rl_run_frame(rl_station("one"), "")
+  h.stream_push_id(rl_own_stream(h), frame)
+  // A rewrite moves the task to the end of the snapshot directory.
+  h.core.save_snapshot("another", Some(rl_json("{}")))
+  let slots = h.core.snapshot_slots()
+  h.stream_push_id(rl_own_stream(h), frame)
+  debug_assert(h.core.snapshot_slots() == slots, "unchanged recency")
+}
+
+test "task environment: read ahead refreshes history without losing the saved run" {
+  let h = lv_host()
+  h.core.save_snapshot(h.core.task_key("g_1", "t_run"), Some(rl_json("{\"updated\":1" + rl_station("one") + "}")))
+  h.cmd(.AheadHover("t_run", true))
+  h.advance(70L)
+  debug_assert(h.respond("GET", ahead_base + "t_run", 200, ahead_detail("t_run")), "prefetch")
+  let r = ahead_restart(h)
+  r.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(r.core.task_edit("t_run").run is Some(run) && run.device_id == "one", "restored")
+}

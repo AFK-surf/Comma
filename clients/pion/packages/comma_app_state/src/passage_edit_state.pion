@@ -1,0 +1,102 @@
+// DocumentSelectionEdit and draftSelections.ts. The selection queue owns order and
+// lifetime. Only document selections have this location in the rendered text.
+import "ecma_string"
+
+#derive(Eq)
+pub struct DraftPassage {
+  pub key : String
+  pub media : String
+  pub reference : String
+  pub file : String
+  pub heading : String
+  pub quote : String
+  pub before : String
+  pub after : String
+  pub start : Int
+}
+
+pub let passage_prefix : String = "document-passage-"
+
+fn passage_json(v : json::Json) -> String {
+  match json::stringify(v) { Ok(s) => s; Err(_) => "" }
+}
+
+// fileSources.ts conversationFileSourceKey. The media key alone is local to this client.
+pub fn AppModel::passage_reference(self : AppModel, thread : String, file : ChatFile) -> String {
+  for source in self.more.document_sources.get() {
+    let (id, group, conversation) = source
+    if id == file.message {
+      // chat_files_of_view encodes a sent upload's position as -1 - position.
+      let upload = file.index < 0 && !file.local
+      let index = if upload { -1 - file.index } else { file.index }
+      let parts = [json::Json::Str(group), json::Json::Str(conversation), json::Json::Str(id), json::Json::Int(index.to_int64()), json::Json::Str(file.name)]
+      if upload && file.path != "" { parts.push(json::Json::Str(file.path)) }
+      return passage_json(json::Json::Array(parts))
+    }
+  }
+  return doc_edit_key(thread, chat_file_key(file), file.name)
+}
+
+fn MoreState::stage_passage(self : MoreState, thread : String, p : DraftPassage, note : String) -> Unit {
+  let text = ecma_string::trim(note)
+  let said = if text != "" { text } else {
+    let q = ecma_string::trim(p.quote)
+    "“" + clipped_to(q, 200) + "”"
+  }
+  let notes = signals::untracked(fn() { self.screen_notes.get() }).copy()
+  let locations = signals::untracked(fn() { self.passages.get() }).copy()
+  locations.push(p)
+  notes.push(DraftScreenNote::{ thread, key: p.key, log_key: "", note: said, name: if text == "" { p.quote } else { text }, element: None, device: "", screen: "", at_ms: 0L })
+  self.passages.set(locations)
+  self.screen_notes.set(notes)
+}
+
+pub fn AppModel::passages_for(self : AppModel, thread : String) -> Array[DraftPassage] {
+  let out : Array[DraftPassage] = []
+  let locations = self.more.passages.get()
+  if locations.length() > 0 {
+    for x in self.more.screen_notes.get() {
+      if x.thread == thread && x.key.starts_with(passage_prefix) {
+        for p in locations {
+          if p.key == x.key { out.push(p); break }
+        }
+      }
+    }
+  }
+  out
+}
+
+// Keep the outer reminder and document block unambiguous to decode_user_message.
+fn document_said(s : String) -> String {
+  let mut out = s
+  for tag in ["user-reminder", "document_selection_context"] {
+    out = out.replace("</" + tag, "&lt;/" + tag).replace("<" + tag, "&lt;" + tag)
+  }
+  out
+}
+
+fn passage_context(notes : Array[DraftScreenNote], locations : Array[DraftPassage]) -> String {
+  let lines : Array[String] = []
+  for i, x in notes {
+    for p in locations {
+      if x.key != p.key { continue }
+      if lines.length() == 0 {
+        lines.push("<user-reminder>")
+        lines.push("<document_selection_context>")
+      } else { lines.push("") }
+      if notes.length() > 1 { lines.push("Selection " + (i + 1).to_string() + " of " + notes.length().to_string()) }
+      lines.push("File: " + document_said(p.file))
+      lines.push("Attachment: " + document_said(p.reference))
+      if p.heading != "" { lines.push("Under the heading: " + document_said(p.heading)) }
+      lines.push("Selected text (as the rendered document shows it; Markdown markup is removed):")
+      lines.push(document_said(clipped_to(p.quote, 4000)))
+      if p.before != "" { lines.push("Text just before it: " + document_said(passage_json(json::Json::Str(p.before)))) }
+      if p.after != "" { lines.push("Text just after it: " + document_said(passage_json(json::Json::Str(p.after)))) }
+      break
+    }
+  }
+  if lines.length() == 0 { return "" }
+  lines.push("</document_selection_context>")
+  lines.push("</user-reminder>")
+  lines.join("\n")
+}

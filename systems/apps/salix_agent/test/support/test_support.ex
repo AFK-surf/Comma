@@ -326,10 +326,11 @@ defmodule SalixAgent.TestSupport do
       end
 
     release_loops(agents)
-    stop_dependency_jobs()
+    stopped_jobs = stop_dependency_jobs()
     # A job stopped just now may have asked for one more adoption.
+    had_adoptions = adoptions_running() != []
     await_adoptions()
-    release_loops(agents)
+    if agents != [] or stopped_jobs > 0 or had_adoptions, do: release_loops(agents)
     :ok
   end
 
@@ -402,6 +403,9 @@ defmodule SalixAgent.TestSupport do
       SystemsSim.simulated?() ->
         :ok
 
+      owner_wakes_running() == [] ->
+        :ok
+
       SystemsClock.driven?() ->
         unless SystemsClock.drives?(), do: SystemsClock.take_over(keep_journal: true)
         SystemsClock.settle(until: fn -> owner_wakes_running() == [] end, within: 5_000)
@@ -459,7 +463,9 @@ defmodule SalixAgent.TestSupport do
   # job here.
   defp stop_dependency_jobs do
     if SystemsRuntime.Proc.whereis(SalixAgent.DependencyTaskSup) do
-      for pid <- SystemsRuntime.TaskSupervisor.children(SalixAgent.DependencyTaskSup) do
+      children = SystemsRuntime.TaskSupervisor.children(SalixAgent.DependencyTaskSup)
+
+      for pid <- children do
         ref = SystemsRuntime.Proc.monitor(pid)
         SystemsRuntime.TaskSupervisor.terminate_child(SalixAgent.DependencyTaskSup, pid)
 
@@ -467,9 +473,11 @@ defmodule SalixAgent.TestSupport do
           {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
         end
       end
-    end
 
-    :ok
+      length(children)
+    else
+      0
+    end
   end
 
   @doc """

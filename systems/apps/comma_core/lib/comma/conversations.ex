@@ -3266,16 +3266,23 @@ defmodule Comma.Conversations do
     end
   end
 
-  # A coding Task's detail carries its run (the sandbox and its model), so a client opening the Task shows its
-  # sandbox with the transcript, before the status stream's first frame. Other Tasks' runs come with that frame.
-  defp put_task_run(detail, workspace, binding, %{"runs_on" => %{"kind" => "sandbox"}}) do
-    case task_run(workspace, salix_conversation_id(binding)) do
-      nil -> detail
-      run -> Map.put(detail, "run", run)
-    end
-  end
+  # Reuse the transcript conversation for every Task run. The client can show the same
+  # place and model as the first status frame without waiting for the stream.
+  defp put_task_run(detail, workspace, binding, conversation) do
+    client = Comma.Salix.Client.impl()
 
-  defp put_task_run(detail, _workspace, _binding, _salix_conversation), do: detail
+    run =
+      if callback_exported?(client, :task_run_for_conversation, 2) do
+        case client.task_run_for_conversation(workspace, conversation) do
+          {:ok, run} -> run
+          _ -> nil
+        end
+      else
+        task_run(workspace, salix_conversation_id(binding))
+      end
+
+    put_optional(detail, "run", run)
+  end
 
   defp send_salix_message(user, session, workspace, binding, attrs, request_id, opts) do
     content = salix_user_content(attrs["message"] || attrs, workspace, attrs["skills"])

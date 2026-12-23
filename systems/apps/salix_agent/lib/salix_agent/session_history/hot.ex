@@ -4,8 +4,8 @@ defmodule SalixAgent.SessionHistory.Hot do
   @states "agent_session_history_states"
   @docs "agent_session_history_documents"
   @first_window 128
-  @min_window 16
-  @max_window 8_192
+  @min_window 32
+  @max_window 512
 
   def state(agent, session) do
     case query(
@@ -99,35 +99,40 @@ defmodule SalixAgent.SessionHistory.Hot do
   # first until it has `limit` rows or spends its time budget. resume is the
   # {seq, part} to continue below, or nil when the hot range is exhausted.
   def snapshot(agent, session, search, ceiling, before_seq, before_part, limit) do
-    transaction(fn ->
-      # The row lock also prevents cleanup between the boundary and document reads.
-      lock(agent, session)
+    snapshot_transaction(fn ->
       position = state(agent, session)
-      deadline = SystemsClock.monotonic_time(:millisecond) + scan_budget_ms()
-      scope = {agent, session, patterns(search), position.cold, ceiling, limit, deadline}
-      {rows, resume} = scan(scope, {before_seq, before_part}, [], search && @first_window)
-      {position, decode(rows), resume}
+
+      if ceiling <= position.cold or {before_seq, before_part} <= {position.cold + 1, 0} do
+        {position, [], nil}
+      else
+        deadline = SystemsClock.monotonic_time(:millisecond) + scan_budget_ms()
+        scope = {agent, session, patterns(search), position.cold, ceiling, limit, deadline}
+        {rows, resume} = scan(scope, {before_seq, before_part}, [], search && @first_window)
+        {position, decode(rows), resume}
+      end
     end)
   end
 
   # A listing reads only part 0 in primary-key order, so one query stops early.
   defp scan({agent, session, nil, floor, ceiling, limit, _}, {seq, part}, [], nil),
-    do: {window(agent, session, nil, floor, ceiling, {seq, part}, limit), nil}
+    do: {list_window(agent, session, floor, ceiling, {seq, part}, limit), nil}
 
-  # A text match filters every row it reads, so each query covers a bounded seq
-  # window that stays inside statement_timeout however large the session is.
-  defp scan(scope, {seq, part}, acc, size) do
+  # A text match reads a bounded number of primary-key document parts per query
+  # so wide multi-part records and large parked hot spans stay inside statement_timeout.
+  defp scan(scope, before, acc, size) do
     {agent, session, pattern, floor, ceiling, limit, deadline} = scope
-    low = max(floor, min(ceiling, seq) - size)
     started = SystemsClock.monotonic_time(:millisecond)
-    rows = window(agent, session, pattern, low, ceiling, {seq, part}, limit - length(acc))
+
+    {rows, scanned, next_before} =
+      search_page(agent, session, pattern, floor, ceiling, before, size, limit - length(acc))
+
     now = SystemsClock.monotonic_time(:millisecond)
     acc = acc ++ rows
 
     cond do
-      length(acc) >= limit or low <= floor -> {acc, nil}
-      now >= deadline -> {acc, {low + 1, 0}}
-      true -> scan(scope, {low + 1, 0}, acc, resize(size, now - started))
+      length(acc) >= limit or scanned < size or is_nil(next_before) -> {acc, nil}
+      now >= deadline -> {acc, next_before}
+      true -> scan(scope, next_before, acc, resize(size, now - started))
     end
   end
 
@@ -138,17 +143,55 @@ defmodule SalixAgent.SessionHistory.Hot do
   defp resize(size, elapsed) when elapsed > 150, do: max(div(size, 2), @min_window)
   defp resize(size, _elapsed), do: size
 
-  defp window(agent, session, pattern, low, ceiling, {seq, part}, limit) do
+  defp list_window(agent, session, floor, ceiling, {seq, part}, limit) do
     query(
       """
       SELECT seq,part,text,kind,tool_name,label FROM #{@docs}
       WHERE agent_id=$1 AND session_id=$2 AND seq>$3 AND seq<=$4
-        AND (seq,part)<($5,$6)
-        AND (($7::text[] IS NULL AND part=0) OR (kind<>'fact' AND text LIKE ALL($7::text[])))
-      ORDER BY seq DESC,part DESC LIMIT $8
+        AND (seq,part)<($5,$6) AND part=0
+      ORDER BY seq DESC,part DESC LIMIT $7
       """,
-      [agent, session, low, ceiling, seq, part, pattern, limit]
+      [agent, session, floor, ceiling, seq, part, limit]
     ).rows
+  end
+
+  defp search_page(agent, session, pattern, floor, ceiling, {seq, part}, batch_size, limit) do
+    rows =
+      query(
+        """
+        WITH page AS MATERIALIZED (
+          SELECT seq,part,text,kind,tool_name,label FROM #{@docs}
+          WHERE agent_id=$1 AND session_id=$2 AND seq>$3 AND seq<=$4
+            AND (seq,part)<($5,$6)
+          ORDER BY seq DESC,part DESC LIMIT $7
+        ),
+        bounds AS (
+          SELECT count(*) AS scanned,
+                 (SELECT seq FROM page ORDER BY seq ASC, part ASC LIMIT 1) AS last_seq,
+                 (SELECT part FROM page ORDER BY seq ASC, part ASC LIMIT 1) AS last_part
+          FROM page
+        ),
+        hits AS (
+          SELECT seq,part,text,kind,tool_name,label FROM page
+          WHERE kind<>'fact' AND text LIKE ALL($8::text[])
+          ORDER BY seq DESC,part DESC LIMIT $9
+        )
+        SELECT h.seq,h.part,h.text,h.kind,h.tool_name,h.label,b.scanned,b.last_seq,b.last_part
+        FROM bounds b
+        LEFT JOIN hits h ON true
+        ORDER BY h.seq DESC NULLS LAST, h.part DESC NULLS LAST
+        """,
+        [agent, session, floor, ceiling, seq, part, batch_size, pattern, limit]
+      ).rows
+
+    case rows do
+      [[nil, _, _, _, _, _, scanned, last_seq, last_part]] ->
+        {[], scanned, last_seq && {last_seq, last_part}}
+
+      [[_, _, _, _, _, _, scanned, last_seq, last_part] | _] ->
+        hits = Enum.map(rows, fn [s, p, t, k, tn, l, _, _, _] -> [s, p, t, k, tn, l] end)
+        {hits, scanned, last_seq && {last_seq, last_part}}
+    end
   end
 
   # Compaction summary rows that contain any term, newest first. The summaries
@@ -158,7 +201,7 @@ defmodule SalixAgent.SessionHistory.Hot do
       query(
         """
         SELECT seq,part,text,kind,tool_name,label FROM #{@docs}
-        WHERE agent_id=$1 AND session_id=$2 AND seq<=$3 AND tool_name=$4
+        WHERE agent_id=$1 AND session_id=$2 AND seq<=$3 AND kind='fact' AND tool_name=$4
           AND text LIKE ANY($5::text[])
         ORDER BY seq DESC,part DESC LIMIT $6
         """,
@@ -326,9 +369,17 @@ defmodule SalixAgent.SessionHistory.Hot do
          |> String.replace("%", "\\%")
          |> String.replace("_", "\\_")) <> "%"
 
-  def transaction(fun) do
+  def transaction(fun), do: run_transaction([], fun)
+
+  # A read-only repeatable-read snapshot keeps the boundary and document reads
+  # mutually consistent without holding a row lock across text scans.
+  defp snapshot_transaction(fun),
+    do: run_transaction(["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"], fun)
+
+  defp run_transaction(setup, fun) do
     Repo.transaction(
       fn ->
+        Enum.each(setup, &query(&1, []))
         query("SET LOCAL statement_timeout='500ms'", [])
         query("SET LOCAL lock_timeout='100ms'", [])
         fun.()

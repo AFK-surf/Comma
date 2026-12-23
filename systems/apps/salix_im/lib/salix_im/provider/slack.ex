@@ -31,6 +31,15 @@ defmodule SalixIM.Provider.Slack do
     service_unavailable
     temporarily_unavailable
   )
+  @tool_call_id_apis ~w(
+    slack.reply_message
+    slack.post_channel_message
+    slack.post_message
+    slack.send_dm
+    slack.post_map_card
+    slack.post_stock_card
+    slack.post_weather_card
+  )
   @simple_calls %{
     "slack.join_channel" => {"conversations.join", [{"channel", "channel"}]},
     "slack.delete_message" => {"chat.delete", [{"channel", "channel"}, {"ts", "ts"}]},
@@ -522,7 +531,8 @@ defmodule SalixIM.Provider.Slack do
 
         _other ->
           params =
-            if is_map(params) and not Map.has_key?(params, "__tool_call_id") and
+            if api in @tool_call_id_apis and is_map(params) and
+                 not Map.has_key?(params, "__tool_call_id") and
                  is_binary(scope[:tool_call_id]),
                do: Map.put(params, "__tool_call_id", scope[:tool_call_id]),
                else: params

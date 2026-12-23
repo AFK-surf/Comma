@@ -8,7 +8,7 @@ defmodule SalixIM.ConversationThreads do
   """
 
   alias SalixIM.{ConversationArchive, ConversationPGStore, ConversationQuestion, PlatformMessage}
-  alias SalixStore.Repo
+  alias SalixStore.{JSON, Repo}
 
   @max_preview_chars 200
   @max_participants 8
@@ -310,7 +310,7 @@ defmodule SalixIM.ConversationThreads do
       },
       acc
       when is_binary(id) ->
-        case String.trim(id) do
+        case id |> JSON.strip_nul() |> String.trim() do
           "" -> acc
           trimmed -> trimmed
         end
@@ -2138,7 +2138,7 @@ defmodule SalixIM.ConversationThreads do
 
     case raw do
       value when is_binary(value) ->
-        case value |> String.trim() |> String.downcase() do
+        case value |> JSON.strip_nul() |> String.trim() |> String.downcase() do
           "" -> nil
           "internal" -> nil
           "comma" -> nil
@@ -2198,7 +2198,7 @@ defmodule SalixIM.ConversationThreads do
   defp content_text(_), do: ""
 
   defp normalize_preview(text) when is_binary(text) do
-    case text |> String.replace(~r/\s+/u, " ") |> String.trim() do
+    case text |> JSON.strip_nul() |> String.replace(~r/\s+/u, " ") |> String.trim() do
       "" ->
         nil
 
@@ -2220,16 +2220,17 @@ defmodule SalixIM.ConversationThreads do
       platform_source = extract_platform_source(message)
 
       name =
-        message["agent_name"] ||
-          message["user_name"] ||
-          get_in(message, ["platform_message", "sender_name"]) ||
-          get_in(message, ["metadata", "sender_name"]) ||
-          get_in(message, ["agent_input", "trusted_origin", "sender_name"])
+        (message["agent_name"] ||
+           message["user_name"] ||
+           get_in(message, ["platform_message", "sender_name"]) ||
+           get_in(message, ["metadata", "sender_name"]) ||
+           get_in(message, ["agent_input", "trusted_origin", "sender_name"]))
+        |> JSON.strip_nul()
 
       %{
         "actor_type" => actor_type,
-        "user_id" => message["user_id"],
-        "agent_id" => message["agent_id"],
+        "user_id" => JSON.strip_nul(message["user_id"]),
+        "agent_id" => JSON.strip_nul(message["agent_id"]),
         "name" => name,
         "platform_source" => platform_source
       }

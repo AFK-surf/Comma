@@ -157,7 +157,11 @@ defmodule Comma.MiniApps.AI do
     {:ok, opts} = AnalyzeLLM.resolve(agent_id)
     opts = llm_opts(opts, metering(user, rt, workspace))
 
-    case LLM.complete(messages, [], opts, agent_id: agent_id) do
+    identity =
+      [agent_id: agent_id]
+      |> maybe_put_session_id(workspace, agent_id)
+
+    case LLM.complete(messages, [], opts, identity) do
       {:final, text} ->
         reply(text)
 
@@ -182,18 +186,45 @@ defmodule Comma.MiniApps.AI do
     end
   end
 
+  defp maybe_put_session_id(identity, workspace, agent_id) do
+    case session_scope_key(workspace, agent_id) do
+      key when is_binary(key) and key != "" ->
+        Keyword.put(identity, :session_id, "comma:mini_app_ai:" <> key)
+
+      _ ->
+        identity
+    end
+  end
+
+  defp session_scope_key(%{id: id}, _agent_id) when is_binary(id) and id != "", do: id
+
+  defp session_scope_key(_workspace, agent_id) when is_binary(agent_id) and agent_id != "",
+    do: agent_id
+
+  defp session_scope_key(_workspace, _agent_id), do: nil
+
   defp llm_opts(opts, metering) when is_list(opts) do
     opts
     |> Keyword.put_new(:max_tokens, @max_tokens)
     |> Keyword.put(:billing_context, metering["billing_context"])
     |> Keyword.put(:entrypoint, metering["entrypoint"])
     |> Keyword.put(:actor_type, metering["actor_type"])
+    |> Keyword.put(:prompt_caching, false)
   end
 
-  defp llm_opts(opts, metering) when is_map(opts),
-    do: opts |> Map.put_new("max_tokens", @max_tokens) |> Map.merge(metering)
+  defp llm_opts(opts, metering) when is_map(opts) do
+    opts
+    |> Map.put_new("max_tokens", @max_tokens)
+    |> Map.merge(metering)
+    |> Map.delete(:prompt_caching)
+    |> Map.put("prompt_caching", false)
+  end
 
-  defp llm_opts(_opts, metering), do: Map.put(metering, "max_tokens", @max_tokens)
+  defp llm_opts(_opts, metering) do
+    metering
+    |> Map.put("max_tokens", @max_tokens)
+    |> Map.put("prompt_caching", false)
+  end
 
   defp reply(text) when is_binary(text), do: {:ok, %{"role" => "assistant", "content" => text}}
   defp reply(_text), do: {:error, :failed}

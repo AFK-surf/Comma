@@ -29,7 +29,7 @@ defmodule SalixStore.StationStatsIndex do
 
   import Ecto.Query
 
-  alias SalixStore.Repo
+  alias SalixStore.{JSON, Repo}
   alias SalixStore.Stations.Station
   alias SalixStore.StillfailStations
 
@@ -387,13 +387,15 @@ defmodule SalixStore.StationStatsIndex do
 
   defp parse_row(%{"key" => key, "source" => source, "kind" => kind, "rev" => rev} = row)
        when kind in @kinds and is_integer(rev) and rev > 0 do
-    with {:ok, key} <- text(key, 512),
-         {:ok, source} <- text(source, 64) do
+    with {:ok, key} <- text(JSON.strip_nul(key), 512),
+         {:ok, source} <- text(JSON.strip_nul(source), 64) do
       case row do
         %{"removed" => true} ->
           {:ok, %{key: key, source: source, kind: kind, rev: rev, removed: true}}
 
         %{"row" => fields} when is_map(fields) ->
+          fields = JSON.strip_nul(fields)
+
           {:ok,
            Map.merge(
              %{key: key, source: source, kind: kind, rev: rev, removed: false, row: fields},
@@ -448,7 +450,9 @@ defmodule SalixStore.StationStatsIndex do
   defp count_of(_value), do: 0
 
   defp text(value, max) when is_binary(value) and value != "" do
-    if byte_size(value) <= max, do: {:ok, value}, else: {:error, :invalid_page}
+    if byte_size(value) <= max and :binary.match(value, <<0>>) == :nomatch,
+      do: {:ok, value},
+      else: {:error, :invalid_page}
   end
 
   defp text(_value, _max), do: {:error, :invalid_page}

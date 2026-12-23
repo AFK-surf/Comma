@@ -1,0 +1,707 @@
+// The mesh in Pion without its sockets: what its answers' wait ends for, whose socket through Salix a packet goes on,
+// how an endpoint registers there, what a station publishes of itself in the DHT, and what is read of a relay's answer.
+
+// Held whatever the build: a check that is false ends the test.
+fn hold(ok : Bool, what : String) -> Unit {
+  if !ok { panic(what) }
+}
+
+fn said(id : Int64) -> Said {
+  Said::{ id, json: "{}", error: "", bytes: None }
+}
+
+fn got(g : Gate, timeout_ms : Int) -> Int64 {
+  match g.next(timeout_ms) {
+    Some(a) => a.id
+    None => -1L
+  }
+}
+
+// (as wake_test.pion holds the library's: a fixed order on one thread, nothing waits on a race)
+test "mesh in Pion: its answers' wait ends for an answer, a wake, a close and its deadline alone, a wake told first" {
+  let g = Gate::new()
+  hold(got(g, -1) == -1L, "with no mesh open it does not wait")
+  g.set_open(true)
+  g.say(said(7L))
+  hold(got(g, -1) == 7L, "an answer")
+  g.wake()
+  hold(got(g, -1) == -1L, "a wake given before the wait")
+  hold(got(g, 0) == -1L, "told once")
+  g.say(said(8L))
+  g.say(said(9L))
+  g.wake()
+  hold(got(g, 0) == 8L, "a call that may not wait takes the answer")
+  hold(got(g, -1) == -1L, "and leaves the wake to the next that may")
+  hold(got(g, -1) == 9L, "with the answers after it kept")
+  // (by a clock of the test's own, which a wait the bell ends does not move)
+  let clock : Array[Int64] = [5000L]
+  let rests : Array[Int64] = []
+  let none = g.next_by(30, fn() -> Int64 { clock[0] }, fn(ms : Int64) -> Unit {
+    rests.push(ms)
+    if g.bell.try_recv() is Err(_) { clock[0] = clock[0] + ms * 1000L }
+  })
+  hold(none is None, "nothing comes")
+  hold(rests.length() == 2 && rests[0] == 30L && rests[1] == 30L && clock[0] == 35000L, "and it waits its time, though the bell rang for what was taken")
+  g.say(said(10L))
+  g.set_open(false)
+  hold(got(g, -1) == -1L, "a closed mesh ends it, and what was not taken goes")
+  g.set_open(true)
+  hold(got(g, 0) == -1L, "and is not the next one's")
+}
+
+fn peer(n : Int) -> Bytes {
+  let b = Bytes::new(32)
+  b[0] = (n & 255).to_byte()
+  b[31] = (n >> 8).to_byte()
+  b
+}
+
+test "mesh in Pion: a peer's packets go on the socket it was last heard on; a socket gone is forgotten; the oldest peer goes" {
+  let r = SalixRoutes::new(most=3)
+  hold(r.of_peer(peer(1)) == -1L, "not heard yet: on every socket")
+  r.heard(peer(1), 10L)
+  r.heard(peer(2), 10L)
+  r.heard(peer(1), 11L)
+  hold(r.of_peer(peer(1)) == 11L && r.of_peer(peer(2)) == 10L, "the last it was heard on")
+  r.forget(10L)
+  hold(r.of_peer(peer(2)) == -1L && r.of_peer(peer(1)) == 11L && r.length() == 1, "a socket that closed")
+  for i in 3..<6 { r.heard(peer(i), 12L) }
+  hold(r.length() == 3 && r.of_peer(peer(1)) == -1L && r.of_peer(peer(5)) == 12L, "at most three are kept")
+}
+
+test "mesh in Pion: an endpoint registers with its id and its key's signature over the ticket's id and the challenge" {
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = (i + 1).to_byte() }
+  let text = salix_register(seed, "t9.not-said", "abc").unwrap_or("")
+  hold(!text.contains("not-said"), "the ticket's secret is not in it")
+  let j = json::parse(text).unwrap_or(json::Json::Null)
+  let id = match j.get("endpoint_id") {
+    Some(json::Json::Str(s)) => base64::hex_decode(s).unwrap_or(Bytes::new(0))
+    _ => Bytes::new(0)
+  }
+  let proof = match j.get("signature") {
+    Some(json::Json::Str(s)) => base64::decode(s).unwrap_or(Bytes::new(0))
+    _ => Bytes::new(0)
+  }
+  // (the key the e2e's endpoint has with the library too)
+  hold(base64::hex_encode(id) == "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664", "its id")
+  let key = iroh_endpoint::endpoint_id_from_bytes(id)
+  match key {
+    Some(k) => {
+      hold(iroh_endpoint::verify_signature(k, "comma-salix-relay-v1:t9:abc".to_bytes(), proof), "its key signed them")
+      hold(!iroh_endpoint::verify_signature(k, "comma-salix-relay-v1:t9:abd".to_bytes(), proof), "and nothing else")
+    }
+    None => hold(false, "not an endpoint's id")
+  }
+  hold(salix_query_value("t9.a+b/c=&é~") == "t9.a%2Bb%2Fc%3D%26%C3%A9~", "a ticket in the socket's address")
+}
+
+fn txt(name : String, texts : Array[String]) -> dns::ResourceRecord {
+  let parts : Array[Bytes] = []
+  for t in texts { parts.push(t.to_bytes()) }
+  dns::ResourceRecord::{ name: dns::Name::parse(name).unwrap_or(dns::Name::root()), rtype: 16, rclass: 1, ttl: 30L, rdata: dns::RData::TXT(parts) }
+}
+
+test "mesh in Pion: a station's relay and addresses are read from what iroh publishes in the DHT, and from no other record" {
+  let query = dns::Message::query(0, dns::Name::parse("_iroh.x.").unwrap_or(dns::Name::root()), 16)
+  let packet = fn(answers : Array[dns::ResourceRecord]) {
+    dns::encode_message(dns::Message::{ ..query, questions: [], answers }).unwrap_or(Bytes::new(0))
+  }
+  let name = "_iroh.6jfugq9m3pbz1t5q9qzb9s3hsy4pbkd3jhfzdy7cxx3nwqzwm3go."
+  match published(peer(1), packet([
+    txt("other.example.", ["relay=https://not.example/"]), txt(name, ["relay=https://relay.example/"]), txt(name, ["addr=192.0.2.7:4433", "addr=[2001:db8::1]:4433", "addr=nonsense", "addr=192.0.2.7:4433"]),
+  ])) {
+    Some(f) => {
+      hold(f.relays.length() == 1 && f.relays[0] == "https://relay.example/", "its relay")
+      hold(f.addrs.length() == 2 && f.addrs[0].to_string() == "192.0.2.7:4433" && f.addrs[1].to_string() == "[2001:db8::1]:4433", "its addresses, each once")
+    }
+    None => hold(false, "nothing was read")
+  }
+  hold(published(peer(1), packet([txt("other.example.", ["addr=192.0.2.7:4433"])])) is None, "another name says nothing")
+  hold(published(peer(1), "not dns".to_bytes()) is None, "nor does what is no packet")
+}
+
+test "mesh in Pion: a relay's answer is its status once its head is whole; two ways to write a relay's address are one" {
+  let refused = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n"
+  hold(head_end(refused.to_bytes()) == refused.length() && status_of(refused.to_bytes()) == 401, "refused")
+  hold(head_end("HTTP/1.1 101 Switching\r\n".to_bytes()) == -1, "not whole yet")
+  hold(status_of("SSH-2.0-OpenSSH_9.6\r\n\r\n".to_bytes()) == -1, "not HTTP")
+  let name = fn(u : String) { match relay_name(u) {
+    Ok((n, _)) => n
+    Err(_) => ""
+  } }
+  hold(name("https://Relay.example") == name("https://relay.example:443/") && name("https://relay.example") != "", "one relay")
+  hold(name("ftp://relay.example/") == "" && name("relay.example") == "", "and no other address is one")
+}
+
+test "mesh in Pion: the engine's first packets are told by the id they carry, and no other packet is taken for one" {
+  let p = Bytes::new(1200)
+  p[0] = 0xC3.to_byte()
+  p[4] = 1.to_byte()
+  p[5] = 8.to_byte()
+  p[14] = 8.to_byte()
+  for i in 0..<8 { p[15 + i] = (i + 1).to_byte() }
+  hold(first_id(p) == 0x0102030405060708UL, "an Initial")
+  p[0] = 0xE3.to_byte()
+  hold(first_id(p) == 0UL, "a Handshake packet goes where it is sent")
+  p[0] = 0x43.to_byte()
+  hold(first_id(p) == 0UL, "so does one of data")
+  hold(first_id(p.slice(0, 3)) == 0UL, "nor is a short one read")
+}
+
+extern "C" fn sys_socket(family : Int, kind : Int, protocol : Int) -> Int = "socket"
+
+test "mesh in Pion: Salix goes before the relay unless the policy is relay-first, as in the library" {
+  let secret = match iroh_endpoint::SecretKey::from_seed(peer(1)) {
+    Ok(k) => k
+    Err(e) => panic(e.to_string())
+  }
+  let salix_first = fn(policy : String) { mesh_endpoint_config(secret, None, policy).custom_before_relay }
+  hold(salix_first(""), "no policy")
+  hold(!salix_first("relay-first"), "relay-first")
+  hold(salix_first("salix-first"), "salix-first")
+}
+
+test "mesh in Pion: the socket to wait on is the one bound to the port; a port that is none finds no other" {
+  let io = c_open()
+  // (AF_INET, SOCK_DGRAM: never bound, so the system says port 0 at any address of it; it goes with the process)
+  let unbound = sys_socket(2, 2, 0)
+  hold(unbound >= 0, "a socket")
+  hold(c_udp(io, 0, 0) == -1 && c_udp(io, -1, 0) == -1 && c_udp(io, 65536, 0) == -1, "no port")
+  match UdpPort::open(io, true) {
+    Ok(u) => {
+      hold(u.port > 0 && u.slot >= 0, "a bound one is found")
+      u.close()
+    }
+    Err(e) => hold(false, e)
+  }
+  c_free(io)
+}
+
+test "mesh in Pion: with a station being dialled, a packet too short to be a first one goes where it is sent" {
+  let io = c_open()
+  let host = Host::{ port: Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), io }, items: Map::new(), next: 1L, waits: Map::new() }
+  let handle = match host.bind(mesh_bind_args([], false, "", false), peer(1), now_us()) {
+    Ok((h, _)) => h
+    Err(e) => panic(e)
+  }
+  let e = match host.ep_of(handle) {
+    Some(e) => e
+    None => panic("no endpoint")
+  }
+  let to = match iroh_endpoint::SecretKey::from_seed(peer(2)) {
+    Ok(k) => k.public()
+    Err(e) => panic(e.to_string())
+  }
+  e.dials.push(Dial::{ op: 1L, peer: to, id: to.to_bytes(), addrs: [], relays: [], salix: false, sought: false, h: 1UL, scid: 0UL, first: None, began: 0L })
+  hold(!e.fanned(Bytes::new(0), 0, 0L), "an empty one")
+  let short = Bytes::new(3)
+  short[0] = 0xC3.to_byte()
+  hold(!e.fanned(short, 0, 0L), "a short one, though the dial has no id yet")
+  e.free()
+  c_free(io)
+}
+
+// ── What a long life meets: a relay gone silent, a station dialled again, handles that are over ──
+
+extern "C" fn sys_bind(s : Int, addr : Ptr, len : Int) -> Int = "bind"
+extern "C" fn sys_listen(s : Int, backlog : Int) -> Int = "listen"
+extern "C" fn sys_getsockname(s : Int, addr : Ptr, len : Ptr) -> Int = "getsockname"
+extern "C" fn sys_accept(s : Int, addr : Ptr, len : Ptr) -> Int = "accept"
+extern "C" fn sys_recv(s : Int, to : Ptr, len : Int64, flags : Int) -> Int64 = "recv"
+extern "C" fn sys_send(s : Int, from : Ptr, len : Int64, flags : Int) -> Int64 = "send"
+
+/// The relay's end of one connection, over a real socket of this machine's.
+struct RelayEnd {
+  sock : Int
+  ws : websocket::Decoder
+}
+
+fn RelayEnd::read(self : RelayEnd) -> Bytes {
+  let buf = Bytes::new(65536)
+  let n = sys_recv(self.sock, bytes_data_ptr(buf), 65536L, 0) & 0xFFFFFFFFL
+  hold(n > 0L && n <= 65536L, "the relay reads")
+  buf.slice(0, n.to_int())
+}
+
+fn RelayEnd::write(self : RelayEnd, b : Bytes) -> Unit {
+  hold((sys_send(self.sock, bytes_data_ptr(b), b.length().to_int64(), 0) & 0xFFFFFFFFL) == b.length().to_int64(), "the relay writes")
+}
+
+fn RelayEnd::say(self : RelayEnd, frame : Bytes) -> Unit {
+  self.write(websocket::encode_message(websocket::Message::Binary(frame), None))
+}
+
+/// The next frame the client sent.
+fn RelayEnd::hear(self : RelayEnd) -> Bytes {
+  while true {
+    match self.ws.next_message() {
+      Ok(Some(websocket::Message::Binary(b))) => return b
+      Ok(Some(_)) => ()
+      Ok(None) => self.ws.feed(self.read())
+      Err(_) => panic("the client's frame cannot be read")
+    }
+  }
+  Bytes::new(0)
+}
+
+/// Turns the relay at the time `now`, which stands still, until `done`.
+fn relay_turns(r : Relay, now : Int64, into : Array[iroh_relay::ClientEvent], done : () -> Bool, what : String) -> Unit {
+  for _ in 0..<200 {
+    r.step(now, into)
+    let _ = r.flush(now)
+    if done() {
+      return
+    }
+    c_wait(r.io, 100000L)
+  }
+  panic(what)
+}
+
+/// Takes the client's next connection and lets it in.
+fn relay_lets_in(listener : Int, r : Relay, now : Int64, into : Array[iroh_relay::ClientEvent]) -> RelayEnd {
+  relay_turns(r, now, into, fn() -> Bool { match r.link {
+    Some(l) => l.connected && l.unsent.length() == 0
+    None => false
+  } }, "it is dialled")
+  let end = RelayEnd::{ sock: sys_accept(listener, ptr_null(), ptr_null()), ws: websocket::Decoder::new(websocket::Role::Server, 1 << 20) }
+  hold(end.sock >= 0, "its connection")
+  let mut asked = Bytes::new(0)
+  while true {
+    asked = asked.concat(end.read())
+    match iroh_relay::parse_upgrade_request(asked) {
+      Ok(iroh_relay::UpgradeParse::Complete(u)) => {
+        end.write(iroh_relay::build_upgrade_response(u.ws_key, u.version, None).unwrap_or(Bytes::new(0)))
+        break
+      }
+      Ok(iroh_relay::UpgradeParse::Partial) => ()
+      Err(e) => panic(e.to_string())
+    }
+  }
+  end.say(iroh_relay::encode_server_confirms_auth())
+  relay_turns(r, now, into, fn() -> Bool { r.up }, "it is let in")
+  end
+}
+
+fn key_of(n : Int) -> iroh_relay::EndpointId {
+  match iroh_endpoint::SecretKey::from_seed(peer(n)) {
+    Ok(k) => k.public()
+    Err(e) => panic(e.to_string())
+  }
+}
+
+test "mesh in Pion: a relay that answers no ping, its connection still open, is dialled again, and datagrams go both ways" {
+  let io = c_open()
+  // (AF_INET, SOCK_STREAM; the address as Linux and Windows lay it out, else as macOS does)
+  let listener = sys_socket(2, 1, 0)
+  let addr = Bytes::new(16)
+  addr[0] = 2.to_byte()
+  addr[4] = 127.to_byte()
+  addr[7] = 1.to_byte()
+  if sys_bind(listener, bytes_data_ptr(addr), 16) != 0 {
+    addr[0] = 16.to_byte()
+    addr[1] = 2.to_byte()
+    hold(sys_bind(listener, bytes_data_ptr(addr), 16) == 0, "a port")
+  }
+  let len = Bytes::new(4)
+  len[0] = 16.to_byte()
+  hold(sys_listen(listener, 4) == 0 && sys_getsockname(listener, bytes_data_ptr(addr), bytes_data_ptr(len)) == 0, "a relay's socket")
+  let port = (addr[2].to_int() << 8) | addr[3].to_int()
+  let (name, target) = match relay_name("http://127.0.0.1:" + port.to_string() + "/") {
+    Ok(x) => x
+    Err(e) => panic(e)
+  }
+  let packet = fn(text : String) -> RelayPacket { RelayPacket::{ dst: key_of(2), ecn: 0, data: text.to_bytes() } }
+  let framed = fn(text : String) -> String {
+    let b = text.to_bytes()
+    base64::hex_encode(iroh_relay::encode_datagram_frame(4, key_of(2), iroh_relay::Datagrams::new(None, b.length(), b.take_imm().view(0, text.length()))))
+  }
+  let ping = iroh_relay::ClientToRelayMsg::Ping(0UL).encode()[0]
+  let mut now = 1000000000L
+  let into : Array[iroh_relay::ClientEvent] = []
+  let r = Relay::new(io, Roots::{ store: None }, name, target, peer(1), true, now)
+  let one = relay_lets_in(listener, r, now, into)
+  r.put(packet("one"), now)
+  relay_turns(r, now, into, fn() -> Bool { r.queue.length() == 0 }, "a datagram goes")
+  hold(base64::hex_encode(one.hear()) == framed("one"), "as it was given")
+  // A ping that is answered: past its time the connection stands.
+  now = now + iroh_relay::ping_interval_ms() * 1000L
+  relay_turns(r, now, into, fn() -> Bool { true }, "")
+  let first = one.hear()
+  hold(first[0] == ping, "a silent relay is asked")
+  one.say(iroh_relay::RelayToClientMsg::Pong(first.read_u64_be(1)).encode())
+  relay_turns(r, now, into, fn() -> Bool { into.length() == 1 }, "its answer is heard")
+  now = now + iroh_relay::ping_timeout_ms() * 1000L
+  relay_turns(r, now, into, fn() -> Bool { true }, "")
+  hold(r.up, "one that answered is kept")
+  // One that is not: nothing closed the connection, and it is over at its time, not before.
+  now = now + iroh_relay::ping_interval_ms() * 1000L
+  relay_turns(r, now, into, fn() -> Bool { true }, "")
+  hold(one.hear()[0] == ping, "it is asked again")
+  let due = match r.client {
+    Some(c) => c.poll_timeout().unwrap_or(0L) * 1000L
+    None => 0L
+  }
+  hold(due > now, "until a time")
+  r.step(due - 1000L, into)
+  hold(r.up, "before it the relay is there")
+  r.step(due, into)
+  hold(!r.up && r.link is None && r.client is None, "at it the connection is given up")
+  now = due
+  r.put(packet("two"), now)
+  let two = relay_lets_in(listener, r, now, into)
+  hold(two.sock != one.sock, "on another connection")
+  relay_turns(r, now, into, fn() -> Bool { r.queue.length() == 0 }, "what waited goes")
+  hold(base64::hex_encode(two.hear()) == framed("two"), "and is what was given while the relay was away")
+  into.clear()
+  two.say(iroh_relay::RelayToClientMsg::Datagrams(key_of(2), iroh_relay::Datagrams::from_bytes("back".to_bytes())).encode())
+  relay_turns(r, now, into, fn() -> Bool { into.length() > 0 }, "and one comes")
+  match into[0] {
+    iroh_relay::ClientEvent::Received(src, d) => hold(src == key_of(2) && d.segment(0).to_bytes().to_string() == "back", "as it was sent")
+    _ => hold(false, "not a datagram")
+  }
+  // One the client can take no more: the connection is over, and the datagram waits for the next.
+  match r.client {
+    Some(c) => c.close()
+    None => hold(false, "no client")
+  }
+  r.put(packet("three"), now)
+  let _ = r.flush(now)
+  hold(!r.up && r.link is None && r.queue.length() == 1, "it is not lost with the connection")
+  c_free(io)
+}
+
+/// A driver's things with one endpoint of theirs, turned by the test alone, at the times it says.
+fn bound(relays : Array[String]) -> (Host, Ep) {
+  let host = Host::{ port: Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), io: c_open() }, items: Map::new(), next: 1L, waits: Map::new() }
+  match host.bind(mesh_bind_args(relays, false, "", false), peer(1), 0L) {
+    Ok((h, _)) => match host.ep_of(h) {
+      Some(e) => {
+        the_gate.set_open(true)
+        (host, e)
+      }
+      None => panic("no endpoint")
+    }
+    Err(e) => panic(e)
+  }
+}
+
+fn Host::ask(self : Host, id : Int64, op : String, on : Int64, now : Int64) -> Unit {
+  self.start(id, op, "{\"id\":" + on.to_string() + "}", None, now)
+}
+
+/// What operation `id`, the next answered, was answered: its JSON, or what went wrong after a "!"; "" when none was.
+fn answered(id : Int64) -> String {
+  match the_gate.next(0) {
+    Some(a) => {
+      hold(a.id == id, "operation " + id.to_string() + " is answered, not " + a.id.to_string())
+      if a.error != "" { "!" + a.error } else { a.json }
+    }
+    None => ""
+  }
+}
+
+fn iroh_packet(texts : Array[String]) -> Bytes {
+  let query = dns::Message::query(0, dns::Name::parse("_iroh.x.").unwrap_or(dns::Name::root()), 16)
+  dns::encode_message(dns::Message::{ ..query, questions: [], answers: [txt("_iroh.x.", texts)] }).unwrap_or(Bytes::new(0))
+}
+
+test "mesh in Pion: a station dialled again by its id alone is dialled where the DHT said, by the newest record alone" {
+  let (host, e) = bound(["http://127.0.0.1:9/"])
+  let io = host.port.io
+  let l = match e.lookup {
+    Some(l) => l
+    None => panic("no lookup")
+  }
+  // (a DHT with no door: what it hears is what the test says)
+  let sock = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let run = DhtRun::{
+    sock, slot: -1, bufs: udp::RecvBuffers::new(8, 2048), doors: [], entries: [], began: 0L, node: None, gets: [], again: Map::new(),
+    known: DhtKnown::new(), needed: 0L,
+  }
+  l.dht = Some(run)
+  let id = key_of(2).to_bytes()
+  let key = base64::hex_encode(id)
+  run.gets.push(DhtGet::{ handle: 7, peer: id, key })
+  let hears = fn(seq : Int64, texts : Array[String], now : Int64) -> Int {
+    let into : Array[Found] = []
+    run.hear(7, mainline_dht::Response::Mutable(mainline_dht::MutableItem::new_signed_unchecked(id, Bytes::new(64), iroh_packet(texts), seq, None)), into)
+    for f in into { for d in e.dials { d.learn(e, f, now) } }
+    into.length()
+  }
+  // Dials it as operation `op`: where to, and whether the engine was given it in that turn.
+  let dials = fn(op : Int64, now : Int64) -> String {
+    host.start(op, "mesh.connect", "{\"id\":" + e.handle.to_string() + ",\"addr\":{\"id\":\"" + key + "\"}}", Some(Mutex::new([MESH_ALPN.to_bytes()])), now)
+    host.turn_dials(e, now)
+    let d = e.dials[0]
+    let to : Array[String] = []
+    for a in d.addrs { to.push(a.to_string()) }
+    (if d.h == 0UL { "waits" } else { "dialled" }) + " " + to.join(",")
+  }
+  hold(dials(1L, 1000000L) == "waits ", "nothing is known yet")
+  hold(hears(5L, ["addr=192.0.2.5:4433"], 1100000L) == 1, "its record comes")
+  host.turn_dials(e, 1200000L)
+  hold(e.dials[0].h != 0UL, "and it is dialled")
+  host.cancel(1L, 2000000L)
+  hold(e.dials.length() == 0, "that dial is over")
+  hold(dials(2L, 9000000L) == "dialled 192.0.2.5:4433", "the next has the record at once")
+  hold(hears(5L, ["addr=192.0.2.5:4433"], 9100000L) == 0, "the same again says nothing new")
+  hold(hears(4L, ["addr=192.0.2.4:4433"], 9200000L) == 0, "nor does an older one")
+  hold(e.dials[0].addrs.length() == 1, "and the dial goes nowhere else for it")
+  host.cancel(2L, 9300000L)
+  hold(dials(3L, 9400000L) == "dialled 192.0.2.5:4433", "nor is it in the newer one's place")
+  hold(hears(6L, ["addr=192.0.2.6:4433"], 9500000L) == 1, "a newer one is told the dial under way")
+  hold(e.dials[0].addrs.length() == 2, "which goes there too")
+  host.cancel(3L, 9600000L)
+  hold(dials(4L, 9700000L) == "dialled 192.0.2.6:4433", "and is alone what the next has")
+  host.cancel(4L, 9800000L)
+  hold(hears(7L, ["nothing=here"], 9900000L) == 0 && dials(5L, 9900000L) == "waits ", "one that says no address takes them back")
+  the_gate.set_open(false)
+  e.free()
+  c_free(io)
+}
+
+/// A connection of the endpoint's to a station, as the engine says one: its handle.
+fn joined(host : Host, e : Ep, h : UInt64, now : Int64) -> Int64 {
+  e.dials.push(Dial::{ op: 1L, peer: key_of(2), id: peer(2), addrs: [], relays: [], salix: false, sought: false, h, scid: 0UL, first: None, began: now })
+  host.event(e, iroh_endpoint::Event::Connected(h, key_of(2), MESH_ALPN), now)
+  let said = json::parse(answered(1L)).unwrap_or(json::Json::Null)
+  match said.get("id") {
+    Some(json::Json::Int(n)) => n
+    _ => panic("no connection")
+  }
+}
+
+fn asked(id : Int64, op : String, on : Int64) -> Ask {
+  Ask::Run(id, op, "{\"id\":" + on.to_string() + "}", None)
+}
+
+/// The driver's turn at `now` with nothing asked.
+fn Host::passes(self : Host, now : Int64) -> Unit {
+  hold(self.hear([], now), "it goes on")
+}
+
+test "mesh in Pion: links that close again and again keep no more than a minute's handles, whoever waited, none asked of after" {
+  let (host, e) = bound([])
+  let least = host.items.length()
+  let mut now = 1000000L
+  for i in 0..<240 {
+    let h = (1000 + i).to_int64().to_uint64()
+    let c = joined(host, e, h, now)
+    let lost = fn() -> Unit { host.event(e, iroh_endpoint::Event::Closed(h, 3UL, "bye"), now) }
+    match i % 6 {
+      0 => {
+        lost()
+        hold(answered(0L) == "", "nobody waited")
+      }
+      1 => {
+        // A read of a stream's, and nothing of the connection's.
+        let _ = host.hear([asked(2L, "mesh.acceptBi", c)], now)
+        host.event(e, iroh_endpoint::Event::StreamData(h, 1UL, Bytes::new(0), false), now)
+        let s = match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
+          Some(json::Json::Int(n)) => n
+          _ => panic("no stream")
+        }
+        let _ = host.hear([asked(3L, "mesh.read", s)], now)
+        lost()
+        hold(answered(3L) == "{\"end\":true}", "the reader is told")
+      }
+      2 => {
+        let _ = host.hear([asked(2L, "mesh.closed", c), asked(3L, "mesh.nextVia", c), asked(4L, "mesh.acceptBi", c), Ask::Cancel(2L), Ask::Cancel(3L), Ask::Cancel(4L)], now)
+        lost()
+        hold(answered(0L) == "", "who gave up is not told")
+      }
+      3 => {
+        let _ = host.hear([asked(2L, "mesh.closed", c), asked(3L, "mesh.acceptBi", c)], now)
+        lost()
+        hold(answered(3L) == "{\"end\":true}" && answered(2L) == "{\"reason\":\"closed by peer: bye (code 3)\"}", "why, to who waited")
+      }
+      4 => {
+        lost()
+        let _ = host.hear([asked(2L, "mesh.openBi", c)], now)
+        hold(answered(2L) == "!connection closed: closed by peer: bye (code 3)", "why, to who asks for a stream")
+      }
+      _ => {
+        let _ = host.hear([asked(2L, "mesh.close", c)], now)
+        hold(answered(2L) == "{}", "closed here")
+      }
+    }
+    now = now + late_us / 10L
+    host.passes(now)
+    let kept = if i < 9 { i + 1 } else { 9 }
+    hold(host.items.length() == least + kept && e.late.length() == kept, "those of the last minute alone, each once")
+  }
+  host.passes(now + late_us)
+  hold(host.items.length() == least && e.late.length() == 0 && e.conns.length() == 0, "and then none")
+  the_gate.set_open(false)
+  e.free()
+  c_free(host.port.io)
+}
+
+test "mesh in Pion: what is over is told until its minute ends and not from then on, though nothing had the driver turn before" {
+  for past in [-1L, 0L, 1L] {
+    let there = past < 0L
+    let now = 5000000L
+    let at = now + late_us + past
+    for op in ["mesh.closed", "mesh.openBi", "mesh.acceptBi", "mesh.nextVia", "mesh.close"] {
+      let (host, e) = bound([])
+      let c = joined(host, e, 1UL, now)
+      host.event(e, iroh_endpoint::Event::Closed(1UL, 0UL, ""), now)
+      let _ = host.hear([asked(2L, op, c), asked(3L, op, c)], at)
+      let none = "!no handle " + c.to_string()
+      let said = match op {
+        "mesh.closed" => "{\"reason\":\"timed out\"}"
+        "mesh.openBi" => "!connection closed: timed out"
+        "mesh.acceptBi" => "{\"end\":true}"
+        "mesh.nextVia" => "{\"via\":null,\"closed\":true}"
+        _ => "{}"
+      }
+      let want = if there || op == "mesh.close" { said } else { none }
+      hold(answered(2L) == want && answered(3L) == want, op + " " + past.to_string() + " us past the minute")
+      the_gate.set_open(false)
+      e.free()
+      c_free(host.port.io)
+    }
+    // A socket nobody waited for, and a stream reset and stopped with nobody told.
+    let (host, e) = bound([])
+    let c = joined(host, e, 1UL, now)
+    host.items.set(500L, Item::K(Carried::{ handle: 500L, ep: e.handle, over: false, waiting: [] }))
+    host.salix_said(e, [SalixSaid::Closed(500L)], now)
+    let _ = host.hear([asked(2L, "mesh.acceptBi", c)], now)
+    host.event(e, iroh_endpoint::Event::StreamData(1UL, 1UL, Bytes::new(0), false), now)
+    let s = match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no stream")
+    }
+    host.event(e, iroh_endpoint::Event::StreamReset(1UL, 1UL, 9UL), now)
+    host.event(e, iroh_endpoint::Event::StopSending(1UL, 1UL, 4UL), now)
+    let _ = host.hear([asked(3L, "mesh.carried", 500L), asked(4L, "mesh.read", s)], at)
+    hold(answered(3L) == (if there { "{}" } else { "!no handle 500" }), "a socket " + past.to_string() + " us past the minute")
+    hold(answered(4L) == (if there { "!stream reset by peer: error 9" } else { "!no handle " + s.to_string() }), "a stream " + past.to_string() + " us past the minute")
+    the_gate.set_open(false)
+    e.free()
+    c_free(host.port.io)
+  }
+}
+
+test "mesh in Pion: an endpoint that closes takes all that was its, and nothing of another's" {
+  let (host, e) = bound([])
+  let now = 1000000L
+  let other = match host.bind(mesh_bind_args([], false, "", false), peer(3), now) {
+    Ok((h, _)) => h
+    Err(e) => panic(e)
+  }
+  let _ = joined(host, e, 2UL, now)
+  let _ = joined(host, e, 3UL, now)
+  host.event(e, iroh_endpoint::Event::Closed(3UL, 0UL, ""), now)
+  host.items.set(900L, Item::K(Carried::{ handle: 900L, ep: e.handle, over: false, waiting: [8L] }))
+  let _ = host.hear([asked(7L, "mesh.endpointClose", e.handle)], now)
+  let _ = host.turn(e, now + farewell_us)
+  hold(answered(8L) == "{}", "a socket's wait for its close ends")
+  hold(answered(7L) == "{}", "the endpoint is closed")
+  hold(host.items.length() == 1 && host.ep_of(other) is Some(_), "the other alone is left")
+  match host.ep_of(other) {
+    Some(o) => host.forget(o)
+    None => ()
+  }
+  hold(host.items.length() == 0, "and none after it")
+  the_gate.set_open(false)
+  c_free(host.port.io)
+}
+
+test "mesh in Pion: a socket through Salix that closed with nobody waiting goes; one asked of in time is told" {
+  let (host, e) = bound([])
+  let least = host.items.length()
+  let closes = fn(socket : Int64, now : Int64) -> Unit {
+    host.items.set(socket, Item::K(Carried::{ handle: socket, ep: e.handle, over: false, waiting: [] }))
+    host.salix_said(e, [SalixSaid::Closed(socket)], now)
+  }
+  closes(500L, 0L)
+  host.passes(late_us - 1L)
+  host.ask(1L, "mesh.carried", 500L, late_us - 1L)
+  hold(answered(1L) == "{}" && host.items.length() == least, "told, and gone")
+  for i in 0..<50 { closes(600L + i.to_int64(), late_us) }
+  hold(host.items.length() == least + 50, "kept for who asks")
+  host.passes(late_us + late_us)
+  hold(host.items.length() == least && e.late.length() == 0, "and then gone")
+  the_gate.set_open(false)
+  e.free()
+  c_free(host.port.io)
+}
+
+test "mesh in Pion: a stream its peer reset or stopped goes once its other half is over, and who holds it is told first" {
+  let (host, e) = bound([])
+  let c = joined(host, e, 1UL, 0L)
+  let conn = match host.conn_of(c) {
+    Some(c) => c
+    None => panic("no connection")
+  }
+  let least = host.items.length()
+  // (a stream of the peer's: the engine's ids for those a server opens both ways)
+  let opened = fn(sid : UInt64) -> Int64 {
+    host.ask(2L, "mesh.acceptBi", c, 0L)
+    host.event(e, iroh_endpoint::Event::StreamData(1UL, sid, "hello".to_bytes(), false), 0L)
+    match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => panic("no stream")
+    }
+  }
+  let reset = fn(h : UInt64, sid : UInt64, code : UInt64) -> iroh_endpoint::Event { iroh_endpoint::Event::StreamReset(h, sid, code) }
+  let stop = fn(h : UInt64, sid : UInt64, code : UInt64) -> iroh_endpoint::Event { iroh_endpoint::Event::StopSending(h, sid, code) }
+  let gone = fn(what : String) -> Unit { hold(host.items.length() == least && conn.streams.length() == 0, what) }
+  // Reset, and read of; then the peer stops reading.
+  let a = opened(1UL)
+  host.event(e, reset(1UL, 1UL, 9UL), 0L)
+  host.ask(3L, "mesh.read", a, 0L)
+  hold(answered(3L) == "!stream reset by peer: error 9", "the reader is told")
+  host.ask(3L, "mesh.read", a, 0L)
+  hold(answered(3L) == "!stream reset by peer: error 9", "and told again while this side may write")
+  host.event(e, stop(1UL, 1UL, 4UL), 0L)
+  host.ask(3L, "mesh.write", a, 0L)
+  hold(answered(3L) == "!sending stopped by peer: error 4", "so is the writer")
+  gone("both halves over and told: gone at once")
+  // Stopped with nobody writing, and read to its end.
+  let b = opened(5UL)
+  host.event(e, stop(1UL, 5UL, 4UL), 0L)
+  host.event(e, iroh_endpoint::Event::StreamData(1UL, 5UL, Bytes::new(0), true), 0L)
+  host.ask(3L, "mesh.read", b, 0L)
+  hold(answered(3L) == "{}", "what came is read")
+  host.ask(3L, "mesh.read", b, 0L)
+  hold(answered(3L) == "{\"end\":true}", "to its end")
+  host.passes(late_us - 1L)
+  hold(host.items.length() == least + 1, "it is kept for a late writer")
+  host.passes(late_us)
+  gone("and then goes")
+  // Reset after this side stopped reading, with a write under way when the peer stops.
+  let d = opened(9UL)
+  host.ask(3L, "mesh.stop", d, 0L)
+  hold(answered(3L) == "{}", "it reads no more")
+  host.ask(4L, "mesh.write", d, 0L)
+  host.event(e, stop(1UL, 9UL, 4UL), 0L)
+  hold(answered(4L) == "!sending stopped by peer: error 4", "the write under way fails")
+  gone("nothing is left to tell")
+  // Never taken, reset and stopped.
+  for i in 0..<50 {
+    let sid = (13 + 4 * i).to_int64().to_uint64()
+    host.event(e, iroh_endpoint::Event::StreamData(1UL, sid, "hello".to_bytes(), false), 0L)
+    host.event(e, reset(1UL, sid, 9UL), 0L)
+    host.event(e, stop(1UL, sid, 4UL), 0L)
+  }
+  gone("no handle")
+  hold(conn.incoming.length() == 0, "and none waits to be taken")
+  the_gate.set_open(false)
+  e.free()
+  c_free(host.port.io)
+}
+
+// (what a process's own environment has it start: e2e/run.sh)
+test "which mesh: `pion` alone is the one in Pion; no name, or any other, is the library's" {
+  hold(asks_pion(Some("pion")), "pion")
+  hold(!asks_pion(None), "not set")
+  for name in ["", "native", "Pion", "PION", " pion", "pion ", "pion2", "builtin", "other"] {
+    hold(!asks_pion(Some(name)), "'" + name + "'")
+  }
+}

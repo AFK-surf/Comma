@@ -36,8 +36,14 @@ defmodule SalixMeetNative.GuestSessionTest do
     end)
 
     assert :ok = GuestSession.leave(session)
-    # The session marks itself left from its own process, through the plug, before it replies.
-    assert_received {:mark_left, "t2"}
+    # `handle_call(:leave, ...)` replies `:ok` before running `leave(:requested)` -> `mark_left`.
+    settle_until(fn ->
+      receive do
+        {:mark_left, "t2"} -> true
+      after
+        0 -> false
+      end
+    end)
   end
 
   # Meet answers 401 to the token the guest registered with once a Sync has rolled it, so the

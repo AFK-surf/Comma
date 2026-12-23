@@ -1,0 +1,7 @@
+test "loopback and origin must agree" {
+  let start = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:4760\r\n"
+  debug_assert(health(start + "Origin: http://127.0.0.1:4760\r\n\r\n", "4760"), "local")
+  for extra in ["Host: localhost", "origin: null", "Origin: http://127.0.0.1:80", "Origin: http://localhost:4760", "Origin: http://127.0.0.1:4760\r\nOrigin: null"] {
+    debug_assert(!health(start + extra + "\r\n\r\n", "4760"), "reject ambiguous or cross-origin request")
+  }
+}

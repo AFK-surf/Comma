@@ -2393,6 +2393,80 @@ defmodule SalixIM.MailInteraction do
 
   defp compact_provider_ids(_), do: nil
 
+  @tr_max_source_refs 8
+
+  @doc false
+  def compact_source_refs(refs) do
+    refs |> compact_source_refs_checked() |> elem(0)
+  end
+
+  @doc false
+  def compact_source_refs_checked(refs) when is_list(refs) do
+    {kept_rev, _seen, invalid?} =
+      Enum.reduce(refs, {[], MapSet.new(), false}, fn
+        %{"id" => id, "toolkit" => tk, "subject" => sub}, {acc, seen, inv?}
+        when is_binary(id) and is_binary(tk) and is_binary(sub) ->
+          sid = String.trim(id)
+          stk = String.trim(tk)
+          ssub = String.trim(sub)
+          triple = {sid, stk, ssub}
+
+          cond do
+            sid == "" or stk == "" or ssub == "" or byte_size(sid) > 128 or
+              byte_size(stk) > 128 or byte_size(ssub) > 256 ->
+              {acc, seen, true}
+
+            MapSet.member?(seen, triple) ->
+              {acc, seen, inv?}
+
+            true ->
+              {[%{"id" => sid, "toolkit" => stk, "subject" => ssub} | acc],
+               MapSet.put(seen, triple), inv?}
+          end
+
+        _, {acc, seen, _inv?} ->
+          {acc, seen, true}
+      end)
+
+    unique = Enum.reverse(kept_rev)
+    truncated? = length(unique) > @tr_max_source_refs
+    {Enum.take(unique, @tr_max_source_refs), invalid? or truncated?}
+  end
+
+  def compact_source_refs_checked(nil), do: {[], false}
+  def compact_source_refs_checked(_refs), do: {[], true}
+
+  defp maybe_put_tr_source_refs(tr, raw_refs, existing_refs \\ []) do
+    prior_incomplete? = tr["source_refs_incomplete"] == true
+
+    {kept, incomplete?} =
+      cond do
+        is_nil(raw_refs) ->
+          compact_source_refs_checked(existing_refs)
+
+        is_list(raw_refs) ->
+          {incoming, in_inc?} = compact_source_refs_checked(raw_refs)
+          {merged, merge_inc?} = compact_source_refs_checked(List.wrap(existing_refs) ++ incoming)
+          {merged, in_inc? or merge_inc?}
+
+        true ->
+          {existing, ex_inc?} = compact_source_refs_checked(existing_refs)
+          {existing, ex_inc? or true}
+      end
+
+    tr =
+      case kept do
+        [] -> Map.delete(tr, "source_refs")
+        list -> Map.put(tr, "source_refs", list)
+      end
+
+    if prior_incomplete? or incomplete? do
+      Map.put(tr, "source_refs_incomplete", true)
+    else
+      Map.delete(tr, "source_refs_incomplete")
+    end
+  end
+
   defp tr_transition(nil, owner, %{"action" => "tr_observe"} = command, _now) do
     with {:ok, root_key} <- tr_text(command["root_key"], 160),
          {:ok, _anchor} <- tr_text(command["anchor"], tr_anchor_limit(command["anchor"], 256)) do
@@ -2413,6 +2487,7 @@ defmodule SalixIM.MailInteraction do
            %{"anchor" => command["anchor"], "rev" => command["evidence_rev"], "reopens" => 0}
            |> Map.put("edges", tr_edges(command["edges"]))
            |> tr_put_eval(command["eval"])
+           |> maybe_put_tr_source_refs(command["source_refs"])
        }
        |> maybe_put_tr_provider_ids(command["provider_ids"])
        |> maybe_put_tr_scope(command["scope"])}
@@ -2445,20 +2520,27 @@ defmodule SalixIM.MailInteraction do
     next =
       if reopen? do
         current
-        |> Map.drop(~w(resolution dismissed_at))
+        |> Map.drop(~w(resolution dismissed_at scope))
         |> Map.merge(%{
           "message_id" => new_intent_epoch(),
           "state" => "active",
+          "subject" => tr_clip(command["title"], 160) || current["subject"],
+          "source_url" => tr_clip(command["source_url"], 2_048) || current["source_url"],
           "delegate_request_id" => SalixStore.Ids.new_message_id(),
           "tr" =>
             tr
             |> Map.drop(
-              ~w(dismissed lane draft intent delivered delivered_at delivered_rev delivered_device r_failed saved drafted steered)
+              ~w(dismissed lane draft intent delivered delivered_at delivered_rev delivered_device r_failed saved drafted steered source_refs source_refs_incomplete)
             )
+            |> maybe_put_tr_source_refs(command["source_refs"])
             |> Map.put("reopens", (tr["reopens"] || 0) + if(gone?, do: 0, else: 1))
         })
       else
-        Map.put(current, "tr", tr)
+        Map.put(
+          current,
+          "tr",
+          maybe_put_tr_source_refs(tr, command["source_refs"], tr["source_refs"])
+        )
       end
 
     {:ok,
@@ -2498,11 +2580,16 @@ defmodule SalixIM.MailInteraction do
         {:error, :mail_source_changed}
 
       action == "tr_dismiss" ->
+        dismissed_at =
+          if tr["dismissed"] == epoch and is_integer(current["dismissed_at"]),
+            do: current["dismissed_at"],
+            else: now
+
         {:ok,
          current
          |> Map.put("state", "handled")
          |> Map.put("resolution", "dismissed")
-         |> Map.put("dismissed_at", now)
+         |> Map.put("dismissed_at", dismissed_at)
          |> Map.put("changed_at", now)
          |> Map.put("tr", tr |> Map.drop(~w(lane draft intent)) |> Map.put("dismissed", epoch))}
 
@@ -2717,6 +2804,9 @@ defmodule SalixIM.MailInteraction do
           draft_handle =
             %{"draft_id" => draft_id, "draft_rev" => rev}
             |> then(fn handle ->
+              if steer?, do: Map.put(handle, "steered_rev", rev), else: handle
+            end)
+            |> then(fn handle ->
               case command["deliverable_format"] do
                 fmt when fmt in ~w(comparison summary reply_draft) ->
                   Map.put(handle, "deliverable_format", fmt)
@@ -2751,17 +2841,18 @@ defmodule SalixIM.MailInteraction do
               end
             end)
 
+          next_tr =
+            tr
+            |> Map.merge(tr_updates)
+            |> Map.drop(~w(r_failed withdrawn intent))
+            |> maybe_put_tr_source_refs(command["source_refs"], tr["source_refs"])
+
           {:ok,
            current
            # A new draft revision gets a new request id; an accepted one never
            # reaches here (the receipt is checked first).
            |> Map.put("delegate_request_id", SalixStore.Ids.new_message_id())
-           |> Map.put(
-             "tr",
-             tr
-             |> Map.merge(tr_updates)
-             |> Map.drop(~w(r_failed withdrawn intent))
-           )}
+           |> Map.put("tr", next_tr)}
       end
     else
       _ -> {:error, :invalid_mail_action}

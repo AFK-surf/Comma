@@ -300,11 +300,12 @@ defmodule SalixStore.OAuth.LarkDevice do
   defp base_options,
     do:
       [
-        receive_timeout: 15_000,
         retry: false,
         redirect: false,
         headers: [{"accept", "application/json"}]
-      ] ++ SystemsRuntime.get_env(:salix_store, :lark_device_http_options, [])
+      ] ++
+        SalixStore.OAuth.Adapters.LarkSuite.auth_timeouts() ++
+        SystemsRuntime.get_env(:salix_store, :lark_device_http_options, [])
 
   defp client(app) do
     if Adapter.blank?(app["client_id"]) or Adapter.blank?(app["client_secret"]),

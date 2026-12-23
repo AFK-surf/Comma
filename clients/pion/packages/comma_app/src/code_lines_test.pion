@@ -1,0 +1,77 @@
+// The lines of code stand on the code face alone, as `<pre class="font-mono">`'s in Chromium: each as high as it is
+// asked, on any screen, however long the block, however it came.
+
+import "comma_ui"
+import "hostapi"
+import "markdown"
+import "ui"
+import "view"
+
+// (Inter's and Geist Mono's ascents and descents; Geist Mono given by the program, as the desktop's, or by the page
+// round it, as the browser's, which Invar is not told of)
+fn clt_metrics(given : Bool) -> Unit {
+  let fill = fn(size : Double, style : Int, out : FixedArray[Double]) -> Unit {
+    let mono = (style & hostapi::style_mono) != 0 || hostapi::face_of_style(style) == hostapi::face_code
+    out[0] = size * (if mono { 1.005 } else { 0.96875 })
+    out[1] = size * (if mono { 0.295 } else { 0.2415 })
+    out[2] = out[0] + out[1]
+  }
+  let h = hostapi::host()
+  h.face_add = fn(_face, _path, _weight) { true }
+  h.font_metrics = fn(size, _weight, style, out) { fill(size, style, out) }
+  h.font_metrics_base = Some(fn(size, _weight, style, out) { fill(size, style, out) })
+  if given { let _ = ui::face_add(hostapi::face_code, "GeistMono.ttf") }
+}
+
+test "code: every line of a block is as high as asked, on the code face's baseline, on any screen" {
+  let was = ui::web_lines_on()
+  let dark = comma_ui::dark_override()
+  let words = fn(n : Int) {
+    let mut s = "line0"
+    for i in 1..<n {
+      s = s + "\nline\{i}"
+    }
+    s
+  }
+  let blocks : Array[(String, Int, (view::View) -> Unit)] = [
+    ("a block", 3, fn(v) { let _ = code_block_node(v, "text", words(3)) }),
+    ("a folded one", 40, fn(v) { let _ = code_block_node(v, "text", words(40)) }),
+    ("a long one", 40, fn(v) { let _ = code_block_node(v, "text", words(40), collapsible=false) }),
+    ("one as it is written", 20, fn(v) { let _ = code_block_live_node(v, LiveBlock::new(markdown::Block::CodeBlock(markdown::CodeBlockKind::Fenced("text"), "text", words(20))), Highlighter::new()) }),
+    ("a skill's source", 3, fn(v) { skill_source(v, "notes.txt", words(3)) }),
+    ("Markdown's", 3, fn(v) { let _ = comma_ui::markdown_block_node(v, "```text\n\{words(3)}\n```") }),
+  ]
+  for scale in [1.0, 2.0, 3.0] {
+    // (13 on 20: Geist Mono's 13.065 and 3.835 on whole device pixels, half the room above rounded down)
+    let a = (13.0 * 1.005 * scale).round()
+    let d = (13.0 * 0.295 * scale).round()
+    let want = (a + ((20.0 * scale - a - d) / 2.0).floor()) / scale
+    for given in [true, false] {
+      for b in blocks {
+        let (name, _n, make) = b
+        let t = ui::Tester::tree(fn(root : view::View) {
+          ui::set_web_lines(true)
+          comma_ui::set_dark(Some(false))
+          make(root)
+        }, w=600.0, h=1000.0, scale~, theme=comma_ui::ui_theme, platform=0, begun=fn() { clt_metrics(given) })
+        t.run_for(300.0)
+        let mut last : Option[Double] = None
+        let mut met = 0
+        for r in t.text_runs() {
+          if !r.text.starts_with("line") { continue }
+          met += 1
+          debug_assert((r.base - r.top - want).abs() < 0.01, "\{name} on \{scale}x, given=\{given}: \{r.text} on \{r.base - r.top}, the code face's \{want}")
+          match last {
+            Some(y) => debug_assert((r.base - y - 20.0).abs() < 0.01, "\{name} on \{scale}x, given=\{given}: \{r.text} \{r.base - y} under the line before")
+            None => ()
+          }
+          last = Some(r.base)
+        }
+        debug_assert(met >= 3, "\{name}: \{met} lines")
+        t.dispose()
+      }
+    }
+  }
+  ui::set_web_lines(was)
+  comma_ui::set_dark(dark)
+}

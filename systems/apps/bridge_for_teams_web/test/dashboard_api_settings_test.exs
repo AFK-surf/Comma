@@ -164,8 +164,15 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
   end
 
   describe "AI models" do
-    @opus %{"kind" => "catalog", "model" => "claude-opus-5-5", "allow_paid" => false}
-    @haiku %{"kind" => "catalog", "model" => "claude-haiku-5-5", "allow_paid" => false}
+    defp recent_model_pair do
+      [first, second | _] = SalixAgent.Models.listed()
+
+      {
+        first,
+        %{"kind" => "catalog", "model" => first["id"], "allow_paid" => false},
+        %{"kind" => "catalog", "model" => second["id"], "allow_paid" => false}
+      }
+    end
 
     test "offers newly listed subscription models as plain choices and omits old catalog models",
          %{conn: conn, org: org} do
@@ -229,17 +236,22 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
       org: org,
       user: user
     } do
+      {first_model, first, second} = recent_model_pair()
+      first_id = first_model["id"]
+      first_key = "catalog:#{first_id}"
+      first_label = first_model["name"] || first_id
+
       data = conn |> get(settings_path(org, "models")) |> json_response(200) |> data()
 
       assert data["catalog_status"] == "ok"
 
-      assert %{"key" => "catalog:claude-opus-5-5", "choice" => @opus, "label" => "Opus 5.5"} =
-               Enum.find(data["catalog"], &(&1["choice"] == @opus))
+      assert %{"key" => ^first_key, "choice" => ^first, "label" => ^first_label} =
+               Enum.find(data["catalog"], &(&1["choice"] == first))
 
       refute Enum.any?(data["catalog"], &(&1["choice"]["model"] == "claude-opus-4-8"))
       refute Enum.any?(data["catalog"], &(&1["choice"]["model"] == "claude-haiku-4-5"))
 
-      assert Enum.any?(data["default_options"]["task"], &(&1["choice"] == @haiku))
+      assert Enum.any?(data["default_options"]["task"], &(&1["choice"] == second))
       assert data["allowed_models"] == []
       assert data["default_task_model"] == nil
       assert data["default_router_model"] == nil
@@ -247,20 +259,20 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
       data =
         conn
         |> put(settings_path(org, "models"), %{
-          "allowed_models" => [@opus, @haiku],
-          "default_task_model" => @opus
+          "allowed_models" => [first, second],
+          "default_task_model" => first
         })
         |> json_response(200)
         |> data()
 
-      assert Enum.map(data["allowed_models"], & &1["choice"]) == [@opus, @haiku]
-      assert data["default_task_model"]["key"] == "catalog:claude-opus-5-5"
+      assert Enum.map(data["allowed_models"], & &1["choice"]) == [first, second]
+      assert data["default_task_model"]["key"] == first_key
       assert data["default_router_model"] == nil
-      assert Enum.map(data["default_options"]["router"], & &1["choice"]) == [@opus, @haiku]
+      assert Enum.map(data["default_options"]["router"], & &1["choice"]) == [first, second]
 
       {:ok, reloaded} = Orgs.get_org(org.id)
-      assert reloaded.allowed_models == [@opus, @haiku]
-      assert reloaded.default_task_model == @opus
+      assert reloaded.allowed_models == [first, second]
+      assert reloaded.default_task_model == first
       assert reloaded.default_router_model == nil
 
       assert [audit] =
@@ -268,7 +280,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
 
       assert audit.actor_user_id == user.id
 
-      assert %{"from" => nil, "to" => %{"kind" => "catalog", "model" => "claude-opus-5-5"}} =
+      assert %{"from" => nil, "to" => %{"kind" => "catalog", "model" => ^first_id}} =
                audit.redacted_diff["default_task_model"]
     end
 
@@ -276,7 +288,8 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
       conn: conn,
       org: org
     } do
-      {:ok, org} = Orgs.update_org(org, %{"default_router_model" => @haiku})
+      {_first_model, first, second} = recent_model_pair()
+      {:ok, org} = Orgs.update_org(org, %{"default_router_model" => second})
       SalixAgent.TestSupport.configure_platform_models!()
 
       {:ok, key} =
@@ -315,22 +328,29 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
       data =
         conn
         |> put(settings_path(org, "models"), %{
-          "allowed_models" => [@opus],
-          "default_router_model" => @opus,
-          "default_task_model" => @opus
+          "allowed_models" => [first],
+          "default_router_model" => first,
+          "default_task_model" => first
         })
         |> json_response(200)
         |> data()
 
       assert data["platform_router"]["model"] == "gpt-5.5"
       {:ok, reloaded} = Orgs.get_org(org.id)
-      assert reloaded.default_router_model == @haiku
-      assert reloaded.default_task_model == @opus
-      assert reloaded.allowed_models == [@opus]
+      assert reloaded.default_router_model == second
+      assert reloaded.default_task_model == first
+      assert reloaded.allowed_models == [first]
     end
 
     test "offers platform-served models for default Task and Router and resolves them as platform-funded",
          %{conn: conn, org: org} do
+      {_first_model, first, _second} = recent_model_pair()
+
+      platform_model_id =
+        SalixAgent.Models.listed()
+        |> Enum.find(&Map.has_key?(&1["routes"], "openrouter"))
+        |> Map.fetch!("id")
+
       SalixAgent.TestSupport.configure_platform_models!()
 
       {:ok, key} =
@@ -352,7 +372,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
                option["choice"] == %{
                  "kind" => "platform",
                  "tier" => "worker",
-                 "model" => "gpt-6.1-sol"
+                 "model" => platform_model_id
                } and option["served_by"] == "platform"
              end)
 
@@ -360,14 +380,14 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
                option["choice"] == %{
                  "kind" => "platform",
                  "tier" => "router",
-                 "model" => "gpt-6.1-sol"
+                 "model" => platform_model_id
                } and option["served_by"] == "platform"
              end)
 
       refute Enum.any?(data["platform_options"]["task"], &(&1["choice"]["model"] == "gpt-5.5"))
 
-      platform_task = %{"kind" => "platform", "tier" => "worker", "model" => "gpt-6.1-sol"}
-      platform_router = %{"kind" => "platform", "tier" => "router", "model" => "gpt-6.1-sol"}
+      platform_task = %{"kind" => "platform", "tier" => "worker", "model" => platform_model_id}
+      platform_router = %{"kind" => "platform", "tier" => "router", "model" => platform_model_id}
 
       # Mismatched tier (router choice in default_task_model) is refused.
       assert %{"error" => %{"code" => "invalid_model_settings"}} =
@@ -379,7 +399,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
       saved =
         conn
         |> put(settings_path(org, "models"), %{
-          "allowed_models" => [@opus],
+          "allowed_models" => [first],
           "default_task_model" => platform_task,
           "default_router_model" => platform_router
         })

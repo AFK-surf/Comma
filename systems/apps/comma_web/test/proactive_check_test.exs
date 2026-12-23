@@ -570,6 +570,30 @@ defmodule CommaWeb.ProactiveCheckTest do
            ]
   end
 
+  test "pregate_request carries passive repo relationship and passes Decide validation" do
+    statements = [%{"text" => "About you · duty: Maintains AFK-surf/Cue · 2026-12-20"}]
+
+    for rel <- ~w(failed_in_your_repo open_in_your_repo) do
+      req =
+        ProactiveCheck.pregate_request(
+          %{
+            "title" => "CI failed on feat/other-branch (attempt 1)",
+            "excerpt" => "Routine PR check in AFK-surf/Cue",
+            "toolkit" => "github",
+            "relationship" => rel,
+            "url" => "https://github.com/AFK-surf/Cue/actions/runs/123"
+          },
+          statements
+        )
+
+      assert :ok == SalixAgent.Decide.validate(req)
+      assert req["state"]["relationship"] == rel
+      assert Map.has_key?(req["questions"]["gate"]["criteria"], "quiet")
+      assert Map.has_key?(req["questions"]["gate"]["criteria"], "escalate")
+      assert Map.has_key?(req["questions"]["decision"]["criteria"], "briefing")
+    end
+  end
+
   test "signal decisions route only when grounded to the owner and never from the junk folder" do
     matter = %{
       "id" => "i1",
@@ -3012,7 +3036,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert get_in(code_item, ["assessment", "due"]) == "2026-12-05T06:54:44Z"
   end
 
-  test "attention_input preserves open_threads for meeting_prep, filters stale Home history with minutesAgo, and blocks Comma self-echoes" do
+  test "attention_input preserves open_threads for meeting_prep, filters stale Home history with stable sentAt timestamps, and blocks Comma self-echoes" do
     now = ~U[2026-12-07 02:38:00Z]
     now_ms = DateTime.to_unix(now, :millisecond)
 
@@ -3062,7 +3086,11 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert prep_input["notebook"] =~ "负责浏览器底层"
 
     assert prep_input["conversation"] == [
-             %{"from" => "member", "text" => "15 min ago member note", "minutesAgo" => 15}
+             %{
+               "from" => "member",
+               "text" => "15 min ago member note",
+               "sentAt" => "2026-12-07T02:23:00Z"
+             }
            ]
 
     # Preserved open-thread URLs remain verified on meeting_prep as well.
@@ -3091,8 +3119,16 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert normal_input["notebook"] =~ "把 Chromium base 传 R2"
 
     assert normal_input["conversation"] == [
-             %{"from" => "comma", "text" => "30 min ago comma message", "minutesAgo" => 30},
-             %{"from" => "member", "text" => "15 min ago member note", "minutesAgo" => 15}
+             %{
+               "from" => "comma",
+               "text" => "30 min ago comma message",
+               "sentAt" => "2026-12-07T02:08:00Z"
+             },
+             %{
+               "from" => "member",
+               "text" => "15 min ago member note",
+               "sentAt" => "2026-12-07T02:23:00Z"
+             }
            ]
   end
 
@@ -3463,6 +3499,125 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert deferred_prior["wakeReason"] == "budget_recheck"
   end
 
+  test "attention_messages keeps system and pre-contentSchema user prefix byte-identical across minutes and candidates with non-empty conversation" do
+    t0 = ~U[2026-12-22 08:00:00Z]
+    t1 = DateTime.add(t0, 180, :second)
+    t0_ms = DateTime.to_unix(t0, :millisecond)
+
+    home_messages = [
+      %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "created_at" => t0_ms - 30 * 60 * 1000,
+        "content" => [%{"type" => "text", "text" => "Earlier proactive reminder"}]
+      },
+      %{
+        "kind" => "message",
+        "actor_type" => "user",
+        "created_at" => t0_ms - 10 * 60 * 1000,
+        "content" => [%{"type" => "text", "text" => "Keep an eye on release status"}]
+      }
+    ]
+
+    statements = [%{"kind" => "duty", "text" => "Owns Comma proactive screening"}]
+    standing_memory = [%{"kind" => "preference", "origin" => "owner", "text" => "Keep concise"}]
+    desktop_focus = [%{"status" => "draft_ready", "title" => "Release checklist"}]
+    member_identity = %{"name" => "Peng", "email" => "owner@example.com"}
+
+    matters = [
+      %{
+        "id" => "m1",
+        "subject" => "PR #8611",
+        "state" => "open",
+        "decision" => "notify",
+        "changedAt" => "2026-12-22T07:00:00Z"
+      }
+    ]
+
+    notebook = "# Comma notebook\n\n## Needs you\n\n- Check release status\n"
+
+    item_a = %{
+      "id" => "item-a",
+      "app" => "Slack",
+      "title" => "First mention",
+      "excerpt" => "Can you approve deploy?",
+      "url" => "https://team.slack.com/archives/C1/p1"
+    }
+
+    item_b = %{
+      "id" => "item-b",
+      "app" => "Gmail",
+      "title" => "Second email",
+      "excerpt" => "Invoice due tomorrow",
+      "url" => "https://mail.google.com/mail/u/0/#inbox/abc"
+    }
+
+    input_a =
+      ProactiveCheck.attention_input(
+        [item_a],
+        home_messages,
+        statements,
+        t0,
+        matters,
+        notebook,
+        member_identity,
+        standing_memory,
+        desktop_focus
+      )
+
+    input_b =
+      ProactiveCheck.attention_input(
+        [item_b],
+        home_messages,
+        statements,
+        t1,
+        matters,
+        notebook,
+        member_identity,
+        standing_memory,
+        desktop_focus
+      )
+
+    assert length(input_a["conversation"]) == 2
+    assert input_a["conversation"] == input_b["conversation"]
+    refute Enum.any?(input_a["conversation"], &Map.has_key?(&1, "minutesAgo"))
+    assert Enum.all?(input_a["conversation"], &is_binary(&1["sentAt"]))
+
+    [
+      sys_a,
+      %{role: "user", content: prefix_a} = prefix_msg_a,
+      %{role: "user", runtime_trailing: true, content: suffix_a}
+    ] =
+      CommaWeb.RecommendationRenderer.attention_messages(
+        input_a,
+        "zh-CN",
+        "Asia/Shanghai",
+        t0,
+        allow_investigate: true
+      )
+
+    [
+      sys_b,
+      %{role: "user", content: prefix_b} = prefix_msg_b,
+      %{role: "user", runtime_trailing: true, content: suffix_b}
+    ] =
+      CommaWeb.RecommendationRenderer.attention_messages(
+        input_b,
+        "zh-CN",
+        "Asia/Shanghai",
+        t1,
+        allow_investigate: true
+      )
+
+    assert sys_a == sys_b
+    assert prefix_a == prefix_b
+    refute Map.has_key?(prefix_msg_a, :runtime_trailing)
+    refute Map.has_key?(prefix_msg_b, :runtime_trailing)
+    refute String.contains?(prefix_a, ~s("contentSchema":))
+    assert String.contains?(suffix_a, ~s("contentSchema":))
+    assert String.contains?(suffix_b, ~s("contentSchema":))
+  end
+
   defp candidate(toolkit, facts) do
     item = %MemberSourceItem{
       id: "mail",
@@ -3475,5 +3630,156 @@ defmodule CommaWeb.ProactiveCheckTest do
       ProactiveCheck.attention_input([ProactiveCheck.view(item)], [], [], @now)
 
     candidate
+  end
+end
+
+defmodule CommaWeb.ProactiveCacheStickinessTest do
+  use Comma.DataCase, async: false
+
+  alias CommaWeb.RecommendationRenderer
+
+  defmodule StubGroupContext do
+    @behaviour SalixAgent.GroupContext
+    def list(_tenant_id), do: []
+    def get(_group_id, _tenant_id), do: {:ok, %{"billing_owner" => %{}}}
+  end
+
+  defmodule RecordingLLM do
+    def complete_stream(_messages, _tools, _on_delta, llm_opts) do
+      if pid = Process.whereis(:proactive_cache_stickiness_recorder) do
+        Agent.update(pid, fn list -> [llm_opts | list] end)
+      end
+
+      {:final, Jason.encode!(%{"ok" => true}), %{}}
+    end
+  end
+
+  setup do
+    {:ok, recorder} = Agent.start_link(fn -> [] end, name: :proactive_cache_stickiness_recorder)
+
+    prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+    prev_gc = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+
+    SystemsRuntime.put_env(:salix_agent, :llm, RecordingLLM)
+    SystemsRuntime.put_env(:salix_agent, :group_context_mod, StubGroupContext)
+
+    on_exit(fn ->
+      if Process.alive?(recorder), do: Agent.stop(recorder)
+
+      if is_nil(prev_llm),
+        do: SystemsRuntime.delete_env(:salix_agent, :llm),
+        else: SystemsRuntime.put_env(:salix_agent, :llm, prev_llm)
+
+      if is_nil(prev_gc),
+        do: SystemsRuntime.delete_env(:salix_agent, :group_context_mod),
+        else: SystemsRuntime.put_env(:salix_agent, :group_context_mod, prev_gc)
+    end)
+
+    :ok
+  end
+
+  test "RecommendationRenderer sets stable prompt_cache_key per workspace and isolates prompt families" do
+    tenant_id = SalixStore.Ids.new_tenant_id()
+
+    {:ok, _profile_key} =
+      SalixAgent.AccountPool.create(tenant_id, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openai",
+        "api_key" => "sk-test-proactive-cache-sticky"
+      })
+
+    workspace = %{
+      "id" => "ws_cache_sticky_1",
+      "router_agent_id" => "agt_cache_sticky_1",
+      "default_group_id" => "grp_cache_sticky_1",
+      "salix_tenant_id" => tenant_id
+    }
+
+    profile = %{user_id: "usr_cache_sticky_1", timezone: "Asia/Shanghai"}
+    model = %{"kind" => "catalog", "model" => "gpt-5.4", "allow_paid" => true}
+    now = ~U[2026-12-22 08:00:00Z]
+
+    normal_input = %{"candidates" => [%{"id" => "i1", "relationship" => "in_your_inbox"}]}
+
+    meeting_input = %{
+      "candidates" => [%{"id" => "mp:1", "relationship" => "upcoming_meeting_prep"}]
+    }
+
+    assert {:ok, %{"ok" => true}} =
+             RecommendationRenderer.attention(workspace, model, profile, normal_input, 5_000,
+               locale: "en",
+               now: now
+             )
+
+    assert {:ok, %{"ok" => true}} =
+             RecommendationRenderer.attention(workspace, model, profile, normal_input, 5_000,
+               locale: "en",
+               now: DateTime.add(now, 180, :second)
+             )
+
+    assert {:ok, %{"ok" => true}} =
+             RecommendationRenderer.attention(workspace, model, profile, meeting_input, 5_000,
+               locale: "en",
+               now: now
+             )
+
+    assert {:ok, %{"ok" => true}} =
+             RecommendationRenderer.brief_reminder(workspace, model, profile, %{}, 5_000,
+               locale: "en",
+               now: now
+             )
+
+    assert {:ok, %{"ok" => true}} =
+             RecommendationRenderer.portrait(workspace, model, profile, %{}, 5_000)
+
+    assert {:ok, %{"ok" => true}} =
+             RecommendationRenderer.run_json_judgment(
+               workspace,
+               model,
+               [%{role: "user", content: "{}"}],
+               512,
+               5_000,
+               "morning_brief"
+             )
+
+    assert {:ok, %{"ok" => true}} =
+             RecommendationRenderer.run_json_judgment(
+               workspace,
+               model,
+               [%{role: "user", content: "{}"}],
+               512,
+               5_000,
+               "first_audit"
+             )
+
+    recorded =
+      :proactive_cache_stickiness_recorder
+      |> Agent.get(&Enum.reverse/1)
+      |> Enum.map(& &1["prompt_cache_key"])
+
+    assert [att1, att2, meeting_key, brief_key, portrait_key, morning_key, audit_key] = recorded
+
+    assert is_binary(att1) and att1 != ""
+    assert att1 == att2
+    assert att1 == SalixAgent.LLM.prompt_cache_key("proactive:attention:ws_cache_sticky_1")
+
+    assert meeting_key ==
+             SalixAgent.LLM.prompt_cache_key("proactive:attention:meeting:ws_cache_sticky_1")
+
+    assert brief_key ==
+             SalixAgent.LLM.prompt_cache_key("proactive:brief_reminder:ws_cache_sticky_1")
+
+    assert portrait_key ==
+             SalixAgent.LLM.prompt_cache_key("proactive:portrait:ws_cache_sticky_1")
+
+    assert morning_key ==
+             SalixAgent.LLM.prompt_cache_key("proactive:morning_brief:ws_cache_sticky_1")
+
+    assert audit_key ==
+             SalixAgent.LLM.prompt_cache_key("proactive:first_audit:ws_cache_sticky_1")
+
+    # Every distinct prompt family must have a distinct cache key so they never evict each other.
+    distinct_keys = [att1, meeting_key, brief_key, portrait_key, morning_key, audit_key]
+    assert length(Enum.uniq(distinct_keys)) == length(distinct_keys)
   end
 end

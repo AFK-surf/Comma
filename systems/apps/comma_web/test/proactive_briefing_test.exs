@@ -1313,6 +1313,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
         "suggested_actions" => [
           %{
             "kind" => "sandbox_pr",
+            "runs_on" => %{"kind" => "sandbox"},
             "repo" => %{"owner" => "acme", "name" => "app", "pull_request" => 418}
           },
           %{
@@ -1354,9 +1355,9 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       question = ConversationQuestion.question_block(built["content"])
       labels = Enum.map(question["choices"], & &1["label"])
-      assert labels == ["发这版回复到 #release-ops", "先不用"]
+      assert labels == ["发这版回复到 #release-ops", "在沙箱排查 acme/app #418", "先不用"]
 
-      [first_choice, _dismiss] = question["choices"]
+      [first_choice, _second_choice, _dismiss] = question["choices"]
       assert first_choice["label"] == "发这版回复到 #release-ops"
       # Outbound Slack send must never be pre-selected as `recommended`.
       refute first_choice["recommended"] == true
@@ -1433,6 +1434,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       assert Enum.map(gmail_q["choices"], & &1["label"]) == [
                "存为 Gmail 回复草稿",
+               "在沙箱排查 acme/app #418",
                "先不用"
              ]
 

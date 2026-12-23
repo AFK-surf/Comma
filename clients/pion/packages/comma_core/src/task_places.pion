@@ -1042,13 +1042,15 @@ fn Core::on_task_order_write(self : Core, gen : Int, group : String, _bucket : S
 
 struct TaskEditsState {
   by : Map[String, TaskEdit]
+  // Only runs observed in the current workspace and group can seed a new conversation.
+  run_groups : Map[String, String]
   mut ver : Int
   // Labels changes sent, counted: an answer to one a later change superseded is not applied.
   mut label_writes : Int
 }
 
 fn new_task_edits() -> TaskEditsState {
-  TaskEditsState::{ by: Map::new(), ver: 0, label_writes: 0 }
+  TaskEditsState::{ by: Map::new(), run_groups: Map::new(), ver: 0, label_writes: 0 }
 }
 
 ///|
@@ -1072,11 +1074,12 @@ pub struct TaskEdit {
   // lists older messages' files) or `error` (a failed read keeps the files already read).
   pub files : Array[comma_protocol::TaskFile]
   pub files_status : String
+  pub files_loading : Bool
 }
 
 ///|
 /// Nothing known beyond the list.
-pub let task_edit_none : TaskEdit = TaskEdit::{ status: "", status_seq: 0, labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, files: [], files_status: "" }
+pub let task_edit_none : TaskEdit = TaskEdit::{ status: "", status_seq: 0, labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, files: [], files_status: "", files_loading: false }
 
 ///|
 /// What `conv`'s details show (`task_edit_none` while nothing is known).
@@ -1157,7 +1160,10 @@ fn Core::took_task_answer(self : Core, conv : String, v : json::Json, read~ : Bo
     Err(_) => ()
   }
   match comma_protocol::conversation_run(v) {
-    Some(run) => self.edit_task(conv, fn(e) { TaskEdit::{ ..e, run: Some(run) } })
+    Some(run) => {
+      self.task_edits.run_groups.set(conv, jfield(v, "group_id"))
+      self.edit_task(conv, fn(e) { TaskEdit::{ ..e, run: Some(run) } })
+    }
     None => ()
   }
 }
@@ -1166,8 +1172,19 @@ fn Core::took_task_answer(self : Core, conv : String, v : json::Json, read~ : Bo
 /// The run and Worker sessions a Tasks stream event says of its Task (data.pion feeds each one here).
 pub fn Core::took_task_run_event(self : Core, v : json::Json) -> Unit {
   match comma_protocol::read_task_run_event(v) {
-    Some((conv, run, workers)) =>
+    Some((conv, run, workers)) => {
+      if run is Some(_) {
+        let group = jfield(v, "group_id")
+        self.task_edits.run_groups.set(conv, group)
+        // The list can arrive during the initial GET. Once the conversation has spoken,
+        // even a snapshot without a run takes precedence through all reconnects.
+        if self.shown_task(conv) is Some(c) && c.group_id == group && c.phase == ReadPhase::Reading &&
+          !c.received_statuses && c.shown.run.is_none() {
+          self.set_shown(c, TaskShown::{ ..c.shown, run })
+        }
+      }
       self.edit_task(conv, fn(e) { TaskEdit::{ ..e, run: if run is Some(_) { run } else { e.run }, workers } })
+    }
     None => ()
   }
 }
@@ -1312,13 +1329,44 @@ fn Core::on_task_run_set(self : Core, gen : Int, conv : String, inst : Int, r : 
   })
 }
 
+fn Core::task_files_group(self : Core, conv : String) -> String {
+  match self.listed_task(conv) {
+    Some(t) if t.group_id != "" => return t.group_id
+    _ => ()
+  }
+  for e in self.task_feed().entries {
+    if e.conversation_id == conv && e.group_id != "" {
+      return e.group_id
+    }
+  }
+  match self.chats.get(conv) {
+    Some(c) if c.group_id != "" => return c.group_id
+    _ => ()
+  }
+  ""
+}
+
 fn Core::load_task_files(self : Core, conv : String) -> Unit {
-  let t = match self.listed_task(conv) { Some(t) => t; None => return }
-  let _ = self.live_request("GET", comma_protocol::task_files_of_path(t.group_id, conv), None, LiveReq::TaskFilesOf(conv))
+  if conv == "" {
+    return
+  }
+  match self.task_edits.by.get(conv) {
+    Some(e) if e.files_loading => return
+    _ => ()
+  }
+  let group = self.task_files_group(conv)
+  if group == "" {
+    self.task_files_failed(conv, "error")
+    return
+  }
+  self.edit_task(conv, fn(e) { TaskEdit::{ ..e, files_loading: true, files_status: if e.files_status == "ready" { "ready" } else { "" } } })
+  if !self.live_request("GET", comma_protocol::task_files_of_path(group, conv), None, LiveReq::TaskFilesOf(conv)) {
+    self.task_files_failed(conv, "error")
+  }
 }
 
 fn Core::task_files_failed(self : Core, conv : String, how : String) -> Unit {
-  self.edit_task(conv, fn(e) { if how == "error" && e.files_status == "ready" { e } else { TaskEdit::{ ..e, files_status: how } } })
+  self.edit_task(conv, fn(e) { if how == "error" && e.files_status == "ready" { TaskEdit::{ ..e, files_loading: false } } else { TaskEdit::{ ..e, files_loading: false, files_status: how } } })
 }
 
 fn Core::on_task_files_of(self : Core, gen : Int, conv : String, r : HttpResult, timed_out : Bool) -> Unit {
@@ -1331,7 +1379,7 @@ fn Core::on_task_files_of(self : Core, gen : Int, conv : String, r : HttpResult,
             files.push(f)
           }
         }
-        self.edit_task(conv, fn(e) { TaskEdit::{ ..e, files, files_status: "ready" } })
+        self.edit_task(conv, fn(e) { TaskEdit::{ ..e, files, files_loading: false, files_status: "ready" } })
       }
       Err(_) => self.task_files_failed(conv, "error")
     }

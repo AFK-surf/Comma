@@ -1,5 +1,5 @@
 defmodule SalixAgent.Tools.WorkspaceKnowledge do
-  @moduledoc "Router-role unified workspace knowledge tools (`knowledge.search`, `knowledge.record`, `knowledge.resolve`)."
+  @moduledoc "Unified workspace knowledge tools (`knowledge.search` read-only for Router and standard CFT Workers; `knowledge.record` and `knowledge.resolve` Router-only)."
 
   alias SalixAgent.Ports.WorkspaceKnowledgeScope
   alias SalixAgent.Tools.{AsyncPolicy, Memory}
@@ -44,7 +44,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
            "due_only" => %{"type" => "boolean"}
          },
          []
-       ), &__MODULE__.search/2, @auto_wait, [roles: ["router"], safety: "read"]},
+       ), &__MODULE__.search/2, @auto_wait, [roles: ["router", "worker"], safety: "read"]},
       {"knowledge.record",
        "Record or supersede a durable project_fact, decision, or follow_up with verifiable per-source timestamps (<= now + 5m). For Slack permalinks (/archives/.../p<16 digits> or slack://...), omit timestamp: the exact milliseconds come from the link, and a whole-second time conflicts. For follow_up, pass next_check_at (ISO8601 UTC or epoch ms, truncated to whole seconds, within [now - 5m, now + 90d]) and optional follow_up_basis. Use a stable entity/topic noun for subject and put changing state in value; pass supersedes_entry_id with a strictly newer verified source timestamp to update, reschedule, or reclassify an entry (supports cross-subject and cross-kind replacement). To only postpone a due follow_up without new evidence, pass just supersedes_entry_id and a future next_check_at (optional kind: follow_up). If disposition is stale_ignored, the change was NOT persisted—do not treat it as rescheduled; call knowledge.search and retry with the current active entry_id (a content change also needs newer evidence). Never record credentials or external customer raw emails.",
        obj.(
@@ -73,18 +73,42 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   end
 
   def disclosure_fingerprint("router", tid, gid, aid) do
-    with {:ok, %{project_id: p, agent_id: a}} <-
-           resolve_scope(%{tenant_id: tid, group_id: gid, agent_id: aid}),
-         do: {p, a}
+    case resolve_scope(%{tenant_id: tid, group_id: gid, agent_id: aid, role: "router"}) do
+      {:ok, %{project_id: p, agent_id: a}} -> {p, a}
+      {:error, :unavailable} -> :unavailable
+      :none -> :none
+    end
+  end
+
+  def disclosure_fingerprint("worker", tid, gid, aid) do
+    case resolve_scope(%{tenant_id: tid, group_id: gid, agent_id: aid, role: "worker"}) do
+      {:ok, %{project_id: p}} -> {:worker_read, p}
+      {:error, :unavailable} -> :unavailable
+      :none -> :none
+    end
   end
 
   def disclosure_fingerprint(_, _, _, _), do: :none
 
-  def available?(ctx) when is_map(ctx), do: match?({:ok, _}, resolve_scope(ctx))
+  def available?(ctx) when is_map(ctx) do
+    if restricted_policy?(ctx) do
+      false
+    else
+      case resolve_scope(ctx) do
+        {:ok, _} -> true
+        {:error, :unavailable} -> true
+        :none -> false
+      end
+    end
+  end
+
   def available?(_), do: false
 
   @doc false
   def search(args, ctx) when is_map(args) and is_map(ctx) do
+    if restricted_policy?(ctx),
+      do: raise("Workspace knowledge is not available in this workspace.")
+
     %{project_id: pid} = req!(resolve_scope(ctx))
     q = opt_str!(args["query"], "query", 2_000, true)
 
@@ -262,6 +286,9 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   end
 
   defp authorize_writer_scope!(ctx) do
+    if restricted_policy?(ctx) or ctx_role(ctx) not in ["", "router"],
+      do: raise("Workspace knowledge is not available in this workspace.")
+
     {tid, gid, aid} = req!(resolve_identity(ctx))
     :ok = ctx |> Map.put(:tenant_id, tid) |> Map.put(:group_id, gid) |> Memory.authorize_writer!()
     {aid, req!(WorkspaceKnowledgeScope.resolve(tid, gid, aid))}
@@ -277,13 +304,59 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
       })
 
   defp req!({:ok, v}), do: v
+
+  defp req!({:error, :unavailable}),
+    do: raise("Workspace knowledge is temporarily unavailable.")
+
   defp req!(_), do: raise("Workspace knowledge is not available in this workspace.")
 
   defp resolve_scope(ctx) do
-    with {:ok, {tid, gid, aid}} <- resolve_identity(ctx),
-         do: WorkspaceKnowledgeScope.resolve(tid, gid, aid),
-         else: (_ -> :none)
+    with {:ok, {tid, gid, aid}} <- resolve_identity(ctx) do
+      case ctx_role(ctx) do
+        "worker" -> WorkspaceKnowledgeScope.resolve_read(tid, gid)
+        role when role in ["", "router"] -> WorkspaceKnowledgeScope.resolve(tid, gid, aid)
+        _other -> :none
+      end
+    else
+      _ -> :none
+    end
   end
+
+  @ordinary_policies [
+    :guest_policy,
+    :collaboration_policy,
+    :privacy_cft_policy,
+    :cross_swarm_ask_policy,
+    :cxo_dreaming_policy,
+    :group_triage_policy,
+    :recommendation_policy
+  ]
+
+  defp restricted_policy?(ctx) when is_map(ctx) do
+    disclosure = Map.get(ctx, :tool_disclosure, Map.get(ctx, "tool_disclosure"))
+
+    Enum.any?(@ordinary_policies, fn key ->
+      policy_restricted?(fetch_key(ctx, key)) or policy_restricted?(fetch_key(disclosure, key))
+    end) or
+      not is_nil(fetch_key(ctx, :inspector_policy)) or
+      not is_nil(fetch_key(disclosure, :inspector_policy))
+  end
+
+  defp restricted_policy?(_), do: true
+
+  defp policy_restricted?(v) when v in [nil, :ordinary, "ordinary"], do: false
+  defp policy_restricted?(_), do: true
+
+  defp fetch_key(map, key) when is_map(map) do
+    case Map.fetch(map, key) do
+      {:ok, val} when not is_nil(val) -> val
+      _ -> Map.get(map, Atom.to_string(key))
+    end
+  end
+
+  defp fetch_key(_other, _key), do: nil
+
+  defp ctx_role(ctx), do: ctx_str(ctx, :role)
 
   defp resolve_identity(ctx) when is_map(ctx) do
     {aid, tid, gid} = {ctx_str(ctx, :agent_id), ctx_str(ctx, :tenant_id), ctx_str(ctx, :group_id)}

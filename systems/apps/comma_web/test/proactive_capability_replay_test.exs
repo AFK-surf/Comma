@@ -14,7 +14,11 @@ defmodule CommaWeb.ProactiveCapabilityReplayTest do
   end
 
   defp user_input(messages) do
-    messages |> List.last() |> Map.fetch!(:content) |> Jason.decode!()
+    messages
+    |> Enum.filter(&(&1.role == "user"))
+    |> Enum.reduce(%{}, fn %{content: content}, acc ->
+      Map.merge(acc, Jason.decode!(content))
+    end)
   end
 
   defp system_prompt(messages) do
@@ -76,7 +80,7 @@ defmodule CommaWeb.ProactiveCapabilityReplayTest do
     assert Enum.all?(reports, &(is_binary(&1["moment"]) and is_binary(&1["scenario"])))
   end
 
-  test "Mix.Tasks.Comma.Proactive.Replay default_cases runs all fixtures including moments suite and cross_space_tr without crashing" do
+  test "ProactiveReplay runs all active fixtures including moments suite and cross_space_tr without crashing" do
     judge = fn messages ->
       input = user_input(messages)
 
@@ -98,8 +102,41 @@ defmodule CommaWeb.ProactiveCapabilityReplayTest do
       end
     end
 
-    paths = Mix.Tasks.Comma.Proactive.Replay.default_cases()
-    reports = Mix.Tasks.Comma.Proactive.Replay.run_cases(paths, judge)
+    paths =
+      Path.wildcard(Path.expand("fixtures/proactive_replay/*.json", __DIR__))
+      |> Enum.sort()
+
+    assert Enum.map(paths, &Path.basename/1) == [
+             "capability_baseline_2026_12_22.json",
+             "cross_space_tr_2026_12_10.json",
+             "life_obligations_2026_12_08.json",
+             "patrol_token_2026_10_11.json",
+             "personal_mail_2026_10_13.json",
+             "testflight_release_blocker_2026_12_07.json"
+           ]
+
+    reports =
+      for path <- paths do
+        kase = ProactiveReplay.load!(path)
+
+        %{
+          "case" => kase["name"] || kase["suite"] || Path.basename(path, ".json"),
+          "scenarios" => ProactiveReplay.run(kase, judge)
+        }
+      end
+
+    assert Enum.all?(reports, &match?([_ | _], &1["scenarios"]))
+
+    refute Enum.any?(reports, fn report ->
+             Enum.any?(report["scenarios"], fn scenario ->
+               Map.has_key?(scenario, "error") or
+                 get_in(scenario, ["judgment", "outcome"]) == "error" or
+                 Enum.any?(
+                   get_in(scenario, ["judgment", "screened"]) || [],
+                   &(&1["outcome"] == "error")
+                 )
+             end)
+           end)
 
     capability_report =
       Enum.find(reports, &(&1["case"] == "proactive_capability_baseline_2026_12_22"))
@@ -1035,8 +1072,7 @@ defmodule CommaWeb.ProactiveCapabilityReplayTest do
 
       judge = fn messages ->
         call = :atomics.add_get(turn_counter, 1, 1)
-        user_msg = Enum.find(messages, &(&1.role == "user"))
-        payload = Jason.decode!(user_msg.content)
+        payload = user_input(messages)
 
         if call == 1 do
           {:ok,
@@ -1145,8 +1181,7 @@ defmodule CommaWeb.ProactiveCapabilityReplayTest do
 
     gmail_judge = fn messages ->
       call = :atomics.add_get(gmail_counter, 1, 1)
-      user_msg = Enum.find(messages, &(&1.role == "user"))
-      payload = Jason.decode!(user_msg.content)
+      payload = user_input(messages)
 
       if call == 1 do
         {:ok,

@@ -857,6 +857,7 @@ fn Core::read_task(self : Core, task : String) -> Unit {
   let group = match self.listed_task(task) { Some(t) => t.group_id; None => "" }
   if group != "" && !self.task_edits.by.contains(task) && self.snapshot(self.task_key(group, task)) is Some(v) &&
     comma_protocol::conversation_run(v) is Some(run) {
+    self.task_edits.run_groups.set(task, group)
     self.edit_task(task, fn(e) { TaskEdit::{ ..e, run: Some(run) } })
   }
   if group != "" && self.work_request("GET", comma_protocol::task_read_path(group, task), None, WorkReq::Task(task)) {

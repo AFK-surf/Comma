@@ -4,9 +4,9 @@
 // - `comma-call-capture` takes the microphone (the context runs at 24 kHz) and posts 20 ms frames of PCM16 (480
 //   samples) to the main thread, each as a transferable `Int16Array`, zeroed while muted, with the frame's level.
 // - `comma-call-playout` plays the Router's PCM16 from a ring buffer behind an adaptive jitter buffer: a run of speech
-//   starts once 80 ms is queued (or once it has waited that long); when the queue runs dry mid-run, the last samples
-//   fade out over 5 ms and, if more audio comes within 300 ms (a late frame, not a pause between sentences), the target
-//   rises by 40 ms, up to 240 ms; after 10 s with no underrun it falls back by 40 ms at the next pause. A clear drops
+//   starts once 80 ms is queued (or once it has waited that long); short gaps crossfade from a decaying
+//   last sample. Longer stalls raise the next startup target but wait at most 40 ms to resume. Each calm 10 s
+//   lowers the target by 40 ms. A clear drops
 //   the queue at once and plays out the next 10 ms of it as a fading tail, mixed with whatever plays next, so nothing
 //   that comes after the clear (more audio, another clear) cuts the fade short. Marks are answered once the samples
 //   queued before them have played.
@@ -63,7 +63,7 @@ export function defineCallAudioProcessors(scope: CallAudioWorkletScope): void {
   const CALM = ms(10_000);
   /** Audio that comes this soon after the queue ran dry continues the same run: the gap was an underrun (as iOS). */
   const LATE = ms(300);
-  const UNDERRUN_FADE = ms(5);
+  const FADE_IN = ms(5);
   const CLEAR_FADE = ms(10);
   /** Levels about 25 times a second, stats once a second. */
   const LEVEL_EVERY = ms(40);
@@ -132,7 +132,10 @@ export function defineCallAudioProcessors(scope: CallAudioWorkletScope): void {
     readonly #tail = new Float32Array(CLEAR_FADE);
     #tailLength = 0;
     #tailRead = 0;
-    /** The gain of what plays: it rises over 5 ms as a run starts, and falls over 5 ms as a run runs dry. */
+    // Bridge at most one frame. Synthetic samples never advance marks or enter the ring.
+    #last = 0;
+    #bridge = 0;
+    #recovering = false;
     #gain = 0;
     #levelSum = 0;
     #levelCount = 0;
@@ -162,10 +165,14 @@ export function defineCallAudioProcessors(scope: CallAudioWorkletScope): void {
       this.#written += count;
       if (this.#dry >= 0) {
         if (this.#dry < LATE) {
-          // The run stalled and goes on: an underrun. Wait for more before it resumes.
+          // Count even concealed gaps. Only longer gaps need more buffering.
           this.#underruns++;
-          this.#sinceUnderrun = 0;
-          this.#target = Math.min(MAX_TARGET, this.#target + STEP);
+          if (this.#dry < FRAME) this.#start();
+          else {
+            this.#recovering = true;
+            this.#sinceUnderrun = 0;
+            this.#target = Math.min(MAX_TARGET, this.#target + STEP);
+          }
         }
         this.#dry = -1;
       }
@@ -196,7 +203,13 @@ export function defineCallAudioProcessors(scope: CallAudioWorkletScope): void {
           this.#ring[(this.#read + i) % CAPACITY]! *
             this.#gain *
             ((fade - i) / (fade + 1));
-      this.#tailLength = Math.max(fade, left);
+      // A clear can also arrive during a gap, or between the last sample and the next quantum.
+      const remaining = this.#playing && !this.#queued ? FRAME : this.#bridge;
+      const bridge = Math.min(CLEAR_FADE, remaining);
+      const gain = this.#playing && !this.#queued ? 1 : 1 - this.#gain;
+      for (let i = 0; i < bridge; i++)
+        tail[i] = tail[i]! + this.#last * gain * (remaining / FRAME) * (1 - i / bridge);
+      this.#tailLength = Math.max(fade, left, bridge);
       this.#tailRead = 0;
       this.#drop();
       for (const mark of this.#marks.splice(0))
@@ -207,6 +220,8 @@ export function defineCallAudioProcessors(scope: CallAudioWorkletScope): void {
     }
 
     #drop(): void {
+      this.#recovering = false;
+      this.#bridge = 0;
       this.#read = this.#written;
       this.#playing = false;
       this.#gain = 0;
@@ -219,15 +234,12 @@ export function defineCallAudioProcessors(scope: CallAudioWorkletScope): void {
       const output = outputs[0]?.[0];
       if (!output) return true;
       const frames = output.length;
-      // No message comes in during a quantum: a run with less queued than this quantum and a fade may run dry before
-      // more comes, so its last samples fade out. If more comes after all, the gain comes back up as smoothly.
-      const mayRunDry = this.#queued < frames + UNDERRUN_FADE;
       let level = 0;
       for (let i = 0; i < frames; i++) {
         if (!this.#playing && this.#queued > 0) {
           this.#waited++;
-          if (this.#queued >= this.#target || this.#waited >= this.#target)
-            this.#start();
+          const target = this.#recovering ? STEP : this.#target;
+          if (this.#queued >= target || this.#waited >= target) this.#start();
         }
         let sample = 0;
         if (this.#playing) {
@@ -236,14 +248,16 @@ export function defineCallAudioProcessors(scope: CallAudioWorkletScope): void {
             this.#playing = false;
             this.#gain = 0;
             this.#dry = 0;
+            this.#bridge = FRAME;
           } else {
-            const fading = mayRunDry && queued <= UNDERRUN_FADE;
-            this.#gain = fading
-              ? Math.min(this.#gain, queued / UNDERRUN_FADE)
-              : Math.min(1, this.#gain + 1 / UNDERRUN_FADE);
+            this.#gain = Math.min(1, this.#gain + 1 / FADE_IN);
             sample = this.#take() * this.#gain;
           }
         }
+        if (this.#bridge > 0) {
+          sample += this.#last * (this.#bridge-- / FRAME) * (1 - this.#gain);
+        }
+        if (this.#playing && this.#queued === 0) this.#last = sample;
         if (this.#dry >= 0 && this.#dry < LATE && !this.#playing) this.#dry++;
         if (this.#tailRead < this.#tailLength)
           sample = Math.max(-1, Math.min(1, sample + this.#tail[this.#tailRead++]!));
@@ -253,17 +267,17 @@ export function defineCallAudioProcessors(scope: CallAudioWorkletScope): void {
       for (let channel = 1; channel < (outputs[0]?.length ?? 0); channel++)
         outputs[0]![channel]!.set(output);
       this.#sinceUnderrun += frames;
+      if (this.#sinceUnderrun >= CALM) {
+        this.#target = Math.max(START_TARGET, this.#target - STEP);
+        this.#sinceUnderrun -= CALM;
+      }
       this.#answerMarks();
       this.#report(level, frames);
       return true;
     }
 
     #start(): void {
-      // At a pause after a calm stretch, the cushion shrinks back towards its start.
-      if (this.#sinceUnderrun >= CALM && this.#target > START_TARGET) {
-        this.#target = Math.max(START_TARGET, this.#target - STEP);
-        this.#sinceUnderrun = 0;
-      }
+      this.#recovering = false;
       this.#playing = true;
       this.#waited = 0;
     }

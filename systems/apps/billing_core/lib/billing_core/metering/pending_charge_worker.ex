@@ -37,6 +37,7 @@ defmodule BillingCore.Metering.PendingChargeWorker do
           config(:stuck_sweep_threshold, @default_stuck_sweep_threshold)
         ),
       stuck_sweeps: 0,
+      unpriced_sweeps: 0,
       run: Keyword.get(opts, :run, &run_once/1)
     }
 
@@ -94,44 +95,84 @@ defmodule BillingCore.Metering.PendingChargeWorker do
         )
 
         Logger.warning("billing pending charge replay failed: #{inspect(reason)}")
-        %{state | stuck_sweeps: 0}
+        %{state | stuck_sweeps: 0, unpriced_sweeps: 0}
     end
   rescue
     exception ->
       Logger.warning("billing pending charge replay crashed: #{Exception.message(exception)}")
-      %{state | stuck_sweeps: 0}
+      %{state | stuck_sweeps: 0, unpriced_sweeps: 0}
   catch
     kind, reason ->
       Logger.warning("billing pending charge replay failed: #{inspect({kind, reason})}")
-      %{state | stuck_sweeps: 0}
+      %{state | stuck_sweeps: 0, unpriced_sweeps: 0}
   end
 
   defp update_stuck_sweeps(state, summary) do
+    unpriced_count =
+      summary
+      |> Map.get(:unpriced, %{})
+      |> Map.values()
+      |> Enum.sum()
+
+    if unpriced_count > 0 do
+      for _ <- 1..unpriced_count do
+        BillingTelemetry.emit_missing_pricing("system", :replay)
+      end
+    end
+
     no_progress? =
       Map.get(summary, :selected_count, 0) > 0 and
         Map.get(summary, :charged_count, 0) + Map.get(summary, :expired_count, 0) +
           Map.get(summary, :waived_count, 0) == 0
 
+    max_unpriced_attempts = Map.get(summary, :max_unpriced_attempts, 0)
     stuck_sweeps = if no_progress?, do: state.stuck_sweeps + 1, else: 0
+    unpriced_sweeps = if unpriced_count > 0, do: state.unpriced_sweeps + 1, else: 0
 
-    if stuck_sweeps >= state.stuck_sweep_threshold do
-      # Says why the last sweep made no progress: how many rows lack a price
-      # and how many failed, and the commonest missing price and failure. The
-      # quoted values stay one per field so the message keeps one shape.
-      Logger.warning(
-        "billing pending charge backlog made no progress" <>
-          " sweeps=#{stuck_sweeps}" <>
-          " selected=#{Map.get(summary, :selected_count, 0)}" <>
-          " pending=#{Map.get(summary, :pending_count, 0)}" <>
-          " backed_off=#{Map.get(summary, :backed_off_count, 0)}" <>
-          " failed=#{Map.get(summary, :failed_count, 0)}" <>
-          " top_unpriced=#{top(summary, :unpriced)}" <>
-          " top_failed=#{top(summary, :failed_reasons)}"
-      )
+    persistent_unpriced? =
+      unpriced_count > 0 and state.stuck_sweep_threshold > 0 and
+        max_unpriced_attempts >= state.stuck_sweep_threshold and
+        rem(max_unpriced_attempts, state.stuck_sweep_threshold) == 0
 
-      %{state | stuck_sweeps: 0}
-    else
-      %{state | stuck_sweeps: stuck_sweeps}
+    cond do
+      stuck_sweeps >= state.stuck_sweep_threshold ->
+        # Says why the last sweep made no progress: how many rows lack a price
+        # and how many failed, and the commonest missing price and failure. The
+        # quoted values stay one per field so the message keeps one shape.
+        Logger.warning(
+          "billing pending charge backlog made no progress" <>
+            " sweeps=#{stuck_sweeps}" <>
+            " selected=#{Map.get(summary, :selected_count, 0)}" <>
+            " pending=#{Map.get(summary, :pending_count, 0)}" <>
+            " backed_off=#{Map.get(summary, :backed_off_count, 0)}" <>
+            " failed=#{Map.get(summary, :failed_count, 0)}" <>
+            " top_unpriced=#{top(summary, :unpriced)}" <>
+            " top_failed=#{top(summary, :failed_reasons)}"
+        )
+
+        %{state | stuck_sweeps: 0, unpriced_sweeps: 0}
+
+      unpriced_sweeps >= state.stuck_sweep_threshold or persistent_unpriced? ->
+        Logger.warning(
+          "billing pending charges remain unpriced" <>
+            " sweeps=#{unpriced_sweeps}" <>
+            " unpriced=#{unpriced_count}" <>
+            " selected=#{Map.get(summary, :selected_count, 0)}" <>
+            " charged=#{Map.get(summary, :charged_count, 0)}" <>
+            " pending=#{Map.get(summary, :pending_count, 0)}" <>
+            " backed_off=#{Map.get(summary, :backed_off_count, 0)}" <>
+            " failed=#{Map.get(summary, :failed_count, 0)}" <>
+            " top_unpriced=#{top(summary, :unpriced)}" <>
+            if(max_unpriced_attempts > 0,
+              do: " max_unpriced_attempts=#{max_unpriced_attempts}",
+              else: ""
+            )
+        )
+
+        %{state | stuck_sweeps: stuck_sweeps, unpriced_sweeps: 0}
+
+      true ->
+        %{state | stuck_sweeps: stuck_sweeps, unpriced_sweeps: unpriced_sweeps}
     end
   end
 

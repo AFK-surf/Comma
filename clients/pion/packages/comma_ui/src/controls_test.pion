@@ -24,12 +24,57 @@ test "button: all sizes, icon-only square, leading/trailing icons, dot and adorn
   debug_assert((rect_of(t, view::Role::Button, "LG").3 - 36.0).abs() < 0.01, "large height 36")
   debug_assert(Size::Small.pad() == 8.0 && Size::Medium.pad() == 10.0 && Size::Normal.pad() == 12.0 && Size::Large.pad() == 14.0, "4-tier horizontal pad 8/10/12/14")
   debug_assert(Size::Small.icon_pad() == 6.0 && Size::Medium.icon_pad() == 8.0 && Size::Normal.icon_pad() == 10.0 && Size::Large.icon_pad() == 12.0, "4-tier icon-side pad 6/8/10/12")
+  debug_assert(Size::Small.radius() == 6.0 && Size::Medium.radius() == 6.0 && Size::Normal.radius() == 8.0 && Size::Large.radius() == 8.0, "4-tier button radius 6/6/8/8")
+  for pair in [("XS", 6.0), ("SM", 6.0), ("MD", 8.0), ("LG", 8.0)] {
+    let r = rect_of(t, view::Role::Button, pair.0)
+    let mut got_r = -1.0
+    for d in t.drawn() {
+      if (d.x - r.0).abs() < 0.5 && (d.y - r.1).abs() < 0.5 && (d.w - r.2).abs() < 0.5 && (d.h - r.3).abs() < 0.5 && d.ground != 0L {
+        got_r = d.radius
+      }
+    }
+    debug_assert((got_r - pair.1).abs() < 0.01, "button \{pair.0} radius expected \{pair.1}, got \{got_r}")
+  }
   let (_, _, aw, ah) = rect_of(t, view::Role::Button, "Add")
   debug_assert((aw - 28.0).abs() < 0.01 && (ah - 28.0).abs() < 0.01, "medium icon-only button is 28x28 square: \{aw}x\{ah}")
   let (_, _, fw, fh) = rect_of(t, view::Role::Button, "FallbackIcon")
   debug_assert((fw - 32.0).abs() < 0.01 && (fh - 32.0).abs() < 0.01, "normal icon-only fallback is 32x32 square")
   debug_assert(t.find("Beta") is Some(_), "adornment renders inside button")
   t.dispose()
+}
+
+test "button: border-box auto-width adds left and right default_border_width at 1x and 2x" {
+  for pair in [(1.0, 2.0), (2.0, 1.0)] {
+    let sc = pair.0
+    let extra = pair.1
+    set_dark(Some(false))
+    let t2 = ui::Tester::tree(
+      fn(root : view::View) {
+        let _ = root.box(fn(p : view::View) {
+          let _ = p.lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(8.0)).padding(view::Live::Is((20.0, 20.0, 20.0, 20.0)))
+          let _ = button_node(p, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::Primary, size=Size::Medium)
+          let _ = button_node(p, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Medium)
+          let _ = button_node(p, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray, size=Size::Medium)
+        })
+      },
+      w=400.0,
+      h=200.0,
+      scale=sc,
+      theme=ui_theme,
+      platform=0,
+    )
+    let btns = t2.all(view::Role::Button, label="Save")
+    debug_assert(btns.length() == 3, "three Save buttons rendered")
+    let wp = btns[0].rect.2
+    let ws = btns[1].rect.2
+    let wt = btns[2].rect.2
+    let hp = btns[0].rect.3
+    let ht = btns[2].rect.3
+    t2.dispose()
+    debug_assert((hp - 28.0).abs() < 0.01 && (ht - 28.0).abs() < 0.01, "scale=\{sc}: explicit height unchanged (\{hp}, \{ht})")
+    debug_assert((wp - (wt + extra)).abs() < 0.01, "scale=\{sc}: Primary width \{wp} should equal Tertiary \{wt} + \{extra}")
+    debug_assert((ws - (wt + extra)).abs() < 0.01, "scale=\{sc}: SecondaryGray width \{ws} should equal Tertiary \{wt} + \{extra}")
+  }
 }
 
 test "button: all 8 hierarchies render with expected surface tiers, insets and disabled colors" {

@@ -1007,11 +1007,36 @@ fn silent_frames(count : Int) -> Array[Double] {
   out
 }
 
+struct RecordMicIO {
+  open : (String, Int, Int) -> Int
+  rate : (Int) -> Int
+  channels : (Int) -> Int
+  read : (Int, Ptr, Int, Int) -> Int
+  close : (Int) -> Unit
+}
+
+fn native_record_mic_io() -> RecordMicIO {
+  RecordMicIO::{
+    open: fn(dev : String, rate : Int, channels : Int) {
+      let h = comma_audio_open(dev.as_cstr(), rate, channels)
+      let _ = dev.length()
+      h
+    },
+    rate: comma_audio_rate,
+    channels: comma_audio_channels,
+    read: comma_audio_read,
+    close: comma_audio_close,
+  }
+}
+
 fn record(w : World, device : String, path : String, scripted : Int, ctl : AtomicInt, mic_queue : ui::EventQueue[String], emit : (AudioEv) -> Unit) -> Unit {
+  record_with(w, device, path, scripted, ctl, mic_queue, emit, native_record_mic_io())
+}
+
+fn record_with(w : World, device : String, path : String, scripted : Int, ctl : AtomicInt, mic_queue : ui::EventQueue[String], emit : (AudioEv) -> Unit, io : RecordMicIO) -> Unit {
   let mut cur_dev = device
   let mut muted = cur_dev == "off"
-  let mut h = if scripted > 0 || muted { -1 } else { comma_audio_open(cur_dev.as_cstr(), 48000, 2) }
-  let _ = cur_dev.length()
+  let mut h = if scripted > 0 || muted { -1 } else { (io.open)(cur_dev, 48000, 2) }
   if scripted <= 0 && !muted && h < 0 {
     if h == -2 {
       emit(AudioEv::Denied)
@@ -1022,13 +1047,13 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
     }
     return
   }
-  let mut cur_rate = if scripted > 0 || muted { 48000 } else { comma_audio_rate(h) }
-  let mut cur_channels = if scripted > 0 || muted { 2 } else { comma_audio_channels(h) }
+  let mut cur_rate = if scripted > 0 || muted { 48000 } else { (io.rate)(h) }
+  let mut cur_channels = if scripted > 0 || muted { 2 } else { (io.channels)(h) }
   let sink = match WavSink::open(w, path, cur_rate, cur_channels) {
     Ok(s) => s
     Err(e) => {
       if scripted <= 0 && h >= 0 {
-        comma_audio_close(h)
+        (io.close)(h)
       }
       emit(AudioEv::Failed("the recording could not be kept: " + e))
       return
@@ -1058,7 +1083,7 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
           cur_dev = next
           if cur_dev == "off" {
             if scripted <= 0 && h >= 0 {
-              comma_audio_close(h)
+              (io.close)(h)
               h = -1
             }
             muted = true
@@ -1067,16 +1092,15 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
             muted = false
           } else {
             if h >= 0 {
-              comma_audio_close(h)
+              (io.close)(h)
               h = -1
             }
-            let nh = comma_audio_open(cur_dev.as_cstr(), 48000, 2)
-            let _ = cur_dev.length()
+            let nh = (io.open)(cur_dev, 48000, 2)
             if nh >= 0 {
               h = nh
               muted = false
-              cur_rate = comma_audio_rate(h)
-              cur_channels = comma_audio_channels(h)
+              cur_rate = (io.rate)(h)
+              cur_channels = (io.channels)(h)
               sink.reconfigure(cur_rate, cur_channels)
             } else {
               let bad_dev = cur_dev
@@ -1139,7 +1163,7 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
     } else {
       let max_f = buf_cap_samples / (if cur_channels > 0 { cur_channels } else { 1 })
       let want = if cur_chunk < max_f { cur_chunk } else { max_f }
-      let got = comma_audio_read(h, buf, want, 100)
+      let got = (io.read)(h, buf, want, 100)
       if got < 0 {
         failed = "the microphone stopped"
         break
@@ -1179,7 +1203,7 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
     }
   }
   if scripted <= 0 && h >= 0 {
-    comma_audio_close(h)
+    (io.close)(h)
   }
   ptr_free(buf)
   if failed != "" && sink.samples == 0L {
@@ -1210,7 +1234,11 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
           Err(_) => ()
         }
       }
-      emit(AudioEv::Saved(path, summary.duration_ms, small.to_imm()))
+      if failed != "" {
+        emit(AudioEv::SavedInterrupted(path, summary.duration_ms, small.to_imm(), failed))
+      } else {
+        emit(AudioEv::Saved(path, summary.duration_ms, small.to_imm()))
+      }
     }
     Err(e) => emit(AudioEv::Failed("the recording could not be kept: " + e))
   }
@@ -1953,8 +1981,10 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
   let notice = fn(words : String, tone : comma_app_state::NoticeTone) {
     self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(words, "", tone)))
   }
-  let voice_idle = fn(why : String) {
+  let voice_idle = fn(detail : String, code : String) {
     if self.dictation {
+      // The host can also be started without a composer. Its ordinary voice notice needs localized detail.
+      let why = if self.bridge.model.more.dictation.untracked() == comma_app_state::Dictation::DictationIdle { detail } else { code }
       self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(if why == "" { comma_app_state::VoiceState::VoiceIdle } else { comma_app_state::VoiceState::VoiceUnavailable(why) })))
     }
   }
@@ -2092,6 +2122,10 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       unwire_meeting()
       self.last_path = path
       self.last_said = "interrupted: " + why
+      if self.dictation {
+        voice_idle(comma_app::msg("chat_dictation_interrupted"), "interrupted")
+        return
+      }
       self.last_bytes = small
       self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue(why))))
       notice(comma_app::msg("recording_interrupted_partial", args=[("reason", why)]), comma_app_state::NoticeTone::NoticeFailed)
@@ -2103,7 +2137,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.last_path = ""
       self.last_said = "no audio"
       self.last_bytes = [].to_imm()
-      voice_idle(comma_app::msg("voice_microphone_silent"))
+      voice_idle(comma_app::msg("voice_microphone_silent"), "empty")
     }
     AudioEv::Cancelled => {
       self.active_path = ""
@@ -2118,7 +2152,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       unwire_meeting()
       self.last_said = "unavailable"
       self.last_bytes = [].to_imm()
-      voice_idle(comma_app::msg("voice_no_microphone"))
+      voice_idle(comma_app::msg("voice_no_microphone"), "unavailable")
     }
     AudioEv::Denied => {
       self.active_path = ""
@@ -2126,7 +2160,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       unwire_meeting()
       self.last_said = "denied"
       self.last_bytes = [].to_imm()
-      voice_idle(comma_app::msg("voice_microphone_denied"))
+      voice_idle(comma_app::msg("voice_microphone_denied"), "permission")
     }
     AudioEv::Failed(why) => {
       self.active_path = ""
@@ -2134,7 +2168,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       unwire_meeting()
       self.last_said = "failed: " + why
       self.last_bytes = [].to_imm()
-      voice_idle(why)
+      voice_idle(why, "mic-failed")
     }
   }
 }

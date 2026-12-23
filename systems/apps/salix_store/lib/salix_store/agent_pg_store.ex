@@ -653,8 +653,11 @@ defmodule SalixStore.AgentPGStore do
       payload: payload,
       owned: owned,
       sql: """
+      -- Does not change agent_id, owner_node, owner_epoch, or config_revision;
+      -- FOR NO KEY UPDATE still serializes against claim/release/delete/config/root writes
+      -- while avoiding lock convoys with Session FOR KEY SHARE guards.
       WITH locked AS MATERIALIZED (
-        SELECT agent_id AS locked_agent_id FROM salix_agents WHERE agent_id = $1 FOR UPDATE
+        SELECT agent_id AS locked_agent_id FROM salix_agents WHERE agent_id = $1 FOR NO KEY UPDATE
       )
       UPDATE salix_agents
       SET root_revision = root_revision + 1, root_payload = $5,
@@ -694,8 +697,9 @@ defmodule SalixStore.AgentPGStore do
          lease_until: lease_until,
          owned: owned,
          sql: """
+         -- Same invariant as prepare_commit: never modifies key/owner/config columns.
          WITH locked AS MATERIALIZED (
-           SELECT agent_id AS locked_agent_id FROM salix_agents WHERE agent_id = $1 FOR UPDATE
+           SELECT agent_id AS locked_agent_id FROM salix_agents WHERE agent_id = $1 FOR NO KEY UPDATE
          )
          UPDATE salix_agents
          SET root_revision = root_revision + 1,

@@ -260,7 +260,7 @@ defmodule CommaWeb.ProactiveCheck do
   @doc "See `CommaWeb.ProactiveCheck.Screening.matters/3`."
   defdelegate matters(conversation, owner, now \\ SystemsClock.utc_now()), to: Screening
 
-  @doc "See `CommaWeb.ProactiveCheck.Screening.attention_input/8`."
+  @doc "See `CommaWeb.ProactiveCheck.Screening.attention_input/9`."
   defdelegate attention_input(
                 items,
                 home_messages,
@@ -269,7 +269,8 @@ defmodule CommaWeb.ProactiveCheck do
                 matters \\ [],
                 notebook \\ nil,
                 member_identity \\ nil,
-                standing_memory \\ []
+                standing_memory \\ [],
+                desktop_focus \\ []
               ),
               to: Screening
 

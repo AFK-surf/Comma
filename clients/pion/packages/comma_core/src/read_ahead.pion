@@ -166,6 +166,9 @@ fn Core::ahead_done(self : Core, id : Int, gen : Int, t : comma_protocol::TaskCo
         _ => ""
       }
       record_detail(c, d, v, etag)
+      if c.saved_run.is_none() && self.snapshot(key, touch=false) is Some(previous) {
+        c.saved_run = previous.get("run")
+      }
       merge_messages(c, ms)
       let seqs : Array[Int64] = []
       for m in ms { if m.seq is Some(s) { seqs.push(s) } }

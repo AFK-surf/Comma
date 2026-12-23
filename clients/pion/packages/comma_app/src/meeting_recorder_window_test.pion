@@ -174,3 +174,32 @@ test "the recorder's own window: its card by the window's rule, its size told (e
   }
   t.dispose()
 }
+
+test "P-393 the in-app recorder reports its actual dragged bounds until unmount" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  meeting_window_port.set(false)
+  let m = rw_model()
+  let layer = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::layer_node(root, layer)
+    status_bars(Frame::{ layer, model: m })
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  t.run_for(400.0)
+  let card = fn() { t.get(view::Role::Group, label=msg("ui_meeting_recorder_label")).rect }
+  let first = card()
+  debug_assert(layer.recorder_bounds() == Some(first), "registered on appearance")
+  let x = first.0 + comma_tokens::space_xl + 6.0
+  let y = first.1 + first.3 / 2.0
+  t.drag(x, y, x - 120.0, y - 80.0)
+  t.run_for(200.0)
+  let moved = card()
+  debug_assert(moved.0 < first.0 && moved.1 < first.1 && layer.recorder_bounds() == Some(moved), "includes the drag offset")
+  rw_meet(m, comma_app_state::MeetingEvent::StartManual(10000L))
+  t.run_for(400.0)
+  rw_meet(m, comma_app_state::MeetingEvent::Discard)
+  t.run_for(400.0)
+  debug_assert(layer.recorder_bounds() is None, "released on unmount")
+  t.dispose()
+}

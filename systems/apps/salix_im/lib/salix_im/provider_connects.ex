@@ -4667,9 +4667,10 @@ defmodule SalixIM.ProviderConnects do
       true ->
         base = feishu_api_base()
 
-        case Req.post("#{base}/auth/v3/tenant_access_token/internal",
-               json: %{"app_id" => app_id, "app_secret" => app_secret},
-               retry: false
+        case Req.post(
+               "#{base}/auth/v3/tenant_access_token/internal",
+               [json: %{"app_id" => app_id, "app_secret" => app_secret}, retry: false] ++
+                 SalixStore.OAuth.Adapters.LarkSuite.auth_timeouts()
              ) do
           {:ok, %{status: status, body: %{"code" => 0, "tenant_access_token" => token}}}
           when status in 200..299 and is_binary(token) and token != "" ->
@@ -4700,9 +4701,10 @@ defmodule SalixIM.ProviderConnects do
     if token == "" do
       %{open_id: "", app_name: ""}
     else
-      case Req.get("#{feishu_api_base()}/bot/v3/info",
-             headers: [{"authorization", "Bearer #{token}"}],
-             retry: false
+      case Req.get(
+             "#{feishu_api_base()}/bot/v3/info",
+             [headers: [{"authorization", "Bearer #{token}"}], retry: false] ++
+               SalixStore.OAuth.Adapters.LarkSuite.auth_timeouts()
            ) do
         {:ok, %{status: status, body: %{"code" => 0, "bot" => %{"open_id" => open_id} = bot}}}
         when status in 200..299 ->
@@ -4722,10 +4724,10 @@ defmodule SalixIM.ProviderConnects do
     if token == "" do
       ""
     else
-      case Req.get("#{feishu_api_base()}/tenant/v2/tenant/query",
-             headers: [{"authorization", "Bearer #{token}"}],
-             retry: false,
-             receive_timeout: 3_000
+      case Req.get(
+             "#{feishu_api_base()}/tenant/v2/tenant/query",
+             [headers: [{"authorization", "Bearer #{token}"}], retry: false] ++
+               SalixStore.OAuth.Adapters.LarkSuite.auth_timeouts(3_000)
            ) do
         {:ok,
          %{
@@ -4763,10 +4765,10 @@ defmodule SalixIM.ProviderConnects do
             body: %{"code" => 0, "data" => %{"tenant" => %{"tenant_key" => tenant_key}}}
           }}
          when status in 200..299 <-
-           Req.get("#{lark_api_base()}/tenant/v2/tenant/query",
-             headers: [{"authorization", "Bearer #{token}"}],
-             retry: false,
-             receive_timeout: 3_000
+           Req.get(
+             "#{lark_api_base()}/tenant/v2/tenant/query",
+             [headers: [{"authorization", "Bearer #{token}"}], retry: false] ++
+               SalixStore.OAuth.Adapters.LarkSuite.auth_timeouts(3_000)
            ) do
       trim(tenant_key)
     else

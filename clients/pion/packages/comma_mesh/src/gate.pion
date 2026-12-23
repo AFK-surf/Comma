@@ -1,0 +1,95 @@
+// Where the mesh in Pion leaves its answers, and where the one thread that takes them waits (`MeshCaller`): as
+// `native/mesh_native.c` keeps the library's. Nothing else ends that wait: a packet, an acknowledgement, a keep-alive
+// or a timer is the driver's thread's alone.
+
+/// An operation's answer on its way between the threads.
+struct Said {
+  id : Int64
+  /// Its JSON ("" when it failed).
+  json : String
+  error : String
+  bytes : Option[Mutex[Array[Bytes]]]
+}
+
+struct GateState {
+  mut answers : Array[Said]
+  mut woken : Bool
+  mut open : Bool
+}
+
+struct Gate {
+  state : Mutex[GateState]
+  bell : Channel[Bool]
+}
+
+fn Gate::new() -> Gate {
+  Gate::{ state: Mutex::new(GateState::{ answers: [], woken: false, open: false }), bell: Channel::new(1) }
+}
+
+/// Opens it for a mesh that starts, or shuts it: a wait ends, and what was not taken goes.
+fn Gate::set_open(self : Gate, open : Bool) -> Unit {
+  self.state.with_lock(fn(s : GateState) -> Unit {
+    s.open = open
+    s.answers = []
+  })
+  let _ = self.bell.try_send(true)
+}
+
+/// Leaves an answer: dropped once the mesh is closed.
+fn Gate::say(self : Gate, a : Said) -> Unit {
+  self.state.with_lock(fn(s : GateState) -> Unit { if s.open { s.answers.push(a) } })
+  let _ = self.bell.try_send(true)
+}
+
+/// Ends the wait under way, or the next one.
+fn Gate::wake(self : Gate) -> Unit {
+  self.state.with_lock(fn(s : GateState) -> Unit { s.woken = true })
+  let _ = self.bell.try_send(true)
+}
+
+/// The next answer, waiting up to `timeout_ms` (-1: until one comes, the mesh is closed or `wake` is called). A call that
+/// may wait tells a pending wake first, even with answers left, which stay; one that may not (0) leaves the wake.
+fn Gate::next(self : Gate, timeout_ms : Int) -> Option[Said] {
+  self.next_by(timeout_ms, fn() -> Int64 { clock_monotonic_us() }, fn(ms : Int64) -> Unit {
+    if ms < 0L {
+      let _ = self.bell.recv()
+    } else {
+      let _ = self.bell.recv_timeout(ms)
+    }
+  })
+}
+
+/// `next` by the clock given: `now` in microseconds, and `rest`, which ends for the bell or after its milliseconds (-1:
+/// for the bell alone).
+fn Gate::next_by(self : Gate, timeout_ms : Int, now : () -> Int64, rest : (Int64) -> Unit) -> Option[Said] {
+  let until = now() + timeout_ms.to_int64() * 1000L
+  while true {
+    let mut got : Option[Said] = None
+    let mut over = false
+    self.state.with_lock(fn(s : GateState) -> Unit {
+      if s.woken && timeout_ms != 0 {
+        s.woken = false
+        over = true
+      } else if s.answers.length() > 0 {
+        got = Some(s.answers.remove(0))
+        over = true
+      } else {
+        over = !s.open || timeout_ms == 0
+      }
+    })
+    if over {
+      return got
+    }
+    // (the bell may have rung for what an earlier call took: then this only looks again)
+    if timeout_ms < 0 {
+      rest(-1L)
+    } else {
+      let left = until - now()
+      if left <= 0L {
+        return None
+      }
+      rest((left + 999L) / 1000L)
+    }
+  }
+  None
+}

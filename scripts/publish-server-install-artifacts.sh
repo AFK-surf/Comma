@@ -29,7 +29,31 @@ publish() {
   local index="$1" expected="$2" path="$3"
   local key="server-install-artifacts/releases/${build_id}/${path}"
   local existing="$work/existing-$index"
-  if aws --endpoint-url "$endpoint" s3api head-object --bucket "$CLOUDFLARE_R2_BUCKET" --key "$key" >/dev/null 2>&1; then
+  local expected_b64 expected_size head_json check
+  expected_b64="$(node -e 'process.stdout.write(Buffer.from(process.argv[1], "hex").toString("base64"))' "$expected")" || return 1
+  expected_size="$(wc -c < "$workspace/$path" | tr -d '[:space:]')" || return 1
+  if head_json="$(aws --endpoint-url "$endpoint" s3api head-object \
+    --bucket "$CLOUDFLARE_R2_BUCKET" --key "$key" --checksum-mode ENABLED 2>/dev/null)"; then
+    check="$(printf '%s' "$head_json" | node -e '
+      const fs = require("node:fs");
+      const raw = fs.readFileSync(0, "utf8").trim();
+      const expectedB64 = process.argv[1];
+      const expectedSize = Number(process.argv[2]);
+      if (!raw) process.stdout.write("fallback");
+      else {
+        const meta = JSON.parse(raw);
+        if (!meta.ChecksumSHA256) process.stdout.write("fallback");
+        else if (meta.ChecksumSHA256 === expectedB64 && meta.ContentLength === expectedSize) process.stdout.write("match");
+        else process.stdout.write("mismatch");
+      }
+    ' "$expected_b64" "$expected_size")" || return 1
+    if [[ "$check" == "match" ]]; then
+      return 0
+    fi
+    if [[ "$check" == "mismatch" ]]; then
+      echo "immutable R2 object differs: $key" >&2
+      return 1
+    fi
     aws --endpoint-url "$endpoint" s3api get-object --bucket "$CLOUDFLARE_R2_BUCKET" --key "$key" "$existing" >/dev/null || return 1
     local observed
     observed="$(sha256sum "$existing" | awk '{print $1}')" || return 1
@@ -41,7 +65,7 @@ publish() {
   else
     aws --endpoint-url "$endpoint" s3api put-object \
       --bucket "$CLOUDFLARE_R2_BUCKET" --key "$key" --body "$workspace/$path" \
-      --if-none-match '*' >/dev/null || return 1
+      --if-none-match '*' --checksum-algorithm SHA256 --checksum-sha256 "$expected_b64" >/dev/null || return 1
   fi
 }
 

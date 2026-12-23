@@ -1518,6 +1518,9 @@ test "browser import shots: render 2x light and dark offscreen PNGs with real pr
     return
   }
   bi_mkdir_all(out_dir)
+  let was = comma_ui::lines_as_web_on()
+  let was_dark = comma_ui::dark_override()
+  comma_ui::set_lines_as_web(true)
   // P2 #6: Pass empty icon_png so 2x shots render the REAL production built-in vector browser brand icons!
   let profiles = [
     comma_app::BrowserImportProfile::{
@@ -1620,6 +1623,7 @@ test "browser import shots: render 2x light and dark offscreen PNGs with real pr
   render_shot(true, None, "browser-import-list-dark-2x")
   render_shot(false, Some(done_result), "browser-import-done-light-2x")
   render_shot(true, Some(done_result), "browser-import-done-dark-2x")
-  comma_ui::set_dark(Some(false))
+  comma_ui::set_lines_as_web(was)
+  comma_ui::set_dark(was_dark)
   comma_app::set_browser_import(None)
 }

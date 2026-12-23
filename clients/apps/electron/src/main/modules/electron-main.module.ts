@@ -1957,7 +1957,8 @@ export async function createElectronMainContext(
             skydive: skydiveClient,
             engine: () =>
               appPreferencesService.state().clientSettings
-                ?.quickControlComputerEngine ?? "live_control",
+                ?.quickControlComputerEngine ??
+              defaultCommaClientSettings.quickControlComputerEngine,
           })
         : undefined;
     quickChat = new QuickChatService({

@@ -365,7 +365,15 @@ fn format_bar(page : view::View, layer : comma_ui::Layer, e : DocEditing) -> Uni
     by_pointer.v = false
     false
   })
+  let ask = match e.passage {
+    Some(target) => Some(passage_window(page, layer, e, target))
+    None => None
+  }
+  let inline = fn(p : DocFocus) -> Bool {
+    p.cell >= 0 || (p.at < e.blocks.v.length() && takes_inline(e.blocks.v[p.at].kind))
+  }
   let shown = fn() -> Bool {
+    match e.passage { Some(t) if t.asking.get() is Some(_) => return false; _ => () }
     if e.saving.get() || drawing.get() {
       return false
     }
@@ -377,7 +385,7 @@ fn format_bar(page : view::View, layer : comma_ui::Layer, e : DocEditing) -> Uni
         let (a, z) = picked_in(p)
         let blocks = e.blocks.v
         // (code and a block kept as its source are text as written: they take no form)
-        a < z && p.at < blocks.length() && (p.cell >= 0 || takes_inline(blocks[p.at].kind)) && (p.field.focused() || linking.get() is Some(_))
+        a < z && p.at < blocks.length() && (ask is Some(_) || inline(p)) && (p.field.focused() || linking.get() is Some(_))
       }
       _ => false
     }
@@ -442,7 +450,11 @@ fn format_bar(page : view::View, layer : comma_ui::Layer, e : DocEditing) -> Uni
     // (its forms and its address field are each a card of their own, one there at once in the other's place: only the
     // first comes in)
     let first = signals::ref_new(true)
-    held.switch_by(fn() { linking.get() is Some(_) }, fn(slot : view::View, writing : Bool) -> Unit {
+    held.switch_by(fn() {
+      let forms = match e.focused.get() { Some(p) => inline(p); None => true }
+      (linking.get() is Some(_), forms)
+    }, fn(slot : view::View, mode : (Bool, Bool)) -> Unit {
+      let (writing, forms) = mode
       let comes = first.v && by_pointer.v
       first.v = false
       let enter = comma_ui::Eased::new(if comes { 0.0 } else { 1.0 })
@@ -483,6 +495,13 @@ fn format_bar(page : view::View, layer : comma_ui::Layer, e : DocEditing) -> Uni
           }
           let _ = c.box(fn(r : view::View) -> Unit {
             let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+            match ask {
+              Some(open) => {
+                let _ = comma_ui::button_node(r, fn() { msg("file_preview_document_edit_ask") }, open, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
+              }
+              None => ()
+            }
+            if !forms { return }
             format_button(r, layer, "BoldIcon", "file_preview_document_format_bold", fn() { mark(DocMark::MarkBold) }, on=fn() { marked(DocMark::MarkBold) })
             format_button(r, layer, "ItalicIcon", "file_preview_document_format_italic", fn() { mark(DocMark::MarkItalic) }, on=fn() { marked(DocMark::MarkItalic) })
             format_button(r, layer, "StrikeThroughIcon", "file_preview_document_format_strike", fn() { mark(DocMark::MarkStrike) }, on=fn() { marked(DocMark::MarkStrike) })

@@ -363,7 +363,12 @@ defmodule SalixIM.MailInteractionTrTest do
         1_003_000
       )
 
-    assert value(c2)["tr"]["draft"] == %{"draft_id" => "pdr_a", "draft_rev" => 2}
+    assert value(c2)["tr"]["draft"] == %{
+             "draft_id" => "pdr_a",
+             "draft_rev" => 2,
+             "steered_rev" => 2
+           }
+
     assert length(value(c2)["tr"]["steered"]) == 1
 
     # Retrying tr_draft with pdr_a/1 or pdr_a/2 is idempotent and does not double-count steered or downgrade rev
@@ -381,7 +386,12 @@ defmodule SalixIM.MailInteractionTrTest do
           1_004_000
         )
 
-      assert value(c_retry)["tr"]["draft"] == %{"draft_id" => "pdr_a", "draft_rev" => 2}
+      assert value(c_retry)["tr"]["draft"] == %{
+               "draft_id" => "pdr_a",
+               "draft_rev" => 2,
+               "steered_rev" => 2
+             }
+
       assert length(value(c_retry)["tr"]["steered"]) == 1
     end
 

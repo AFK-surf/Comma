@@ -271,7 +271,7 @@ test "Tasks P2-253: four pictures make a sideways strip a drag of 200 moves with
   for i in 0..<4 {
     media.push(comma_app_state::FeedMedia::{ attachment_id: "a-\{i}", mime_type: "image/png", width: 800, height: 600, filename: "shot-\{i}.png" })
   }
-  let (_m, _fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, words="Shipped", media~, files=[comma_app_state::FeedFile::{ name: "report.pdf", mime_type: "application/pdf" }], pull=comma_app_state::TaskPull::{ number: 12, state: "merged", url: "https://github.com/example/repo/pull/12" })])
+  let (m, fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, words="Shipped", media~, files=[comma_app_state::FeedFile::{ name: "report.pdf", mime_type: "application/pdf" }], pull=comma_app_state::TaskPull::{ number: 12, state: "merged", url: "https://github.com/example/repo/pull/12" })])
   let before = tlf_at(t, "shot-0.png")
   debug_assert(before.0 > 0.0 && shows(t, "shot-1.png"), "the strip's cells: \{tlf_said(t)}")
   t.drag(before.0 + 20.0, before.1, before.0 - 180.0, before.1, steps=8)
@@ -279,16 +279,21 @@ test "Tasks P2-253: four pictures make a sideways strip a drag of 200 moves with
   let after = tlf_at(t, "shot-1.png")
   debug_assert(after.0 < before.0 + 192.0 + 8.0 - 150.0, "dragged left, the cells moved: \{after.0}")
   debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is None, "nothing opened")
+  let read_files = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadFiles("d")))
+  debug_assert(fx.contains(read_files), "non-direct strip media lazily requests ReadFiles")
   let chip = t.get(view::Role::Button, label="report.pdf").rect
   t.move_to(chip.0 + chip.2 * 0.5, chip.1 + chip.3 * 0.5)
   t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "the file's card shows loading skeleton before ReadFiles resolves: \{tlf_said(t)}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Folders([comma_app_state::TaskFilesView::{ task: "d", status: "ready", files: [], team: false, repos: [], docs: [], changes: [], busy: [] }])))))
+  t.run_for(200.0)
   debug_assert(shows(t, "application/pdf"), "the file's card: \{tlf_said(t)}")
   t.move_to(5.0, 5.0)
   t.run_for(400.0)
   let pr = t.get(view::Role::Button, label="#12").rect
   t.move_to(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
   t.run_for(600.0)
-  debug_assert(shows(t, "https://github.com/example/repo/pull/12") && shows(t, msg("task_feed_pr_merged")), "the pull request's card: \{tlf_said(t)}")
+  debug_assert(shows(t, "GitHub · github.com/example/repo/pull/12") && !shows(t, "https://github.com/example/repo/pull/12") && shows(t, msg("task_feed_pr_merged")), "the pull request's card: \{tlf_said(t)}")
   t.dispose()
 }
 

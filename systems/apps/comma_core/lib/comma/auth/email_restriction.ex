@@ -5,12 +5,15 @@ defmodule Comma.Auth.EmailRestriction do
   `comma.billing.signup_credit_excluded_domains`), a domain previously persisted
   in `comma_restricted_email_domains`, or a domain that receives its mail
   through Cloudflare Email Routing (an MX host under `mx.cloudflare.net`, where
-  a catch-all address is free) or a known shared disposable-email MX provider
-  (such as `mx.smtp.is` for rotating burner domains or `mail.com`).
+  a catch-all address is free), a known shared disposable-email MX provider
+  (such as `mx.smtp.is`, `mail.wabblywabble.com`, `smtp.oneb.net`, or `mail.com`),
+  a dedicated disposable-email MX server IP (catching rotating `mail.<domain>`
+  aliases), or a known disposable-email DNS TXT fingerprint (such as dummy SPF
+  records pointing to `1.1.1.1` or private ULA `fd00::/8` IPv6 ranges).
 
-  When a domain matches a restricted MX host, the domain is persisted into
-  `comma_restricted_email_domains` so it remains restricted even if its MX
-  records later change or the domain is reused.
+  When a domain matches a restricted MX host, MX IP, or TXT fingerprint, the
+  domain is persisted into `comma_restricted_email_domains` so it remains
+  restricted even if its DNS records later change or the domain is reused.
 
   A restricted address receives no registration or monthly free credits
   (`Comma.Billing.SignupCredits`, `Comma.Billing.FreeMonthlyCredits`), its
@@ -53,8 +56,31 @@ defmodule Comma.Auth.EmailRestriction do
     "trashmail.com",
     "mailcatch.com",
     "dispostable.com",
-    "mailnesia.com"
+    "mailnesia.com",
+    "wabblywabble.com",
+    "wallywatts.com",
+    "oneb.net"
   ]
+
+  # Dedicated disposable-email MX server IPs (catches rotating `mail.<domain>` aliases).
+  # Never add shared IPs of general-purpose mail providers.
+  @restricted_mx_ips MapSet.new([
+                       {138, 197, 231, 202},
+                       {142, 132, 166, 12},
+                       {188, 166, 111, 252},
+                       {46, 101, 111, 206},
+                       {116, 202, 9, 167},
+                       {40, 160, 59, 197},
+                       {49, 12, 18, 190},
+                       {87, 98, 164, 155}
+                     ])
+
+  @restricted_txt_exact %{
+    "google-site-verification=XwxtFQRjlzZPYG9xK9AhMY1zdi2c24Zy20JumeRESdg" =>
+      "txt:tmailor_verification"
+  }
+
+  @max_mx_ip_lookups 3
 
   @lookup_opts [timeout: 2_000, retry: 1]
 
@@ -143,27 +169,56 @@ defmodule Comma.Auth.EmailRestriction do
   defp repo_available?, do: Process.whereis(Repo) != nil
 
   defp restricted_mx_domain?(domain) do
-    case matched_restricted_mx_base(domain) do
+    case matched_restricted_mx_reason(domain) do
       nil ->
         false
 
-      base ->
-        persist_domain(domain, "mx:" <> base)
+      reason ->
+        persist_domain(domain, reason)
         true
     end
   end
 
-  defp matched_restricted_mx_base(domain) do
+  defp matched_restricted_mx_reason(domain) do
+    hosts = mx_hosts(domain)
+
+    case Enum.find_value(hosts, &matching_mx_base/1) do
+      nil ->
+        hosts
+        |> Enum.uniq()
+        |> Enum.take(@max_mx_ip_lookups)
+        |> Enum.find_value(&matching_mx_ip_reason/1) ||
+          matching_txt_reason(domain)
+
+      base ->
+        "mx:" <> base
+    end
+  end
+
+  defp mx_hosts(domain) do
     domain
     |> String.to_charlist()
     |> resolver().lookup(:in, :mx, @lookup_opts)
-    |> Enum.find_value(fn
+    |> Enum.flat_map(fn
       {_preference, host} ->
-        host
-        |> to_string()
-        |> String.downcase()
-        |> String.trim_trailing(".")
-        |> matching_mx_base()
+        [host |> to_string() |> String.downcase() |> String.trim_trailing(".")]
+
+      _ ->
+        []
+    end)
+  rescue
+    _ -> []
+  catch
+    _, _ -> []
+  end
+
+  defp matching_mx_ip_reason(host) do
+    host
+    |> String.to_charlist()
+    |> resolver().lookup(:in, :a, @lookup_opts)
+    |> Enum.find_value(fn
+      {a, b, c, d} = ip ->
+        if MapSet.member?(@restricted_mx_ips, ip), do: "mx_ip:#{a}.#{b}.#{c}.#{d}"
 
       _ ->
         nil
@@ -174,21 +229,53 @@ defmodule Comma.Auth.EmailRestriction do
     _, _ -> nil
   end
 
-  defp mx_matches?(domain, matcher) do
+  defp matching_txt_reason(domain) do
     domain
     |> String.to_charlist()
-    |> resolver().lookup(:in, :mx, @lookup_opts)
-    |> Enum.any?(fn
-      {_preference, host} ->
-        host |> to_string() |> String.downcase() |> String.trim_trailing(".") |> matcher.()
-
-      _ ->
-        false
-    end)
+    |> resolver().lookup(:in, :txt, @lookup_opts)
+    |> Enum.find_value(&txt_record_reason/1)
   rescue
-    _ -> false
+    _ -> nil
   catch
-    _, _ -> false
+    _, _ -> nil
+  end
+
+  defp txt_record_reason(chunks) do
+    value =
+      case chunks do
+        list when is_list(list) -> Enum.map_join(list, "", &to_string/1)
+        bin when is_binary(bin) -> bin
+        _ -> ""
+      end
+      |> String.trim()
+
+    cond do
+      reason = Map.get(@restricted_txt_exact, value) ->
+        reason
+
+      String.starts_with?(String.downcase(value), "v=spf1 ") ->
+        spf_fingerprint_reason(String.downcase(value))
+
+      true ->
+        nil
+    end
+  end
+
+  defp spf_fingerprint_reason(spf) do
+    cond do
+      Regex.match?(~r/(^|\s)ip4:1\.1\.1\.1(\/32)?(\s|$)/, spf) ->
+        "txt:spf_dummy_1_1_1_1"
+
+      Regex.match?(~r/(^|\s)ip6:fd[0-9a-f]{2}:/, spf) ->
+        "txt:spf_private_ipv6"
+
+      true ->
+        nil
+    end
+  end
+
+  defp mx_matches?(domain, matcher) do
+    domain |> mx_hosts() |> Enum.any?(matcher)
   end
 
   defp cloudflare_host?(host), do: String.ends_with?(host, @cloudflare_mx_suffix)

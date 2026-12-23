@@ -112,6 +112,7 @@ struct DocFocus {
 /// `changed` on every edit), the Markdown it read as when opened (`baseline`: the file through the editor, so a page
 /// that reads as the file is no edit), the file's version it was opened at, and whether a save is under way.
 pub struct DocEditing {
+  mut passage : Option[PassageTarget]
   file : String
   front : String
   blocks : signals::Ref[Array[comma_app_state::DocBlock]]
@@ -149,6 +150,7 @@ pub fn doc_editing_open(id : String, markdown : String, etag : String, edited~ :
   let (front, blocks) = comma_app_state::document_blocks(markdown)
   let baseline = comma_app_state::document_markdown(front, blocks)
   let e = DocEditing::{
+    passage: None,
     file: id,
     front,
     blocks: signals::ref_new(blocks),
@@ -652,8 +654,8 @@ fn page_field(parent : view::View, e : DocEditing, at : Int, cell : Int, words :
     files?=match document_pictures.v { Some(_) if cell < 0 => Some(fn(fs : Array[(String, Bytes)]) { take_pictures(e, at, fs) }); _ => None },
   )
   let _ = weight
-  if !mono {
-    f.sets(fn(w : String) { doc_inline_sets(w, comma_ui::colors().markdown_text_link) })
+  if !mono || e.passage is Some(_) {
+    f.sets(fn(w : String) { page_field_sets(e, at, cell, w, mono) })
   }
   let _ = field.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
   field.reacts(fn() { field.focus_within() }, fn(on : Bool) -> Unit {
@@ -705,7 +707,7 @@ pub fn doc_inline_sets(words : String, link_ink : Int64) -> Array[ui::WordsSet] 
 
 // (doc_inline_sets with the steps it took: each place looked at or marked once a pass, so a line's steps stay a
 // bounded multiple of its length (the tests hold it so))
-fn doc_inline_scan(words : String, link_ink : Int64) -> (Array[ui::WordsSet], Int) {
+fn doc_inline_scan(words : String, link_ink : Int64, hidden~ : Array[Bool] = []) -> (Array[ui::WordsSet], Int) {
   let mut steps = 0
   let cu = utf16::utf16_units(words)
   let n = cu.length()
@@ -720,6 +722,7 @@ fn doc_inline_scan(words : String, link_ink : Int64) -> (Array[ui::WordsSet], In
   while k + 1 < n {
     steps += 1
     if cu[k] == 0x5C && cu[k + 1] != 0x0A {
+      if hidden.length() > 0 { hidden[k] = true }
       taken[k + 1] = true
       k += 2
     } else {
@@ -737,6 +740,7 @@ fn doc_inline_scan(words : String, link_ink : Int64) -> (Array[ui::WordsSet], In
         open = i
       } else {
         if i > open + 1 {
+          if hidden.length() > 0 { hidden[open] = true; hidden[i] = true }
           for x in open..=i { steps += 1; taken[x] = true }
           for x in (open + 1)..<i { steps += 1; style[x] = style[x] | hostapi::style_mono }
         }
@@ -773,6 +777,7 @@ fn doc_inline_scan(words : String, link_ink : Int64) -> (Array[ui::WordsSet], In
       if end > i + 2 {
         // (a link: its label underlined where it has one, its marks and target nobody's, the `[`s round it no link's)
         for x in (from + 1)..<i { steps += 1; link[x] = true }
+        if hidden.length() > 0 { hidden[from] = true; for j in i..=end { hidden[j] = true } }
         taken[from] = true
         for x in i..=end { steps += 1; taken[x] = true }
         brackets.clear()
@@ -800,6 +805,7 @@ fn doc_inline_scan(words : String, link_ink : Int64) -> (Array[ui::WordsSet], In
         continue
       }
       if at >= 0 && i > at + w {
+        if hidden.length() > 0 { for j in 0..<w { hidden[at + j] = true; hidden[i + j] = true } }
         for x in at..<(at + w) { steps += 1; taken[x] = true }
         for x in i..<(i + w) { steps += 1; taken[x] = true }
         for x in (at + w)..<i {

@@ -100,20 +100,22 @@ defmodule SalixAgent.ToolCallProvenance do
 
       # An `own_work: true` Task belongs to no waiting person: clear person
       # origins and bind `:none` so neither Salix internal turns (`:unnamed`)
-      # nor CMFT turns (signed to whoever wrote last) fail or leak a person's
-      # requester identity onto Router-owned work.
+      # nor CMFT turns fail or leak a person's requester identity onto
+      # Router-owned work.
       task_own_work?(call) ->
         {:ok, context |> nobody(people, :none) |> Map.delete(:reply_origin)}
 
       # A caller that bound the requester itself (the CMFT gateway's signed
       # dispatch token, `SessionToolExecution.bind_requester/3`) decides the
       # person; bound to nobody, the call carries no person's origin.
-      # The token signs only the input its dispatch carried, the newest of the
-      # turn. A Task the call names no person for, while the call answers
-      # several people, would otherwise be created for whoever wrote last and
-      # post its card in their thread: it is refused as in a Router round.
+      # When several people wait in the bound set (`:unnamed`) or across
+      # `_meta` for an unnamed Task, keep `:unnamed` so person-bound tools fail
+      # closed as in a Router round.
       Map.has_key?(context, :requester_source_message_ids) ->
         cond do
+          SalixStore.ActingPerson.get(context) == :unnamed ->
+            {:ok, nobody(context, people, :unnamed)}
+
           value(call, :name) == @task_create and person_bound?(call) and
               distinct_people(people) > 1 ->
             {:ok, nobody(context, people, :unnamed)}
@@ -334,17 +336,32 @@ defmodule SalixAgent.ToolCallProvenance do
           "Put one of this activation's full source_message_id values on the call envelope " <>
           "(call {tool, params, source_message_id}): #{Enum.join(ids, ", ")}."
 
-      {"acting_source_required", ids} when ids != [] ->
-        (unnamed_person_guidance() <>
-           " (acting_source_required) Valid source_message_id values in this activation: #{Enum.join(ids, ", ")}.")
-        |> maybe_append_task_own_work_hint(call, context)
-
-      {"acting_source_required", []} ->
-        (unnamed_person_guidance() <> " (acting_source_required)")
-        |> maybe_append_task_own_work_hint(call, context)
+      {"acting_source_required", ids} ->
+        acting_required_guidance(ids, call, context)
 
       _ ->
         unnamed_person_guidance() <> " (" <> reason <> ")"
+    end
+  end
+
+  defp acting_required_guidance(ids, call, context) do
+    cmft? = Map.has_key?(context, :requester_source_message_ids)
+    task? = to_string(value(call, :name) || "") == @task_create
+
+    if cmft? and not task? do
+      "Several people wait in this turn, so this tool cannot automatically bind one person's credentials or ownership on CMFT (acting_source_required). Run each person's request in a separate single-requester turn."
+    else
+      base =
+        if cmft?,
+          do:
+            "Multiple inputs or requesters wait in this turn. Pass the requester's source_message_id in im_api.internal.task.create params (acting_source_required).",
+          else: unnamed_person_guidance() <> " (acting_source_required)"
+
+      if(ids != [],
+        do: "#{base} Valid source_message_id values in this activation: #{Enum.join(ids, ", ")}.",
+        else: base
+      )
+      |> maybe_append_task_own_work_hint(call, context)
     end
   end
 
@@ -479,11 +496,11 @@ defmodule SalixAgent.ToolCallProvenance do
     end
   end
 
-  # A CMFT Router call's token signs one person, but its batch may also hold
-  # inputs that are no person's (a schedule, with or without an origin),
-  # another person's, or more inputs than `_meta` listed. A Task that names no
-  # source would then be created for the signed person and post its card in
-  # their thread. It must name the person's message or be `own_work: true`.
+  # A CMFT Router call that binds one person may still share its batch with
+  # non-person inputs (such as a schedule, with or without an origin), another
+  # person's input, or more inputs than `_meta` listed. A Task that names no
+  # source would then be created for that person and post its card in their
+  # thread. It must name the person's message or be `own_work: true`.
   defp mixed_unnamed_task?(call, context, origins) do
     Map.has_key?(context, :requester_source_message_ids) and
       value(context, :role) == "router" and

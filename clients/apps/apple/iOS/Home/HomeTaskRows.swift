@@ -32,6 +32,14 @@ struct HomeTaskRows: View {
         }
         ForEach(rows) { task in
             TaskListRow(task: task, pinned: store.pinnedTaskIDs.contains(task.id)) {
+                #if GESTURE_FIXTURE
+                HomePagerProbe.shared.recordOpen(
+                    source: "list",
+                    taskID: task.id,
+                    moving: pager.moving,
+                    arrivals: pager.arrivals
+                )
+                #endif
                 Task { await store.openTask(id: task.id, group: task.groupID) }
             }
             .contextMenu {

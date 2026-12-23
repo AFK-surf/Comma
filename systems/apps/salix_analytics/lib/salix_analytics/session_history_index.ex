@@ -9,8 +9,17 @@ defmodule SalixAnalytics.SessionHistoryIndex do
     {"max_threads", "2"},
     {"do_not_merge_across_partitions_select_final", "1"}
   ]
+  @candidate_read_settings [
+    {"max_threads", "1"},
+    {"max_block_size", "1024"},
+    {"allow_prefetched_read_pool_for_remote_filesystem", "0"},
+    {"do_not_merge_across_partitions_select_final", "1"}
+  ]
   @verify_chunk 16
   @max_verify_rounds 4
+  @search_window_seqs 8_192
+  @summary_window_seqs 32_768
+  @summary_budget_ms 1_500
 
   def transfer(agent, session, documents) do
     rows =
@@ -31,11 +40,18 @@ defmodule SalixAnalytics.SessionHistoryIndex do
 
   # terms is nil for a listing; otherwise a row must contain every term. A
   # search reads original records only: summary facts are its episodes.
-  def search(_agent, _session, _terms, _ceiling, _before_seq, _before_part, limit)
-      when limit <= 0,
-      do: {:ok, []}
-
   def search(agent, session, terms, ceiling, before_seq, before_part, limit) do
+    case search_page(agent, session, terms, ceiling, before_seq, before_part, limit, :infinity) do
+      {:ok, rows, _resume} -> {:ok, rows}
+      error -> error
+    end
+  end
+
+  def search_page(_agent, _session, _terms, _ceiling, _before_seq, _before_part, limit, _budget)
+      when limit <= 0,
+      do: {:ok, [], nil}
+
+  def search_page(agent, session, terms, ceiling, before_seq, before_part, limit, budget_ms) do
     terms = terms || []
 
     predicate =
@@ -51,18 +67,20 @@ defmodule SalixAnalytics.SessionHistoryIndex do
           |> Enum.join(" AND ")
 
     term_params = bind(terms |> Enum.with_index() |> Enum.map(fn {t, i} -> {"term#{i}", t} end))
+    spec = %{extra_prewhere: "", candidate_predicate: predicate, verify_predicate: predicate}
 
-    paged_read(
+    scan_windows(
       agent,
       session,
-      predicate,
+      spec,
       term_params,
-      ceiling,
+      start_high(ceiling, before_seq, before_part),
       before_seq,
       before_part,
       limit,
       [],
-      @max_verify_rounds
+      @search_window_seqs,
+      deadline(budget_ms)
     )
   end
 
@@ -77,24 +95,32 @@ defmodule SalixAnalytics.SessionHistoryIndex do
       |> Enum.with_index()
       |> Enum.map_join(" OR ", fn {_, i} -> "position(text,{term#{i}:String})>0" end)
 
-    predicate = "tool_name={kind:String} AND (#{term_predicate})"
+    spec = %{
+      extra_prewhere: " AND tool_name={kind:String}",
+      candidate_predicate: term_predicate,
+      verify_predicate: "tool_name={kind:String} AND (#{term_predicate})"
+    }
 
     extra_params =
       bind(kind: kind) ++
         bind(terms |> Enum.with_index() |> Enum.map(fn {t, i} -> {"term#{i}", t} end))
 
-    paged_read(
-      agent,
-      session,
-      predicate,
-      extra_params,
-      ceiling,
-      ceiling + 1,
-      0,
-      limit,
-      [],
-      @max_verify_rounds
-    )
+    case scan_windows(
+           agent,
+           session,
+           spec,
+           extra_params,
+           ceiling,
+           ceiling + 1,
+           0,
+           limit,
+           [],
+           @summary_window_seqs,
+           deadline(@summary_budget_ms)
+         ) do
+      {:ok, rows, _resume} -> {:ok, rows}
+      error -> error
+    end
   end
 
   defp fetch(agent, session, first, last) do
@@ -110,17 +136,99 @@ defmodule SalixAnalytics.SessionHistoryIndex do
     )
   end
 
+  defp start_high(ceiling, before_seq, before_part) do
+    before_high = if before_part > 0, do: before_seq, else: before_seq - 1
+    min(ceiling, before_high)
+  end
+
+  defp deadline(:infinity), do: :infinity
+
+  defp deadline(budget_ms) when is_integer(budget_ms) and budget_ms >= 0,
+    do: SystemsClock.monotonic_time(:millisecond) + budget_ms
+
   # Multi-tenant partitions can overlap across many unmerged parts, so running
   # FINAL directly over the whole session forces ReplacingSorted to buffer a
-  # full text granule per part simultaneously. Stage 1 scans candidate primary
-  # keys without FINAL (streaming with bounded threads); stage 2 verifies only
-  # those keys under FINAL with primary-key PREWHERE so non-matching parts never
-  # read `text`.
+  # full text granule per part simultaneously. Each query bounds itself to a
+  # newest-first seq window with single-threaded small blocks and remote
+  # prefetch disabled; stage 1 scans candidate primary keys without FINAL and
+  # stage 2 verifies only those keys under FINAL with primary-key PREWHERE so
+  # non-matching parts never read `text`.
+  defp scan_windows(
+         _agent,
+         _session,
+         _spec,
+         _extra_params,
+         high,
+         _before_seq,
+         _before_part,
+         limit,
+         acc,
+         _window_seqs,
+         _deadline
+       )
+       when high <= 0 or length(acc) >= limit,
+       do: {:ok, Enum.take(acc, limit), nil}
+
+  defp scan_windows(
+         agent,
+         session,
+         spec,
+         extra_params,
+         high,
+         before_seq,
+         before_part,
+         limit,
+         acc,
+         window_seqs,
+         deadline
+       ) do
+    low = max(high - window_seqs, 0)
+
+    with {:ok, acc} <-
+           paged_read(
+             agent,
+             session,
+             spec,
+             extra_params,
+             low,
+             high,
+             before_seq,
+             before_part,
+             limit,
+             acc,
+             @max_verify_rounds
+           ) do
+      cond do
+        length(acc) >= limit or low == 0 ->
+          {:ok, Enum.take(acc, limit), nil}
+
+        deadline != :infinity and SystemsClock.monotonic_time(:millisecond) >= deadline ->
+          {:ok, acc, {low + 1, 0}}
+
+        true ->
+          scan_windows(
+            agent,
+            session,
+            spec,
+            extra_params,
+            low,
+            low + 1,
+            0,
+            limit,
+            acc,
+            window_seqs,
+            deadline
+          )
+      end
+    end
+  end
+
   defp paged_read(
          _agent,
          _session,
-         _predicate,
+         _spec,
          _extra_params,
+         _low,
          _ceiling,
          _before_seq,
          _before_part,
@@ -135,8 +243,9 @@ defmodule SalixAnalytics.SessionHistoryIndex do
   defp paged_read(
          agent,
          session,
-         predicate,
+         spec,
          extra_params,
+         low,
          ceiling,
          before_seq,
          before_part,
@@ -150,8 +259,9 @@ defmodule SalixAnalytics.SessionHistoryIndex do
            candidate_keys(
              agent,
              session,
-             predicate,
+             spec,
              extra_params,
+             low,
              ceiling,
              before_seq,
              before_part,
@@ -163,7 +273,13 @@ defmodule SalixAnalytics.SessionHistoryIndex do
 
         _ ->
           with {:ok, verified} <-
-                 verify_candidates(agent, session, predicate, extra_params, candidates) do
+                 verify_candidates(
+                   agent,
+                   session,
+                   spec.verify_predicate,
+                   extra_params,
+                   candidates
+                 ) do
             acc = acc ++ verified
 
             if length(acc) >= limit or length(candidates) < need do
@@ -174,8 +290,9 @@ defmodule SalixAnalytics.SessionHistoryIndex do
               paged_read(
                 agent,
                 session,
-                predicate,
+                spec,
                 extra_params,
+                low,
                 ceiling,
                 next_before_seq,
                 next_before_part,
@@ -192,8 +309,9 @@ defmodule SalixAnalytics.SessionHistoryIndex do
   defp candidate_keys(
          agent,
          session,
-         predicate,
+         spec,
          extra_params,
+         low,
          ceiling,
          before_seq,
          before_part,
@@ -202,18 +320,19 @@ defmodule SalixAnalytics.SessionHistoryIndex do
     sql = """
     SELECT seq,part FROM #{table()}
     PREWHERE agent_id={agent:String} AND session_id={session:String}
-      AND seq<={ceiling:UInt64} AND (seq,part)<({before:UInt64},{part:UInt32})
-    WHERE #{predicate}
+      AND seq>{low:UInt64} AND seq<={ceiling:UInt64}
+      AND (seq,part)<({before:UInt64},{part:UInt32})#{spec.extra_prewhere}
+    WHERE #{spec.candidate_predicate}
     GROUP BY seq,part
     ORDER BY seq DESC,part DESC LIMIT {limit:UInt32} FORMAT JSONEachRow
     """
 
     query_params =
       params(agent, session) ++
-        bind(ceiling: ceiling, before: before_seq, part: before_part, limit: limit) ++
+        bind(low: low, ceiling: ceiling, before: before_seq, part: before_part, limit: limit) ++
         extra_params
 
-    with {:ok, body} <- request(sql, query_params, @read_settings, @search_finch) do
+    with {:ok, body} <- request(sql, query_params, @candidate_read_settings, @search_finch) do
       keys =
         body
         |> String.split("\n", trim: true)
@@ -252,15 +371,15 @@ defmodule SalixAnalytics.SessionHistoryIndex do
 
       query_params = params(agent, session) ++ bind(limit: length(chunk)) ++ extra_params
 
-      case read_rows(sql, query_params, @search_finch) do
+      case read_rows(sql, query_params, @search_finch, @candidate_read_settings) do
         {:ok, rows} -> {:cont, {:ok, acc ++ rows}}
         error -> {:halt, error}
       end
     end)
   end
 
-  defp read_rows(sql, params, finch) do
-    with {:ok, body} <- request(sql, params, @read_settings, finch) do
+  defp read_rows(sql, params, finch, settings \\ @read_settings) do
+    with {:ok, body} <- request(sql, params, settings, finch) do
       rows = body |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
       {:ok, Enum.map(rows, &Map.update!(&1, "label", fn label -> Jason.decode!(label) end))}
     end

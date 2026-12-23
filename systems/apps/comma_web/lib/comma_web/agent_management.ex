@@ -110,6 +110,8 @@ defmodule CommaWeb.AgentManagement do
 
   # Route Team catalog choices through platform credentials after policy
   # checks. The stored choice and its display keep the catalog model.
+  # Team catalog choices run on org-credit-funded platform keys, so
+  # `allow_paid` (which only gates tenant API keys) is intentionally dropped here.
   defp execution_choice(%{"kind" => "catalog"} = choice, %{purpose: :execution}) do
     if SalixAgent.ModelChoice.platform?(choice) do
       choice
@@ -168,7 +170,7 @@ defmodule CommaWeb.AgentManagement do
 
   defp task_choice(%{"kind" => "team"} = workspace, %{"kind" => "catalog"} = choice) do
     with {:ok, choice} <-
-           if(Map.keys(choice) -- ~w(kind model reasoning_effort) == [],
+           if(Map.keys(choice) -- ~w(kind model reasoning_effort allow_paid) == [],
              do: TeamModelPolicy.task_choice(workspace["org_model_policy"], choice),
              else: {:ok, choice}
            ),

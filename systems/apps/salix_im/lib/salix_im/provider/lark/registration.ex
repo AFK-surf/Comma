@@ -256,7 +256,10 @@ defmodule SalixIM.Provider.Lark.Registration do
   defp post(domain, form) do
     url = SystemsRuntime.get_env(:salix_im, :lark_registration_base_urls, @accounts)[domain]
 
-    case Req.post(url <> @endpoint, form: form, retry: false, receive_timeout: 15_000) do
+    case Req.post(
+           url <> @endpoint,
+           [form: form, retry: false] ++ SalixStore.OAuth.Adapters.LarkSuite.auth_timeouts()
+         ) do
       # Throttled, with or without a JSON body: ask again later.
       {:ok, %{status: 429}} ->
         {:error, :throttled}

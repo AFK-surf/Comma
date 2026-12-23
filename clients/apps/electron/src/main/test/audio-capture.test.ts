@@ -18,9 +18,11 @@ import type {
   NativeAudioCapture,
   NativeAudioTapInput,
 } from "../modules/audio-capture/native-audio";
-import type {
-  MicrophoneCapture,
-  MicrophoneStartInput,
+import {
+  MicrophoneRestartError,
+  MicrophoneStartAbortedError,
+  type MicrophoneCapture,
+  type MicrophoneStartInput,
 } from "../modules/audio-capture/microphone";
 import {
   MainNativeSessionAdmissionGuard,
@@ -976,6 +978,360 @@ describe("AudioCaptureService pause and resume", () => {
     });
   });
 
+  it("skips starting the microphone when Stop arrives while system WavSink is opening", async () => {
+    const microphone = new FakeMicrophone();
+    const startSpy = vi.spyOn(microphone, "start");
+    const { admitted, native, recordingsDir, service } = createService({ microphone });
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const originalOpen = WavSink.open.bind(WavSink);
+    const openSpy = vi.spyOn(WavSink, "open").mockImplementationOnce(async (input) => {
+      entered.resolve();
+      await gate.promise;
+      return originalOpen(input);
+    });
+
+    const starting = service.start({ microphone: true, source: { kind: "system" } });
+    await entered.promise;
+    native.taps[0]?.emit(new Float32Array(48 * 2).fill(0.5));
+    const stopping = admitted.stop();
+    gate.resolve();
+
+    const [state, result] = await Promise.all([starting, stopping]);
+    openSpy.mockRestore();
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(result.status).toBe("ready");
+    expect(state.microphone).toBe("off");
+    expect((await driveStoreCopy(recordingsDir)).byteLength).toBeGreaterThan(44);
+  });
+
+  it("skips starting the microphone when Stop arrives while microphone WavSink is opening", async () => {
+    const microphone = new FakeMicrophone();
+    const startSpy = vi.spyOn(microphone, "start");
+    const { admitted, native, recordingsDir, service } = createService({ microphone });
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const originalOpen = WavSink.open.bind(WavSink);
+    let openCalls = 0;
+    const openSpy = vi.spyOn(WavSink, "open").mockImplementation(async (input) => {
+      openCalls += 1;
+      if (openCalls === 2) {
+        entered.resolve();
+        await gate.promise;
+      }
+      return originalOpen(input);
+    });
+
+    const starting = service.start({ microphone: true, source: { kind: "system" } });
+    await entered.promise;
+    native.taps[0]?.emit(new Float32Array(48 * 2).fill(0.5));
+    const stopping = admitted.stop();
+    gate.resolve();
+
+    const [state, result] = await Promise.all([starting, stopping]);
+    openSpy.mockRestore();
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(result.status).toBe("ready");
+    expect(state.microphone).toBe("off");
+    expect((await driveStoreCopy(recordingsDir)).byteLength).toBeGreaterThan(44);
+  });
+
+  it("recovers across VPIO silence and cross-pause AudioQueue dropouts without injecting pause time", async () => {
+    let monoNowMs = 1_000;
+    const timers: Array<{ at: number; run: () => void; cancelled: boolean }> = [];
+    const clock: MainClock = {
+      now: () => 1_700_000_000_000 + monoNowMs,
+      monotonicNowMs: () => monoNowMs,
+      setTimer: (ms, run) => {
+        const entry = { at: monoNowMs + ms, run, cancelled: false };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    };
+    const advanceMono = async (ms: number) => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      monoNowMs += ms;
+      for (const entry of timers) {
+        if (!entry.cancelled && entry.at <= monoNowMs) {
+          entry.cancelled = true;
+          entry.run();
+        }
+      }
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    const microphone = new FakeMicrophone();
+    const { admitted, native, recordingsDir, service } = createService({
+      clock,
+      microphone,
+    });
+    await service.start({ microphone: true, source: { kind: "system" } });
+
+    // 0..20 ms: both active (pulse 1 = 0.2).
+    native.taps[0]?.emit(new Float32Array(48 * 20 * 2).fill(0));
+    microphone.emit(new Float32Array(48 * 20).fill(0.2));
+
+    // Dropout 1: 180 ms while VPIO silence triggers direct respawn.
+    native.taps[0]?.emit(new Float32Array(48 * 180 * 2).fill(0));
+    microphone.failActive(
+      new MicrophoneRestartError("direct", "Voice processing produced silence.")
+    );
+    await advanceMono(0);
+    expect(microphone.sessions).toHaveLength(2);
+    expect(microphone.sessions[1]?.forceDirect).toBe(true);
+    native.taps[0]?.emit(new Float32Array(48 * 20 * 2).fill(0));
+    microphone.emit(new Float32Array(48 * 20).fill(0.4));
+
+    // Pause for 2 s while a second dropout (AudioQueue stop) happens during pause.
+    await service.pause();
+    native.taps[0]?.emit(new Float32Array(48 * 2000 * 2).fill(0));
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(300);
+    expect(microphone.sessions).toHaveLength(3);
+    await service.resume();
+
+    // After resume, 100 ms of active recording passes before mic delivers pulse 3.
+    native.taps[0]?.emit(new Float32Array(48 * 100 * 2).fill(0));
+    microphone.emit(new Float32Array(48 * 100).fill(0));
+    native.taps[0]?.emit(new Float32Array(48 * 20 * 2).fill(0));
+    microphone.emit(new Float32Array(48 * 20).fill(0.6));
+
+    const result = await admitted.stop();
+    expect(result.status).toBe("ready");
+
+    // Total recorded time = 340 ms -> 5,440 samples at 16 kHz (0 pause drift).
+    const wav = await driveStoreCopy(recordingsDir);
+    expect((wav.byteLength - 44) / 2).toBe(5440);
+    const sampleAt = (idx: number) => wav.readInt16LE(44 + idx * 2) / 0x8000;
+    expect(sampleAt(10)).toBeCloseTo(0.1, 2);
+    expect(sampleAt(1600)).toBeCloseTo(0, 3);
+    expect(sampleAt(3190)).toBeCloseTo(0, 3);
+    expect(sampleAt(3360)).toBeCloseTo(0.2, 2);
+    expect(sampleAt(5110)).toBeCloseTo(0, 3);
+    expect(sampleAt(5280)).toBeCloseTo(0.3, 2);
+  });
+
+  it("bounds rapid AudioQueue recoveries, resets budget after sustained streaming, and lets manual selection preempt recovery", async () => {
+    let monoNowMs = 1_000;
+    const timers: Array<{ at: number; run: () => void; cancelled: boolean }> = [];
+    const clock: MainClock = {
+      now: () => 1_700_000_000_000 + monoNowMs,
+      monotonicNowMs: () => monoNowMs,
+      setTimer: (ms, run) => {
+        const entry = { at: monoNowMs + ms, run, cancelled: false };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    };
+    const advanceMono = async (ms: number) => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      monoNowMs += ms;
+      for (const entry of timers) {
+        if (!entry.cancelled && entry.at <= monoNowMs) {
+          entry.cancelled = true;
+          entry.run();
+        }
+      }
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    const microphone = new FakeMicrophone();
+    const { admitted, service } = createService({ clock, microphone });
+    await service.start({ microphone: true, source: { kind: "system" } });
+
+    // Rapid failure 1 -> attempt 1
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(250);
+    expect(microphone.sessions).toHaveLength(2);
+    expect((await service.state()).microphone).toBe("on");
+
+    // Rapid failure 2 -> attempt 2
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(250);
+    expect(microphone.sessions).toHaveLength(3);
+    expect((await service.state()).microphone).toBe("on");
+
+    // Rapid failure 3 (within < 5s) -> exhausted, marks unavailable (never loops forever)
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(250);
+    expect(microphone.sessions).toHaveLength(3);
+    expect((await service.state()).microphone).toBe("unavailable");
+
+    // Manual select resets budget; 5s with ZERO PCM frames must NOT reset the budget.
+    await admitted.selectMicrophone("built-in");
+    expect(microphone.sessions).toHaveLength(4);
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(250);
+    expect(microphone.sessions).toHaveLength(5);
+    await advanceMono(5_000); // no PCM frames delivered!
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(250);
+    expect(microphone.sessions).toHaveLength(6);
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(250);
+    expect(microphone.sessions).toHaveLength(6);
+    expect((await service.state()).microphone).toBe("unavailable");
+
+    // Sustained real PCM streaming spanning >= 5s resets the recovery budget.
+    await admitted.selectMicrophone("built-in");
+    expect(microphone.sessions).toHaveLength(7);
+    microphone.emit(new Float32Array(48 * 20).fill(0.1));
+    await advanceMono(5_000);
+    microphone.emit(new Float32Array(48 * 20).fill(0.1));
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(250);
+    expect(microphone.sessions).toHaveLength(8);
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    await advanceMono(250);
+    expect(microphone.sessions).toHaveLength(9);
+    expect((await service.state()).microphone).toBe("on");
+
+    // Background recovery keeps microphoneChanging=false so recorder UI menus remain enabled,
+    // and manual selectMicrophone preempts the in-flight recovery immediately.
+    microphone.emit(new Float32Array(48 * 20).fill(0.1));
+    await advanceMono(5_000);
+    microphone.emit(new Float32Array(48 * 20).fill(0.1));
+    microphone.failActive(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect((await service.state()).microphoneChanging).toBe(false);
+    await admitted.selectMicrophone("usb-mic");
+    expect(microphone.sessions.at(-1)?.deviceId).toBe("usb-mic");
+    expect((await service.state()).microphone).toBe("on");
+    expect((await service.state()).microphoneChanging).toBe(false);
+
+    await service.cancel();
+  });
+
+  it("does not infinitely reset recovery budget when subsequent helpers fail before start resolves", async () => {
+    let monoNowMs = 1_000;
+    const timers: Array<{ at: number; run: () => void; cancelled: boolean }> = [];
+    const clock: MainClock = {
+      now: () => 1_700_000_000_000 + monoNowMs,
+      monotonicNowMs: () => monoNowMs,
+      setTimer: (ms, run) => {
+        const entry = { at: monoNowMs + ms, run, cancelled: false };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    };
+    const advanceMono = async (ms: number) => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      monoNowMs += ms;
+      for (const entry of timers) {
+        if (!entry.cancelled && entry.at <= monoNowMs) {
+          entry.cancelled = true;
+          entry.run();
+        }
+      }
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    let startCount = 0;
+    let firstOnError: ((error: Error) => void) | undefined;
+    let firstOnFrames: ((frames: Float32Array) => void) | undefined;
+    const microphone: MicrophoneCapture = {
+      available: () => true,
+      devices: async () => ({ devices: [] }),
+      start: async (input) => {
+        startCount += 1;
+        if (startCount === 1) {
+          firstOnError = input.onError;
+          firstOnFrames = input.onFrames;
+          return { stop: async () => {} };
+        }
+        // Simulate ready + error(audio_queue_stopped) arriving in the same stderr chunk
+        // before the `await microphone.start(...)` continuation runs.
+        input.onError(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+        return { stop: async () => {} };
+      },
+    };
+
+    const { service } = createService({ clock, microphone });
+    await service.start({ microphone: true, source: { kind: "system" } });
+
+    // Gen 1 streams steadily for 6 seconds, then fails with reopen.
+    firstOnFrames?.(new Float32Array(48 * 20).fill(0.1));
+    await advanceMono(6_000);
+    firstOnFrames?.(new Float32Array(48 * 20).fill(0.1));
+    firstOnError?.(new MicrophoneRestartError("reopen", "audio_queue_stopped"));
+
+    // Advance repeatedly: Gen 2 and Gen 3 both fail immediately before start resolves.
+    // Recovery MUST stop after 2 retries (3 generations total), never resetting from Gen 1's clock.
+    for (let i = 0; i < 6; i += 1) {
+      await advanceMono(500);
+    }
+    expect(startCount).toBe(3);
+    expect((await service.state()).microphone).toBe("unavailable");
+    expect(timers.some((entry) => !entry.cancelled)).toBe(false);
+
+    await service.cancel();
+  });
+
+  it("aborts a stuck microphone startup immediately on cancel and stop", async () => {
+    const microphone = new FakeMicrophone();
+    const { admitted, native, recordingsDir, service } = createService({ microphone });
+
+    let abortedOnCancel = false;
+    const cancelRequested = Promise.withResolvers<void>();
+    vi.spyOn(microphone, "start").mockImplementationOnce((input) => {
+      cancelRequested.resolve();
+      return new Promise((_resolve, reject) => {
+        input.signal?.addEventListener(
+          "abort",
+          () => {
+            abortedOnCancel = true;
+            reject(new MicrophoneStartAbortedError());
+          },
+          { once: true }
+        );
+      });
+    });
+
+    const startingCancel = service.start({
+      microphone: true,
+      source: { kind: "system" },
+    });
+    await cancelRequested.promise;
+    const cancelState = await service.cancel();
+    await startingCancel;
+    expect(abortedOnCancel).toBe(true);
+    expect(cancelState.status).toBe("idle");
+
+    let abortedOnStop = false;
+    const stopRequested = Promise.withResolvers<void>();
+    vi.spyOn(microphone, "start").mockImplementationOnce((input) => {
+      stopRequested.resolve();
+      return new Promise((_resolve, reject) => {
+        input.signal?.addEventListener(
+          "abort",
+          () => {
+            abortedOnStop = true;
+            reject(new MicrophoneStartAbortedError());
+          },
+          { once: true }
+        );
+      });
+    });
+
+    const startingStop = service.start({
+      microphone: true,
+      source: { kind: "system" },
+    });
+    await stopRequested.promise;
+    native.taps[1]?.emit(new Float32Array(48 * 2).fill(0.5));
+    const stopResult = await admitted.stop();
+    await startingStop;
+    expect(abortedOnStop).toBe(true);
+    expect(stopResult.status).toBe("ready");
+    expect((await driveStoreCopy(recordingsDir)).byteLength).toBeGreaterThan(44);
+  });
+
   it("keeps a microphone unavailable when its helper fails immediately after readiness", async () => {
     const microphone = new FakeMicrophone();
     const { admitted, service } = createService({ microphone });
@@ -1036,6 +1392,9 @@ class FakeMicrophone implements MicrophoneCapture {
   }
   emit(frames: Float32Array) {
     this.sessions.at(-1)?.onFrames(frames);
+  }
+  failActive(error: Error) {
+    this.sessions.at(-1)?.onError(error);
   }
 }
 

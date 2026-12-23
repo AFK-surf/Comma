@@ -6,7 +6,7 @@
 let ss_at : Int64 = 1796607965000L
 
 fn ss_note(key : String, note : String, device : String, screen : String, name~ : String = "", at_ms~ : Int64 = ss_at) -> DraftScreenNote {
-  DraftScreenNote::{ thread: "c-1", key, note, device, screen, name, at_ms, element: None }
+  DraftScreenNote::{ log_key: "", thread: "c-1", key, note, device, screen, name, at_ms, element: None }
 }
 
 test "screen share: the link escaped as encodeURIComponent escapes, the line's label cleaned, the picture named by the time" {

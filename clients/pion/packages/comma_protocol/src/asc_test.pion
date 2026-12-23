@@ -20,3 +20,80 @@ test "ASC summary refuses unknown view and tone, and a partial connect target ca
   let answer = jobj([("status", jstr("task_started")), ("group_id", jstr("g"))])
   debug_assert(decode_asc_connect(answer) is Ok(AscConnectResult::Connected), "no conversation")
 }
+
+test "ASC detail requires both IAP arrays, separates subscriptions and rejects malformed products" {
+  for raw in ["{}", "{\"subscription_groups\":[]}", "{\"subscription_groups\":[],\"in_app_purchases\":{}}",
+    "{\"subscription_groups\":[{}],\"in_app_purchases\":[]}", "{\"subscription_groups\":[],\"in_app_purchases\":[{\"id\":1}]}"] {
+    debug_assert(parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "iap", "a") is Err(_), "invalid IAP " + raw)
+  }
+  let raw = "{\"subscription_groups\":[{\"subscriptions\":[]},{\"reference_name\":\"Plus\",\"subscriptions\":[{\"id\":\"s\",\"subscription_period\":\"ONE_MONTH\",\"product_id\":\"com.example.month\"}]}],\"in_app_purchases\":[{\"id\":\"p\",\"in_app_purchase_type\":\"CONSUMABLE\"}]}"
+  guard parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "iap", "a") is Ok(AscDetail::Purchases(groups)) else { panic("valid IAP") }
+  debug_assert(groups.length() == 2 && groups[0].title == "Plus" && groups[0].products[0].kind == "ONE_MONTH" &&
+    groups[0].products[0].product_id == "com.example.month" && !groups[1].subscriptions && groups[1].products[0].kind == "CONSUMABLE", "group order")
+}
+
+test "ASC info distinguishes missing listing from empty page and checks app identity" {
+  let raw = "{\"app_id\":\"a\",\"app_infos\":[],\"availability\":{\"available_in_new_territories\":true,\"available_territory_count\":42,\"total_territory_count\":80},\"price_schedule\":{\"base_territory\":\"USA\",\"manual_price_count\":3}}"
+  guard parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "app-info", "a") is Ok(AscDetail::Info(info)) else { panic("valid info") }
+  debug_assert(info.listing is None && info.availability == Some((42, 80, true)) && info.pricing == Some(("USA", 3)), "coverage and pricing")
+  debug_assert(decode_asc_detail(v, "app-info", "b") is Err(_), "wrong app")
+}
+
+test "ASC sales reads integer and fractional proceeds, missing vendor, and no invented days" {
+  let raw = "{\"vendor_available\":true,\"daily_series\":[{\"date\":\"2026-11-01\",\"units\":5,\"proceeds_by_currency\":{\"USD\":1.5,\"JPY\":120}}],\"units_by_country\":{\"US\":5,\"JP\":0}}"
+  guard parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "sales-reports", "a") is Ok(AscDetail::Sales(vendor, days, countries)) else { panic("sales") }
+  debug_assert(vendor && days.length() == 1 && days[0].proceeds.contains(("USD", 1.5)) && days[0].proceeds.contains(("JPY", 120.0)) && countries == [("US", 5)], "sales totals")
+  debug_assert(parse_body("{\"vendor_available\":false}".to_bytes()) is Some(j) && decode_asc_detail(j, "sales-reports", "a") is Ok(AscDetail::Sales(false, _, _)), "no vendor")
+}
+
+test "ASC app clips decodes experiences, localizations, header URL and rejects bad app or shape" {
+  let base = "/v1/comma/workspaces/w%2F1/plugins/app-store-connect/"
+  debug_assert(asc_xc_build_path("w/1", "b/1", "a+1") == base + "xcode-cloud/builds/b%2F1?app_id=a%2B1", "encoded build path")
+  for raw in ["{}", "{\"app_clips\":[{}]}", "{\"app_clips\":[{\"id\":\"c\",\"default_experiences\":[{\"id\":\"e\"}]}]}"] {
+    debug_assert(parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "app-clips", "a") is Err(_), "invalid clip " + raw)
+  }
+  let raw = "{\"app_id\":\"a\",\"app_clips\":[{\"id\":\"c1\",\"bundle_id\":\"org.example.clip\",\"default_experiences\":[{\"id\":\"e1\",\"action\":\"VIEW\",\"header_image_url\":\"https://example.org/h.png\",\"localizations\":[{\"id\":\"l1\",\"locale\":\"en-US\",\"subtitle\":\"Order fast\"},{\"id\":\"l2\",\"locale\":null,\"subtitle\":null}]}]}]}"
+  guard parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "app-clips", "a") is Ok(AscDetail::AppClips(clips)) else { panic("valid clips") }
+  debug_assert(clips.length() == 1 && clips[0].bundle_id == "org.example.clip", "clip bundle")
+  let exp = clips[0].default_experiences[0]
+  debug_assert(exp.action == "VIEW" && exp.header_image_url == "https://example.org/h.png" && exp.localizations.length() == 2, "exp fields")
+  debug_assert(exp.localizations[0].subtitle == "Order fast" && exp.localizations[1].locale == "" && exp.localizations[1].subtitle == "", "nullable locs")
+  debug_assert(decode_asc_detail(v, "app-clips", "b") is Err(_), "wrong app")
+}
+
+test "ASC xcode cloud decodes unconfigured, full runs, git refs and build failure details" {
+  debug_assert(parse_body("{\"configured\":false}".to_bytes()) is Some(j) && decode_asc_detail(j, "xcode-cloud", "a") is Ok(AscDetail::XcodeCloud(xc)) && !xc.configured && xc.workflows.is_empty(), "unconfigured")
+  let raw = "{\"app_id\":\"a\",\"configured\":true,\"ci_product_name\":\"Orchard iOS\",\"workflows\":[{\"id\":\"wf1\",\"name\":\"Release\",\"description\":\"Ship TestFlight\",\"is_enabled\":true,\"clean\":true}],\"build_runs\":[{\"id\":\"r1\",\"number\":42,\"execution_progress\":\"COMPLETE\",\"completion_status\":\"FAILED\",\"workflow_id\":\"wf1\",\"workflow_name\":\"Release\",\"git_reference\":\"main\",\"git_reference_kind\":\"BRANCH\",\"created_date\":\"2026-12-20T10:00:00Z\",\"started_date\":\"2026-12-20T10:01:00Z\",\"finished_date\":\"2026-12-20T10:08:00Z\",\"issue_counts\":{\"errors\":1,\"testFailures\":2,\"warnings\":3,\"analyzerWarnings\":0},\"source_commit\":{\"sha\":\"abcdef123456\",\"message\":\"Fix build\\nBody\",\"author\":\"Lin\",\"html_url\":\"https://example.org/c/1\"}},{\"id\":\"r2\",\"number\":null,\"execution_progress\":\"PENDING\",\"completion_status\":null,\"workflow_id\":null,\"workflow_name\":null,\"issue_counts\":null,\"source_commit\":null}],\"git_references\":[{\"id\":\"g1\",\"name\":\"main\",\"kind\":\"BRANCH\"},{\"id\":\"g2\",\"name\":null,\"kind\":\"TAG\"},{\"id\":\"g3\",\"name\":\"v1.0\",\"kind\":\"TAG\"}]}"
+  guard parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "xcode-cloud", "a") is Ok(AscDetail::XcodeCloud(xc)) else { panic("valid xc") }
+  debug_assert(xc.configured && xc.product_name == "Orchard iOS" && xc.workflows.length() == 1 && xc.workflows[0].clean && xc.git_references.length() == 2, "product workflows refs")
+  let r1 = xc.build_runs[0]
+  debug_assert(r1.number == Some(42) && r1.issue_counts.errors == 1 && r1.issue_counts.test_failures == 2 && r1.issue_counts.warnings == 3, "counts")
+  guard r1.source_commit is Some(cm) else { panic("commit") }
+  debug_assert(cm.sha == "abcdef123456" && cm.author == "Lin" && xc.build_runs[1].number is None && xc.build_runs[1].source_commit is None, "commits")
+  debug_assert(decode_asc_detail(v, "xcode-cloud", "b") is Err(_), "wrong app")
+  let b_raw = "{\"build_run\":{\"id\":\"r1\"},\"actions\":[{\"id\":\"a1\",\"name\":\"Test iOS\",\"action_type\":\"TEST\",\"completion_status\":\"FAILED\",\"issues\":[{\"id\":\"i1\",\"issue_type\":\"ERROR\",\"message\":\"Boom\",\"file_path\":\"App/Main.swift\",\"line_number\":12}],\"test_results\":[{\"id\":\"t1\",\"class_name\":\"AuthTests\",\"name\":\"testLogin\",\"status\":\"FAILURE\",\"message\":\"Mismatch\",\"file_path\":\"Tests/AuthTests.swift\",\"line_number\":44}]}]}"
+  guard parse_body(b_raw.to_bytes()) is Some(bv) && decode_asc_xc_build(bv, "r1") is Ok(b) else { panic("valid build") }
+  debug_assert(b.build_run_id == "r1" && b.actions.length() == 1 && b.actions[0].issues[0].line_number == Some(12) && b.actions[0].test_results[0].name == "testLogin", "build detail")
+  debug_assert(decode_asc_xc_build(bv, "other") is Err(_), "wrong build id")
+  debug_assert(parse_body("{}".to_bytes()) is Some(empty) && decode_asc_xc_build(empty, "r1") is Err(_), "empty build rejected")
+}
+
+test "ASC app review decodes submissions, review detail, nullable fields and rejects malformed payloads" {
+  for raw in ["{}", "{\"submissions\":{}}", "{\"submissions\":[{}]}",
+    "{\"submissions\":[{\"id\":\"s1\",\"app_store_version\":{}}]}",
+    "{\"submissions\":[{\"id\":\"s1\",\"items\":[{}]}]}",
+    "{\"submissions\":[],\"review_detail\":{}}"] {
+    debug_assert(parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "app-review", "a") is Err(_), "invalid review " + raw)
+  }
+  let raw = "{\"app_id\":\"a\",\"submissions\":[{\"id\":\"s1\",\"platform\":\"IOS\",\"state\":\"UNRESOLVED_ISSUES\",\"submitted_date\":null,\"unresolved_issues\":null,\"app_store_version\":{\"id\":\"v1\",\"version_string\":\"2.4.0\",\"app_store_state\":\"REJECTED\"},\"items\":[{\"id\":\"i1\",\"state\":\"REJECTED\",\"item_type\":\"appStoreVersion\",\"target_id\":\"v1\"},{\"id\":\"i2\",\"state\":\"READY_FOR_REVIEW\",\"item_type\":\"inAppPurchase\",\"target_id\":null}]},{\"id\":\"s2\",\"platform\":\"IOS\",\"state\":\"COMPLETE\",\"submitted_date\":\"2026-12-10T08:00:00Z\",\"unresolved_issues\":false,\"app_store_version\":null,\"items\":null}],\"review_detail\":{\"id\":\"d1\",\"version_id\":\"v1\",\"contact_first_name\":\"Lin\",\"contact_last_name\":null,\"contact_phone\":\"+1 415 555 0100\",\"contact_email\":\"lin@example.com\",\"demo_account_required\":true,\"demo_account_name\":null,\"has_demo_password\":false,\"notes\":\"Test notes\"}}"
+  guard parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "app-review", "a") is Ok(AscDetail::AppReview(rev)) else { panic("valid review") }
+  debug_assert(rev.app_id == "a" && rev.submissions.length() == 2, "review count")
+  let s1 = rev.submissions[0]
+  debug_assert(s1.id == "s1" && s1.submitted_date == "" && s1.unresolved_issues && s1.items.length() == 2, "s1 fields")
+  guard s1.app_store_version is Some(ver) else { panic("s1 version") }
+  debug_assert(ver.version_string == "2.4.0" && ver.app_store_state == "REJECTED" && s1.items[1].target_id == "", "version and item")
+  debug_assert(rev.submissions[1].app_store_version is None && rev.submissions[1].items.is_empty(), "nullable sub fields")
+  guard rev.review_detail is Some(d) else { panic("detail") }
+  debug_assert(d.id == "d1" && d.contact_first_name == "Lin" && d.contact_last_name == "" && d.demo_account_required && !d.has_demo_password && d.notes == "Test notes", "detail fields")
+  debug_assert(decode_asc_detail(v, "app-review", "b") is Err(_), "wrong app")
+}

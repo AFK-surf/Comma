@@ -549,7 +549,9 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   const quickChatOnWindows = detectAppKeybindingPlatform() === "windows";
   const proactivitySupported = electronRuntime && !quickChatOnWindows;
   const quickControlEngine = clientSettings.settings.quickControlComputerEngine;
-  const skydiveAuth = useSkydiveAuth({ enabled: quickControlEngine === "skydive" });
+  const skydiveAuth = useSkydiveAuth({
+    enabled: clientSettings.ready && quickControlEngine === "skydive",
+  });
   // Settings › Debug › Quick Control Computer: the switch, what drives it, and Skydive's own ChatGPT sign-in and Dry
   // Run. Comma Live Control runs on macOS alone; on Windows Skydive is the one engine there is.
   function quickControlShortcutItem(id: string, title: string): SettingsPanelItem {

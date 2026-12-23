@@ -190,8 +190,11 @@ fn code_runs(runs : Array[text::Run], codes : Array[comma_app_state::MessageCode
 }
 
 // How far lower than digits alone the words of `runs`, set as `set`, stand on their line: words with Chinese in them are
-// set by the taller of its font and Inter.
+// set by the taller of its font and Inter (as a browser sets lines, on Inter's baseline: no lower).
 fn digits_drop(runs : Array[text::Run], set : view::WordsLook) -> Double {
+  if ui::web_lines_on() {
+    return 0.0
+  }
   for r in runs {
     let mut i = 0
     while i < r.text.length() {
@@ -201,7 +204,10 @@ fn digits_drop(runs : Array[text::Run], set : view::WordsLook) -> Double {
         let m = FixedArray::make(6, -1.0)
         hostapi::font_metrics(set.size, set.weight, 0, m)
         let more = fn(a : Double, b : Double) { (if a > b { a } else { b }) / set.size }
-        return ui::line_baseline(set.line, size=set.size, weight=set.weight, em=(more(m[0], m[3]), more(m[1], m[4]))) - ui::line_baseline(set.line, size=set.size, weight=set.weight)
+        // (as the words are made: they are made again with their message)
+        return signals::untracked(fn() {
+          ui::line_baseline(set.line, size=set.size, weight=set.weight, em=(more(m[0], m[3]), more(m[1], m[4]))) - ui::line_baseline(set.line, size=set.size, weight=set.weight)
+        })
       }
     }
   }

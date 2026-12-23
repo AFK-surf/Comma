@@ -4,6 +4,7 @@ import "comma_app_state"
 import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
+import "hostapi"
 import "text"
 import "ui"
 import "utf16"
@@ -387,4 +388,48 @@ test "codes: in a table a code is on its one line, copies, and its link tells of
   debug_assert(t.clipboard() == "482910" && vct_used(fx, "copied") == 1 && vct_used(fx, "link_opened") == 1, "\{vct_used(fx, "copied")} and \{vct_used(fx, "link_opened")} told")
   ui::set_pointing(None)
   t.dispose()
+}
+
+// (Inter's and PingFang SC's ascents and descents, as macOS says them)
+fn vct_metrics() -> Unit {
+  let fill = fn(size : Double, out : FixedArray[Double], han : Bool) -> Unit {
+    out[0] = size * 0.96875
+    out[1] = size * 0.2415
+    out[2] = size * 1.21
+    out[3] = if han { size * 1.06 } else { -1.0 }
+    out[4] = if han { size * 0.34 } else { -1.0 }
+  }
+  let h = hostapi::host()
+  h.font_metrics = fn(size, _weight, _style, out) { fill(size, out, true) }
+  h.font_metrics_base = Some(fn(size, _weight, _style, out) { fill(size, out, false) })
+}
+
+test "codes: the digits stand on the baseline of the words round them, English and Chinese, lines set either way" {
+  let was = ui::web_lines_on()
+  let dark = comma_ui::dark_override()
+  for web in [false, true] {
+    for words in ["Code 482910 for you.", "验证码 482910 请勿转发"] {
+      comma_ui::set_dark(Some(false))
+      let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+      let t = ui::Tester::tree(fn(root : view::View) {
+        ui::set_web_lines(web)
+        let _ = root.padding(view::Live::Is((40.0, 40.0, 40.0, 40.0)))
+        let _ = message_node(root, vct_reply(words, [vct_code("482910", "482910")]), [], model=m)
+      }, w=640.0, h=400.0, scale=2.0, theme=comma_ui::ui_theme, platform=0, begun=vct_metrics)
+      t.run_for(300.0)
+      let mut digits : Option[Double] = None
+      let mut round : Option[Double] = None
+      for r in t.text_runs() {
+        if r.text == "482" { digits = Some(r.base) }
+        if r.text.contains("Code") || r.text.contains("验证码") { round = Some(r.base) }
+      }
+      match (digits, round) {
+        (Some(a), Some(b)) => debug_assert((a - b).abs() <= 0.26, "\{words} web=\{web}: digits on \{a}, words on \{b}")
+        _ => abort("the line's words")
+      }
+      t.dispose()
+    }
+  }
+  ui::set_web_lines(was)
+  comma_ui::set_dark(dark)
 }

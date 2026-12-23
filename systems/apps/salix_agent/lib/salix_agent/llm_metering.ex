@@ -85,6 +85,68 @@ defmodule SalixAgent.LLMMetering do
   def tenant_funded_route?(_llm), do: false
 
   @doc """
+  Resolves the billing context for system work run for `agent_id`.
+
+  Keeps the first non-blank `billing_account_id` from `billing_context`
+  (string or atom key, normalized to the single string key), falls back to the
+  Group's `billing_owner` via `SalixAgent.GroupContext`, allows a tenant-funded
+  route (`tenant_funded_route?/1`) without an account, and otherwise fails
+  closed with `{:error, :billing_owner_missing}`.
+  """
+  @spec resolve_billing_context(String.t(), map() | nil, term()) ::
+          {:ok, map()} | {:error, :billing_owner_missing}
+  def resolve_billing_context(agent_id, billing_context, llm_opts) do
+    context = with_billing_account(billing_context || %{})
+
+    cond do
+      billing_account?(context) ->
+        {:ok, context}
+
+      owner = group_billing_owner(agent_id) ->
+        {:ok, Map.merge(context, with_billing_account(owner))}
+
+      tenant_funded_route?(llm_opts) ->
+        {:ok, context}
+
+      true ->
+        {:error, :billing_owner_missing}
+    end
+  end
+
+  defp with_billing_account(%{} = context) do
+    account =
+      Enum.find([context["billing_account_id"], context[:billing_account_id]], &present?/1)
+
+    context = Map.delete(context, :billing_account_id)
+
+    if account,
+      do: Map.put(context, "billing_account_id", String.trim(account)),
+      else: Map.delete(context, "billing_account_id")
+  end
+
+  defp with_billing_account(_context), do: %{}
+
+  defp group_billing_owner(agent_id) do
+    group_id = SalixStore.Ids.group_id_from_agent!(agent_id)
+    tenant_id = SalixStore.Ids.tenant_id_from_group!(group_id)
+
+    case SalixAgent.GroupContext.get(group_id, tenant_id) do
+      {:ok, %{"billing_owner" => %{} = owner}} ->
+        if billing_account?(with_billing_account(owner)), do: owner
+
+      _ ->
+        nil
+    end
+  rescue
+    _ -> nil
+  catch
+    :exit, _ -> nil
+  end
+
+  defp billing_account?(%{"billing_account_id" => id}), do: present?(id)
+  defp billing_account?(_context), do: false
+
+  @doc """
   The dispatch option (`platform_admit`) that `SalixAgent.AccountPool` asks
   before a platform key serves a platform Router's route, with the route's
   billing: `deduct` asks the fee check (`platform_admit/1`), `record` the
@@ -97,6 +159,7 @@ defmodule SalixAgent.LLMMetering do
   def platform_admit_fun(fact) when is_map(fact) do
     fn
       "record" -> platform_model_admit(fact)
+      nil -> platform_admit(fact, nil)
       _deduct -> platform_admit(fact)
     end
   end
@@ -146,14 +209,19 @@ defmodule SalixAgent.LLMMetering do
   platform-funded and settled by `deduct`. Answers `:ok` or
   `{:error, decision}` for `SalixAgent.AccountPool`.
   """
-  def platform_admit(fact) when is_map(fact) do
+  def platform_admit(fact, settlement \\ "deduct") when is_map(fact) do
     fact =
-      Map.merge(fact, %{
+      fact
+      |> Map.merge(%{
         credential_scope: "platform",
         tenant_account_pool: false,
-        settlement: "deduct",
         source_key: "#{fact[:request_id] || fact[:source_key]}:platform"
       })
+      |> then(fn map ->
+        if settlement,
+          do: Map.put(map, :settlement, settlement),
+          else: Map.delete(map, :settlement)
+      end)
 
     case before_llm_call(fact) do
       :ok ->
@@ -166,7 +234,7 @@ defmodule SalixAgent.LLMMetering do
         :ok
 
       {:error, {:billing_unavailable, decision}} when is_map(decision) ->
-        {:error, preserve_platform_admit_decision(decision, fact)}
+        {:error, preserve_platform_admit_decision(decision, fact, settlement)}
 
       {:error, {:billing_unavailable, decision}} ->
         {:error, decision}
@@ -206,10 +274,11 @@ defmodule SalixAgent.LLMMetering do
     end
   end
 
-  defp preserve_platform_admit_decision(decision, fact) do
+  defp preserve_platform_admit_decision(decision, fact, settlement) do
     decision =
-      if is_nil(Map.get(decision, :settlement) || Map.get(decision, "settlement")) do
-        put_decision_key(decision, :settlement, "deduct")
+      if is_binary(settlement) and
+           is_nil(Map.get(decision, :settlement) || Map.get(decision, "settlement")) do
+        put_decision_key(decision, :settlement, settlement)
       else
         decision
       end
@@ -235,6 +304,8 @@ defmodule SalixAgent.LLMMetering do
   a platform Router's route (response meta `"funding"` scope `platform`) is
   platform-funded and settled by the Router's billing (`record` or `deduct`).
   `"model_account_id"` in the meta names the Tenant's account that served it.
+  `"served_route"` carries the actual serving provider, request model/SKU and
+  protocol so cross-provider failover bills against the route that answered.
   """
   def served_by(fact, %{"model_account_id" => account} = meta) when is_binary(account),
     do:
@@ -242,24 +313,63 @@ defmodule SalixAgent.LLMMetering do
       |> Map.put(:model_account_id, account)
       |> served_by(Map.delete(meta, "model_account_id"))
 
-  def served_by(fact, %{"funding" => %{"scope" => "platform", "billing" => billing} = funding})
-      when billing in ["record", "deduct"] do
+  def served_by(fact, %{"served_route" => %{} = route} = meta),
+    do:
+      fact
+      |> apply_served_route(route)
+      |> served_by(Map.delete(meta, "served_route"))
+
+  def served_by(fact, %{"funding" => %{"scope" => "platform"} = funding}) do
     fact =
       case funding["admission_decision"] do
         decision when is_map(decision) -> capture_decision(fact, {:ok, decision})
         _ -> fact
       end
 
-    fact
-    |> Map.delete(:billing_exemption)
-    |> Map.merge(%{
-      credential_scope: "platform",
-      tenant_account_pool: false,
-      settlement: billing
-    })
+    case funding["billing"] do
+      billing when billing in ["record", "deduct"] ->
+        fact
+        |> Map.delete(:billing_exemption)
+        |> Map.merge(%{
+          credential_scope: "platform",
+          tenant_account_pool: false,
+          settlement: billing
+        })
+
+      _ ->
+        Map.merge(fact, %{
+          credential_scope: "platform",
+          tenant_account_pool: false
+        })
+    end
   end
 
   def served_by(fact, _meta), do: fact
+
+  defp apply_served_route(fact, route) do
+    model = route["model"] || route[:model]
+
+    fact
+    |> put_served_route_field(:provider, route["provider"] || route[:provider])
+    |> put_served_route_field(:model, model)
+    |> put_served_sku(model)
+    |> put_served_route_field(:protocol, route["protocol"] || route[:protocol])
+  end
+
+  defp put_served_route_field(fact, key, value) when is_binary(value) and value != "",
+    do: Map.put(fact, key, value)
+
+  defp put_served_route_field(fact, _key, _value), do: fact
+
+  defp put_served_sku(fact, model) when is_binary(model) and model != "" do
+    cond do
+      Map.has_key?(fact, :sku) -> Map.put(fact, :sku, model)
+      Map.has_key?(fact, "sku") -> Map.put(fact, "sku", model)
+      true -> fact
+    end
+  end
+
+  defp put_served_sku(fact, _model), do: fact
 
   def after_llm_call(fact) do
     SystemsObservability.Trace.with_span(

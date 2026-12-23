@@ -520,6 +520,11 @@ pub fn FakeHost::voice_open(self : FakeHost, conn_id : Int) -> Unit {
   self.pump()
 }
 
+pub fn FakeHost::voice_rtt(self : FakeHost, conn_id : Int, rtt_ms : Int) -> Unit {
+  self.inputs.push(Input::VoiceCallRtt(conn_id, rtt_ms))
+  self.pump()
+}
+
 pub fn FakeHost::voice_msg(self : FakeHost, conn_id : Int, text : String) -> Unit {
   self.inputs.push(Input::VoiceCallMessage(conn_id, text))
   self.pump()

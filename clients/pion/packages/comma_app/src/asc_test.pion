@@ -1,3 +1,5 @@
+import "comma_tokens"
+import "paint"
 import "ui"
 import "view"
 import "comma_app_state"
@@ -104,6 +106,11 @@ test "ASC summary refresh preserves New Tab scroll position" {
   debug_assert(y1 < y0 - 20.0, "scrolled \{y0} -> \{y1}")
   asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(false, "Review")))
   t.run_for(600.0)
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(true, "Review")))
+  t.run_for(200.0)
+  debug_assert((rs_tab(t, asc_title("aso") + ": Review").rect.1 - y1).abs() < 1.0, "refresh start kept scroll")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(false, "Review")))
+  t.run_for(600.0)
   let y2 = rs_tab(t, asc_title("aso") + ": Review").rect.1
   debug_assert((y2 - y1).abs() < 1.0, "scroll position \{y0} -> \{y1} -> \{y2}")
   t.dispose()
@@ -164,5 +171,708 @@ test "ASC recovered panel shows the failed change and permits another refresh" {
   t.run_for(700.0)
   debug_assert(drawn_words(t).contains(msg("asc_action_failed")), "refusal still visible")
   debug_assert(rs_named(t, msg("asc_refresh")).length() == 1, "refresh available")
+  t.dispose()
+}
+
+test "ASC long app name leaves refresh inside the 320px sidebar" {
+  let m = comma_app_state::AppModel::new()
+  let v = asc_two_apps(false, "")
+  let s = match v.status { Some(s) => s; None => panic("status") }
+  let name = "Orchard Distribution Studio X"
+  let app = comma_protocol::AscApp::{ ..s.apps[0], name }
+  let status = comma_protocol::AscStatus::{ ..s, apps: [app, s.apps[1]] }
+  let overview = comma_app_state::AppModel::new()
+  rs_page(overview, "")
+  asc_act(overview, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..v, status: Some(status) }))
+  overview.act(comma_app_state::AppAction::ResizeSidebar(320.0))
+  let tab = page(overview)
+  tab.run_for(500.0)
+  let frame = rs_side(tab).rect
+  let menu = rs_tab(tab, msg("asc_switch_app") + ": " + name).rect
+  debug_assert(menu.2 > 0.0 && menu.0 + menu.2 <= frame.0 + frame.2, "overview switcher stays inside")
+  tab.dispose()
+  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(v))
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", "iap"))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..v, status: Some(status), view: "iap", summary: None, read_at: Some(120000L) }))
+  m.act(comma_app_state::AppAction::ResizeSidebar(320.0))
+  let t = page(m)
+  t.run_for(500.0)
+  let side = rs_side(t).rect
+  let button = rs_tab(t, msg("asc_refresh")).rect
+  let switcher = rs_tab(t, msg("asc_switch_app") + ": " + name).rect
+  debug_assert(switcher.0 < side.0 + comma_tokens::space_3xl && switcher.0 + switcher.2 < button.0, "app leads without a second title")
+  // The time can be ellipsized even when its full text is in the draw list.
+  debug_assert(switcher.2 < side.2 * 0.6, "truncate the app before the timestamp")
+  let stamp = msg("asc_updated", args=[("time", asc_time(120000L))])
+  debug_assert(shows(t, stamp), "update time stays visible")
+  for box in t.boxes() {
+    if box.text == stamp {
+      debug_assert(box.x >= switcher.0 + switcher.2 && box.x + box.words_w <= button.0, "time between controls")
+    }
+  }
+  debug_assert(m.sidebar_width.get() == 320.0 && name.length() == 29, "narrow fixture")
+  debug_assert(button.2 > 0.0 && button.0 + button.2 <= side.0 + side.2, "refresh \{button.0} + \{button.2} past \{side.0 + side.2}")
+  t.dispose()
+}
+
+test "ASC sales ranges slice totals independently of chart trim and sort currencies USD first" {
+  let days : Array[comma_protocol::AscDay] = []
+  for i in 0..<30 {
+    let n = if i >= 20 { 2 } else { 0 }
+    days.push(comma_protocol::AscDay::{ date: i.to_string(), units: n,
+      proceeds: if n == 0 { [] } else { [("JPY", 100.0), ("EUR", 4.0), ("USD", 1.5)] } })
+  }
+  let week = asc_window(days, 7)
+  let month = asc_window(days, 30)
+  debug_assert(week.peak == 29 && month.peak == 29, "latest peak")
+  debug_assert(week.start == 23 && week.units == 14 && week.previous == 6 && week.proceeds == [("USD", 10.5), ("JPY", 700.0), ("EUR", 28.0)], "week")
+  debug_assert(month.start == 19 && month.units == 20 && month.proceeds[0].1 == 15.0, "month")
+  for i in 0..<29 { days[i] = days[0] }
+  debug_assert(asc_window(days, 30).start == 23, "at least seven days")
+}
+
+test "ASC IAP copies the product and keeps a scrolled row through refresh and a changed response" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=600.0)
+  let products : Array[comma_protocol::AscProduct] = []
+  for i in 0..<20 {
+    products.push(comma_protocol::AscProduct::{ name: "Orchard", state: "APPROVED", kind: "ONE_MONTH", product_id: "com.example." + i.to_string() })
+  }
+  let data = fn(title : String, reading : Bool) {
+    let group = comma_protocol::AscGroup::{ title, subscriptions: true, products }
+    comma_protocol::AscSnapshot::{ ..asc_two_apps(false, ""), view: "iap", summary: None, reading, read_at: Some(120000L),
+      detail: Some(comma_protocol::AscDetail::Purchases([group])) }
+  }
+  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(false, "")))
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", "iap"))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(data("Plus", false)))
+  let t = page(m, h=600.0)
+  t.run_for(600.0)
+  let label = msg("asc_iap_copy_id") + ": com.example.5"
+  let before = rs_tab(t, label).rect.1
+  let side = rs_side(t).rect
+  t.wheel(side.0 + side.2 * 0.5, side.1 + side.3 * 0.6, 200.0)
+  t.run_for(600.0)
+  let y = rs_tab(t, label).rect.1
+  debug_assert(y < before - 20.0, "scrolled")
+  for next in [data("Plus", true), data("Annual", false)] {
+    asc_act(m, comma_app_state::SidebarAct::AscFeed(next))
+    t.run_for(700.0)
+    debug_assert((rs_tab(t, label).rect.1 - y).abs() < 1.0, "refresh kept row")
+  }
+  t.tap_by_name(label)
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == "com.example.5", "clipboard [\{t.clipboard()}] at \{y}")
+  debug_assert(t.all(view::Role::Status, label=msg("asc_iap_copied")).length() == 1, "one receipt")
+  t.run_for(1700.0)
+  debug_assert(rs_named(t, label).length() == 1 && t.all(view::Role::Status, label=msg("asc_iap_copied")).is_empty(), "receipt expired")
+  t.dispose()
+}
+
+test "ASC sales switches the range locally and expands the same 30 day country list" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=1100.0)
+  let days : Array[comma_protocol::AscDay] = []
+  for i in 0..<30 {
+    let date = "2026-11-" + (if i < 9 { "0" } else { "" }) + (i + 1).to_string()
+    days.push(comma_protocol::AscDay::{ date, units: 2, proceeds: [("USD", 1.5)] })
+  }
+  let countries = [("CA", 1), ("US", 30), ("GB", 10), ("DE", 8), ("FR", 6), ("JP", 5)]
+  let v = comma_protocol::AscSnapshot::{ ..asc_two_apps(false, ""), view: "sales-reports", summary: None,
+    read_at: Some(120000L), detail: Some(comma_protocol::AscDetail::Sales(true, days, countries)) }
+  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(false, "")))
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", "sales-reports"))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(v))
+  let t = page(m, h=1100.0)
+  t.run_for(600.0)
+  debug_assert(shows(t, "14") && shows(t, "$10.50") && !shows(t, asc_region("CA")), "week and top five")
+  let chart = fn() -> Array[paint::Shape] {
+    for d in t.drawn() {
+      if d.shapes.length() >= 4 && (d.h - 128.0).abs() < 1.0 { return d.shapes }
+    }
+    []
+  }
+  let start = chart()
+  t.click(view::Role::Radio, label=msg("asc_sales_range_30"))
+  t.run_shown(comma_tokens::ms_spatial_move * 0.5)
+  let middle = chart()
+  t.run_for(600.0)
+  let finish = chart()
+  debug_assert(!start.is_empty() && !middle.is_empty() && !finish.is_empty() &&
+    start != middle && middle != finish && start != finish, "chart glides between ranges")
+  debug_assert(shows(t, "60") && shows(t, "$45.00") && !shows(t, "$10.50"), "month")
+  t.tap_by_name(asc_count("asc_sales_show_all", 6))
+  t.run_for(600.0)
+  debug_assert(shows(t, asc_region("CA")), "sixth country")
+  t.click(view::Role::Radio, label=msg("asc_sales_range_7"))
+  t.run_for(600.0)
+  debug_assert(shows(t, "$10.50") && shows(t, asc_region("CA")), "country range unchanged")
+  t.tap_by_name(msg("asc_sales_show_fewer"))
+  t.run_for(600.0)
+  debug_assert(!shows(t, asc_region("CA")), "back to five")
+  t.dispose()
+}
+
+test "ASC daily chart is one slider, reads the picked day, clears it on leave and follows the keyboard" {
+  let days : Array[comma_protocol::AscDay] = []
+  for i in 1..<9 {
+    days.push(comma_protocol::AscDay::{ date: "2026-11-0" + i.to_string(), units: i, proceeds: [("USD", i.to_double())] })
+  }
+  let week = asc_window(days, 7)
+  debug_assert(asc_y(128.0, 8, 16.0) == 0.0 && asc_y(128.0, 2, 16.0) == 96.0, "positive units rise from baseline")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    asc_graph(root, days, week, week, asc_window(days, 30), fn() { 0.0 })
+  }, w=460.0, h=300.0)
+  t.run_for(300.0)
+  let label = msg("asc_sales_chart_label", args=[("start", asc_day(days[1].date)), ("end", asc_day(days[7].date))])
+  let sliders = t.all(view::Role::Slider, label~)
+  debug_assert(sliders.length() == 1, "one chart control")
+  let rect = sliders[0].rect
+  t.move_to(rect.0 + rect.2 * 0.5, rect.1 + rect.3 * 0.5)
+  t.run_for(100.0)
+  debug_assert(shows(t, asc_day(days[4].date)) && shows(t, asc_money(("USD", 5.0))), "pointer readout " + joined(drawn_words(t)))
+  t.move_to(1.0, 1.0)
+  t.run_for(100.0)
+  debug_assert(!shows(t, asc_money(("USD", 5.0))), "pointer left")
+  t.tab()
+  for pair in [(ui::key_code_left, 6), (ui::key_code_home, 1), (ui::key_code_right, 2), (ui::key_code_end, 7)] {
+    t.key(pair.0)
+    t.run_for(100.0)
+    let d = days[pair.1]
+    debug_assert(shows(t, asc_day(d.date)) && shows(t, asc_count("asc_sales_units_n", d.units)) &&
+      shows(t, asc_money(d.proceeds[0])), "key " + d.date + " " + joined(drawn_words(t)))
+  }
+  t.dispose()
+}
+
+fn asc_show_detail(name : String, detail : comma_protocol::AscDetail, width : Double) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "")
+  let v = asc_two_apps(false, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(v))
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", name))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..v, view: name, summary: None, read_at: Some(120000L), detail: Some(detail) }))
+  m.act(comma_app_state::AppAction::ResizeSidebar(width))
+  let t = page(m)
+  t.run_for(700.0)
+  (m, t)
+}
+
+test "ASC missing vendor reconnect requests the vendor number exactly once" {
+  let (m, t) = asc_show_detail("sales-reports", comma_protocol::AscDetail::Sales(false, [], []), 460.0)
+  let fx = effects_of(m)
+  t.click(view::Role::Button, label=msg("asc_sales_reconnect"))
+  t.run_for(100.0)
+  let mut n = 0
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "connect", "vendor_number") { n += 1 } }
+  debug_assert(n == 1, "ask for vendor number")
+  t.dispose()
+}
+
+test "ASC availability and stale header keep the fields in place" {
+  for yes in [false, true] {
+    let info = comma_protocol::AscInfo::{ app_id: "a", listing: None, pricing: None, availability: Some((149, 175, yes)) }
+    let (m, t) = asc_show_detail("app-info", comma_protocol::AscDetail::Info(info), 640.0)
+    debug_assert(shows(t, if yes { msg("asc_info_new_yes") } else { msg("asc_info_new_no") }), "new territories")
+    let y = rs_tab(t, msg("asc_info_edit_in_asc")).rect.1
+    asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), stale: true }))
+    t.run_for(800.0)
+    debug_assert(shows(t, msg("asc_shell_update_failed")) && rs_tab(t, msg("asc_info_edit_in_asc")).rect.1 == y, "only header changes")
+    t.dispose()
+  }
+}
+
+test "ASC chart follows the live sidebar width and keeps the keyboard through new data" {
+  let days : Array[comma_protocol::AscDay] = []
+  for i in 1..<31 { days.push(comma_protocol::AscDay::{ date: i.to_string(), units: 3, proceeds: [] }) }
+  let sales = comma_protocol::AscDetail::Sales(true, days, [])
+  let (_, narrow) = asc_show_detail("sales-reports", sales, 320.0)
+  let small = narrow.all(view::Role::Slider)[0].rect.2
+  narrow.dispose()
+  let (m, t) = asc_show_detail("sales-reports", sales, 640.0)
+  let wide = t.all(view::Role::Slider)[0].rect.2
+  debug_assert(wide > small, "initial widths")
+  for width in [320.0, 640.0] {
+    m.act(comma_app_state::AppAction::ResizeSidebar(width))
+    t.run_for(700.0)
+    let side = rs_side(t).rect
+    let plot = t.all(view::Role::Slider)[0].rect
+    debug_assert(plot.0 + plot.2 <= side.0 + side.2 && plot.2 == (if width == 320.0 { small } else { wide }), "resized plot")
+  }
+  t.click(view::Role::Radio, label=msg("asc_sales_range_30"))
+  t.run_for(500.0)
+  let sliders = t.all(view::Role::Slider)
+  debug_assert(sliders.length() == 1, "single monthly slider")
+  let (x, y) = rs_mid(sliders[0])
+  t.tap(x, y)
+  t.key(ui::key_code_home)
+  t.run_for(200.0)
+  let changed = days.copy()
+  changed[1] = comma_protocol::AscDay::{ ..days[1], units: 17 }
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(comma_protocol::AscDetail::Sales(true, changed, [])) }))
+  t.run_for(600.0)
+  t.key(ui::key_code_right)
+  t.run_for(200.0)
+  debug_assert(shows(t, asc_count("asc_sales_units_n", 17)), "focused day follows update " + joined(drawn_words(t)))
+  t.dispose()
+}
+
+test "ASC currency minor units and latest positive peak" {
+  for code in ["COP", "PKR", "IDR", "HUF"] { debug_assert(asc_money((code, 1.45)).ends_with("1"), code) }
+  debug_assert(asc_money(("USD", -0.004)) == "$0.00" && asc_money(("USD", 3000000000.0)) == "$3,000,000,000.00", "sign and grouping")
+  let d = comma_protocol::AscDay::{ date: "1", units: -1, proceeds: [] }
+  debug_assert(asc_window([d], 7).peak == -1, "refund is not a peak")
+}
+
+fn asc_clips_sample() -> comma_protocol::AscDetail {
+  let locs = [
+    comma_protocol::AscClipLoc::{ id: "l1", locale: "en-US", subtitle: "Order coffee in seconds" },
+    comma_protocol::AscClipLoc::{ id: "l2", locale: "zh-Hans", subtitle: "数秒内快速点单" },
+  ]
+  let exp = comma_protocol::AscClipExp::{ id: "e1", action: "VIEW", header_image_url: "", localizations: locs }
+  comma_protocol::AscDetail::AppClips([comma_protocol::AscClip::{ id: "c1", bundle_id: "org.example.orchard.clip", default_experiences: [exp] }])
+}
+
+fn asc_xc_sample() -> comma_protocol::AscDetail {
+  let wf1 = comma_protocol::AscXcWorkflow::{ id: "wf1", name: "Release iOS", description: "Archive and upload to TestFlight", is_enabled: true, clean: false }
+  let wf2 = comma_protocol::AscXcWorkflow::{ id: "wf2", name: "Nightly", description: "Legacy nightly job", is_enabled: false, clean: false }
+  let r_fail = comma_protocol::AscXcRun::{
+    id: "r42", number: Some(42), execution_progress: "COMPLETE", completion_status: "FAILED",
+    workflow_id: "wf1", workflow_name: "Release iOS", git_reference: "main", git_reference_kind: "BRANCH",
+    created_date: "2026-12-20T09:58:00Z", started_date: "2026-12-20T10:00:00Z", finished_date: "2026-12-20T10:07:00Z",
+    issue_counts: comma_protocol::AscXcCounts::{ errors: 1, test_failures: 1, warnings: 2, analyzer_warnings: 0 },
+    source_commit: Some(comma_protocol::AscXcCommit::{ sha: "a1b2c3d4e5", message: "Tighten checkout layout\nExtra line", author: "Lin", html_url: "https://example.org/c/42" }),
+  }
+  let r_ok = comma_protocol::AscXcRun::{
+    id: "r41", number: Some(41), execution_progress: "COMPLETE", completion_status: "SUCCEEDED",
+    workflow_id: "wf1", workflow_name: "Release iOS", git_reference: "v2.4.0", git_reference_kind: "TAG",
+    created_date: "2026-12-19T08:00:00Z", started_date: "2026-12-19T08:01:00Z", finished_date: "2026-12-19T08:12:00Z",
+    issue_counts: comma_protocol::AscXcCounts::{ errors: 0, test_failures: 0, warnings: 0, analyzer_warnings: 0 },
+    source_commit: Some(comma_protocol::AscXcCommit::{ sha: "9988776655", message: "Prepare release notes", author: "Sam", html_url: "" }),
+  }
+  let refs = [
+    comma_protocol::AscXcRef::{ id: "g1", name: "main", kind: "BRANCH" },
+    comma_protocol::AscXcRef::{ id: "g2", name: "v2.4.0", kind: "TAG" },
+  ]
+  comma_protocol::AscDetail::XcodeCloud(comma_protocol::AscXcodeCloud::{
+    configured: true, product_name: "Orchard", workflows: [wf1, wf2], build_runs: [r_fail, r_ok], git_references: refs,
+  })
+}
+
+test "ASC app clips empty state and edit dialog send clip-edit" {
+  let (_, empty_t) = asc_show_detail("app-clips", comma_protocol::AscDetail::AppClips([]), 460.0)
+  debug_assert(shows(empty_t, msg("asc_clip_empty_title")), "empty clips")
+  empty_t.dispose()
+  let (m, t) = asc_show_detail("app-clips", asc_clips_sample(), 460.0)
+  let fx = effects_of(m)
+  debug_assert(shows(t, "Orchard") && shows(t, "Order coffee in seconds") && shows(t, msg("asc_kind_view")), "preview card")
+  let edits = rs_named(t, msg("asc_clip_edit"))
+  debug_assert(edits.length() == 2, "two localization edits")
+  let (ex, ey) = rs_mid(edits[0])
+  t.tap(ex, ey)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_clip_edit_title")), "edit dialog open")
+  t.click(view::Role::Button, label=msg("asc_save"))
+  t.run_for(200.0)
+  let mut sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "clip-edit", body) { sent = body } }
+  debug_assert(sent.contains("\"experience_id\":\"e1\"") && sent.contains("\"localization_id\":\"l1\""), "clip-edit emitted [\{sent}]")
+  t.dispose()
+}
+
+test "ASC xcode cloud renders empty, failed hero reasons, earlier row disclosure and start build dialog" {
+  let unconf = comma_protocol::AscDetail::XcodeCloud(comma_protocol::AscXcodeCloud::{
+    configured: false, product_name: "", workflows: [], build_runs: [], git_references: [],
+  })
+  let (_, empty_t) = asc_show_detail("xcode-cloud", unconf, 460.0)
+  debug_assert(shows(empty_t, msg("asc_xc_empty_title")), "empty xc")
+  empty_t.dispose()
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  rs_page(m, "")
+  let v = asc_two_apps(false, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(v))
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", "xcode-cloud"))
+  let t = page(m)
+  m.act(comma_app_state::AppAction::ResizeSidebar(460.0))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..v, view: "xcode-cloud", summary: None, read_at: Some(120000L), detail: Some(asc_xc_sample()) }))
+  t.run_for(700.0)
+  let mut asked_detail = false
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "xc-build", "r42") { asked_detail = true } }
+  debug_assert(asked_detail, "auto loads latest failed build detail")
+  let action = comma_protocol::AscXcAction::{
+    id: "act1", name: "Test iOS", action_type: "TEST", completion_status: "FAILED",
+    issues: [comma_protocol::AscXcIssue::{ id: "i1", issue_type: "ERROR", message: "Signing certificate expired", file_path: "App/App.xcodeproj", line_number: None }],
+    test_results: [comma_protocol::AscXcTestResult::{ id: "t1", class_name: "OrderTests", name: "testTotal", status: "FAILURE", message: "Expected 12, got 10", file_path: "Tests/OrderTests.swift", line_number: Some(58) }],
+  }
+  let build = comma_protocol::AscXcBuild::{ build_run_id: "r42", actions: [action] }
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), xc_details: [("r42", comma_protocol::AscXcBuildState::Ready(build))] }))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_xc_phase_failed")) && shows(t, "Signing certificate expired") && shows(t, "OrderTests.testTotal") && shows(t, "OrderTests.swift:58"), "hero reasons")
+  debug_assert(shows(t, msg("asc_xc_disabled")), "disabled workflow tag")
+  t.tap_by_name("Release iOS " + msg("asc_xc_phase_succeeded"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Prepare release notes"), "earlier row disclosure")
+  t.tap_by_name(msg("asc_xc_start"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_xc_start_title")), "start dialog open")
+  t.tap_by_name(msg("asc_xc_clean"))
+  t.run_for(100.0)
+  let starts = t.all(view::Role::Button, label=msg("asc_xc_start"))
+  let last = starts[starts.length() - 1]
+  let (sx, sy) = rs_mid(last)
+  t.tap(sx, sy)
+  t.run_for(200.0)
+  let mut body = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "xc-builds", b) { body = b } }
+  debug_assert(body.contains("\"action\":\"start\"") && body.contains("\"workflow_id\":\"wf1\"") && body.contains("\"clean\":true"), "start emitted [\{body}]")
+  t.dispose()
+}
+
+test "ASC app clips dialog blocks blank subtitle and trims submission" {
+  let empty_loc = [comma_protocol::AscClipLoc::{ id: "l1", locale: "en-US", subtitle: "" }]
+  let exp = comma_protocol::AscClipExp::{ id: "e1", action: "OPEN", header_image_url: "", localizations: empty_loc }
+  let detail = comma_protocol::AscDetail::AppClips([comma_protocol::AscClip::{ id: "c1", bundle_id: "org.example.orchard.clip", default_experiences: [exp] }])
+  let (m, t) = asc_show_detail("app-clips", detail, 460.0)
+  let fx = effects_of(m)
+  let (ex, ey) = rs_mid(rs_named(t, msg("asc_clip_edit"))[0])
+  t.tap(ex, ey)
+  t.run_for(400.0)
+  t.click(view::Role::TextField, label=msg("asc_clip_subtitle"))
+  t.type_text("   ")
+  t.run_for(100.0)
+  t.key(ui::key_code_enter)
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("asc_save"))
+  t.run_for(200.0)
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::Asc("w", "clip-edit", _)), "blank subtitle blocked") }
+  t.click(view::Role::TextField, label=msg("asc_clip_subtitle"))
+  t.type_text("\u{3000}\u{00A0}")
+  t.run_for(100.0)
+  t.key(ui::key_code_enter)
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("asc_save"))
+  t.run_for(200.0)
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::Asc("w", "clip-edit", _)), "unicode blank subtitle blocked") }
+  t.click(view::Role::TextField, label=msg("asc_clip_subtitle"))
+  t.type_text("  Fresh tea\u{FEFF}  ")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("asc_save"))
+  t.run_for(200.0)
+  let mut sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "clip-edit", body) { sent = body } }
+  debug_assert(sent.contains("\"subtitle\":\"Fresh tea\""), "trimmed subtitle emitted [\{sent}]")
+  t.dispose()
+}
+
+test "ASC mutation toasts survive instant tab switch and never replay on remount" {
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "")
+  let v = asc_two_apps(false, "")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(v))
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", "xcode-cloud"))
+  let t = page(m)
+  let acting = comma_protocol::AscSnapshot::{ ..v, view: "aso", summary: None, read_at: None, acting: "xc-builds", reading: true }
+  // Result arrives before the new panel subscribes (no wait between switch and feed).
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", "aso"))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(acting))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..acting, acting: "", action_done: "xc-started", action_seq: 1 }))
+  t.run_for(400.0)
+  debug_assert(drawn_words(t).contains(msg("asc_xc_started")), "success toast after instant switch")
+  let q1 = signals::untracked(fn() { m.ui.notice_queue.get() }).length()
+  // Switching back to xcode-cloud with the same action_seq never replays.
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", "xcode-cloud"))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..acting, view: "xcode-cloud", acting: "", action_done: "xc-started", action_seq: 1 }))
+  t.run_for(400.0)
+  debug_assert(signals::untracked(fn() { m.ui.notice_queue.get() }).length() == q1, "no replay on tab remount")
+  // Failure with higher action_seq emits reverted toast immediately even while read_at is None.
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..acting, acting: "", action_done: "", failed_action: "xc-builds", action_seq: 2 }))
+  t.run_for(400.0)
+  debug_assert(drawn_words(t).contains(msg("asc_action_reverted")), "failure toast after switch")
+  t.dispose()
+}
+
+fn asc_review_sample(
+  state : String,
+  complete : Bool,
+  two_items : Bool,
+  demo_req : Bool,
+  has_pw : Bool,
+  with_earlier : Bool,
+) -> comma_protocol::AscDetail {
+  let items : Array[comma_protocol::AscReviewItem] = [
+    comma_protocol::AscReviewItem::{ id: "i1", state, item_type: "appStoreVersion", target_id: "v1" },
+  ]
+  if two_items {
+    items.push(comma_protocol::AscReviewItem::{ id: "i2", state: "READY_FOR_REVIEW", item_type: "inAppPurchase", target_id: "p1" })
+  }
+  let subs : Array[comma_protocol::AscReviewSubmission] = [
+    comma_protocol::AscReviewSubmission::{
+      id: "s1", platform: "IOS", state,
+      submitted_date: if state == "READY_FOR_REVIEW" { "" } else { "2026-12-22T09:30:00Z" },
+      unresolved_issues: state == "UNRESOLVED_ISSUES",
+      app_store_version: Some(comma_protocol::AscReviewVersion::{ id: "v1", version_string: "2.4.0", app_store_state: "PREPARE_FOR_SUBMISSION" }),
+      items,
+    },
+  ]
+  if with_earlier {
+    subs.push(comma_protocol::AscReviewSubmission::{
+      id: "s0", platform: "IOS", state: "COMPLETE", submitted_date: "2026-11-18T14:15:00Z",
+      unresolved_issues: false,
+      app_store_version: Some(comma_protocol::AscReviewVersion::{ id: "v0", version_string: "2.3.0", app_store_state: "READY_FOR_SALE" }),
+      items: [],
+    })
+  }
+  let detail = comma_protocol::AscReviewDetail::{
+    id: "d1", version_id: "v1",
+    contact_first_name: "Lin",
+    contact_last_name: if complete { "Chen" } else { "" },
+    contact_phone: if complete { "+1 415 555 0100" } else { "" },
+    contact_email: "lin@example.com",
+    demo_account_required: demo_req,
+    demo_account_name: if demo_req && complete { "reviewer@example.com" } else { "" },
+    has_demo_password: has_pw,
+    notes: "Open the Orders tab to try checkout.",
+  }
+  comma_protocol::AscDetail::AppReview(comma_protocol::AscAppReview::{ app_id: "a", submissions: subs, review_detail: Some(detail) })
+}
+
+test "ASC app review empty state shows message and Open App Store Connect button" {
+  let empty = comma_protocol::AscDetail::AppReview(comma_protocol::AscAppReview::{ app_id: "a", submissions: [], review_detail: None })
+  let (_, t) = asc_show_detail("app-review", empty, 460.0)
+  debug_assert(shows(t, msg("asc_review_none")) && shows(t, msg("asc_review_none_body")), "empty copy")
+  debug_assert(rs_named(t, msg("asc_review_open_asc")).length() == 1, "open ASC CTA")
+  t.dispose()
+}
+
+test "ASC app review ready state shows 4 steps, missing alert handoff, earlier submissions and submit confirm" {
+  let (m, t) = asc_show_detail("app-review", asc_review_sample("READY_FOR_REVIEW", false, true, false, false, true), 460.0)
+  let fx = effects_of(m)
+  debug_assert(shows(t, msg("asc_review_step_prepare")) && shows(t, msg("asc_review_step_queued")) &&
+    shows(t, msg("asc_review_step_review")) && shows(t, msg("asc_review_step_done")), "four steps")
+  let mut segs = 0
+  for d in t.drawn() { if (d.h - 1.5).abs() < 0.2 && d.w > 10.0 && d.words == "" { segs += 1 } }
+  debug_assert(segs >= 6, "step connector segments drawn with width > 10, got \{segs}")
+  let step_items = t.all(view::Role::ListItem)
+  let mut sel_steps = 0
+  let mut prep_sel = false
+  for si in step_items {
+    if si.selected == Some(true) { sel_steps += 1; if si.label == msg("asc_review_step_prepare") { prep_sel = true } }
+  }
+  debug_assert(step_items.length() == 4 && sel_steps == 1 && prep_sel, "prepare step marked current")
+  debug_assert(shows(t, msg("asc_review_fill_info")) && shows(t, msg("asc_review_add_contact")) &&
+    shows(t, msg("asc_review_add_phone")) && shows(t, "iOS 2.3.0"), "missing actions and earlier")
+  t.tap_by_name(msg("asc_review_fix_with_agent"))
+  t.run_for(200.0)
+  debug_assert(m.draft_for("home").contains("Orchard") && m.draft_for("home").contains("2.4.0"), "agent handoff draft")
+  // Complete info switches hero CTA to Submit for review, which opens confirm dialog.
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_review_sample("READY_FOR_REVIEW", true, false, false, false, true)) }))
+  t.run_for(400.0)
+  t.tap_by_name(msg("asc_review_submit"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_review_submit_title")), "submit confirm open")
+  let btns = t.all(view::Role::Button, label=msg("asc_review_submit"))
+  let (bx, by) = rs_mid(btns[btns.length() - 1])
+  t.tap(bx, by)
+  t.run_for(200.0)
+  let mut sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "review-act", b) { sent = b } }
+  debug_assert(sent.contains("\"action\":\"submit\"") && sent.contains("\"submission_id\":\"s1\""), "submit sent [\{sent}]")
+  t.dispose()
+}
+
+fn asc_word_mid(t : ui::Tester, label : String) -> (Double, Double) {
+  for d in t.drawn() {
+    if d.words == label && d.alpha > 0.5 {
+      return (d.x + d.w * 0.5, d.y + d.h * 0.5)
+    }
+  }
+  panic("drawn words named \{label}")
+}
+
+test "ASC app review unresolved issues and waiting states match Electron actions and locking" {
+  let (m, t) = asc_show_detail("app-review", asc_review_sample("UNRESOLVED_ISSUES", false, false, false, false, false), 460.0)
+  let fx = effects_of(m)
+  debug_assert(shows(t, msg("asc_review_step_issues")) && shows(t, msg("asc_review_read_message")) &&
+    rs_named(t, msg("asc_review_fix_with_agent")).length() == 1 &&
+    shows(t, msg("asc_agent_action")) && !shows(t, msg("asc_review_fix_with_agent")), "issues alert uses short visible label and specific a11y name")
+  let mut issue_sel = false
+  for si in t.all(view::Role::ListItem) {
+    if si.label == msg("asc_review_step_issues") && si.selected == Some(true) { issue_sel = true }
+  }
+  debug_assert(issue_sel, "issues step marked current")
+  // Resubmit must be disabled while required review info is missing.
+  t.tap_by_name(msg("asc_review_resubmit"))
+  t.run_for(150.0)
+  debug_assert(!shows(t, msg("asc_review_submit_title")), "resubmit blocked when missing")
+  // Complete info switches the alert action to general handoff (Hand to Comma).
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_review_sample("UNRESOLVED_ISSUES", true, false, false, false, false)) }))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_agent_action")), "issues rejection handoff")
+  // Waiting state locks review info and offers withdraw confirm.
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_review_sample("WAITING_FOR_REVIEW", true, false, false, false, false)) }))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_review_info_locked")) && rs_named(t, msg("asc_review_edit")).is_empty(), "locked info")
+  t.tap_by_name(msg("asc_review_withdraw"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_review_withdraw_title")), "withdraw confirm open")
+  let btns = t.all(view::Role::Button, label=msg("asc_review_withdraw"))
+  let (bx, by) = rs_mid(btns[btns.length() - 1])
+  t.tap(bx, by)
+  t.run_for(200.0)
+  let mut sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "review-act", b) { sent = b } }
+  debug_assert(sent.contains("\"action\":\"cancel\"") && sent.contains("\"submission_id\":\"s1\""), "cancel sent [\{sent}]")
+  t.dispose()
+}
+
+test "ASC app review item removal hides optimistically, rolls back on failure, and omits button on last item" {
+  let (m, t) = asc_show_detail("app-review", asc_review_sample("READY_FOR_REVIEW", true, true, false, false, false), 460.0)
+  let fx = effects_of(m)
+  let iap_label = msg("asc_review_item_iap")
+  let rm_label = msg("asc_review_remove_named", args=[("item", iap_label)])
+  debug_assert(shows(t, iap_label) && rs_named(t, rm_label).length() == 1, "remove mounted for keyboard focus at rest")
+  // Clicking hidden remove button at rest must not trigger dialog.
+  let (hbx, hby) = rs_mid(rs_named(t, rm_label)[0])
+  t.tap(hbx, hby)
+  t.run_for(150.0)
+  debug_assert(!shows(t, msg("asc_review_remove_title")), "hidden remove ignores pointer at rest")
+  // Keyboard Tab reaches the mounted remove button and reveals it.
+  let mut tab_rm = false
+  for _i in 0..<80 {
+    t.key(ui::key_tab)
+    tab_rm = match t.focused() { Some(n) => n.role == view::Role::Button && n.label == rm_label; None => false }
+    if tab_rm { break }
+  }
+  debug_assert(tab_rm, "Tab reaches remove button")
+  t.run_for(150.0)
+  let (rx, ry) = asc_word_mid(t, iap_label)
+  t.move_to(rx, ry)
+  t.run_for(200.0)
+  debug_assert(rs_named(t, rm_label).length() == 1, "remove visible on hover")
+  t.tap_by_name(rm_label)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_review_remove_title")), "remove confirm open")
+  t.tap_by_name(msg("asc_review_remove"))
+  t.run_for(300.0)
+  debug_assert(!shows(t, iap_label), "optimistically hidden")
+  let mut sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "review-act", b) { sent = b } }
+  debug_assert(sent.contains("\"action\":\"remove_item\"") && sent.contains("\"item_id\":\"i2\""), "remove sent [\{sent}]")
+  // Failure action_seq rolls leaving back visibly.
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), failed_action: "review-act", action_seq: 1 }))
+  t.run_for(300.0)
+  debug_assert(shows(t, iap_label), "item restored on failure")
+  // Last remaining item never shows a remove button even on hover.
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_review_sample("READY_FOR_REVIEW", true, false, false, false, false)) }))
+  t.run_for(300.0)
+  let ver_label = msg("asc_review_item_version", args=[("version", "2.4.0")])
+  let (vx, vy) = asc_word_mid(t, ver_label)
+  t.move_to(vx, vy)
+  t.run_for(200.0)
+  debug_assert(rs_named(t, msg("asc_review_remove_named", args=[("item", ver_label)])).is_empty(), "last item locked")
+  t.dispose()
+}
+
+test "ASC app review edit dialog validates Unicode whitespace, toggles demo account and sends only changed fields" {
+  let (m, t) = asc_show_detail("app-review", asc_review_sample("READY_FOR_REVIEW", false, false, false, true, false), 460.0)
+  let fx = effects_of(m)
+  t.tap_by_name(msg("asc_review_edit"))
+  t.run_for(400.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_edit_title")).length() == 1, "edit dialog open")
+  t.click(view::Role::TextField, label=msg("asc_review_phone"))
+  t.type_text("  \u{3000}\u{00A0}\u{FEFF}")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("asc_save"))
+  t.run_for(150.0)
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::Asc("w", "review-act", _)), "unicode whitespace change blocked") }
+  t.click(view::Role::TextField, label=msg("asc_review_notes"))
+  t.key(ui::key_code_select_all)
+  t.key(ui::key_code_backspace)
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("asc_save"))
+  t.run_for(150.0)
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::Asc("w", "review-act", _)), "clearing notes alone blocked") }
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_edit_title")).length() == 1, "edit dialog stays open when only notes cleared")
+  t.click(view::Role::TextField, label=msg("asc_review_phone"))
+  t.type_text("  +1 415 555 0101\u{3000}")
+  t.run_for(100.0)
+  t.tap_by_name(msg("asc_review_demo_required"))
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("asc_review_demo_user")) && shows(t, msg("asc_review_demo_password")), "demo fields revealed")
+  t.click(view::Role::TextField, label=msg("asc_review_notes"))
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(250.0)
+  let mut sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "review-act", b) { sent = b } }
+  debug_assert(sent.contains("\"action\":\"update_review_detail\"") && sent.contains("\"review_detail_id\":\"d1\"") &&
+    sent.contains("\"contact_phone\":\"+1 415 555 0101\"") && sent.contains("\"demo_account_required\":true") &&
+    !sent.contains("\"notes\"") && !sent.contains("contact_first_name") && !sent.contains("demo_account_password"), "minimal diff omits cleared notes [\{sent}]")
+  t.dispose()
+}
+
+test "ASC app review closes stale confirm and edit dialogs when submission shrinks or locks" {
+  let (m, t) = asc_show_detail("app-review", asc_review_sample("READY_FOR_REVIEW", true, true, false, false, false), 460.0)
+  let fx = effects_of(m)
+  let iap_label = msg("asc_review_item_iap")
+  let rm_label = msg("asc_review_remove_named", args=[("item", iap_label)])
+  let (rx, ry) = asc_word_mid(t, iap_label)
+  t.move_to(rx, ry)
+  t.run_for(200.0)
+  t.tap_by_name(rm_label)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("asc_review_remove_title")), "remove confirm open before shrink")
+  // Same submission refreshes with only 1 item -> confirm auto-closes without sending.
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_review_sample("READY_FOR_REVIEW", true, false, false, false, false)) }))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_remove_title")).is_empty(), "remove confirm auto-closed on shrink")
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::Asc("w", "review-act", _)), "no stale remove sent") }
+  // Open edit dialog, then same submission locks to WAITING_FOR_REVIEW -> edit auto-closes.
+  t.tap_by_name(msg("asc_review_edit"))
+  t.run_for(400.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_edit_title")).length() == 1, "edit dialog open")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_review_sample("WAITING_FOR_REVIEW", true, false, false, false, false)) }))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_edit_title")).is_empty(), "edit dialog auto-closed on lock")
+  // Open submit confirm on complete UNRESOLVED_ISSUES, then refresh with missing phone -> auto-closes without POST.
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_review_sample("UNRESOLVED_ISSUES", true, false, false, false, false)) }))
+  t.run_for(300.0)
+  t.tap_by_name(msg("asc_review_resubmit"))
+  t.run_for(400.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_submit_title")).length() == 1, "submit confirm open before info becomes missing")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_review_sample("UNRESOLVED_ISSUES", false, false, false, false, false)) }))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_submit_title")).is_empty(), "submit confirm auto-closed when required info becomes missing")
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::Asc("w", "review-act", _)), "no stale submit sent") }
+  t.dispose()
+}
+
+test "ASC app review closes open dialogs and clears leaving state on app switch" {
+  let (m, t) = asc_show_detail("app-review", asc_review_sample("READY_FOR_REVIEW", true, true, false, false, false), 460.0)
+  // Optimistically remove i2, then switch app — leaving must clear and dialog must close.
+  let iap_label = msg("asc_review_item_iap")
+  let rm_label = msg("asc_review_remove_named", args=[("item", iap_label)])
+  let (rx, ry) = asc_word_mid(t, iap_label)
+  t.move_to(rx, ry)
+  t.run_for(200.0)
+  t.tap_by_name(rm_label)
+  t.run_for(400.0)
+  t.tap_by_name(msg("asc_review_remove"))
+  t.run_for(300.0)
+  debug_assert(!shows(t, iap_label), "item hidden before app switch")
+  t.tap_by_name(msg("asc_review_edit"))
+  t.run_for(400.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_edit_title")).length() == 1, "dialog open on app a")
+  let v = m.asc.get()
+  let b = comma_protocol::AscApp::{ id: "b", name: "Meadow", bundle_id: "org.example.meadow", sku: None, primary_locale: None, icon_url: None }
+  let next_status = match v.status {
+    Some(s) => Some(comma_protocol::AscStatus::{ ..s, default_app_id: Some("b"), apps: [s.apps[0], b] })
+    None => None
+  }
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..v, status: next_status }))
+  t.run_for(400.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_review_edit_title")).is_empty(), "dialog closed on app switch")
+  debug_assert(shows(t, iap_label), "leaving cleared on app switch")
   t.dispose()
 }

@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::{Error, Result};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 
@@ -100,6 +100,7 @@ impl Node {
 
 /// Unix's processes: each Node given the listening sockets as fds 3 and 4, in a process group of its own.
 struct System {
+    engines: crate::engine::Engines,
     options: Options,
     mcp: OwnedFd,
     admin: OwnedFd,
@@ -117,9 +118,8 @@ impl Os for System {
     fn spawn(&mut self) -> Result<Node> {
         let app = &self.options.app;
         let (ours, theirs) = socketpair()?;
-        let mut command = Command::new(crate::node(app));
+        let (mut command, stamp) = self.engines.command(&self.options)?;
         command
-            .arg(crate::main_js(app))
             .arg("run")
             .arg("--app")
             .arg(app)
@@ -148,12 +148,21 @@ impl Os for System {
         let pid = child.id() as i32;
         // Reaped by waitpid in serve(), not by std.
         drop(child);
+        self.engines.started(pid as u32, stamp);
         Ok(Node { pid, control: ours, pending: vec![], open: true })
     }
 
     fn kill(&mut self, node: &mut Node) {
         // SAFETY: a signal to a child of this process not yet reaped.
         unsafe { libc::kill(node.pid, libc::SIGKILL) };
+    }
+
+    fn is_pion(&self, pid: u32) -> bool {
+        self.engines.is_pion(pid)
+    }
+
+    fn record_exit(&mut self, pid: u32, unexpected: bool, how: &str) -> bool {
+        self.engines.ended(pid, unexpected, how)
     }
 
     fn parent_gone(&mut self) -> bool {
@@ -331,7 +340,7 @@ pub fn run(options: Options) -> i32 {
     let with_parent = options.with_parent;
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
-    let mut station = Lifecycle::new(System { options, mcp, admin, parent }, Times::of_env(), run, with_parent);
+    let mut station = Lifecycle::new(System { engines: Default::default(), options, mcp, admin, parent }, Times::of_env(), run, with_parent);
     station.start();
     serve(&mut station, signals)
 }
@@ -363,11 +372,14 @@ fn serve(station: &mut Lifecycle<System>, signals: OwnedFd) -> i32 {
                 if fd.revents == 0 {
                     continue;
                 }
-                let Some((slot, said)) = station.processes_mut().into_iter().find(|(_, node)| node.pid == *pid).map(|(slot, node)| (slot, node.read())) else {
+                let Some(said) = station.processes_mut().into_iter().find(|(_, node)| node.pid == *pid).map(|(_, node)| node.read()) else {
                     continue;
                 };
                 for message in said {
-                    station.said(slot, message);
+                    // A ready line can promote Next before serving in the same read.
+                    if let Some(slot) = station.slot_of(*pid as u32) {
+                        station.said(slot, message);
+                    }
                 }
             }
             if fds[0].revents != 0 {

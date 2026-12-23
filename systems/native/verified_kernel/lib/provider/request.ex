@@ -51,6 +51,7 @@ defmodule SalixVerifiedKernel.Provider.Request do
       thinking: object_value.("thinking"),
       response_format: object_value.("response_format"),
       prompt_cache_key: if(nonempty(cache_key), do: cache_key, else: nil),
+      prompt_cache_ttl: normalize_cache_ttl(get(overrides, "prompt_cache_ttl")),
       thinking_replay_after: replay_after,
       default_headers: coalesce([get(overrides, "default_headers"), %{}])
     }
@@ -121,8 +122,11 @@ defmodule SalixVerifiedKernel.Provider.Request do
     end
   end
 
+  defp normalize_cache_ttl(ttl) when ttl in ["5m", "1h"], do: ttl
+  defp normalize_cache_ttl(_ttl), do: nil
+
   def cache_marker(cfg) do
-    if claude_model?(cfg_get(cfg, :model)) do
+    if claude_model?(cfg_get(cfg, :model)) and cfg_get(cfg, :prompt_cache_ttl) != "5m" do
       %{"type" => "ephemeral", "ttl" => "1h"}
     else
       @ephemeral
@@ -439,6 +443,7 @@ defmodule SalixVerifiedKernel.Provider.Request do
   def site_anthropic(cfg, messages, system, temperature, top_p, mode) do
     {url, headers} = endpoint("anthropic", cfg, mode)
     vertex_body = String.contains?(url, @vertex_model_path)
+    messages = site_cache_messages(cfg, messages)
 
     value =
       anthropic_envelope(anthropic_head(cfg, vertex_body), cfg_get(cfg, :max_tokens), messages)
@@ -458,6 +463,24 @@ defmodule SalixVerifiedKernel.Provider.Request do
     value = if mode == "stream", do: Map.put(value, "stream", true), else: value
     {url, value, headers}
   end
+
+  defp site_cache_messages(%{prompt_caching: false}, messages), do: messages
+
+  defp site_cache_messages(%{site_cache_prefix_messages: n}, messages)
+       when is_integer(n) and n > 0 and is_list(messages) do
+    List.update_at(messages, n - 1, fn
+      %{"content" => c} = m when is_binary(c) and c != "" ->
+        Map.put(m, "content", [mark(@ephemeral, %{"type" => "text", "text" => c})])
+
+      %{"content" => [_ | _] = c} = m ->
+        Map.put(m, "content", mark_last(@ephemeral, c))
+
+      m ->
+        m
+    end)
+  end
+
+  defp site_cache_messages(_cfg, messages), do: messages
 
   defp strip_thinking(m) when is_map(m) do
     key = if Map.has_key?(m, :provider_meta), do: :provider_meta, else: "provider_meta"

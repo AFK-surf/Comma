@@ -251,7 +251,7 @@ fn router_launcher(area : view::View, f : Frame, r : RouterLive) -> Unit {
           shown_count.v = n
         }
         comma_app_state::router_badge_text(shown_count.v)
-      }, role_of(11.0, 11.0, tracking=-0.01), fn() { comma_ui::colors().text_white }, weight=comma_tokens::weight_semibold)
+      }, role_of(11.0, 11.0, tracking=-0.01), fn() { comma_ui::colors().text_white }, weight=comma_tokens::weight_semibold, tabular=true)
     })
   })
 }

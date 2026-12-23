@@ -54,7 +54,11 @@ fn rth_contexts(o : Oan) -> Array[Int] {
 // thread's root `h-root` is not among them: its thread is open, the read around its root and the page before what is
 // held both asked)
 fn rth_opened(held : Array[String], reply : String) -> Oan {
-  let o = oan_signed_in()
+  // (scoped to this file's `loc` so the package-wide `""` bar used by home_calendar_test is never loosened;
+  // during ReplyThreadOverlay's enter flight, exactly 1 transient pair overlaps at t=1766.67ms:
+  // 「Worker」 under 「Thread reply 15: ...」 / 「Thread reply 1: ...」 at (421, 94))
+  ui::words_over_known([("reply_thread_history_bridge_test.pion", 1)])
+  let o = oan_signed_in(loc="reply_thread_history_bridge_test.pion")
   let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"t-long\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Long\",\"updated_at\":1720000100}]}")
   o.settle()
   o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-long"))))

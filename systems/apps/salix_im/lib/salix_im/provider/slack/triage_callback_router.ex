@@ -9,13 +9,15 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
   addressed on a thread owned by another family uses a recipient-scoped command
   lane without rewriting that ambient owner.
 
-  A thread this app already speaks in is the one exception for agent-authored
-  callbacks. Group triage admits bot roots but never a reply, so without this
-  lane another Slack app (a peer assistant, a relay) can post into an ongoing
-  thread and never reach the inbound agent at all. Such a reply joins the same
-  recipient-scoped continuation lane an ordinary human reply uses. It stays
-  ordinary input: `ProviderHTTP` withholds command authority from every
-  app-authored message, so relayed text cannot run a control command.
+  A thread this app already speaks in and a direct `@self` mention from another
+  workspace app are the two exceptions for agent-authored callbacks. Group
+  triage admits unmentioned bot roots but never a reply or a mention of this
+  app, so without this lane another Slack app (a peer assistant, a relay)
+  cannot reach the inbound agent by `@`-mentioning it or by replying in an
+  ongoing thread. Both join a recipient-scoped `:command` lane without claiming
+  `:legacy` or rewriting an existing ambient owner. They stay ordinary input:
+  `ProviderHTTP` withholds command authority from every app-authored message,
+  so relayed text cannot run a control command.
 
   A person can hand such a thread to another app (`settle_handoff/4`). Their
   message that addresses only that app's user records a pending handoff, and
@@ -86,20 +88,28 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
   def route_human_command_continuation(_connect, _envelope, _continuation, _ambient),
     do: {:error, :slack_route_unavailable}
 
-  @doc "Keeps another app's reply in the lane of the thread this app speaks in."
+  @doc """
+  Routes another app's direct `@self` mention (top-level or thread reply) or
+  unmentioned reply in a thread this app already speaks in.
+  """
   def route_agent_thread_continuation(connect, envelope, continuation, ambient)
       when is_map(connect) and is_map(envelope) and is_function(continuation, 1) and
              is_function(ambient, 0) do
-    if agent_thread_continuation_candidate?(connect, envelope) do
-      continue_owned_thread(
-        connect,
-        envelope,
-        continuation,
-        ambient,
-        &continue_pinned_command/2
-      )
-    else
-      ambient.()
+    cond do
+      agent_direct_mention_candidate?(connect, envelope) ->
+        route_agent_direct_mention(connect, envelope, continuation)
+
+      agent_thread_continuation_candidate?(connect, envelope) ->
+        continue_owned_thread(
+          connect,
+          envelope,
+          continuation,
+          ambient,
+          &continue_pinned_command/2
+        )
+
+      true ->
+        ambient.()
     end
   end
 
@@ -256,9 +266,12 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
     # Slack answered, and named no such bot: it is not the recipient. Any other
     # failure may pass, so the callback is retried.
     error ->
-      if match?(%API.Error{status: nil, body: %{"ok" => false}}, error),
-        do: {:ok, []},
-        else: {:error, :slack_route_unavailable}
+      if match?(
+           %API.Error{status: nil, body: %{"ok" => false, "error" => "bot_not_found"}},
+           error
+         ),
+         do: {:ok, []},
+         else: {:error, :slack_route_unavailable}
   catch
     _kind, _reason -> {:error, :slack_route_unavailable}
   end
@@ -272,6 +285,37 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
 
     with {:ok, state} <- SlackRouterThreadParticipations.lookup_state(identity),
          do: {:ok, state.status}
+  end
+
+  # Direct `@self` from another workspace app (top-level or thread reply) uses a
+  # recipient-scoped `:command` lane pinned to the current owner without
+  # claiming `:legacy` or altering an ambient owner. `:left` threads stay
+  # ignored; `:yielded` threads still deliver and never restore participation
+  # (app-authored messages bypass `restore_slack_human_mention/2`). Any store
+  # failure fails closed so Slack retries.
+  defp route_agent_direct_mention(connect, envelope, continuation) do
+    event = envelope["event"] || %{}
+    scope = command_scope(connect, envelope)
+    reply? = InboundEvent.thread_reply?(event)
+
+    with {:ok, participation} <- thread_participation(connect, event) do
+      case participation do
+        :left ->
+          {:ok, {:ignored, :thread_left}}
+
+        _other ->
+          case ThreadRouteOwner.lookup(scope) do
+            :unavailable ->
+              {:error, :slack_route_unavailable}
+
+            owner ->
+              with {:ok, route} <- command_route(scope, reply?, owner),
+                   do: continuation.(route)
+          end
+      end
+    else
+      {:error, _reason} -> {:error, :slack_route_unavailable}
+    end
   end
 
   # Ambient ownership and recipient participation are different facts. A human
@@ -480,6 +524,18 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
     InboundEvent.type(event) == "message" and InboundEvent.thread_reply?(event) and
       not InboundEvent.bot_authored?(event) and InboundEvent.admissible_human_message?(event) and
       not mentions_bot?(connect, event)
+  end
+
+  defp agent_direct_mention_candidate?(connect, envelope) do
+    event = envelope["event"] || %{}
+
+    InboundEvent.type(event) in ["message", "app_mention"] and
+      InboundEvent.bot_authored?(event) and
+      not InboundEvent.from_own_connect?(connect, event) and
+      not InboundEvent.from_own_triage_connect?(connect, event) and
+      not InboundEvent.direct_message?(event) and
+      InboundEvent.admissible_agent_message?(event) and
+      mentions_bot?(connect, event)
   end
 
   defp agent_thread_continuation_candidate?(connect, envelope) do

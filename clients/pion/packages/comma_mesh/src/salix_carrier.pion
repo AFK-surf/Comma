@@ -1,0 +1,327 @@
+// The sockets that carry an endpoint's packets through Salix (Comma's client relay, `GET /v1/comma/station-relay`), as
+// the clients' library carries them (`clients/packages/mesh/native/src/carry.rs`): one for each workspace, opened with a
+// single-use ticket and registered by proving the endpoint's key over Salix's challenge. Salix passes a packet only to
+// a peer in the Group of the socket it came on, so a peer's packets go on the socket that peer was last heard on, and on
+// every socket until it is heard. While no socket carries them they are dropped, as a lost path's are: QUIC sends them
+// again, and the endpoint tries its other paths. A ticket is never said, in an error or anywhere.
+
+import "base64"
+import "crypto"
+import "json"
+import "url"
+import "websocket"
+
+/// The engine's name for Salix as a transport, as the station's (`systems/station/native/mesh/src/salix.rs`).
+let salix_transport_id : UInt64 = 0x5a110001UL
+/// A binary frame's kind: a packet, after the peer's endpoint id (32 bytes).
+let salix_frame : Int = 1
+/// Peers whose socket is remembered: the oldest is forgotten beyond this (its packets go on every socket again).
+let salix_routes_most : Int = 4096
+/// Salix closes a socket silent for three minutes.
+let salix_ping_us : Int64 = 60000000L
+/// A socket not registered by then is given up.
+let salix_register_us : Int64 = 30000000L
+/// Bytes a socket holds that the system has not taken; what comes past them is lost, as on any network.
+let salix_unsent_most : Int = 131072
+/// How long a socket being closed has for its last words.
+let salix_farewell_us : Int64 = 500000L
+
+struct SalixRoute {
+  peer : Bytes
+  mut socket : Int64
+}
+
+/// The peers last heard, each on its socket, the oldest first.
+pub struct SalixRoutes {
+  on : Map[String, SalixRoute]
+  order : Array[String]
+  most : Int
+}
+
+pub fn SalixRoutes::new(most~ : Int = salix_routes_most) -> SalixRoutes {
+  SalixRoutes::{ on: Map::new(), order: [], most }
+}
+
+pub fn SalixRoutes::heard(self : SalixRoutes, peer : Bytes, socket : Int64) -> Unit {
+  let key = base64::hex_encode(peer)
+  match self.on.get(key) {
+    Some(r) => r.socket = socket
+    None => {
+      self.on.set(key, SalixRoute::{ peer, socket })
+      self.order.push(key)
+      if self.order.length() > self.most {
+        self.on.remove(self.order.remove(0))
+      }
+    }
+  }
+}
+
+/// The socket `peer` was last heard on, or -1.
+pub fn SalixRoutes::of_peer(self : SalixRoutes, peer : Bytes) -> Int64 {
+  match self.on.get(base64::hex_encode(peer)) {
+    Some(r) => r.socket
+    None => -1L
+  }
+}
+
+pub fn SalixRoutes::forget(self : SalixRoutes, socket : Int64) -> Unit {
+  let kept : Array[String] = []
+  for key in self.order {
+    match self.on.get(key) {
+      Some(r) if r.socket != socket => kept.push(key)
+      _ => self.on.remove(key)
+    }
+  }
+  self.order.clear()
+  self.order.extend(kept)
+}
+
+pub fn SalixRoutes::length(self : SalixRoutes) -> Int {
+  self.order.length()
+}
+
+/// `text` as a URL's query value takes it.
+pub fn salix_query_value(text : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let out = StringBuilder::new()
+  let raw = text.to_bytes()
+  for i in 0..<raw.length() {
+    let b = raw[i].to_int()
+    let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 46 || b == 126
+    if plain {
+      out.write_byte(raw[i])
+    } else {
+      out.write_string("%" + hex.slice(b >> 4, (b >> 4) + 1) + hex.slice(b & 15, (b & 15) + 1))
+    }
+  }
+  out.to_string()
+}
+
+/// What a socket says to `challenge` to register the endpoint whose secret key is `seed`: the ticket's id and the
+/// challenge, signed.
+pub fn salix_register(seed : Bytes, ticket : String, challenge : String) -> Result[String, String] {
+  let id = match ticket.index_of(".") {
+    -1 => ticket
+    n => ticket.slice(0, n)
+  }
+  let said = "comma-salix-relay-v1:" + id + ":" + challenge
+  match (crypto::ed25519_public_key(seed), crypto::ed25519_sign(seed, said.to_bytes())) {
+    (Ok(key), Ok(proof)) => {
+      let j = json::Json::obj([
+        ("type", json::Json::Str("register")),
+        ("endpoint_id", json::Json::Str(base64::hex_encode(key))),
+        ("signature", json::Json::Str(base64::encode(proof))),
+      ])
+      match json::stringify(j) {
+        Ok(s) => Ok(s)
+        Err(_) => Err("the proof cannot be said")
+      }
+    }
+    _ => Err("the endpoint's key cannot sign")
+  }
+}
+
+/// One socket: registering (`op` asks for it), carrying, or closing.
+struct SalixSocket {
+  id : Int64
+  op : Int64
+  ticket : String
+  link : RelayLink
+  mut registered : Bool
+  mut closing : Bool
+  /// When it is given up: not registered by then, or not done with its last words.
+  mut until : Int64
+  mut ping_at : Int64
+}
+
+/// What becomes of a socket.
+enum SalixSaid {
+  /// `Registered(socket, op)`
+  Registered(Int64, Int64)
+  /// `Failed(op, why)`: it never registered, and is gone.
+  Failed(Int64, String)
+  /// `Closed(socket)`: one that carried is gone.
+  Closed(Int64)
+}
+
+struct SalixCarriers {
+  io : Int64
+  roots : Roots
+  seed : Bytes
+  mut sockets : Array[SalixSocket]
+  routes : SalixRoutes
+}
+
+fn SalixCarriers::new(io : Int64, roots : Roots, seed : Bytes) -> SalixCarriers {
+  SalixCarriers::{ io, roots, seed, sockets: [], routes: SalixRoutes::new() }
+}
+
+/// Opens a socket named `id` at `address` with `ticket` (`<id>.<secret>`), for the operation `op`.
+fn SalixCarriers::carry(self : SalixCarriers, id : Int64, op : Int64, address : String, ticket : String, now : Int64) -> Result[Unit, String] {
+  let (t, u) = match LinkTarget::parse(address, "ws", "wss") {
+    Ok(x) => x
+    Err(e) => return Err("the Salix relay: " + e)
+  }
+  let path = u.path() + "?ticket=" + salix_query_value(ticket)
+  match RelayLink::dial(self.io, LinkTarget::{ ..t, path }, self.roots) {
+    Ok(link) => {
+      self.sockets.push(SalixSocket::{ id, op, ticket, link, registered: false, closing: false, until: now + salix_register_us, ping_at: 0L })
+      Ok(())
+    }
+    Err(e) => Err("the Salix relay: " + e)
+  }
+}
+
+/// Gives up the socket the operation `op` is opening: nothing more is said of it.
+fn SalixCarriers::give_up(self : SalixCarriers, op : Int64) -> Unit {
+  for i in 0..<self.sockets.length() {
+    let s = self.sockets[i]
+    if s.op == op && !s.registered {
+      s.link.hang_up()
+      let _ = self.sockets.remove(i)
+      return
+    }
+  }
+}
+
+/// Closes a socket: its peers' packets go elsewhere at once, and it is `Closed` once Salix was told.
+fn SalixCarriers::uncarry(self : SalixCarriers, id : Int64, now : Int64) -> Unit {
+  for s in self.sockets {
+    if s.id == id && s.registered && !s.closing {
+      s.closing = true
+      s.until = now + salix_farewell_us
+      self.routes.forget(id)
+      let _ = s.link.send(websocket::Message::Close(None))
+    }
+  }
+}
+
+fn SalixCarriers::close(self : SalixCarriers, now : Int64) -> Unit {
+  for s in self.sockets { if s.registered { self.uncarry(s.id, now) } else { s.until = now } }
+}
+
+fn SalixSocket::put(self : SalixSocket, frame : Bytes) -> Unit {
+  if self.registered && !self.closing && self.link.unsent_bytes < salix_unsent_most {
+    let _ = self.link.send(websocket::Message::Binary(frame))
+  }
+}
+
+/// Sends a packet to the peer whose id is `to`.
+fn SalixCarriers::send(self : SalixCarriers, to : Bytes, data : Bytes) -> Unit {
+  if self.sockets.length() == 0 {
+    return
+  }
+  let frame = Bytes::new(33 + data.length())
+  frame[0] = salix_frame.to_byte()
+  to.blit_to(frame, 0, 1, 32)
+  data.blit_to(frame, 0, 33, data.length())
+  let on = self.routes.of_peer(to)
+  for s in self.sockets {
+    if s.id == on {
+      s.put(frame)
+      return
+    }
+  }
+  for s in self.sockets { s.put(frame) }
+}
+
+/// What came on the sockets: the packets go to `into`, each with its peer's id, and what became of a socket to `said`.
+fn SalixCarriers::step(self : SalixCarriers, now : Int64, into : Array[(Bytes, Bytes)], said : Array[SalixSaid]) -> Unit {
+  if self.sockets.length() == 0 {
+    return
+  }
+  let kept : Array[SalixSocket] = []
+  for s in self.sockets {
+    match self.turn(s, now, into, said) {
+      Ok(_) => kept.push(s)
+      Err(e) => {
+        s.link.hang_up()
+        self.routes.forget(s.id)
+        said.push(if s.registered { SalixSaid::Closed(s.id) } else { SalixSaid::Failed(s.op, e) })
+      }
+    }
+  }
+  self.sockets = kept
+}
+
+fn salix_error(e : LinkEnd) -> String {
+  match e {
+    LinkEnd::Refused(status) => "the Salix relay refused the socket (" + status.to_string() + ")"
+    LinkEnd::Broke(why) => "the Salix relay: " + why
+  }
+}
+
+fn SalixCarriers::turn(self : SalixCarriers, s : SalixSocket, now : Int64, into : Array[(Bytes, Bytes)], said : Array[SalixSaid]) -> Result[Unit, String] {
+  let came : Array[websocket::Message] = []
+  let step = s.link.step(came)
+  for m in came {
+    match m {
+      websocket::Message::Binary(b) => if s.registered && !s.closing && b.length() > 33 && b[0].to_int() == salix_frame {
+        let peer = b.slice(1, 33)
+        self.routes.heard(peer, s.id)
+        into.push((peer, b.slice(33, b.length())))
+      }
+      websocket::Message::Text(text) => if !s.registered { self.hear(s, text, now, said)? }
+      _ => ()
+    }
+  }
+  match step {
+    Ok(_) => ()
+    // (a socket that ended in its upgrade says so as it is; one that ended after it closed before it registered)
+    Err(LinkEnd::Broke(_)) if s.link.upgraded && !s.registered => return Err("the Salix relay closed before it registered")
+    Err(e) => return Err(salix_error(e))
+  }
+  if s.registered && !s.closing && now >= s.ping_at {
+    s.ping_at = now + salix_ping_us
+    let _ = s.link.send(websocket::Message::Text("ping"))
+  }
+  if (!s.registered || s.closing) && now >= s.until {
+    return Err("the Salix relay did not register the socket in time")
+  }
+  Ok(())
+}
+
+/// What Salix says before the socket is registered.
+fn SalixCarriers::hear(self : SalixCarriers, s : SalixSocket, text : String, now : Int64, said : Array[SalixSaid]) -> Result[Unit, String] {
+  let j = match json::parse(text) {
+    Ok(j) => j
+    Err(_) => return Ok(())
+  }
+  match j.get("type") {
+    Some(json::Json::Str("challenge")) => {
+      let challenge = match j.get("challenge") {
+        Some(json::Json::Str(c)) => c
+        _ => ""
+      }
+      let register = salix_register(self.seed, s.ticket, challenge)?
+      match s.link.send(websocket::Message::Text(register)) {
+        Ok(_) => Ok(())
+        Err(e) => Err(salix_error(e))
+      }
+    }
+    Some(json::Json::Str("registered")) => {
+      s.registered = true
+      s.ping_at = now + salix_ping_us
+      said.push(SalixSaid::Registered(s.id, s.op))
+      Ok(())
+    }
+    _ => Ok(())
+  }
+}
+
+/// Hands the system what the sockets have for it: when there is something to do again, or -1.
+fn SalixCarriers::flush(self : SalixCarriers, now : Int64) -> Int64 {
+  let mut at = -1L
+  for s in self.sockets {
+    match s.link.flush() {
+      Ok(_) => if s.closing && s.link.unsent.length() == 0 { s.until = now }
+      Err(_) => {
+        // It broke in writing: over at the next turn.
+        s.closing = true
+        s.until = now
+      }
+    }
+    at = sooner(at, if s.registered && !s.closing { s.ping_at } else { s.until })
+  }
+  at
+}

@@ -8,18 +8,57 @@ output_dir="${RUNTIME_IMAGE_OUTPUT_DIR:-${repository_root}/systems/runtime-image
 meetnative_source_dir="${MEETNATIVE_SOURCE_DIR:-${repository_root}/../meetnative}"
 reuse_bundle_dir="${RUNTIME_REUSE_BUNDLE_DIR:-}"
 
-if [[ -z "${release_revision}" ]]; then
+mode="full"
+case "${1:-}" in
+  "") ;;
+  --reuse-only) mode="reuse-only" ;;
+  --reuse-prepared) mode="reuse-prepared" ;;
+  *)
+    echo "usage: $0 [--reuse-only|--reuse-prepared]" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "${mode}" != "reuse-only" && -z "${release_revision}" ]]; then
   echo "SALIX_APP_REVISION is required" >&2
   exit 1
 fi
-command -v docker >/dev/null
-command -v jq >/dev/null
+if [[ "${mode}" != "reuse-only" ]]; then
+  command -v docker >/dev/null
+  command -v jq >/dev/null
+fi
 
 mkdir -p "${output_dir}"
-rm -f \
-  "${output_dir}/shell.erofs.zst" "${output_dir}/station.erofs.zst" \
-  "${output_dir}/shell.oci.tar" "${output_dir}/station.oci.tar" \
-  "${output_dir}/manifest.json" "${output_dir}/inputs.json"
+if [[ "${mode}" == "reuse-prepared" ]]; then
+  if [[ ! -f "${output_dir}/inputs.json" ]]; then
+    echo "missing prepared runtime inputs at ${output_dir}/inputs.json" >&2
+    exit 1
+  fi
+  rm -f \
+    "${output_dir}/shell.oci.tar" "${output_dir}/station.oci.tar" \
+    "${output_dir}/manifest.json"
+else
+  rm -f \
+    "${output_dir}/shell.erofs.zst" "${output_dir}/station.erofs.zst" \
+    "${output_dir}/shell.oci.tar" "${output_dir}/station.oci.tar" \
+    "${output_dir}/manifest.json" "${output_dir}/inputs.json"
+fi
+
+if [[ "${mode}" != "reuse-prepared" ]]; then
+  go -C "${repository_root}/systems/runtime-images" run ./cmd/runtime-inputs \
+    --root "${repository_root}" \
+    --output "${output_dir}/inputs.json"
+
+  go -C "${repository_root}/systems/runtime-images" run ./cmd/runtime-reuse \
+    --inputs "${output_dir}/inputs.json" \
+    --approved "${reuse_bundle_dir}" \
+    --output "${output_dir}"
+
+  if [[ "${mode}" == "reuse-only" ]]; then
+    exit 0
+  fi
+fi
+
 build_context="$(mktemp -d)"
 meetnative_context="$(mktemp -d)"
 station_context="$(mktemp -d)"
@@ -85,25 +124,18 @@ silk_v3_decoder_integrity="$(lock_value '.silkV3Decoder.integrity')"
 meetnative_repository="$(lock_value '.meetnative.repository')"
 meetnative_revision="$(lock_value '.meetnative.revision')"
 
-if [[ ! -d "${meetnative_source_dir}/.git" ]]; then
-  echo "meetnative checkout not found at ${meetnative_source_dir}" >&2
-  echo "check out ${meetnative_repository} and set MEETNATIVE_SOURCE_DIR" >&2
-  exit 1
+if [[ ! -f "${output_dir}/station.erofs.zst" ]]; then
+  if [[ ! -d "${meetnative_source_dir}/.git" ]]; then
+    echo "meetnative checkout not found at ${meetnative_source_dir}" >&2
+    echo "check out ${meetnative_repository} and set MEETNATIVE_SOURCE_DIR" >&2
+    exit 1
+  fi
+  if ! git -C "${meetnative_source_dir}" cat-file -e "${meetnative_revision}^{commit}"; then
+    echo "meetnative checkout does not contain locked revision ${meetnative_revision}" >&2
+    exit 1
+  fi
+  git -C "${meetnative_source_dir}" archive "${meetnative_revision}" | tar -x -C "${meetnative_context}"
 fi
-if ! git -C "${meetnative_source_dir}" cat-file -e "${meetnative_revision}^{commit}"; then
-  echo "meetnative checkout does not contain locked revision ${meetnative_revision}" >&2
-  exit 1
-fi
-git -C "${meetnative_source_dir}" archive "${meetnative_revision}" | tar -x -C "${meetnative_context}"
-
-go -C "${repository_root}/systems/runtime-images" run ./cmd/runtime-inputs \
-  --root "${repository_root}" \
-  --output "${output_dir}/inputs.json"
-
-go -C "${repository_root}/systems/runtime-images" run ./cmd/runtime-reuse \
-  --inputs "${output_dir}/inputs.json" \
-  --approved "${reuse_bundle_dir}" \
-  --output "${output_dir}"
 
 ensure_erofs_tools_image() {
   if [[ -n "${erofs_tools_ready}" ]]; then

@@ -295,7 +295,7 @@ defmodule SalixWeb.LLMProxy do
   end
 
   defp build_req(agent_id, llm, req, opts) do
-    %{
+    base = %{
       model: llm["model"],
       prompt_cache_key: agent_id,
       messages: req["messages"],
@@ -303,6 +303,11 @@ defmodule SalixWeb.LLMProxy do
       temperature: req["temperature"],
       top_p: req["top_p"]
     }
+
+    case opts[:cache_prefix_messages] do
+      n when is_integer(n) and n > 0 -> Map.put(base, :cache_prefix_messages, n)
+      _ -> base
+    end
   end
 
   defp clamp(client, api_cap, template_cap) do

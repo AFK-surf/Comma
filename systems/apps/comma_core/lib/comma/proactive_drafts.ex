@@ -95,6 +95,36 @@ defmodule Comma.ProactiveDrafts do
     )
   end
 
+  @doc "The owner's readable drafts in `workspace_id` matching `draft_ids` (up to 64), metadata only without bodies or artifact bytes."
+  def list_readable_by_ids(owner_user_id, workspace_id, draft_ids, %DateTime{} = now)
+      when is_binary(owner_user_id) and is_binary(workspace_id) and is_list(draft_ids) do
+    ids =
+      draft_ids
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+      |> Enum.take(64)
+
+    if ids == [] do
+      []
+    else
+      Repo.all(
+        from(d in Draft,
+          where:
+            d.owner_user_id == ^owner_user_id and d.workspace_id == ^workspace_id and
+              d.id in ^ids and is_nil(d.burn_at) and d.expires_at > ^now,
+          order_by: [desc: d.updated_at, asc: d.id],
+          select:
+            map(
+              d,
+              ^~w(id draft_rev root_key mail_key title artifact_kind artifact_mime expires_at intent_epoch contributing_sources)a
+            )
+        )
+      )
+    end
+  end
+
+  def list_readable_by_ids(_owner_user_id, _workspace_id, _draft_ids, _now), do: []
+
   @doc "The owner's draft row of `root_key`, in any state (metadata only, no `artifact_bytes`), or nil."
   def for_root(workspace_id, owner_user_id, root_key) do
     Repo.one(

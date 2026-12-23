@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -588,6 +588,45 @@ esac
     await fetchOpenDropKit(options);
     execFileSync(installed);
   }, 30_000);
+
+  it("passes MicCaptureHost Swift unit tests", async () => {
+    const root = fixture();
+    const { code, output } = await new Promise<{ code: number | null; output: string }>(
+      (resolveResult) => {
+        execFile(
+          "swift",
+          [
+            "test",
+            "--manifest-cache",
+            "local",
+            "--disable-index-store",
+            "--scratch-path",
+            join(root, "swift-build"),
+          ],
+          {
+            cwd: resolve(import.meta.dirname, "../native/macos/MicCaptureHost"),
+            encoding: "utf8",
+            maxBuffer: 10 * 1024 * 1024,
+          },
+          (error, stdout, stderr) => {
+            const exitCode =
+              error && typeof (error as { code?: unknown }).code === "number"
+                ? (error as { code: number }).code
+                : error
+                  ? 1
+                  : 0;
+            resolveResult({
+              code: exitCode,
+              output: `${stdout ?? ""}
+${stderr ?? ""}`,
+            });
+          }
+        );
+      }
+    );
+    expect(code, output).toBe(0);
+    expect(output).toContain("Test run with");
+  }, 180_000);
 
   it("compiles and passes macOS ScreenPointer hit-bounds regression test", () => {
     const root = fixture();

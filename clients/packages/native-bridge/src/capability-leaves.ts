@@ -1461,8 +1461,7 @@ export const commaClientSettingsSchema = z
     // Debug: Quick Control Computer's shortcut, menu-bar item and overlay (macOS; Windows with Skydive).
     quickControlComputerEnabled: z.boolean().default(false),
     // Debug: what drives Quick Control Computer: Comma's Live Control, or Skydive straight to the person's ChatGPT.
-    quickControlComputerEngine:
-      quickControlComputerEngineSchema.default("live_control"),
+    quickControlComputerEngine: quickControlComputerEngineSchema.default("skydive"),
     // Debug: Skydive only watches and says what it would do; it never clicks or types.
     quickControlComputerReasoning: z.enum(["low", "medium", "high"]).default("medium"),
     quickControlComputerDryRun: z.boolean().default(false),

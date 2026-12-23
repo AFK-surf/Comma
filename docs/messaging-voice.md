@@ -9,7 +9,7 @@ The relay sends once: no ack returns `imessage_delivery_unknown`, `retryable=fal
 
 ### Photon shared lines
 
-Configure `COMMA_PHOTON_ENABLED`, `COMMA_PHOTON_PROJECT_ID` (`pho_prj_…`, [Photon v2 Beta](https://app.beta.photon.codes)), `COMMA_PHOTON_API_KEY` (`pho_sk_`), `COMMA_PHOTON_WEBHOOK_SECRET`, and register the webhook by hand. One Photon project serves one Comma deployment.
+Configure `COMMA_PHOTON_ENABLED`, `COMMA_PHOTON_PROJECT_ID` (`pho_prj_…`, [Photon v2 Beta](https://app.beta.photon.codes)), `COMMA_PHOTON_API_KEY` (`pho_sk_`), `COMMA_PHOTON_WEBHOOK_SECRET`, and register the webhook for `message.received` and `message.failed`. One Photon project serves one Comma deployment.
 Binding: dedicated projects take `transport=photon`; shared ones need a phone or email `handle` (else `imessage_handle_required`). The person sends the code or `bridgebot connect <code>` to the line; only then is the binding active.
 
 `POST /v1/comma/integrations/imessage/photon/webhook` verifies [Standard Webhooks](https://www.standardwebhooks.com/) (HMAC-SHA256, timestamp within 5 min) or returns 401; the body grants nothing, the receiver reads from the API. Messages first listed after the 2-minute overlap are not received.

@@ -43,4 +43,17 @@ defmodule SalixLlm.ProviderConfigReasoningTest do
     assert %{anthropic_stream_efforts: nil} =
              ProviderConfig.resolve(%{opts | "reasoning" => %{"summary" => "auto"}})
   end
+
+  test "prompt_cache_ttl accepts 5m or 1h and normalizes other values to nil" do
+    assert %{prompt_cache_ttl: "5m"} =
+             ProviderConfig.resolve(%{"model" => "claude-sonnet-5-5", "prompt_cache_ttl" => "5m"})
+
+    assert %{prompt_cache_ttl: "1h"} =
+             ProviderConfig.resolve(model: "claude-sonnet-5-5", prompt_cache_ttl: "1h")
+
+    assert %{prompt_cache_ttl: nil} =
+             ProviderConfig.resolve(%{"model" => "claude-sonnet-5-5", "prompt_cache_ttl" => "2h"})
+
+    assert %{prompt_cache_ttl: nil} = ProviderConfig.resolve(%{"model" => "claude-sonnet-5-5"})
+  end
 end

@@ -140,11 +140,13 @@ defmodule SalixAgent.CatalogRoundE2ETest do
     assert openai.body["model"] == "gpt-5.5"
     assert is_list(openai.body["input"])
     assert openai.headers["authorization"] == ["Bearer sk-proj-e2e-0123456789abcdef"]
+    refute Map.has_key?(openai.headers, "x-session-id")
 
     assert openrouter.url == "https://openrouter.ai/api/v1/chat/completions"
     assert openrouter.body["model"] == "openai/gpt-5.5"
     assert is_list(openrouter.body["messages"])
     assert openrouter.headers["authorization"] == ["Bearer sk-or-v1-e2e-0123456789abcdef"]
+    assert openrouter.headers["x-session-id"] == [SalixAgent.LLM.prompt_cache_key(@session)]
   end
 
   # A Session's own model choice (SalixAgent.ModelChoice) replaces its
@@ -194,6 +196,7 @@ defmodule SalixAgent.CatalogRoundE2ETest do
     assert [openrouter] = sent(providers)
     assert openrouter.url == "https://openrouter.ai/api/v1/chat/completions"
     assert openrouter.body["model"] == "openai/gpt-5.5"
+    refute Map.has_key?(openrouter.headers, "x-session-id")
   end
 
   # A provider that answers 404 for a catalog model has stopped serving it on

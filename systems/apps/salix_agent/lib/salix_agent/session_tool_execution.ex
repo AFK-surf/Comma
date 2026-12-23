@@ -963,11 +963,6 @@ defmodule SalixAgent.SessionToolExecution do
   # nobody. `source_message_ids` keep the call's own sources for replies, and
   # `reply_origin` their single destination.
   @doc false
-  def bind_requester(ctx, ids, %{} = origin) do
-    source = List.last(normalize_source_ids(ids)) || origin["source_message_id"]
-    bind_requester(ctx, ids, SalixAgent.ToolCallProvenance.act_for(%{}, origin, source).acting)
-  end
-
   def bind_requester(ctx, ids, nil), do: bind_requester(ctx, ids, :none)
 
   def bind_requester(ctx, ids, acting) do

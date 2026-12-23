@@ -37,6 +37,30 @@ let window_translucency_said : signals::Signal[Bool] = broadcast_signal(window_t
 let window_transparency_said : signals::Signal[Int] = broadcast_signal(window_transparency_default)
 let window_acrylic_contrast_said : signals::Signal[Bool] = broadcast_signal(false)
 
+// (lines set as a browser sets them: `set_lines_as_web`; and whether each offscreen run is told so as it begins)
+let lines_as_web : signals::Ref[Bool] = signals::ref_new(false)
+let lines_as_web_kept : signals::Ref[Bool] = signals::ref_new(false)
+
+///|
+/// Whether this program sets lines as Chromium does (`ui::set_web_lines`: the first font's ascent and descent on whole
+/// device pixels, half the room above rounded down, Chinese on the same baseline), as Comma's Electron and Web apps draw
+/// them. Said once by the desktop's, the browser's and the pictures' entry, never by the phone's: it follows iOS. An
+/// offscreen run (`film::picture`, a Tester) puts Invar's own back as it begins, and is told again here.
+pub fn set_lines_as_web(on : Bool) -> Unit {
+  lines_as_web.v = on
+  ui::set_web_lines(on)
+  if on && !lines_as_web_kept.v {
+    lines_as_web_kept.v = true
+    ui::on_reset(fn() { ui::set_web_lines(lines_as_web.v) })
+  }
+}
+
+///|
+/// Whether lines are set as a browser sets them from here on, over every offscreen run (`set_lines_as_web`).
+pub fn lines_as_web_on() -> Bool {
+  lines_as_web.v
+}
+
 ///|
 /// Toggle the shell's translucent window ground tint (Appearance > Window translucency).
 pub fn set_window_translucency(on : Bool) -> Unit {
@@ -275,7 +299,7 @@ pub fn signal_dark_theme() -> comma_tokens::Theme {
 
 ///|
 /// Words in a role of Comma's type at `weight` (Inter's 450 its regular), on one line unless `wrap`.
-pub fn words_in(role : comma_tokens::TypeRole, weight~ : Int = comma_tokens::weight_regular, wrap~ : Bool = false, max_lines~ : Int = 0) -> view::WordsLook {
+pub fn words_in(role : comma_tokens::TypeRole, weight~ : Int = comma_tokens::weight_regular, wrap~ : Bool = false, max_lines~ : Int = 0, tabular? : Bool) -> view::WordsLook {
   view::WordsLook::{
     size: role.size,
     weight,
@@ -284,7 +308,7 @@ pub fn words_in(role : comma_tokens::TypeRole, weight~ : Int = comma_tokens::wei
     tracking: view::Spacing::Ems(role.tracking),
     balance: false,
     max_lines,
-    tabular: None,
+    tabular,
     diagonal_fractions: false,
   }
 }
@@ -706,7 +730,7 @@ pub fn ui_theme() -> ui::Theme {
     lit_apart: 0.0,
     lit_reach: 0.0,
     text_line: base.text_line,
-    tabular: base.tabular,
+    tabular: false,
   }
 }
 

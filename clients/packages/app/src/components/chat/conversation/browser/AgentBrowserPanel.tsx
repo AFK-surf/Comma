@@ -153,7 +153,7 @@ export function AgentBrowserPanel({
   id: string;
   binding: BrowserBinding;
   onRefresh: () => void;
-  place?: "floating" | "docked";
+  place?: "floating" | "docked" | "inline";
   onPlace?: ((place: "closed" | "floating" | "docked") => void) | undefined;
   /** Whether a floating panel can go into a Chat Sidebar here. */
   canDock?: boolean;
@@ -202,7 +202,9 @@ export function AgentBrowserPanel({
       className={`@container ${
         place === "floating"
           ? "flex w-full min-w-0 flex-col overflow-hidden rounded-xl border border-secondary bg-primary shadow-xl"
-          : "flex size-full min-h-0 min-w-0 flex-col overflow-y-auto bg-primary"
+          : place === "inline"
+            ? "flex w-full min-w-0 flex-col overflow-hidden bg-primary"
+            : "flex size-full min-h-0 min-w-0 flex-col overflow-y-auto bg-primary"
       }`}
     >
       {/* One bar: who drives, the address, the hand-over, and the window's own actions. A floating window is moved by
@@ -283,7 +285,7 @@ export function AgentBrowserPanel({
             session.reconnect,
             session.pending
           )}
-          {onPlace && (place === "docked" || canDock)
+          {onPlace && (place === "docked" || place === "inline" || canDock)
             ? iconButton(
                 place === "floating"
                   ? messages.chat_browser_dock()
@@ -346,7 +348,13 @@ export function AgentBrowserPanel({
           <span
             aria-hidden
             className={`pointer-events-none absolute inset-0 ring-2 ring-border-brand ring-inset${
-              place === "floating" ? " rounded-b-[calc(var(--radius-xl)-1px)]" : ""
+              !session.controlling
+                ? place === "inline"
+                  ? " rounded-b-[calc(var(--radius-2xl)-1px)]"
+                  : place === "floating"
+                    ? " rounded-b-[calc(var(--radius-xl)-1px)]"
+                    : ""
+                : ""
             }`}
           />
         ) : null}

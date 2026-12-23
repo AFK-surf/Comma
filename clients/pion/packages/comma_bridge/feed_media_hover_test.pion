@@ -1,0 +1,257 @@
+// Tasks Feed cross-task media resolution and lazy file listing through the bridge (P-413).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+fn feed_media_json() -> String {
+  "{\"entries\":[{" +
+  "\"id\":\"e-feed-1\"," +
+  "\"conversation_id\":\"t-feed-other\"," +
+  "\"group_id\":\"g_1\"," +
+  "\"cluster_key\":\"c-1\"," +
+  "\"trigger_kind\":\"run\"," +
+  "\"task_title\":\"Feed Task\"," +
+  "\"task_status\":\"completed\"," +
+  "\"task_updated_at\":1720000001," +
+  "\"occurred_at\":1720000001," +
+  "\"outcome_message_id\":\"m-out-1\"," +
+  "\"outcome_text\":\"Done\"," +
+  "\"media\":[{\"attachment_id\":\"m-feed-1:2\",\"mime_type\":\"image/png\",\"width\":800,\"height\":600,\"filename\":\"shot.png\"}]," +
+  "\"files\":[{\"name\":\"notes.txt\",\"mime_type\":\"text/plain\"}]" +
+  "}],\"has_more\":false,\"next_cursor\":null}"
+}
+
+fn feed_listed_json() -> String {
+  "{\"entries\":[{" +
+  "\"id\":\"e-smoke\"," +
+  "\"conversation_id\":\"t-smoke\"," +
+  "\"group_id\":\"g_1\"," +
+  "\"cluster_key\":\"c-2\"," +
+  "\"trigger_kind\":\"run\"," +
+  "\"task_title\":\"Smoke\"," +
+  "\"task_status\":\"completed\"," +
+  "\"task_updated_at\":1720000002," +
+  "\"occurred_at\":1720000002," +
+  "\"outcome_message_id\":\"m-out-s\"," +
+  "\"outcome_text\":\"Attached\"," +
+  "\"media\":[{\"attachment_id\":\"opaque-1\",\"mime_type\":\"image/png\",\"filename\":\"pic.png\"}]," +
+  "\"files\":[{\"name\":\"pic.png\",\"mime_type\":\"image/png\"}]" +
+  "}],\"has_more\":false,\"next_cursor\":null}"
+}
+
+test "feed bridge: direct FeedMedia attachment_id resolves via beside_media_source, LoadMedia and ReadMediaSpan without opening the chat" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedShow(false))))
+  settle()
+  debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, feed_media_json()), "task-feed answered: " + waiting_paths(host))
+  settle()
+  debug_assert(b.open_conv == "" && b.wire.work.side == "", "feed task is neither routed nor side task")
+  let key = "att:m-feed-1:2"
+  let expected = Some(comma_protocol::FileSource::Attachment("g_1", "t-feed-other", "m-feed-1", 2))
+  debug_assert(b.beside_media_source(key) == expected, "beside_media_source resolves direct FeedMedia attachment_id")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+  settle()
+  let path = "/v1/comma/groups/g_1/conversations/t-feed-other/messages/m-feed-1/attachments/2"
+  debug_assert(host.has_request("GET", path), "LoadMedia requests attachment for Feed entry: " + waiting_paths(host))
+  debug_assert(signals::untracked(fn() { b.model.media_of(key) }) != Some(comma_app_state::MediaState::MediaRefused("unknown")), "LoadMedia did not refuse as unknown")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(key, 0L, 64))))
+  settle()
+  debug_assert(signals::untracked(fn() { b.model.media_spans_of(key) }).length() == 0, "ReadMediaSpan did not fail immediately as unknown")
+}
+
+test "feed bridge: lazy WorkCmd::ReadFiles syncs task_files_view for a Feed task and resolves loaded files in beside_media_source" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"completed\",\"title\":\"Smoke\",\"updated_at\":1720000002}]}"), "tasks listed")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedShow(false))))
+  settle()
+  debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, feed_listed_json()), "task-feed answered: " + waiting_paths(host))
+  settle()
+  debug_assert(signals::untracked(fn() { b.model.task_files_view("t-smoke") }) is None, "no task_files_view before ReadFiles")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadFiles("t-smoke")))))
+  settle()
+  let files_path = comma_protocol::task_files_of_path("g_1", "t-smoke")
+  let files_body = "{\"data\":[{\"conversation_id\":\"t-smoke\",\"task_title\":\"Smoke\",\"message_id\":\"m-doc-1\",\"seq\":1,\"index\":0,\"type\":\"image\",\"file_name\":\"pic.png\",\"mime_type\":\"image/png\",\"size\":1024,\"created_at\":1720000000}],\"next_cursor\":null}"
+  debug_assert(host.respond("GET", files_path, 200, files_body), "task-files answered: " + waiting_paths(host))
+  settle()
+  match signals::untracked(fn() { b.model.task_files_view("t-smoke") }) {
+    Some(v) => {
+      debug_assert(v.status == "ready" && v.files.length() == 1 && v.files[0].key == "att:m-doc-1:0" && v.files[0].name == "pic.png", "task_files_view synced for Feed task")
+    }
+    None => debug_assert(false, "expected task_files_view for t-smoke after ReadFiles")
+  }
+  let expected = Some(comma_protocol::FileSource::Attachment("g_1", "t-smoke", "m-doc-1", 0))
+  debug_assert(b.beside_media_source("att:m-doc-1:0") == expected, "beside_media_source resolves Feed task loaded file")
+}
+
+test "feed bridge R2: ReadMediaSpan Range 206 delivers bytes and Range 500 delivers SpanRefused" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedShow(false))))
+  settle()
+  debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, feed_media_json()), "feed answered")
+  settle()
+  let key = "att:m-feed-1:2"
+  let path = "/v1/comma/groups/g_1/conversations/t-feed-other/messages/m-feed-1/attachments/2"
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(key, 0L, 4))))
+  settle()
+  debug_assert(host.respond_with("GET", path, 206, [("content-type", "video/mp4"), ("content-range", "bytes 0-3/100")], "ftyp"), "206 answered: " + waiting_paths(host))
+  settle()
+  let rows = signals::untracked(fn() { b.model.media_spans_of(key) })
+  debug_assert(rows.length() == 1, "expected 1 span row, got \{rows.length()}")
+  match rows[0] {
+    (0L, comma_app_state::SpanRead::SpanHere(bytes, 100L)) => debug_assert(bytes.length() == 4, "4 range bytes")
+    _ => debug_assert(false, "expected SpanHere(4, 100)")
+  }
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(key, 4L, 4))))
+  settle()
+  debug_assert(host.respond("GET", path, 500, "{\"error\":\"boom\"}"), "500 answered: " + waiting_paths(host))
+  settle()
+  let mut refused = false
+  for row in signals::untracked(fn() { b.model.media_spans_of(key) }) {
+    match row {
+      (4L, comma_app_state::SpanRead::SpanRefused(_)) => refused = true
+      _ => ()
+    }
+  }
+  debug_assert(refused, "500 range read delivers SpanRefused")
+}
+
+test "feed bridge R2: empty group_id never yields FileSource::Attachment" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedShow(false))))
+  settle()
+  let body = "{\"entries\":[{\"id\":\"e-ng\",\"conversation_id\":\"t-nogroup\",\"group_id\":\"\",\"cluster_key\":\"c-ng\",\"trigger_kind\":\"run\",\"task_title\":\"NoGroup\",\"task_status\":\"completed\",\"task_updated_at\":1,\"occurred_at\":1,\"outcome_message_id\":\"m-ng\",\"outcome_text\":\"x\",\"media\":[{\"attachment_id\":\"m-ng:0\",\"mime_type\":\"image/png\"}],\"files\":[]}],\"has_more\":false,\"next_cursor\":null}"
+  debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, body), "feed answered")
+  settle()
+  debug_assert(b.beside_media_source("att:m-ng:0") is None, "empty group_id must not construct FileSource::Attachment")
+  debug_assert(comma_app::feed_media_source_key("", "t-nogroup", "m-ng", 0) == "", "empty group_id produces empty context key")
+  debug_assert(b.beside_media_source("feedatt:0:1:t1:m0") is None, "malformed empty group context key rejected")
+}
+
+test "feed bridge R2: context-carrying Feed media keys isolate identical msg:idx across two sessions" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedShow(false))))
+  settle()
+  let body = "{\"entries\":[" +
+    "{\"id\":\"e-a\",\"conversation_id\":\"t-a\",\"group_id\":\"g_1\",\"cluster_key\":\"c-a\",\"trigger_kind\":\"run\",\"task_title\":\"A\",\"task_status\":\"completed\",\"task_updated_at\":2,\"occurred_at\":2,\"media\":[{\"attachment_id\":\"m-dup:0\",\"mime_type\":\"image/png\"}],\"files\":[]}," +
+    "{\"id\":\"e-b\",\"conversation_id\":\"t-b\",\"group_id\":\"g_2\",\"cluster_key\":\"c-b\",\"trigger_kind\":\"run\",\"task_title\":\"B\",\"task_status\":\"completed\",\"task_updated_at\":1,\"occurred_at\":1,\"media\":[{\"attachment_id\":\"m-dup:0\",\"mime_type\":\"image/png\"}],\"files\":[]}" +
+    "],\"has_more\":false,\"next_cursor\":null}"
+  debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, body), "feed answered")
+  settle()
+  let ka = comma_app::feed_media_source_key("g_1", "t-a", "m-dup", 0)
+  let kb = comma_app::feed_media_source_key("g_2", "t-b", "m-dup", 0)
+  debug_assert(ka != kb, "context keys distinct for same msg:idx")
+  debug_assert(b.beside_media_source(ka) == Some(comma_protocol::FileSource::Attachment("g_1", "t-a", "m-dup", 0)), "ka resolves to (g_1, t-a)")
+  debug_assert(b.beside_media_source(kb) == Some(comma_protocol::FileSource::Attachment("g_2", "t-b", "m-dup", 0)), "kb resolves to (g_2, t-b)")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(ka))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(kb))))
+  settle()
+  let pa = match comma_protocol::file_source_path(comma_protocol::FileSource::Attachment("g_1", "t-a", "m-dup", 0), false) { Some(p) => p; None => "" }
+  let pb = match comma_protocol::file_source_path(comma_protocol::FileSource::Attachment("g_2", "t-b", "m-dup", 0), true) { Some(p) => p; None => "" }
+  debug_assert(pa != "" && host.has_request("GET", pa), "LoadMedia(ka) fetches from (g_1, t-a): " + waiting_paths(host))
+  debug_assert(pb != "" && host.has_request("GET", pb), "LoadMedia(kb) fetches from (g_2, t-b) member route: " + waiting_paths(host))
+}
+
+test "feed bridge R2: files_watched past 128 preserves active Feed task" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedShow(false))))
+  settle()
+  debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, feed_listed_json()), "feed answered")
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadFiles("t-smoke")))))
+  settle()
+  for i in 0..<135 {
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadFiles("t-bg-\{i}")))))
+  }
+  settle()
+  let files_path = comma_protocol::task_files_of_path("g_1", "t-smoke")
+  let files_body = "{\"data\":[{\"conversation_id\":\"t-smoke\",\"task_title\":\"Smoke\",\"message_id\":\"m-doc-1\",\"seq\":1,\"index\":0,\"type\":\"image\",\"file_name\":\"pic.png\",\"mime_type\":\"image/png\",\"size\":1024,\"created_at\":1720000000}],\"next_cursor\":null}"
+  debug_assert(host.respond("GET", files_path, 200, files_body), "t-smoke task-files answered: " + waiting_paths(host))
+  settle()
+  match signals::untracked(fn() { b.model.task_files_view("t-smoke") }) {
+    Some(v) => debug_assert(v.status == "ready" && v.files.length() == 1, "active Feed task not evicted from files_watched")
+    None => debug_assert(false, "active Feed task t-smoke was evicted from files_watched")
+  }
+}
+
+test "feed bridge R3: feedatt empty-bytes retry bypasses 0-byte cache and always reaches terminal state; att keeps semantics" {
+  let count_gets = fn(host : comma_core::FakeHost, path : String) {
+    let mut n = 0
+    for r in host.sent {
+      if r.req.method == "GET" && r.req.path == path { n = n + 1 }
+    }
+    n
+  }
+  let run_case = fn(second_kind : String) {
+    let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedShow(false))))
+    settle()
+    debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, feed_media_json()), "feed answered")
+    settle()
+    let key = comma_app::feed_media_source_key("g_1", "t-feed-other", "m-feed-1", 2)
+    let path = "/v1/comma/groups/g_1/conversations/t-feed-other/messages/m-feed-1/attachments/2"
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+    settle()
+    debug_assert(count_gets(host, path) == 1, "first GET issued")
+    debug_assert(host.respond_with("GET", path, 200, [("content-type", "image/png"), ("content-length", "0")], ""), "first 0-byte answered")
+    settle()
+    debug_assert(match signals::untracked(fn() { b.model.media_of(key) }) {
+      Some(comma_app_state::MediaState::MediaHere(bs, _)) => bs.length() == 0
+      _ => false
+    }, "first 0-byte response lands in MediaHere(empty)")
+
+    // Retry via visibility re-entry: must issue a 2nd real HTTP GET and reach a terminal state.
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+    settle()
+    debug_assert(count_gets(host, path) == 2, "feedatt 0-byte retry must issue 2nd HTTP GET, got \{count_gets(host, path)}")
+    if second_kind == "bytes" {
+      debug_assert(host.respond_with("GET", path, 200, [("content-type", "image/png")], "PNGDATA"), "2nd real bytes answered")
+      settle()
+      debug_assert(match signals::untracked(fn() { b.model.media_of(key) }) {
+        Some(comma_app_state::MediaState::MediaHere(bs, _)) => bs.to_string() == "PNGDATA"
+        _ => false
+      }, "2nd real bytes delivered as MediaHere(PNGDATA)")
+    } else if second_kind == "empty" {
+      debug_assert(host.respond_with("GET", path, 200, [("content-type", "image/png"), ("content-length", "0")], ""), "2nd 0-byte answered")
+      settle()
+      debug_assert(match signals::untracked(fn() { b.model.media_of(key) }) {
+        Some(comma_app_state::MediaState::MediaHere(bs, _)) => bs.length() == 0
+        _ => false
+      }, "2nd 0-byte returns terminal MediaHere(empty), never stuck in MediaAsked")
+    } else {
+      debug_assert(host.respond("GET", path, 500, "{\"error\":\"boom\"}"), "2nd 500 answered")
+      settle()
+      debug_assert(signals::untracked(fn() { b.model.media_of(key) }) is Some(comma_app_state::MediaState::MediaRefused(_)), "2nd 500 returns terminal MediaRefused, never stuck in MediaAsked")
+    }
+  }
+  run_case("bytes")
+  run_case("empty")
+  run_case("error")
+
+  // Ordinary att: keeps its 0-byte semantics (does not re-fetch via MoreCmd::LoadMedia).
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedShow(false))))
+  settle()
+  debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, feed_media_json()), "feed answered")
+  settle()
+  let att_key = "att:m-feed-1:2"
+  let path = "/v1/comma/groups/g_1/conversations/t-feed-other/messages/m-feed-1/attachments/2"
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(att_key))))
+  settle()
+  debug_assert(host.respond_with("GET", path, 200, [("content-type", "image/png"), ("content-length", "0")], ""), "att 0-byte answered")
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(att_key))))
+  settle()
+  debug_assert(count_gets(host, path) == 1, "ordinary att: must not re-fetch after 0-byte MediaHere")
+}

@@ -1,0 +1,44 @@
+test "document passages: mixed selection order, quoted surroundings, removal, session boundary" {
+  let m = AppModel::new(tasks=[])
+  let file = ChatFile::{ message: "m", index: 2, kind: "file", name: "plan.md", mime: "text/markdown", size: 45L, local: false, path: "", hosted: false }
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::DocumentSources([("m", "g", "c-1")]))))
+  let reference = m.passage_reference("c-1", file)
+  debug_assert(reference == "[\"g\",\"c-1\",\"m\",2,\"plan.md\"]", "attachment reference")
+  let p = DraftPassage::{ key: passage_prefix + "7", media: chat_file_key(file), reference: reference, file: file.name, start: 2, before: "a\n", after: "\"b", quote: "测试", heading: "" }
+  let act = fn(c : MoreCmd) { m.act(AppAction::More(MoreAct::Do(c))) }
+  act(MoreCmd::StagePassage("c-1", p, "  "))
+  act(MoreCmd::StageScreenNote(be_note("image", "why", Some(be_element()))))
+  let notes = m.screen_notes_for("c-1", ["image"])
+  let text = compose_with_screen_notes(" hi ", notes, passages=m.passages_for("c-1"))
+  debug_assert(text.starts_with("hi\n\n1. “测试”\n2. why\n\n<user-reminder>\n<document_selection_context>\nSelection 1 of 2") && text.contains("Text just before it: \"a\\n\"") && text.contains("Text just after it: \"\\\"b\""), text)
+  debug_assert(screen_picture_names(notes) == [("image", "inspected-element-2.png")], "no document picture")
+  act(MoreCmd::DropScreenNote(p.key))
+  debug_assert(m.more.passages.get().length() == 0 && m.screen_notes_for("c-1", ["image"]).length() == 1, "removed only that passage")
+  act(MoreCmd::StagePassage("home", p, "draft"))
+  m.act(AppAction::SignedOut)
+  debug_assert(m.more.passages.get().length() == 0 && m.more.screen_notes.get().length() == 0, "signed out")
+}
+
+test "document passage: message attachment ignores its path, sent upload uses its position and path" {
+  let m = AppModel::new(tasks=[])
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::DocumentSources([("m", "g", "c")]))))
+  let reference = fn(i : Int) { m.passage_reference("c", dv_file("m", i, "a.md", path="uploads/a.md")) }
+  debug_assert(reference(2) == "[\"g\",\"c\",\"m\",2,\"a.md\"]", "message attachment")
+  debug_assert(reference(-1) == "[\"g\",\"c\",\"m\",0,\"a.md\",\"uploads/a.md\"]", "first upload")
+  debug_assert(reference(-3) == "[\"g\",\"c\",\"m\",2,\"a.md\",\"uploads/a.md\"]", "third upload")
+}
+
+test "document passage: sending clips instructions at UTF-16 boundaries" {
+  let b = StringBuilder::new()
+  for _i in 0..<1999 { b.write_string("字") }
+  let short = b.to_string() + "文"
+  let send = fn(note : String) {
+    let n = DraftScreenNote::{ ..be_note(passage_prefix + "1", note, None), device: "", screen: "" }
+    compose_with_screen_notes("", [n])
+  }
+  debug_assert(send(short) == short, "2000 Chinese characters survive")
+  let full = short + short
+  debug_assert(send(full + "字") == full + "\n...[truncated]", "4000 whole characters")
+  let odd = short + b.to_string()
+  debug_assert(send(odd + "🚀末") == odd + "\n...[truncated]", "no partial surrogate")
+}

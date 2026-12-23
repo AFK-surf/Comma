@@ -38,6 +38,7 @@ pub fn attention_action_label(kind : String) -> String {
     "secret" => msg("chat_dock_action_fill")
     "login" => msg("chat_dock_action_login")
     "oauth" => msg("chat_dock_action_connect")
+    "browser" => msg("chat_dock_action_open_browser")
     _ => msg("chat_dock_action_review")
   }
 }
@@ -48,7 +49,7 @@ pub fn attention_action_label(kind : String) -> String {
 pub fn attention_kind_icon(kind : String) -> (String, Bool) {
   match kind {
     "secret" => ("SignInKeyIcon", false)
-    "login" | "oauth" => ("GlobeIcon", false)
+    "login" | "oauth" | "browser" => ("GlobeIcon", false)
     "location" => ("MapPinIcon", false)
     "phone" => ("PhoneDynamicIslandIcon", false)
     "plugin" => ("PuzzleIcon", false)
@@ -66,6 +67,7 @@ fn request_kind(a : comma_app_state::AgentAsk) -> String {
     comma_app_state::AskKind::AskPhone(_) => "phone"
     comma_app_state::AskKind::AskPlugin(_, _) => "plugin"
     comma_app_state::AskKind::AskTaskCreate(_, _, _) => "task_create"
+    comma_app_state::AskKind::AskBrowserControl(_, _, _) => "browser"
     _ =>
       match a.account {
         comma_app_state::AskAccount::AccountSecret => "secret"
@@ -126,7 +128,9 @@ pub fn chat_attention_cards(messages : Array[comma_app_state::Message], state : 
       match p {
         comma_app_state::Part::Card(comma_app_state::Card::Agent(a)) =>
           if a.status == "pending" && (now_ms <= 0L || a.seconds_left(now_ms) != Some(0)) {
-            collected.push((AttentionCard::{ id: "request:" + a.id, message: m.id, title: a.title, kind: request_kind(a), expires_at: a.expires_at, priority: if a.expires_at is Some(_) { 1 } else { 2 }, in_folded_thread: in_fold }, order))
+            let kind = request_kind(a)
+            let exp = if kind == "browser" { None } else { a.expires_at }
+            collected.push((AttentionCard::{ id: "request:" + a.id, message: m.id, title: a.title, kind, expires_at: exp, priority: if exp is Some(_) { 1 } else { 2 }, in_folded_thread: in_fold }, order))
             order += 1
           }
         _ => ()

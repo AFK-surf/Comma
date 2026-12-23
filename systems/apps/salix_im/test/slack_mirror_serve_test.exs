@@ -238,6 +238,67 @@ defmodule SalixIM.SlackMirrorServeTest do
     end
   end
 
+  test "slack.search ignores scope tool_call_id and still rejects caller unknown params" do
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
+
+    scope_without_id = %{agent_id: "agt1_search"}
+    scope_with_id = %{agent_id: "agt1_search", tool_call_id: "call_search_123"}
+
+    basic_params = %{"query" => "deploy"}
+
+    assert {:ok, expected_basic} =
+             Slack.call(scope_without_id, %{}, connect(), "slack.search", basic_params)
+
+    assert {:ok, actual_basic} =
+             Slack.call(scope_with_id, %{}, connect(), "slack.search", basic_params)
+
+    assert actual_basic == expected_basic
+
+    # Also cover count/sort/sort_dir/cursor via BulkReader
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, BulkReader)
+
+    assert {:ok, first_page} =
+             Slack.call(scope_with_id, %{}, connect(), "slack.search", %{
+               "query" => "deploy",
+               "count" => 5,
+               "sort" => "timestamp",
+               "sort_dir" => "desc"
+             })
+
+    cursor = first_page["response_metadata"]["next_cursor"]
+    assert is_binary(cursor) and cursor != ""
+
+    paged_params = %{
+      "query" => "deploy",
+      "count" => 5,
+      "sort" => "timestamp",
+      "sort_dir" => "desc",
+      "cursor" => cursor
+    }
+
+    assert {:ok, expected_paged} =
+             Slack.call(scope_without_id, %{}, connect(), "slack.search", paged_params)
+
+    assert {:ok, actual_paged} =
+             Slack.call(scope_with_id, %{}, connect(), "slack.search", paged_params)
+
+    assert actual_paged == expected_paged
+
+    # Explicit unknown keys from the caller (including "__tool_call_id" and "foo") stay rejected
+    assert {:error, "invalid_arguments"} =
+             Slack.call(scope_with_id, %{}, connect(), "slack.search", %{
+               "query" => "deploy",
+               "__tool_call_id" => "caller_injected"
+             })
+
+    assert {:error, "invalid_arguments"} =
+             Slack.call(scope_with_id, %{}, connect(), "slack.search", %{
+               "query" => "deploy",
+               "foo" => "bar"
+             })
+  end
+
   defp search_all(params, acc) do
     assert {:ok, page} = Slack.call(%{}, connect(), "slack.search", params)
     acc = [page | acc]

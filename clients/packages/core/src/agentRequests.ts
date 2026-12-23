@@ -108,15 +108,19 @@ const requestSchema = lazySchema(() =>
   })
 );
 
+const requestBase = () => ({
+  id: z.string().min(1).max(512),
+  status: z.enum(["pending", "completed", "expired", "cancelled", "failed"]),
+  expires_at: z.number().int().nullish(),
+  created_at: z.number().int().nullish(),
+  source_message_id: z.string().max(512).nullish(),
+});
+
 const locationRequestSchema = lazySchema(() =>
   z.object({
-    id: z.string().min(1).max(512),
+    ...requestBase(),
     type: z.literal("location"),
-    status: z.enum(["pending", "completed", "expired", "cancelled", "failed"]),
     outcome: z.enum(["shared", "declined"]).nullish(),
-    expires_at: z.number().int().nullish(),
-    created_at: z.number().int().nullish(),
-    source_message_id: z.string().max(512).nullish(),
     location: z.object({ reason: z.string().max(4_000) }),
   })
 );
@@ -134,13 +138,9 @@ const ownLocationRequestSchema = lazySchema(() =>
 /** A phone's consent: an Agent asks to use a person's phone in the Conversation. */
 const phoneSchema = lazySchema(() =>
   z.object({
-    id: z.string().min(1).max(512),
+    ...requestBase(),
     type: z.literal("computer_use_start"),
-    status: z.enum(["pending", "completed", "expired", "cancelled", "failed"]),
     outcome: z.enum(["allowed", "denied"]).nullish(),
-    expires_at: z.number().int().nullish(),
-    created_at: z.number().int().nullish(),
-    source_message_id: z.string().max(512).nullish(),
     phone: z.object({
       title: text.nullish(),
       target: text.nullish(),
@@ -152,13 +152,9 @@ const phoneSchema = lazySchema(() =>
 /** A Router's ask to install a plugin. */
 const pluginSchema = lazySchema(() =>
   z.object({
-    id: z.string().min(1).max(512),
+    ...requestBase(),
     type: z.literal("plugin_install"),
-    status: z.enum(["pending", "completed", "expired", "cancelled", "failed"]),
     outcome: z.enum(["installed", "declined"]).nullish(),
-    expires_at: z.number().int().nullish(),
-    created_at: z.number().int().nullish(),
-    source_message_id: z.string().max(512).nullish(),
     plugin: z.object({
       id: text,
       name: text,
@@ -172,13 +168,9 @@ const pluginSchema = lazySchema(() =>
 /** A Router's ask to choose parameters and create a new Task. */
 const taskCreateSchema = lazySchema(() =>
   z.object({
-    id: z.string().min(1).max(512),
+    ...requestBase(),
     type: z.literal("task_create"),
-    status: z.enum(["pending", "completed", "expired", "cancelled", "failed"]),
     outcome: z.enum(["created", "declined"]).nullish(),
-    expires_at: z.number().int().nullish(),
-    created_at: z.number().int().nullish(),
-    source_message_id: z.string().max(512).nullish(),
     task_create: z.object({
       prompt: z.string().max(16_000),
       title: text.nullish(),
@@ -192,6 +184,21 @@ const taskCreateSchema = lazySchema(() =>
           model_label: text.nullish(),
         })
         .nullish(),
+    }),
+  })
+);
+
+/** An Agent's ask for the person to take control of its cloud browser. */
+const browserControlSchema = lazySchema(() =>
+  z.object({
+    ...requestBase(),
+    type: z.literal("browser_control"),
+    outcome: z.enum(["returned", "closed"]).nullish(),
+    browser: z.object({
+      agent_id: text,
+      session_id: text,
+      url: z.string().max(4_096).nullish(),
+      title: z.string().max(512).nullish(),
     }),
   })
 );
@@ -278,6 +285,25 @@ function decode(raw: unknown): AgentRequest | undefined {
         reason: r.plugin.reason,
         brand: r.plugin.brand ?? null,
         workspace: r.plugin.workspace_id,
+      },
+    };
+  }
+  const browserControl = browserControlSchema.safeParse(raw);
+  if (browserControl.success) {
+    const r = browserControl.data;
+    return {
+      id: r.id,
+      type: r.type,
+      status: r.status,
+      outcome: r.outcome ?? null,
+      expiresAt: r.expires_at == null ? null : r.expires_at * 1000,
+      createdAt: r.created_at == null ? null : r.created_at * 1000,
+      sourceMessageId: r.source_message_id ?? null,
+      browser: {
+        agentId: r.browser.agent_id,
+        sessionId: r.browser.session_id,
+        url: r.browser.url ?? null,
+        title: r.browser.title ?? null,
       },
     };
   }

@@ -1028,22 +1028,30 @@ defmodule CommaWeb.RouterCreatedWorkersTest do
       timezone: "Asia/Shanghai"
     })
 
-    assert {:ok, listed} = AgentManagement.run(:models, %{"query" => @effortful}, ctx(c, "m"))
+    effortful =
+      SalixAgent.Models.listed()
+      |> Enum.find(
+        &(Map.has_key?(&1["routes"], "openai") and "high" in List.wrap(&1["efforts"]) and
+            "low" in List.wrap(&1["efforts"]))
+      )
+      |> Map.fetch!("id")
+
+    assert {:ok, listed} = AgentManagement.run(:models, %{"query" => effortful}, ctx(c, "m"))
     assert listed["user"] == %{"locale" => "zh-CN", "timezone" => "Asia/Shanghai"}
 
     assert %{"served_by" => "api_key", "requires_allow_paid" => true} =
-             Enum.find(listed["models"], &(&1["id"] == @effortful))
+             Enum.find(listed["models"], &(&1["id"] == effortful))
 
     model = %{
       "kind" => "catalog",
-      "model" => @effortful,
+      "model" => effortful,
       "reasoning_effort" => "high",
       "allow_paid" => true
     }
 
     assert {:ok, created} = AgentManagement.run(:create, create_args(model), ctx(c, "create"))
     worker = created["agent"]["agent_id"]
-    assert created["agent"]["model"]["model_id"] == @effortful
+    assert created["agent"]["model"]["model_id"] == effortful
 
     # The Worker stores the choice itself.
     {:ok, record} = SalixAgent.Control.get(worker, tenant)

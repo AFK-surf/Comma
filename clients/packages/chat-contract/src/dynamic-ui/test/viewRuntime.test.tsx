@@ -9,7 +9,10 @@ import { runtimeBootstrap } from "../runtime";
 
 type Sent = { type: string; reason?: string; value?: unknown };
 
+const disposers: Array<() => void> = [];
+
 afterEach(() => {
+  while (disposers.length) disposers.pop()?.();
   document.body.replaceChildren();
 });
 
@@ -18,7 +21,8 @@ const start = (
   options: { state?: Record<string, unknown>; copy?: Record<string, string> } = {}
 ) => {
   const sent: Sent[] = [];
-  runtimeBootstrap("", cardEngine, dynamicUiLevel);
+  const dispose = runtimeBootstrap("", cardEngine, dynamicUiLevel);
+  disposers.push(dispose);
   const port = {
     postMessage: (message: Sent) => sent.push(message),
     addEventListener: () => {},
@@ -41,7 +45,25 @@ const start = (
     },
   });
   window.dispatchEvent(init);
-  return { sent, root: document.querySelector(".wc-root")! };
+  return { sent, root: document.querySelector(".wc-root")!, dispose };
+};
+
+const dispatchCancelableLinkEvents = () => {
+  const link = document.createElement("a");
+  link.href = "https://mail.example.com/1";
+  link.textContent = "Mail";
+  document.body.append(link);
+  const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+  link.dispatchEvent(click);
+  const contextmenu = new MouseEvent("contextmenu", {
+    bubbles: true,
+    cancelable: true,
+  });
+  link.dispatchEvent(contextmenu);
+  return {
+    clickPrevented: click.defaultPrevented,
+    contextmenuPrevented: contextmenu.defaultPrevented,
+  };
 };
 
 describe("the frame runtime's declarative views", () => {
@@ -222,5 +244,92 @@ describe("the frame runtime's declarative views", () => {
     expect(titled).toContain("Category Label 10");
     expect(titled.length).toBeGreaterThan(0);
     expect(titled.length).toBeLessThanOrEqual(4);
+  });
+
+  it("reports a newer runtime requirement before validating future payload fields", () => {
+    const sent: Sent[] = [];
+    disposers.push(runtimeBootstrap("", cardEngine, dynamicUiLevel));
+    const port = {
+      postMessage: (message: Sent) => sent.push(message),
+      addEventListener: () => {},
+      start: () => {},
+    };
+    const init = new Event("message");
+    Object.defineProperties(init, {
+      source: { value: window },
+      ports: { value: [port] },
+      data: {
+        value: {
+          type: "comma-ui:init",
+          payload: {
+            version: dynamicUiLevel + 1,
+            futureTree: { type: "x" },
+            summary: "s",
+          },
+          state: {},
+          theme: { scheme: "light" },
+          locale: "en-US",
+          timeZone: "UTC",
+          copy: {},
+        },
+      },
+    });
+    window.dispatchEvent(init);
+    expect(sent.find((m) => m.type === "error")?.reason).toBe(
+      "UI needs a newer runtime"
+    );
+  });
+
+  it("stops intercepting document link clicks and context menus after dispose", () => {
+    const { sent, dispose } = start({ type: "text", text: "Hi" });
+    expect(sent.find((m) => m.type === "error")).toBeUndefined();
+    expect(dispatchCancelableLinkEvents()).toEqual({
+      clickPrevented: true,
+      contextmenuPrevented: true,
+    });
+    dispose();
+    expect(sent.find((m) => m.type === "error")).toBeUndefined();
+    expect(dispatchCancelableLinkEvents()).toEqual({
+      clickPrevented: false,
+      contextmenuPrevented: false,
+    });
+  });
+
+  it("stops intercepting document link clicks and context menus after version-gate stop", () => {
+    const sent: Sent[] = [];
+    disposers.push(runtimeBootstrap("", cardEngine, dynamicUiLevel));
+    const port = {
+      postMessage: (message: Sent) => sent.push(message),
+      addEventListener: () => {},
+      start: () => {},
+    };
+    const init = new Event("message");
+    Object.defineProperties(init, {
+      source: { value: window },
+      ports: { value: [port] },
+      data: {
+        value: {
+          type: "comma-ui:init",
+          payload: {
+            version: dynamicUiLevel + 1,
+            futureTree: { type: "x" },
+            summary: "s",
+          },
+          state: {},
+          theme: { scheme: "light" },
+          locale: "en-US",
+          timeZone: "UTC",
+          copy: {},
+        },
+      },
+    });
+    window.dispatchEvent(init);
+    expect(sent.find((m) => m.type === "error")?.reason).toBe(
+      "UI needs a newer runtime"
+    );
+    expect(dispatchCancelableLinkEvents()).toEqual({
+      clickPrevented: false,
+      contextmenuPrevented: false,
+    });
   });
 });

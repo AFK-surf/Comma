@@ -17,7 +17,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -93,6 +93,7 @@ impl Process for Node {
 
 /// Windows' processes: each Node with a pipe of its own, its lines and its exit told on the channel by threads.
 struct System {
+    engines: crate::engine::Engines,
     options: Options,
     security: Arc<Security>,
     tx: Sender<Event>,
@@ -118,11 +119,11 @@ impl Os for System {
         let name = format!(r"\\.\pipe\comma-station-launcher-{}-{}", std::process::id(), self.next);
         let pipe = Pipe::create(&name, &self.security).map_err(|error| io::Error::new(error.kind(), format!("{name}: {error}")))?;
         let app = &self.options.app;
-        let mut command = Command::new(crate::node(app));
+        let (mut command, stamp) = self.engines.command(&self.options)?;
         // Node listens where it may (127.0.0.1, any port) and says where once it serves; the launcher's ports, which
         // agents and the CLI are told, it is given to say as its own.
         let ports = format!("{},{}", self.ports.0, self.ports.1);
-        command.arg(crate::main_js(app)).arg("run").arg("--app").arg(app).arg("--data").arg(&self.options.data).arg("--launcher-pipe").arg(&name).arg("--launcher-ports").arg(ports);
+        command.arg("run").arg("--app").arg(app).arg("--data").arg(&self.options.data).arg("--launcher-pipe").arg(&name).arg("--launcher-ports").arg(ports);
         command.args(self.options.passed_on());
         command.stdin(Stdio::null()).creation_flags(CREATE_NEW_PROCESS_GROUP);
         let mut child = command.spawn()?;
@@ -148,12 +149,21 @@ impl Os for System {
         let (tx, read_pipe) = (self.tx.clone(), pipe.clone());
         std::thread::spawn(move || read_lines(pid, read_pipe, tx));
         let _ = child.stdin.take();
+        self.engines.started(pid, stamp);
         Ok(Node { child, pipe })
     }
 
     fn kill(&mut self, node: &mut Node) {
         // Its exit is told by its waiting thread, as any.
         let _ = node.child.kill();
+    }
+
+    fn is_pion(&self, pid: u32) -> bool {
+        self.engines.is_pion(pid)
+    }
+
+    fn record_exit(&mut self, pid: u32, unexpected: bool, how: &str) -> bool {
+        self.engines.ended(pid, unexpected, how)
     }
 
     fn parent_gone(&mut self) -> bool {
@@ -242,7 +252,7 @@ pub fn run(options: Options) -> i32 {
         log::error(&format!("{}: {error}", control_pipe(std::process::id())));
         return 1;
     }
-    let mut station = Lifecycle::new(System { options, security, tx, next: 0, parent, ports, mcp, admin }, Times::of_env(), run, with_parent);
+    let mut station = Lifecycle::new(System { engines: Default::default(), options, security, tx, next: 0, parent, ports, mcp, admin }, Times::of_env(), run, with_parent);
     station.start();
     serve(&mut station, rx)
 }

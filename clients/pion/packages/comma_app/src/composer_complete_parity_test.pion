@@ -324,3 +324,38 @@ test "composer: Enter sends saved Markdown edits with hello on a Station and in 
     t.dispose()
   }
 }
+
+test "P-392 desktop call blocks the composer microphone before capture" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
+  let fx = effects_of(m)
+  let t = cp_page(m)
+  m.more.desktop_call.set(comma_app_state::DesktopCallState::{ ..m.more.desktop_call.get(), phase: comma_app_state::DesktopCallPhase::CallConnected, text_only: false })
+  t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  t.run_for(300.0)
+  debug_assert(m.more.dictation.get() == comma_app_state::Dictation::DictationIdle && !fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::StartDictation)), "no capture")
+  debug_assert(shows(t, msg("chat_dictation_in_call")), "call warning")
+  t.dispose()
+}
+
+test "P-392 denied microphone opens system settings through the toast" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
+  let fx = effects_of(m)
+  let t = cp_page(m)
+  t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable("permission"))))
+  t.run_for(400.0)
+  guard m.ui.notice.get() is Some(n) else { abort("missing permission toast") }
+  debug_assert(n.title == msg("chat_dictation_permission_title") && n.detail == msg("chat_dictation_permission_detail"), "permission detail")
+  t.click(view::Role::Button, label=msg("chat_voice_capture_open_settings"))
+  debug_assert(fx.contains(comma_app_state::Effect::RequestHostPermission("microphone")), "system microphone request")
+  t.dispose()
+}
+
+test "P-392 dictation errors distinguish capture from transcription" {
+  debug_assert(dictation_error_text("unavailable") == msg("chat_dictation_unavailable"), "unavailable")
+  debug_assert(dictation_error_text("interrupted") == msg("chat_dictation_interrupted"), "interrupted")
+  debug_assert(dictation_error_text("empty") == msg("chat_dictation_empty") && dictation_error_text("transcribe:empty") == msg("chat_dictation_empty"), "empty")
+  debug_assert(dictation_error_text("failed") == msg("chat_dictation_failed") && dictation_error_text("transcribe:too_large") == msg("chat_dictation_failed"), "failed")
+  debug_assert(dictation_error_text("mic-failed") == msg("chat_dictation_mic_failed"), "microphone")
+}

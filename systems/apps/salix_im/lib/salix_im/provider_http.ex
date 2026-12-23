@@ -1110,9 +1110,10 @@ defmodule SalixIM.ProviderHTTP do
   end
 
   # Authentication and ClickHouse mirroring already happened before this point.
-  # Another app answering inside a thread this app already speaks in continues
-  # the existing lane instead of ending as observation. Everything else stays
-  # observation-only and goes to `SalixIM.GroupTriage.Slack`.
+  # Another app directly `@`-mentioning this bot (top-level or in a thread) or
+  # answering inside a thread this app already speaks in uses the
+  # recipient-scoped lane instead of ending as observation. Everything else
+  # stays observation-only and goes to `SalixIM.GroupTriage.Slack`.
   defp consume_slack_thread_event(connect, envelope) do
     TriageCallbackRouter.route_agent_thread_continuation(
       connect,
@@ -3267,7 +3268,7 @@ defmodule SalixIM.ProviderHTTP do
   defp slack_source_message_id(connect, envelope) do
     event = envelope["event"] || %{}
 
-    if InboundEvent.app_authored?(event) or slack_thread_broadcast_mention?(connect, event) do
+    if slack_app_authored?(event) or slack_thread_broadcast_mention?(connect, event) do
       slack_app_source_message_id(connect, event)
     else
       case {safe_connect_value(connect, "connect_id"), trim(envelope["event_id"])} do
@@ -3923,7 +3924,8 @@ defmodule SalixIM.ProviderHTTP do
 
   defp slack_provider_message(connect, envelope, user_profile) do
     event = envelope["event"] || %{}
-    app_authored = InboundEvent.app_authored?(event)
+    app_authored = slack_app_authored?(event)
+    bot_mentioned = slack_event_mentions_bot?(connect, event)
     text = trim(event["text"])
     channel_id = InboundEvent.channel_id(event)
     message_ts = first_nonblank([event["ts"], event["event_ts"]])
@@ -3959,7 +3961,8 @@ defmodule SalixIM.ProviderHTTP do
         "message_ts" => message_ts,
         "event_ts" => event_ts,
         "user_id" => user_id,
-        "event_type" => event_type
+        "event_type" => event_type,
+        "bot_mentioned" => bot_mentioned
       }
       |> then(fn metadata ->
         if app_authored,
@@ -3976,7 +3979,7 @@ defmodule SalixIM.ProviderHTTP do
       message_ts: message_ts,
       command_text: slack_command_text(connect, event, text, app_authored),
       command_replayed?: slack_command_replayed?(envelope),
-      bot_mentioned: slack_event_mentions_bot?(connect, event),
+      bot_mentioned: bot_mentioned,
       thread_reply: event_thread_ts != "" and thread_ts != message_ts,
       source_message_id: source_message_id,
       user_id: user_id,
@@ -4006,7 +4009,7 @@ defmodule SalixIM.ProviderHTTP do
   # `OpenQuestionCards.observe_reply/4` closes the card it answers.
   defp put_slack_assignment(connect, envelope, message) do
     event = envelope["event"] || %{}
-    app? = InboundEvent.app_authored?(event)
+    app? = slack_app_authored?(event)
     direct? = InboundEvent.direct_message?(event) or not slack_group_channel?(message)
 
     one_on_one? =
@@ -4040,7 +4043,7 @@ defmodule SalixIM.ProviderHTTP do
   end
 
   defp record_slack_thread_author(connect, event) do
-    if InboundEvent.thread_reply?(event) and not InboundEvent.app_authored?(event) do
+    if InboundEvent.thread_reply?(event) and not slack_app_authored?(event) do
       ThreadPeople.record(
         :slack,
         connect,
@@ -4388,11 +4391,16 @@ defmodule SalixIM.ProviderHTTP do
 
   defp slack_user_metadata(_profile), do: %{}
 
-  defp put_slack_app_authorship(metadata, event) do
-    source_app_id = trim(event["app_id"])
-    source_bot_id = trim(event["bot_id"])
+  defp slack_app_authored?(event) do
+    InboundEvent.app_authored?(event) or InboundEvent.bot_authored?(event)
+  end
 
-    if source_app_id == "" and source_bot_id == "" do
+  defp put_slack_app_authorship(metadata, event) do
+    profile = slack_bot_profile(event)
+    source_app_id = first_nonblank([event["app_id"], profile["app_id"]])
+    source_bot_id = first_nonblank([event["bot_id"], profile["id"]])
+
+    if source_app_id == "" and source_bot_id == "" and not slack_app_authored?(event) do
       metadata
     else
       metadata

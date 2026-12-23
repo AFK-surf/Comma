@@ -79,6 +79,7 @@ function cardKindIcon(kind: ChatAttentionCardKind) {
       return <SignInKeyIcon aria-hidden className="comma-chat-dock-card-icon-warn" />;
     case "login":
     case "oauth":
+    case "browser":
       return <GlobeIcon aria-hidden className="comma-chat-dock-card-icon-warn" />;
     case "location":
       return <MapPinIcon aria-hidden className="comma-chat-dock-card-icon-warn" />;

@@ -343,6 +343,39 @@ defmodule SalixVerifiedKernel.ProviderTransportTest do
       end
     end
 
+    test "prompt_cache_ttl 5m switches Claude markers to default 5m; 1h and invalid keep 1h" do
+      for {ttl, expected} <- [
+            {"5m", %{"type" => "ephemeral"}},
+            {"1h", %{"type" => "ephemeral", "ttl" => "1h"}},
+            {"10m", %{"type" => "ephemeral", "ttl" => "1h"}},
+            {nil, %{"type" => "ephemeral", "ttl" => "1h"}}
+          ] do
+        cfg =
+          anthropic(%{
+            "base_url" => "https://api.anthropic.com",
+            "model" => "claude-sonnet-5-5",
+            "prompt_cache_ttl" => ttl
+          })
+
+        body = SalixVerifiedKernel.Provider.body("anthropic", cfg, @messages, @tools, "stream")
+        assert [_ | _] = found = markers(body)
+        assert Enum.all?(found, &(&1 == expected)), "#{inspect(ttl)}: #{inspect(found)}"
+      end
+
+      non_claude =
+        anthropic(%{
+          "base_url" => "https://api.anthropic.com",
+          "model" => "MiniMax-M3",
+          "prompt_cache_ttl" => "1h"
+        })
+
+      body =
+        SalixVerifiedKernel.Provider.body("anthropic", non_claude, @messages, @tools, "stream")
+
+      assert [_ | _] = found = markers(body)
+      assert Enum.all?(found, &(&1 == %{"type" => "ephemeral"}))
+    end
+
     test "Claude on Vertex AI through Cloudflare AI Gateway names the model in the path" do
       base =
         "https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1/projects/p/locations/us-east5"
@@ -684,6 +717,103 @@ defmodule SalixVerifiedKernel.ProviderTransportTest do
                     ]
                   }, "resp-model", false}
                )
+    end
+
+    test "anthropic streamed tool_use classifies dropped stream, max_tokens, and invalid JSON" do
+      sse = fn events ->
+        Enum.map_join(events, &("data: " <> IO.iodata_to_binary(:json.encode(&1)) <> "\n\n"))
+      end
+
+      start = %{
+        "type" => "content_block_start",
+        "index" => 0,
+        "content_block" => %{"type" => "tool_use", "id" => "t1", "name" => "call"}
+      }
+
+      partial = %{
+        "type" => "content_block_delta",
+        "index" => 0,
+        "delta" => %{"type" => "input_json_delta", "partial_json" => "{\"tool\":\"send"}
+      }
+
+      complete = %{
+        "type" => "content_block_delta",
+        "index" => 0,
+        "delta" => %{"type" => "input_json_delta", "partial_json" => "{\"tool\":\"send\"}"}
+      }
+
+      second_start = %{
+        "type" => "content_block_start",
+        "index" => 1,
+        "content_block" => %{"type" => "tool_use", "id" => "t2", "name" => "call"}
+      }
+
+      # Stream ended without message_delta (even with valid/complete JSON) -> retryable transport_error.
+      for body <- [[start, partial], [start], [start, complete], [start, complete, second_start]] do
+        assert {:error,
+                %{
+                  "category" => "transport_error",
+                  "provider" => "anthropic",
+                  "reason" => "incomplete_stream",
+                  "retryable" => true
+                }} = call(:decode_stream, {"anthropic", sse.(body), "claude-opus-5-5"})
+      end
+
+      # Empty or non-SSE Anthropic body -> retryable incomplete_stream; JSON error body still classifies.
+      for raw <- ["", "<html>bad gateway</html>"] do
+        assert {:error,
+                %{
+                  "category" => "transport_error",
+                  "provider" => "anthropic",
+                  "reason" => "incomplete_stream",
+                  "retryable" => true
+                }} = call(:decode_stream, {"anthropic", raw, "claude-opus-5-5"})
+      end
+
+      err_json =
+        IO.iodata_to_binary(
+          :json.encode(%{"error" => %{"type" => "overloaded_error", "message" => "busy"}})
+        )
+
+      assert {:error,
+              %{
+                "category" => "retryable_provider_error",
+                "provider" => "anthropic",
+                "retryable" => true,
+                "status" => 529
+              }} = call(:decode_stream, {"anthropic", err_json, "claude-opus-5-5"})
+
+      # Stopped at max_tokens with truncated, missing, or valid first tool_use -> non-retryable output_token_limit.
+      max_stop = %{"type" => "message_delta", "delta" => %{"stop_reason" => "max_tokens"}}
+
+      for body <- [[start, partial, max_stop], [start, max_stop], [start, complete, max_stop]] do
+        assert {:error,
+                %{
+                  "category" => "permanent_provider_error",
+                  "provider" => "anthropic",
+                  "reason" => "output_token_limit",
+                  "retryable" => false
+                }} = call(:decode_stream, {"anthropic", sse.(body), "claude-opus-5-5"})
+      end
+
+      # Completed tool_use stop_reason with malformed JSON -> invalid_tool_arguments.
+      tool_stop = %{"type" => "message_delta", "delta" => %{"stop_reason" => "tool_use"}}
+
+      assert {:error,
+              %{
+                "category" => "permanent_provider_error",
+                "provider" => "anthropic",
+                "reason" => "invalid_tool_arguments",
+                "retryable" => false
+              }} =
+               call(
+                 :decode_stream,
+                 {"anthropic", sse.([start, partial, tool_stop]), "claude-opus-5-5"}
+               )
+
+      # Zero-argument tool_use with stop_reason=tool_use still decodes as empty args.
+      assert {:assistant, "", [%{id: "t1", name: "call", args: %{}}]} =
+               call(:decode_stream, {"anthropic", sse.([start, tool_stop]), "claude-opus-5-5"})
     end
   end
 end

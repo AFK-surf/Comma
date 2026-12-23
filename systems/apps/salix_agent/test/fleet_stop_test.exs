@@ -84,6 +84,7 @@ defmodule SalixAgent.FleetStopTest do
     assert :ok = settled_await(stopper)
     settle_receive({:woken_session, session})
     refute SystemsRuntime.Proc.alive?(session)
+    refute Fleet.running?(a)
 
     assert eventually(fn ->
              Registry.lookup(SalixAgent.Registry, a) == [] and

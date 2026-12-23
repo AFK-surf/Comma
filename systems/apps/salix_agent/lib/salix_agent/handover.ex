@@ -200,7 +200,7 @@ defmodule SalixAgent.Handover do
     model = llm_opt(llm_opts, :model)
     model_text = text(model)
     protocol = llm_opt(llm_opts, :protocol)
-    ttl = ttl_ms(config, protocol, model)
+    ttl = ttl_ms(config, protocol, model, llm_opt(llm_opts, :prompt_cache_ttl))
     marginal_mode? = cold_marginal_mode?(config, agent)
     now_ms = SystemsClock.system_time(:millisecond)
 
@@ -339,7 +339,13 @@ defmodule SalixAgent.Handover do
   @doc "The provider cache time to live of a model configuration."
   @spec cache_ttl_ms(term()) :: pos_integer()
   def cache_ttl_ms(llm_opts),
-    do: ttl_ms(config(), llm_opt(llm_opts, :protocol), llm_opt(llm_opts, :model))
+    do:
+      ttl_ms(
+        config(),
+        llm_opt(llm_opts, :protocol),
+        llm_opt(llm_opts, :model),
+        llm_opt(llm_opts, :prompt_cache_ttl)
+      )
 
   defp config do
     case SystemsRuntime.get_env(:salix_agent, :handover, []) do
@@ -463,14 +469,16 @@ defmodule SalixAgent.Handover do
     end
   end
 
-  defp ttl_ms(config, protocol, model) do
+  defp ttl_ms(config, protocol, model, prompt_cache_ttl) do
     ttls = Keyword.get(config, :cache_ttl_ms, %{})
 
     cond do
       # A catalog route names no protocol; its Claude models still run on
       # Anthropic.
       claude?(model) and text(protocol) in [nil, "anthropic"] ->
-        Map.get(ttls, "anthropic_claude", @claude_ttl_ms)
+        if text(prompt_cache_ttl) == "5m",
+          do: Map.get(ttls, "default", @default_ttl_ms),
+          else: Map.get(ttls, "anthropic_claude", @claude_ttl_ms)
 
       is_binary(text(protocol)) and is_integer(Map.get(ttls, text(protocol))) ->
         Map.get(ttls, text(protocol))

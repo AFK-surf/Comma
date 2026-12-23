@@ -1,0 +1,477 @@
+// App Review detail page (1:1 port of AscReview.tsx).
+import "color"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+let review_ws : String = " \t\r\n\u{000B}\u{000C}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
+fn review_trim(s : String) -> String { s.trim(review_ws).to_string() }
+fn review_editable(state : String) -> Bool { state == "READY_FOR_REVIEW" || state == "UNRESOLVED_ISSUES" }
+fn review_url(app_id : String) -> String {
+  if app_id != "" { "https://appstoreconnect.apple.com/apps/" + comma_protocol::enc(app_id) + "/distribution/reviewsubmissions" }
+  else { "https://appstoreconnect.apple.com/apps" }
+}
+fn review_step_of(state : String) -> (Int, String) {
+  match state {
+    "READY_FOR_REVIEW" => (0, "progress"); "WAITING_FOR_REVIEW" | "CANCELING" => (1, "progress")
+    "IN_REVIEW" => (2, "progress"); "UNRESOLVED_ISSUES" => (2, "attention")
+    "COMPLETING" | "COMPLETE" => (3, "success"); _ => (0, "neutral")
+  }
+}
+fn review_tone_fill(tone : String) -> Int64 {
+  let c = comma_ui::colors()
+  match tone { "progress" => c.fg_primary; "attention" => c.fg_warning_primary; "success" => c.fg_success_primary; _ => c.fg_quaternary }
+}
+fn review_tone_text(tone : String) -> Int64 {
+  let c = comma_ui::colors()
+  match tone { "progress" => c.text_primary; "attention" => c.utility_warning_700; "success" => c.utility_success_700; _ => c.text_secondary }
+}
+fn review_sort_submissions(raw : Array[comma_protocol::AscReviewSubmission]) -> Array[comma_protocol::AscReviewSubmission] {
+  let out = raw.copy()
+  for i in 1..<out.length() {
+    let cur = out[i]
+    let cur_ms = if cur.submitted_date == "" { None } else { comma_protocol::parse_iso_timestamp_ms(cur.submitted_date) }
+    let mut j = i
+    while j > 0 {
+      let prev = out[j - 1]
+      let before = if cur.submitted_date == "" { prev.submitted_date != "" }
+        else if prev.submitted_date == "" { false }
+        else { match (cur_ms, comma_protocol::parse_iso_timestamp_ms(prev.submitted_date)) { (Some(cm), Some(pm)) => cm > pm; _ => cur.submitted_date > prev.submitted_date } }
+      if !before { break }
+      out[j] = prev; j -= 1
+    }
+    out[j] = cur
+  }
+  out
+}
+fn review_when(raw : String) -> String {
+  guard parse_iso_date(raw) is Some(d) else { return "" }
+  if locale() == comma_i18n::Locale::ZhCn {
+    let base = d.1.to_string() + "月" + d.2.to_string() + "日"; if !d.5 { base } else { base + " " + two_digits(d.3) + ":" + two_digits(d.4) }
+  } else {
+    let base = short_month(d.1) + " " + d.2.to_string(); if !d.5 { base } else { base + ", " + ((d.3 + 11) % 12 + 1).to_string() + ":" + two_digits(d.4) + (if d.3 < 12 { " AM" } else { " PM" }) }
+  }
+}
+fn review_item_icon(item_type : String) -> String {
+  match item_type {
+    "appStoreVersion" => "PhoneDynamicIslandIcon"; "appEvent" => "CalendarIcon"; "appCustomProductPageVersion" => "WindowAppIcon"
+    "appStoreVersionExperiment" | "appStoreVersionExperimentV2" => "SettingsSliderHorizontalIcon"
+    "inAppPurchase" | "inAppPurchaseV2" | "subscription" | "subscriptionGroup" => "ShoppingBagIcon"; _ => "CubeIcon"
+  }
+}
+fn review_item_title(item : comma_protocol::AscReviewItem, sub : comma_protocol::AscReviewSubmission) -> String {
+  match item.item_type {
+    "appStoreVersion" => match sub.app_store_version { Some(v) if v.version_string != "" => msg("asc_review_item_version", args=[("version", v.version_string)]); _ => msg("asc_review_item_version_any") }
+    "subscription" | "subscriptionGroup" => msg("asc_review_item_subscription"); "inAppPurchase" | "inAppPurchaseV2" => msg("asc_review_item_iap")
+    "appEvent" => msg("asc_review_item_event"); "appCustomProductPageVersion" => msg("asc_review_item_page")
+    "appStoreVersionExperiment" | "appStoreVersionExperimentV2" => msg("asc_review_item_test"); _ => msg("asc_review_item_other")
+  }
+}
+fn review_missing_of(detail : Option[comma_protocol::AscReviewDetail]) -> Array[String] {
+  guard detail is Some(d) else { return [msg("asc_review_info")] }
+  let missing : Array[String] = []
+  if review_trim(d.contact_first_name) == "" || review_trim(d.contact_last_name) == "" { missing.push(msg("asc_review_contact_name")) }
+  if review_trim(d.contact_phone) == "" { missing.push(msg("asc_review_phone")) }
+  if review_trim(d.contact_email) == "" { missing.push(msg("asc_review_email")) }
+  if d.demo_account_required && (review_trim(d.demo_account_name) == "" || !d.has_demo_password) { missing.push(msg("asc_review_demo")) }
+  missing
+}
+fn review_primary_btn(p : view::View, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, trailing? : comma_icons::Icon, size~ : comma_ui::Size = comma_ui::Size::Medium) -> Unit {
+  let _ = plain_button(p, label, press, fn(b : view::View) {
+    let pr = match trailing { Some(_) => size.icon_pad(); None => size.pad() }
+    asc_row(b, comma_tokens::space_sm); let _ = b.padding(view::Live::Is((size.pad(), 0.0, pr, 0.0))).height(view::Live::Is(Some(size.height()))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(b, fn() { size.radius() }, fn() { let c = comma_ui::colors(); if disabled() { c.bg_disabled } else if b.pointed() { color::mix_rgba_oklab(c.fg_primary, 0.86, c.bg_primary) } else { c.fg_primary } })
+    let ink = fn() { let c = comma_ui::colors(); if disabled() { c.text_disabled } else { c.bg_primary } }
+    let _ = words_node(b, label, size.type_role(), ink, weight=comma_tokens::weight_medium, max_lines=1)
+    if trailing is Some(icon) { let _ = comma_ui::icon_node(b, icon, size.icon(), ink) }
+  }, disabled=disabled)
+}
+fn review_amber_action(p : view::View, label : String, press : () -> Unit, a11y~ : String = "") -> Unit {
+  let _ = comma_ui::plain_button_node(p, fn() { if a11y != "" { a11y } else { label } }, press, fn(b : view::View) {
+    asc_row(b, 0.0); asc_pad(b, comma_tokens::space_sm, 0.0)
+    let _ = b.height(view::Live::Is(Some(comma_ui::tw(6.0)))).shrink(view::Live::Is(0.0)).lies_along(view::Live::Is(view::Lies::Middle))
+    let _ = words_node(b, fn() { label }, comma_tokens::type_mini, fn() { comma_ui::colors().utility_warning_700 }, weight=comma_tokens::weight_medium, max_lines=1)
+  }, radius=fn() { comma_tokens::radius_sm }, hover_fill=fn() { comma_ui::alpha(comma_ui::colors().utility_warning_700, 0.09) })
+}
+fn review_section_hdr(p : view::View, title : String, body : (view::View) -> Unit, action~ : Option[(String, () -> Unit)] = None, footnote~ : String = "") -> Unit {
+  let _ = p.box(fn(s : view::View) {
+    let _ = s.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = s.box(fn(h : view::View) {
+      asc_row(h, comma_tokens::space_md); let _ = h.height(view::Live::Is(Some(comma_ui::tw(6.0)))); asc_pad(h, comma_tokens::space_lg, 0.0); asc_label(h, title)
+      if action is Some((lbl, press)) {
+        let _ = spring_node(h)
+        let _ = h.box(fn(r : view::View) { asc_row(r, 0.0); let _ = r.margin(view::Live::Is((0.0, 0.0, -comma_tokens::space_sm, 0.0))).shrink(view::Live::Is(0.0)); asc_text_action(r, lbl, press) })
+      }
+    })
+    body(s)
+    if footnote != "" { let _ = s.box(fn(f : view::View) { asc_pad(f, comma_tokens::space_lg, 0.0); let _ = words_node(f, fn() { footnote }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true) }) }
+  })
+}
+fn review_field_row(c : view::View, label : String, first : Bool, value : (view::View) -> Unit) -> Unit {
+  if !first { asc_divider(c, comma_tokens::space_lg) }
+  let _ = c.box(fn(r : view::View) {
+    asc_row(r, comma_tokens::space_lg); asc_pad(r, comma_tokens::space_lg, comma_tokens::space_md); let _ = r.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+    let _ = words_node(r, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }).shrink(view::Live::Is(0.0))
+    let _ = spring_node(r)
+    let _ = r.box(fn(vs : view::View) { asc_row(vs, comma_tokens::space_sm); let _ = vs.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); value(vs) })
+  })
+}
+
+#derive(Eq)
+struct ReviewConfirmState {
+  title : String; description : String; subject_label : String; subject_value : String; subject_detail : String
+  confirm_label : String; destructive : Bool; body : String; action : String; sub_id : String; item_id : String
+}
+
+fn review_can_confirm(detail : Option[comma_protocol::AscDetail], s : ReviewConfirmState) -> Bool {
+  guard detail is Some(comma_protocol::AscDetail::AppReview(rev)) else { return false }
+  for sub in rev.submissions {
+    if sub.id != s.sub_id { continue }
+    return match s.action {
+      "submit" => review_editable(sub.state) && review_missing_of(rev.review_detail).is_empty()
+      "cancel" => sub.state == "WAITING_FOR_REVIEW"
+      "remove_item" => {
+        if !review_editable(sub.state) || sub.items.length() <= 1 { return false }
+        let mut found = false
+        for it in sub.items { if it.id == s.item_id { found = true } }
+        found
+      }
+      _ => false
+    }
+  }
+  false
+}
+
+fn review_can_edit_detail(detail : Option[comma_protocol::AscDetail], detail_id : String) -> Bool {
+  guard detail is Some(comma_protocol::AscDetail::AppReview(rev)) else { return false }
+  let sorted = review_sort_submissions(rev.submissions)
+  if sorted.is_empty() || !review_editable(sorted[0].state) { return false }
+  match rev.review_detail { Some(d) => d.id == detail_id && detail_id != ""; None => false }
+}
+
+fn asc_review_confirm_dialog(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, current : () -> comma_protocol::AscSnapshot, leaving : signals::Signal[Array[String]]) -> ((ReviewConfirmState) -> Unit, () -> Unit) {
+  let open = signals::signal(false)
+  let info = signals::signal(ReviewConfirmState::{ title: "", description: "", subject_label: "", subject_value: "", subject_detail: "", confirm_label: "", destructive: false, body: "", action: "", sub_id: "", item_id: "" })
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  p.reacts(fn() { open.get() && !review_can_confirm(current().detail, info.get()) }, fn(stale : Bool) { if stale { close() } }, at_start=false)
+  let confirm = fn() {
+    let s = signals::untracked(fn() { info.get() })
+    if signals::untracked(fn() { current().acting }) != "" || !review_can_confirm(signals::untracked(fn() { current().detail }), s) {
+      close(); return
+    }
+    if s.item_id != "" {
+      let next = signals::untracked(fn() { leaving.get() }).copy()
+      if !next.contains(s.item_id) { next.push(s.item_id) }
+      comma_ui::cause(fn() { leaving.set(next) })
+    }
+    comma_ui::cause(fn() { open.set(false) }); asc_act(m, comma_app_state::SidebarAct::AscDo("review-act", s.body))
+  }
+  let busy = fn() { current().acting != "" }
+  comma_ui::dialog_node(layer, open, owner=p, fn() { info.get().title }, description=fn() { info.get().description },
+    body=fn(b : view::View) { b.switch_by(fn() { info.get() }, fn(v : view::View, s : ReviewConfirmState) { asc_confirm_subject(v, s.subject_label, s.subject_value, s.subject_detail) }) },
+    actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("asc_review_keep") }, close, keycap=false)
+      a.switch_by(fn() { info.get().destructive }, fn(slot : view::View, dest : Bool) {
+        if dest { let _ = comma_ui::button_node(slot, fn() { info.get().confirm_label }, confirm, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Normal, disabled=busy) }
+        else { review_primary_btn(slot, fn() { info.get().confirm_label }, confirm, disabled=busy, size=comma_ui::Size::Normal) }
+      })
+    })
+  (fn(s : ReviewConfirmState) { comma_ui::cause(fn() { info.set(s); open.set(true) }) }, close)
+}
+
+fn asc_review_dialog(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, current : () -> comma_protocol::AscSnapshot) -> ((comma_protocol::AscReviewDetail) -> Unit, () -> Unit) {
+  let empty = comma_protocol::AscReviewDetail::{ id: "", version_id: "", contact_first_name: "", contact_last_name: "", contact_phone: "", contact_email: "", demo_account_required: false, demo_account_name: "", has_demo_password: false, notes: "" }
+  let open = signals::signal(false)
+  let detail = signals::signal(empty)
+  let first = ui::Field::new(); let last = ui::Field::new(); let phone = ui::Field::new(); let email = ui::Field::new()
+  let demo_req = signals::signal(false); let demo_user = ui::Field::new(); let demo_pass = ui::Field::new(); let notes = ui::Field::new()
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  p.reacts(fn() { open.get() && !review_can_edit_detail(current().detail, detail.get().id) }, fn(stale : Bool) { if stale { close() } }, at_start=false)
+  let build_changes = fn() -> Option[String] {
+    let d = detail.get(); let fields : Array[(String, json::Json)] = []
+    for pair in [("contact_first_name", first.text(), d.contact_first_name), ("contact_last_name", last.text(), d.contact_last_name), ("contact_phone", phone.text(), d.contact_phone), ("contact_email", email.text(), d.contact_email), ("demo_account_name", demo_user.text(), d.demo_account_name), ("notes", notes.text(), d.notes)] {
+      let trimmed = review_trim(pair.1); if trimmed != "" && trimmed != pair.2 { fields.push((pair.0, comma_protocol::jstr(trimmed))) }
+    }
+    let req = demo_req.get(); if req != d.demo_account_required { fields.push(("demo_account_required", json::Json::Bool(req))) }
+    let pw = demo_pass.text(); if review_trim(pw) != "" { fields.push(("demo_account_password", comma_protocol::jstr(pw))) }
+    if fields.is_empty() { return None }
+    let body : Array[(String, json::Json)] = [("action", comma_protocol::jstr("update_review_detail")), ("review_detail_id", comma_protocol::jstr(d.id))]
+    if d.version_id != "" { body.push(("version_id", comma_protocol::jstr(d.version_id))) }
+    for f in fields { body.push(f) }
+    Some(comma_protocol::encode(comma_protocol::jobj(body)))
+  }
+  let can_save = fn() { current().acting == "" && build_changes().is_some() }
+  let save = fn() {
+    let d = signals::untracked(fn() { detail.get() })
+    if !review_can_edit_detail(signals::untracked(fn() { current().detail }), d.id) { close(); return }
+    match signals::untracked(build_changes) {
+      Some(body) => if signals::untracked(fn() { current().acting }) == "" { comma_ui::cause(fn() { open.set(false) }); asc_act(m, comma_app_state::SidebarAct::AscDo("review-act", body)) }
+      None => close()
+    }
+  }
+  let two_col = fn(v : view::View, left : (view::View) -> Unit, right : (view::View) -> Unit) {
+    let _ = v.box(fn(r : view::View) {
+      asc_row(r, comma_tokens::space_md)
+      for col in [left, right] { let _ = r.box(fn(a : view::View) { let _ = a.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))); col(a) }) }
+    })
+  }
+  comma_ui::dialog_node(layer, open, owner=p, fn() { msg("asc_review_edit_title") }, description=fn() { msg("asc_review_edit_desc") },
+    body=fn(b : view::View) {
+      b.switch_by(fn() { detail.get() }, fn(v : view::View, d : comma_protocol::AscReviewDetail) {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
+        let focus_key = if review_trim(d.contact_first_name) == "" { "first" } else if review_trim(d.contact_last_name) == "" { "last" } else if review_trim(d.contact_phone) == "" { "phone" } else if review_trim(d.contact_email) == "" { "email" } else if d.demo_account_required && review_trim(d.demo_account_name) == "" { "demo_user" } else { "first" }
+        let field_slot = fn(a : view::View, key : String, label : String, fld : ui::Field) {
+          asc_field_wrap(a, label, fn(g : view::View) {
+            let n = comma_ui::input_node(g, fld, label~, size=comma_ui::ControlSize::ControlSm)
+            if key == focus_key { let _ = ui::after(n, 0.0, fn() { if n.alive() { fld.focus() } }) }
+          })
+        }
+        two_col(v, fn(a) { field_slot(a, "first", msg("asc_review_first_name"), first) }, fn(a) { field_slot(a, "last", msg("asc_review_last_name"), last) })
+        two_col(v, fn(a) { field_slot(a, "phone", msg("asc_review_phone"), phone) }, fn(a) { field_slot(a, "email", msg("asc_review_email"), email) })
+        let _ = comma_ui::toggle_node(v, fn() { demo_req.get() }, fn(on : Bool) { demo_req.set(on) }, fn() { msg("asc_review_demo_required") }, size=comma_ui::ControlSize::ControlSm, show_label=true, hint=msg("asc_review_demo_hint"))
+        v.show(fn() { demo_req.get() }, at_once=true, fn(box : view::View) {
+          two_col(box, fn(a) { field_slot(a, "demo_user", msg("asc_review_demo_user"), demo_user) },
+            fn(a) { asc_field_wrap(a, msg("asc_review_demo_password"), fn(g : view::View) { let _ = comma_ui::input_node(g, demo_pass, placeholder_by=fn() { if d.has_demo_password { msg("asc_review_password_keep") } else { "" } }, label=msg("asc_review_demo_password"), size=comma_ui::ControlSize::ControlSm, secret=true) }) })
+        })
+        asc_field_wrap(v, msg("asc_review_notes"), fn(g : view::View) {
+          let ta = comma_ui::input_node(g, notes, placeholder=msg("asc_review_notes_placeholder"), label=msg("asc_review_notes"), size=comma_ui::ControlSize::ControlMd, lines=4, min_height=comma_ui::tw(24.0))
+          let _ = ta.on_key_first(fn(k : view::Key) -> Bool { if k.code == ui::key_enter && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) { save(); true } else { false } })
+        })
+      })
+    },
+    actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("asc_cancel") }, close, keycap=false)
+      review_primary_btn(a, fn() { msg("asc_save") }, save, disabled=fn() { !can_save() }, size=comma_ui::Size::Normal)
+    })
+  (fn(d : comma_protocol::AscReviewDetail) {
+    first.set(d.contact_first_name); last.set(d.contact_last_name); phone.set(d.contact_phone); email.set(d.contact_email)
+    demo_user.set(d.demo_account_name); demo_pass.set(""); notes.set(d.notes)
+    comma_ui::cause(fn() { detail.set(d); demo_req.set(d.demo_account_required); open.set(true) })
+  }, close)
+}
+
+fn asc_app_review(
+  p : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, current : () -> comma_protocol::AscSnapshot,
+  rev : comma_protocol::AscAppReview, leaving : signals::Signal[Array[String]],
+  ask_confirm : (ReviewConfirmState) -> Unit, open_edit : (comma_protocol::AscReviewDetail) -> Unit,
+) -> Unit {
+  let open_asc = fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(review_url(rev.app_id)))) }
+  let submissions = review_sort_submissions(rev.submissions)
+  if submissions.is_empty() {
+    let _ = p.box(fn(box : view::View) {
+      let _ = box.gap(view::Live::Is(comma_tokens::space_lg)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      asc_pad(box, comma_tokens::space_xl, comma_tokens::space_4xl)
+      let _ = box.box(fn(copy : view::View) {
+        let _ = copy.max_width(view::Live::Is(Some(320.0))).gap(view::Live::Is(comma_tokens::space_xs))
+        centered_words(copy, msg("asc_review_none"), comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+        centered_words(copy, msg("asc_review_none_body"), comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      })
+      let _ = comma_ui::button_node(box, fn() { msg("asc_review_open_asc") }, open_asc, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, trailing=ic("ArrowUpRightIcon"))
+    })
+    return
+  }
+  let cur = submissions[0]; let state = cur.state; let can_change = review_editable(state); let detail = rev.review_detail
+  let version = match cur.app_store_version { Some(v) => v.version_string; None => "" }
+  let ver_label = msg("asc_review_version", args=[("version", version)])
+  let app_name = match current().status { Some(s) => match s.app() { Some(a) => a.name; None => "" }; None => "" }
+  let missing = if can_change { review_missing_of(detail) } else { [] }
+  let zh = locale() == comma_i18n::Locale::ZhCn; let busy = fn() { current().acting != "" }
+  let ask_sub_act = fn(action : String, title_k : String, desc_k : String, btn_k : String, dest : Bool) {
+    ask_confirm(ReviewConfirmState::{
+      title: msg(title_k), description: msg(desc_k), subject_label: msg("asc_subject_version"), subject_value: ver_label, subject_detail: app_name,
+      confirm_label: msg(btn_k), destructive: dest, action, sub_id: cur.id, item_id: "",
+      body: comma_protocol::encode(comma_protocol::jobj([("action", comma_protocol::jstr(action)), ("submission_id", comma_protocol::jstr(cur.id))])),
+    })
+  }
+  let ask_submit = fn() { ask_sub_act("submit", "asc_review_submit_title", "asc_review_submit_desc", "asc_review_submit", false) }
+  let ask_withdraw = fn() { ask_sub_act("cancel", "asc_review_withdraw_title", "asc_review_withdraw_desc", "asc_review_withdraw", true) }
+  let sentence = match state {
+    "READY_FOR_REVIEW" => if !missing.is_empty() { msg("asc_review_next_missing", args=[("fields", list_words(missing, zh))]) } else { msg("asc_review_next_ready") }
+    "WAITING_FOR_REVIEW" => if cur.submitted_date != "" { msg("asc_review_next_waiting", args=[("time", review_when(cur.submitted_date))]) } else { msg("asc_review_next_waiting_now") }
+    "IN_REVIEW" => msg("asc_review_next_in_review"); "UNRESOLVED_ISSUES" => msg("asc_review_next_rejected"); "CANCELING" => msg("asc_review_next_canceling")
+    "COMPLETING" | "COMPLETE" => msg("asc_review_next_complete", args=[("time", review_when(cur.submitted_date))]); _ => ""
+  }
+  let (step, tone) = review_step_of(state)
+  let steps = [msg("asc_review_step_prepare"), msg("asc_review_step_queued"), msg(if state == "UNRESOLVED_ISSUES" { "asc_review_step_issues" } else { "asc_review_step_review" }), msg("asc_review_step_done")]
+  let host = comma_app_state::sidebar_host(m.route.untracked())
+  let can_agent = !host.starts_with("place:") && host != ""
+  let agent_issue = if state == "READY_FOR_REVIEW" && !missing.is_empty() { msg("asc_review_missing_prompt", args=[("version", version), ("fields", list_words(missing, zh))]) }
+    else if state == "UNRESOLVED_ISSUES" { ver_label + ": " + msg("asc_review_next_rejected") } else { "" }
+
+  asc_card(p, fn(c : view::View) {
+    asc_pad(c, comma_tokens::space_lg, comma_tokens::space_lg); let _ = c.gap(view::Live::Is(comma_tokens::space_xl))
+    let _ = c.box(fn(top : view::View) {
+      asc_row(top, comma_tokens::space_md)
+      let _ = words_node(top, fn() { ver_label }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1).words_tabular(view::Live::Is(Some(true))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = spring_node(top); asc_badge(top, state)
+    })
+    let _ = c.box(fn(bar : view::View) {
+      asc_row(bar, 0.0); let _ = bar.says(view::Live::Is(Some(view::said(view::Role::List, label=msg("asc_review_steps")))))
+      for i in 0..<4 {
+        let done = i < step || (i == step && tone == "success"); let is_cur = i == step && !done
+        let _ = bar.box(fn(col : view::View) {
+          let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+            .says(view::Live::Is(Some(view::said(view::Role::ListItem, label=steps[i], selected=is_cur))))
+          let _ = col.box(fn(track : view::View) {
+            asc_row(track, 0.0); let _ = track.fills_across(view::Live::Is(true))
+            let seg = fn(par : view::View, on : Bool, lit : Bool) { let _ = par.box(fn(s : view::View) { let _ = s.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(1.5))).ground(view::Live::By(fn() { if !on { 0L } else if lit { review_tone_fill(tone) } else { asc_mix(0.08, 0.09) } })) }) }
+            seg(track, i > 0, i <= step)
+            let side = comma_ui::tw(4.0)
+            let _ = track.box(fn(dot : view::View) {
+              let _ = dot.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              if done { comma_ui::face(dot, fn() { comma_tokens::radius_full }, fn() { review_tone_fill(tone) }); let _ = comma_ui::icon_node(dot, ic("CheckIcon"), comma_ui::tw(2.5), asc_surface) }
+              else if is_cur {
+                comma_ui::face(dot, fn() { comma_tokens::radius_full }, asc_surface, edge=fn() { (1.5, review_tone_fill(tone)) })
+                let _ = dot.box(fn(inner : view::View) { let _ = inner.width(view::Live::Is(Some(comma_ui::tw(1.5)))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { review_tone_fill(tone) })) })
+              } else { comma_ui::face(dot, fn() { comma_tokens::radius_full }, asc_surface, edge=fn() { (1.5, asc_mix(0.12, 0.14)) }) }
+            })
+            seg(track, i < 3, i + 1 <= step)
+          })
+          let _ = words_node(col, fn() { steps[i] }, comma_tokens::type_mini, fn() { if is_cur { review_tone_text(tone) } else if done { comma_ui::colors().text_primary } else { comma_ui::colors().text_quaternary } }, weight=if is_cur || done { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
+        })
+      }
+    })
+    if sentence != "" {
+      let swap_id = fn() { cur.id + ":" + state + ":" + missing.length().to_string() }
+      if tone == "attention" || !missing.is_empty() {
+        let _ = c.box(fn(alert : view::View) {
+          let _ = alert.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_sm)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) }))
+          asc_pad(alert, comma_tokens::space_md, comma_tokens::space_sm)
+          let _ = alert.box(fn(slot : view::View) { let _ = slot.height(view::Live::Is(Some(comma_ui::tw(5.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))); let _ = comma_ui::icon_node(slot, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().utility_warning_700 }) })
+          let _ = alert.box(fn(txt : view::View) { let _ = txt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); let _ = comma_ui::title_swap_node(txt, fn() { sentence }, fn() { comma_ui::words_in(comma_tokens::type_small, wrap=true) }, fn() { comma_ui::colors().utility_warning_700 }, identity=swap_id) })
+          if can_agent && agent_issue != "" {
+            let _ = alert.box(fn(act : view::View) {
+              let _ = act.margin(view::Live::Is((0.0, -comma_tokens::space_xxs, 0.0, -comma_tokens::space_xxs))).shrink(view::Live::Is(0.0))
+              review_amber_action(act, msg("asc_agent_action"), fn() { asc_act(m, comma_app_state::SidebarAct::AscDraft(msg("asc_agent_prompt", args=[("app", app_name), ("view", msg("asc_view_app_review")), ("issue", agent_issue)]))); m.say(msg("asc_agent_drafted")) }, a11y=msg(if !missing.is_empty() { "asc_review_fix_with_agent" } else { "asc_agent_action" }))
+            })
+          }
+        })
+      } else { let _ = comma_ui::title_swap_node(c, fn() { sentence }, fn() { comma_ui::words_in(comma_tokens::type_small, wrap=true) }, fn() { comma_ui::colors().text_secondary }, identity=swap_id) }
+    }
+    if state == "READY_FOR_REVIEW" || state == "WAITING_FOR_REVIEW" || state == "UNRESOLVED_ISSUES" {
+      let _ = c.box(fn(acts : view::View) {
+        asc_row(acts, comma_tokens::space_sm); let _ = acts.wraps(view::Live::Is(Some(comma_tokens::space_sm)))
+        if state == "READY_FOR_REVIEW" {
+          if !missing.is_empty() { if detail is Some(d) { review_primary_btn(acts, fn() { msg("asc_review_fill_info") }, fn() { open_edit(d) }, disabled=busy) } }
+          else { review_primary_btn(acts, fn() { msg("asc_review_submit") }, ask_submit, disabled=busy) }
+        } else if state == "WAITING_FOR_REVIEW" {
+          let _ = comma_ui::button_node(acts, fn() { msg("asc_review_withdraw") }, ask_withdraw, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=busy)
+        } else {
+          review_primary_btn(acts, fn() { msg("asc_review_read_message") }, open_asc, trailing=ic("ArrowUpRightIcon"))
+          let _ = comma_ui::button_node(acts, fn() { msg("asc_review_resubmit") }, ask_submit, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { busy() || !missing.is_empty() })
+        }
+      })
+    }
+  }, hero=true)
+
+  if !cur.items.is_empty() {
+    review_section_hdr(p, msg("asc_review_items"), fn(s : view::View) {
+      s.switch_by(fn() { leaving.get() }, fn(card_slot : view::View, gone : Array[String]) {
+        let shown : Array[comma_protocol::AscReviewItem] = []
+        for it in cur.items { if !gone.contains(it.id) { shown.push(it) } }
+        if shown.is_empty() { return }
+        asc_card(card_slot, fn(c : view::View) {
+          for i in 0..<shown.length() {
+            let item = shown[i]; let name = review_item_title(item, cur)
+            if i > 0 { asc_divider(c, comma_tokens::space_lg * 2.0 + comma_ui::tw(6.0)) }
+            let _ = c.box(fn(row : view::View) {
+              asc_row(row, comma_tokens::space_lg); asc_pad(row, comma_tokens::space_lg, comma_tokens::space_md); let _ = row.min_height(view::Live::Is(Some(comma_ui::tw(11.0)))).points(view::Live::Is(true))
+              let _ = row.box(fn(tile : view::View) {
+                let side = comma_ui::tw(6.0)
+                let _ = tile.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { asc_mix(0.06, 0.08) })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                let _ = comma_ui::icon_node(tile, ic(review_item_icon(item.item_type)), comma_ui::tw(3.5), fn() { comma_ui::colors().text_secondary })
+              })
+              asc_medium(row, name); let _ = spring_node(row)
+              let _ = row.box(fn(tr : view::View) {
+                asc_row(tr, comma_tokens::space_xs); let _ = tr.shrink(view::Live::Is(0.0))
+                if can_change && shown.length() > 1 {
+                  let _ = tr.box(fn(slot : view::View) {
+                    let vis = fn() { ui::pointing() == ui::Pointing::Finger || row.pointed_in() || slot.focus_within() }
+                    let _ = slot.alpha(view::Live::By(fn() { if vis() { 1.0 } else { 0.0 } })).presses(view::Live::By(vis))
+                    let btn = comma_ui::plain_button_node(slot, fn() { msg("asc_review_remove_named", args=[("item", name)]) }, fn() {
+                      ask_confirm(ReviewConfirmState::{
+                        title: msg("asc_review_remove_title"), description: msg("asc_review_remove_desc"), subject_label: msg("asc_subject_item"), subject_value: name, subject_detail: "",
+                        confirm_label: msg("asc_review_remove"), destructive: true, action: "remove_item", sub_id: cur.id, item_id: item.id,
+                        body: comma_protocol::encode(comma_protocol::jobj([("action", comma_protocol::jstr("remove_item")), ("submission_id", comma_protocol::jstr(cur.id)), ("item_id", comma_protocol::jstr(item.id))])),
+                      })
+                    }, fn(b : view::View) {
+                      let side = comma_ui::tw(6.0); let _ = b.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                      let _ = comma_ui::icon_node(b, ic("XIcon"), comma_ui::tw(3.5), fn() { if b.pointed() { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } })
+                    }, radius=fn() { comma_tokens::radius_sm }, hover_fill=fn() { asc_mix(0.06, 0.08) }, disabled=busy)
+                    comma_ui::tooltip_node(layer, btn, fn() { msg("asc_review_remove_hint") })
+                  })
+                }
+                asc_badge(tr, item.state)
+              })
+            })
+          }
+        })
+      })
+    }, footnote=if can_change { msg("asc_review_items_add_hint") } else { "" })
+  }
+
+  let edit_act = match (can_change, detail) { (true, Some(d)) => Some((msg("asc_review_edit"), fn() { open_edit(d) })); _ => None }
+  review_section_hdr(p, msg("asc_review_info"), fn(s : view::View) {
+    match detail {
+      None => { let _ = s.box(fn(n : view::View) { asc_pad(n, comma_tokens::space_lg, 0.0); asc_note(n, msg("asc_review_info_none"), wrap=true) }) }
+      Some(d) => asc_card(s, fn(c : view::View) {
+        let missing_or_val = fn(vs : view::View, text : String, add_key : String) {
+          if text != "" { let _ = words_node(vs, fn() { text }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1).words_tabular(view::Live::Is(Some(true))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))) }
+          else if can_change { let _ = vs.box(fn(a : view::View) { let _ = a.margin(view::Live::Is((0.0, 0.0, -comma_tokens::space_sm, 0.0))); review_amber_action(a, msg(add_key), fn() { open_edit(d) }) }) }
+          else { let _ = words_node(vs, fn() { msg("asc_review_missing") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1) }
+        }
+        let fn_s = review_trim(d.contact_first_name); let ln_s = review_trim(d.contact_last_name)
+        review_field_row(c, msg("asc_review_contact_name"), true, fn(v) { missing_or_val(v, if fn_s != "" && ln_s != "" { fn_s + " " + ln_s } else { "" }, "asc_review_add_contact") })
+        review_field_row(c, msg("asc_review_phone"), false, fn(v) { missing_or_val(v, review_trim(d.contact_phone), "asc_review_add_phone") })
+        review_field_row(c, msg("asc_review_email"), false, fn(v) { missing_or_val(v, review_trim(d.contact_email), "asc_review_add_email") })
+        review_field_row(c, msg("asc_review_demo"), false, fn(v) {
+          if !d.demo_account_required { let _ = words_node(v, fn() { msg("asc_review_demo_none") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1) }
+          else if review_trim(d.demo_account_name) != "" {
+            let _ = words_node(v, fn() { d.demo_account_name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = v.box(fn(tag : view::View) {
+              asc_row(tag, comma_tokens::space_xs); asc_pad(tag, comma_tokens::space_sm, 0.0)
+              let _ = tag.height(view::Live::Is(Some(comma_ui::tw(5.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { if !d.has_demo_password { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) } else { asc_mix(0.06, 0.08) } }))
+              let _ = words_node(tag, fn() { msg(if d.has_demo_password { "asc_review_password_set" } else { "asc_review_password_missing" }) }, comma_tokens::type_mini, fn() { if !d.has_demo_password { comma_ui::colors().utility_warning_700 } else { comma_ui::colors().text_secondary } }, weight=comma_tokens::weight_medium, max_lines=1)
+            })
+          } else { missing_or_val(v, "", "asc_review_add_demo") }
+        })
+        asc_divider(c, comma_tokens::space_lg)
+        let _ = c.box(fn(nb : view::View) {
+          asc_pad(nb, comma_tokens::space_lg, comma_tokens::space_md); let _ = nb.gap(view::Live::Is(comma_tokens::space_sm))
+          let _ = words_node(nb, fn() { msg("asc_review_notes") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+          let _ = nb.box(fn(well : view::View) {
+            let _ = well.radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(asc_well_bg)); asc_pad(well, comma_tokens::space_md, comma_tokens::space_sm)
+            let has_notes = review_trim(d.notes) != ""
+            let _ = words_node(well, fn() { if has_notes { d.notes } else { msg("asc_review_notes_none") } }, comma_tokens::type_small, fn() { if has_notes { comma_ui::colors().text_secondary } else { comma_ui::colors().text_quaternary } }, wrap=true)
+          })
+        })
+      })
+    }
+  }, action=edit_act, footnote=if state == "WAITING_FOR_REVIEW" || state == "IN_REVIEW" { msg("asc_review_info_locked") } else { "" })
+
+  if submissions.length() > 1 {
+    let end = if submissions.length() > 6 { 6 } else { submissions.length() }
+    asc_section(p, msg("asc_review_earlier"), fn(c : view::View) {
+      for i in 1..<end {
+        let sub = submissions[i]; let sv = match sub.app_store_version { Some(v) => v.version_string; None => "" }
+        if i > 1 { asc_divider(c, comma_tokens::space_lg) }
+        let _ = c.box(fn(row : view::View) {
+          asc_row(row, comma_tokens::space_lg); asc_pad(row, comma_tokens::space_lg, comma_tokens::space_md); let _ = row.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+          let _ = row.box(fn(col : view::View) {
+            let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = words_node(col, fn() { msg("asc_review_version", args=[("version", sv)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1).words_tabular(view::Live::Is(Some(true)))
+            let when_s = review_when(sub.submitted_date); if when_s != "" { let _ = words_node(col, fn() { when_s }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1).words_tabular(view::Live::Is(Some(true))) }
+          })
+          asc_badge(row, sub.state)
+        })
+      }
+    })
+  }
+}

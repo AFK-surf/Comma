@@ -977,3 +977,34 @@ test "Mobile People tab shows honest loading/empty/error states (never fixture c
   debug_assert(shows(t, comma_app::msg("people_load_failed")) && !shows(t, "team_load_failed") && shows(t, comma_app::msg("tasks_archive_retry")), "Team People shows localized error and retry when team load fails")
   t.dispose()
 }
+
+test "Router: request form normal and secret inputs both meet 44px touch height" {
+  let ph = phones()[0]
+  let card = comma_app_state::Card::Request("request-touch", "Connect a demo service", "The service needs credentials.", [
+    comma_app_state::RequestField::{ name: "key", label: "Demo service key", secret: true, optional: false },
+    comma_app_state::RequestField::{ name: "region", label: "Demo region", secret: false, optional: true },
+  ])
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=[], chat=[
+    comma_app_state::Message::{ id: "request-touch-msg", from: "delegator", at_ms: 0L, parts: [comma_app_state::Part::Card(card)] },
+  ])
+  let t = on_phone(ph, false, m, MobileNav::new())
+  t.click(view::Role::Button, label="Comma")
+  t.run_shown(600.0)
+  let box_h = fn(label : String) -> Double {
+    let r = t.get(view::Role::TextField, label=label).rect
+    let mut best_h = 0.0
+    for d in t.drawn() {
+      if d.w > 120.0 && d.ground != 0L && d.y <= r.1 && d.y + d.h >= r.1 + r.3 && d.x <= r.0 && d.x + d.w >= r.0 + r.2 {
+        if best_h == 0.0 || d.h < best_h {
+          best_h = d.h
+        }
+      }
+    }
+    best_h
+  }
+  let sec_h = box_h("Demo service key")
+  let plain_h = box_h("Demo region")
+  t.dispose()
+  debug_assert(sec_h >= 44.0, "secret input must meet 44px touch height: \{sec_h}")
+  debug_assert(plain_h >= 44.0, "normal input must meet 44px touch height: \{plain_h}")
+}

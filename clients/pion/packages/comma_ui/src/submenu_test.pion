@@ -1,0 +1,295 @@
+// One menu level's submenus as the pointer and the keys go over them, looked at in every 8 ms: one panel painted at
+// most, one row lit at most, the pointer's way to a panel kept, a row passed to answered at once.
+// (React: menu/test/submenuSafeArea.test.tsx, MenuKeyboard.test.tsx)
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+// (the menu's painted surfaces, the root's first: each `min-w-44` or wider)
+fn sm_panels(t : ui::Tester) -> Array[view::Drawn] {
+  let out : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.ground == colors().bg_popup_secondary && d.edge.0 > 0.0 && d.w > 120.0 && d.h > 30.0 && d.alpha > 0.004 {
+      out.push(d)
+    }
+  }
+  out
+}
+
+// (how many rows of the surface at `x` are lit at all, however faint)
+fn sm_lit(t : ui::Tester, x : Double, w : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  for d in t.drawn() {
+    if (d.ground >> 8) == (colors().bg_quaternary >> 8) && (d.ground & 0xffL) > 2L && d.h > 20.0 && d.h < 40.0 && d.x >= x && d.x + d.w <= x + w {
+      out.push(d.y)
+    }
+  }
+  out
+}
+
+let sm_names : Array[String] = ["One", "Two", "Three", "Four"]
+
+// (a context menu of four submenus, each of six rows, then a plain row)
+fn sm_menu(did : signals::Ref[String]) -> (ui::Tester, ContextMenu) {
+  let cm = ContextMenu::new()
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Target" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    let _ = context_menu_on(a, cm)
+    context_menu_node(layer, a, cm, fn() {
+      let all : Array[ContextEntry] = []
+      for n in sm_names {
+        let name = n
+        let rows : Array[MenuRow] = []
+        for i in 1..=6 {
+          let row = "\{name} \{i}"
+          rows.push(menu_item(row, fn() { did.v = row }))
+        }
+        all.push(context_submenu(name, rows))
+      }
+      all.push(context_row(menu_item("Plain", fn() { did.v = "plain" })))
+      all
+    }, label="Menu")
+  })
+  cm.open_at(10.0, 10.0)
+  t.run_for(400.0)
+  (t, cm)
+}
+
+fn sm_mid(t : ui::Tester, label : String) -> (Double, Double) {
+  let (x, y, w, h) = rect_of(t, view::Role::MenuItem, label)
+  (x + w / 2.0, y + h / 2.0)
+}
+
+fn sm_open(t : ui::Tester) -> String {
+  for n in sm_names {
+    if t.query(view::Role::MenuItem, label="\{n} 1") is Some(_) {
+      return n
+    }
+  }
+  ""
+}
+
+// (the pointer from where it is said to be to (`x1`, `y1`) in `n` moves of 8 ms, each frame looked at)
+fn sm_go(t : ui::Tester, x0 : Double, y0 : Double, x1 : Double, y1 : Double, n : Int, each : (Int, Double) -> Unit) -> Unit {
+  let root = rect_of(t, view::Role::Menu, "Menu")
+  for i in 1..=n {
+    let k = i.to_double() / n.to_double()
+    t.move_to(x0 + (x1 - x0) * k, y0 + (y1 - y0) * k)
+    t.run_for(8.0)
+    debug_assert(sm_panels(t).length() <= 2, "one submenu's panel at most at move \{i}: \{sm_panels(t).length() - 1}")
+    debug_assert(sm_lit(t, root.0, root.2).length() <= 1, "one row lit at most at move \{i}: \{sm_lit(t, root.0, root.2).length()}")
+    each(i, y0 + (y1 - y0) * k)
+  }
+}
+
+test "submenus: gone straight down the rows, each opens as the pointer comes to it, the surface kept whole" {
+  let (t, _cm) = sm_menu(signals::ref_new(""))
+  let (x, y) = sm_mid(t, "One")
+  t.move_to(x, y)
+  t.run_for(400.0)
+  debug_assert(sm_open(t) == "One", "rested on, it opens")
+  let mut before = sm_panels(t)[1].y
+  let (_, y4) = sm_mid(t, "Four")
+  // (a hand's own drift toward the panel, 6 px over the way down, is not aiming at it)
+  sm_go(t, x, y, x + 6.0, y4, 24, fn(i : Int, py : Double) {
+    let ps = sm_panels(t)
+    debug_assert(ps.length() == 2 && ps[1].alpha > 0.99, "the surface is there, whole, at move \{i}")
+    for n in sm_names {
+      let (_, ry, _, rh) = rect_of(t, view::Role::MenuItem, n)
+      if py > ry && py < ry + rh {
+        debug_assert(sm_open(t) == n, "over \{n} its submenu is the open one at move \{i}: \{sm_open(t)}")
+      }
+    }
+    debug_assert((ps[1].y - before).abs() < 16.0, "the surface glides, never jumps a row: \{before} to \{ps[1].y}")
+    before = ps[1].y
+  })
+  t.run_for(200.0)
+  let (_, ry, _, _) = rect_of(t, view::Role::MenuItem, "Four")
+  debug_assert((sm_panels(t)[1].y - (ry - comma_tokens::space_xs)).abs() < 1.0, "at rest level with its row")
+  t.dispose()
+}
+
+test "submenus: a glide lays nothing out, and at rest nothing asks for a frame" {
+  let (t, _cm) = sm_menu(signals::ref_new(""))
+  let (x, y) = sm_mid(t, "One")
+  t.move_to(x, y)
+  t.run_for(400.0)
+  let (_, y2) = sm_mid(t, "Two")
+  t.move_to(x, y2)
+  t.run_for(8.0)
+  let mut moved = 0
+  let mut last = sm_panels(t)[1].y
+  for frame in 0..<12 {
+    t.run_for(8.0)
+    let now = sm_panels(t)[1].y
+    if now != last {
+      moved += 1
+      debug_assert(t.frame_perf().tree_laid == 0, "frame \{frame} of the glide lays out \{t.frame_perf().tree_laid}")
+    }
+    last = now
+  }
+  debug_assert(moved >= 5, "it glides over frames: \{moved}")
+  t.run_for(400.0)
+  t.assert_idle()
+  t.dispose()
+}
+
+test "submenus: the pointer on its way to a row of the open panel keeps it over the rows it crosses" {
+  let did = signals::ref_new("")
+  let (t, cm) = sm_menu(did)
+  let (x, y) = sm_mid(t, "One")
+  t.move_to(x, y)
+  t.run_for(400.0)
+  let (tx, ty) = sm_mid(t, "One 6")
+  let mut crossed = false
+  let (_, y2) = sm_mid(t, "Two")
+  sm_go(t, x, y, tx, ty, 40, fn(i : Int, py : Double) {
+    if (py - y2).abs() < 8.0 { crossed = true }
+    debug_assert(sm_open(t) == "One", "kept at move \{i}: \{sm_open(t)}")
+  })
+  debug_assert(crossed, "its way crosses another submenu's row")
+  t.run_for(500.0)
+  debug_assert(sm_open(t) == "One", "and stays while the pointer is in it")
+  t.click(view::Role::MenuItem, label="One 6")
+  t.run_for(300.0)
+  debug_assert(did.v == "One 6" && !cm.open.get(), "the row it went for acts: \{did.v}")
+  t.dispose()
+}
+
+test "submenus: stopped on the way, the row under the pointer has it" {
+  let (t, _cm) = sm_menu(signals::ref_new(""))
+  let (x, y) = sm_mid(t, "One")
+  t.move_to(x, y)
+  t.run_for(400.0)
+  let (_, y2) = sm_mid(t, "Two")
+  sm_go(t, x, y, x + 34.0, y2, 12, fn(_i : Int, _py : Double) { () })
+  debug_assert(sm_open(t) == "One", "on its way")
+  t.run_for(comma_tokens::ms_submenu_safe_area_idle - 40.0)
+  debug_assert(sm_open(t) == "One", "still, for the wait")
+  t.run_for(80.0)
+  debug_assert(sm_open(t) == "Two", "then the row it rests on: \{sm_open(t)}")
+  t.dispose()
+}
+
+test "submenus: a plain row or the way out closes it once, fading, never back" {
+  for out in [false, true] {
+    let (t, _cm) = sm_menu(signals::ref_new(""))
+    let (x, y) = sm_mid(t, "Four")
+    t.move_to(x, y)
+    t.run_for(400.0)
+    debug_assert(sm_open(t) == "Four", "open")
+    let (px, py) = if out { (850.0, 650.0) } else { sm_mid(t, "Plain") }
+    t.move_to(px, py)
+    let mut last = 1.0
+    let mut faded = false
+    let mut gone = -1
+    for frame in 0..<30 {
+      t.run_for(8.0)
+      let ps = sm_panels(t)
+      let a = if ps.length() > 1 { ps[1].alpha } else { 0.0 }
+      debug_assert(a <= last + 0.001, "it only fades (out=\{out}) at \{frame}: \{last} to \{a}")
+      if a > 0.01 && a < 0.99 { faded = true }
+      if a <= 0.004 && gone < 0 { gone = frame }
+      last = a
+    }
+    let most = if out { comma_tokens::ms_submenu_close_delay } else { 0.0 } + comma_tokens::ms_menu_exit + 24.0
+    debug_assert(faded && gone >= 0 && gone.to_double() * 8.0 <= most, "gone by \{gone * 8} ms (out=\{out})")
+    debug_assert(sm_open(t) == "", "closed")
+    t.dispose()
+  }
+}
+
+test "submenus: the keys open, go in, come back and pass to the next row, one row lit" {
+  let (t, cm) = sm_menu(signals::ref_new(""))
+  let root = rect_of(t, view::Role::Menu, "Menu")
+  let one = fn(at : String) {
+    t.run_for(8.0)
+    debug_assert(sm_lit(t, root.0, root.2).length() == 1 && sm_panels(t).length() <= 2, "one row lit, one panel at \{at}: \{sm_lit(t, root.0, root.2).length()} open=\{sm_open(t)} keys=\{t.focus_said()}")
+  }
+  // (the menu opens with the keys on its plain row: down, round its end, to the first)
+  t.key(ui::key_code_down)
+  one("down to the first")
+  t.key(ui::key_code_right)
+  t.run_for(300.0)
+  one("right")
+  debug_assert(sm_open(t) == "One" && t.focus_said().contains("One 1"), "right goes in: \{t.focus_said()}")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  one("escape")
+  debug_assert(sm_open(t) == "" && cm.open.get() && t.focus_said().contains("One"), "Escape closes the submenu alone: \{t.focus_said()}")
+  t.key(ui::key_code_down)
+  one("down")
+  t.key(ui::key_code_right)
+  t.run_for(300.0)
+  one("right again")
+  debug_assert(sm_open(t) == "Two", "the next row's opens")
+  t.dispose()
+}
+
+test "submenus: one opened from another's panel keeps what it was opened from" {
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "More" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+    menu_node(layer, a, open, fn() {
+      [
+        menu_submenu("Models", [menu_submenu("Effort", [menu_item("Low", fn() { () }), menu_item("High", fn() { () })]), menu_submenu("Speed", [menu_item("Fast", fn() { () })])]),
+        menu_submenu("Other", [menu_item("Else", fn() { () })]),
+      ]
+    })
+  })
+  t.click(view::Role::Button, label="More")
+  t.run_for(300.0)
+  let has = fn(l : String) { t.query(view::Role::MenuItem, label=l) is Some(_) }
+  let go = fn(l : String) {
+    let (x, y) = sm_mid(t, l)
+    t.move_to(x, y)
+    t.run_for(500.0)
+  }
+  go("Models")
+  go("Effort")
+  go("High")
+  debug_assert(has("High") && has("Effort") && has("Models"), "in the second, the first stays")
+  go("Speed")
+  debug_assert(has("Fast") && !has("High") && has("Effort"), "its sibling in its place, the first kept")
+  go("Other")
+  debug_assert(has("Else") && !has("Speed") && !has("Fast"), "another of the first level: both gone")
+  t.move_to(850.0, 650.0)
+  t.run_for(500.0)
+  debug_assert(!has("Else") && has("Other"), "off the menu: the submenu goes, the menu stays")
+  t.dispose()
+}
+
+test "submenus: in a long menu a hover tells the two rows it is about, not every row" {
+  // (the Tester fails a frame whose one change tells 64 readers or more)
+  for with_submenu in [true, false] {
+    let open = signals::signal(false)
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let a = button_node(p, fn() { "More" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+      menu_node(layer, a, open, fn() {
+        let rows : Array[MenuRow] = []
+        if with_submenu { rows.push(menu_submenu("Models", [menu_item("Low", fn() { () })])) }
+        for i in 0..<80 { rows.push(menu_item("Row \{i}", fn() { () })) }
+        rows
+      }, label="Long")
+    })
+    t.click(view::Role::Button, label="More")
+    t.run_for(300.0)
+    let root = rect_of(t, view::Role::Menu, "Long")
+    if with_submenu {
+      let (x, y) = sm_mid(t, "Models")
+      t.move_to(x, y)
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::MenuItem, label="Low") is Some(_), "its submenu opens")
+    }
+    for i in 0..<6 {
+      let (x, y) = sm_mid(t, "Row \{i}")
+      t.move_to(x, y)
+      t.run_for(300.0)
+      debug_assert(sm_lit(t, root.0, root.2).length() == 1, "row \{i} alone is lit (submenu=\{with_submenu})")
+    }
+    debug_assert(t.query(view::Role::MenuItem, label="Low") is None, "a plain row closed it")
+    t.dispose()
+  }
+}

@@ -5,6 +5,7 @@ defmodule CommaWeb.EmailDeliveryPostmarkTest do
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.CommaWeb", "Elixir.Comma"]
   import Plug.Conn
   import Plug.Test
+  import ExUnit.CaptureLog
 
   alias Comma.AuthChallengeStore.Redis
   alias Comma.EmailDelivery.Postmark
@@ -121,6 +122,71 @@ defmodule CommaWeb.EmailDeliveryPostmarkTest do
     assert link_body["HtmlBody"] =~ "only if you started linking Google"
   end
 
+  test "logs only classifications for rejected and unavailable login deliveries" do
+    for {email, status, code, outcome} <- [
+          {"inactive-user@example.com", 422, 406, :recipient_rejected},
+          {"invalid-request@example.com", 422, 300, :provider_unavailable},
+          {"unauthorized@example.com", 401, 10, :provider_unavailable}
+        ] do
+      log =
+        delivery_log(email, fn ->
+          assert {:error, ^outcome} = Postmark.send_login_code(email, "654321", %{})
+        end)
+
+      assert log =~ "operation=login_code"
+      assert log =~ "outcome=#{outcome}"
+      assert log =~ "http_status=#{status}"
+      assert log =~ "postmark_error_code=#{code}"
+    end
+  end
+
+  test "logs transport and configuration failures without notice content" do
+    email = "notice@example.com"
+
+    send_notice = fn ->
+      Postmark.send_notice(email, "private-subject", "private-text", "private-html")
+    end
+
+    SystemsRuntime.put_env(:salix_store, :postmark_base_url, "http://127.0.0.1:1")
+
+    log =
+      delivery_log(email, fn ->
+        assert {:error, {:transport, _}} = send_notice.()
+      end)
+
+    assert log =~ "operation=notice"
+    assert log =~ "outcome=transport_error"
+    assert log =~ "transport_reason=econnrefused"
+
+    SystemsRuntime.put_env(:salix_store, :postmark_server_token, "")
+
+    log =
+      delivery_log(email, fn ->
+        assert {:error, :provider_unavailable} = send_notice.()
+      end)
+
+    assert log =~ "operation=notice"
+    assert log =~ "outcome=not_configured"
+  end
+
+  defp delivery_log(email, fun) do
+    log = capture_log([level: :warning, format: "$metadata$message", metadata: :all], fun)
+    assert log =~ "event=email_delivery_failed"
+
+    refute String.contains?(log, [
+             email,
+             "login@comma.test",
+             "comma-postmark-token",
+             "654321",
+             "Your Comma login code",
+             "login verification code",
+             "private-",
+             "127.0.0.1"
+           ])
+
+    log
+  end
+
   test "recipient rejections bypass and 503/406 failures open the shared Redis circuit" do
     prefix =
       "comma:test:postmark-circuit:#{SystemsRuntime.Proc.unique_integer([:positive, :monotonic])}"
@@ -162,7 +228,13 @@ defmodule CommaWeb.EmailDeliveryPostmarkTest do
       assert Jason.decode!(unavailable.resp_body) == %{"error" => "email_delivery_unavailable"}
     end
 
-    blocked = request_email_login("blocked-valid@example.com")
+    {blocked, log} =
+      with_log([format: "$metadata$message", metadata: :all], fn ->
+        request_email_login("blocked-valid@example.com")
+      end)
+
+    assert log =~ "outcome=circuit_open"
+    refute log =~ "blocked-valid@example.com"
     assert blocked.status == 503
     assert Jason.decode!(blocked.resp_body) == %{"error" => "email_delivery_unavailable"}
     assert [_retry_after] = get_resp_header(blocked, "retry-after")

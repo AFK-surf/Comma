@@ -3117,30 +3117,45 @@ defmodule CommaWeb.SalixClient do
 
     observe_salix(:salix_boundary, fn ->
       with {:ok, %{"kind" => "agent_task"} = conversation} <-
-             SalixIM.Conversations.get_group_conversation(group_id, conversation_id),
-           {:ok, stations} <- SalixStore.StationTaskSessions.of_task(group_id, conversation_id) do
-        case {conversation, stations} do
-          {%{"runs_on" => %{"kind" => "sandbox"}}, stations} ->
-            {:ok, coding_task_run(workspace, conversation, stations)}
-
-          {_conversation, []} ->
-            {:ok,
-             %{"place" => TaskPlace.salix(), "model" => salix_task_model(workspace, conversation)}}
-
-          {_conversation, [_ | _]} ->
-            case select_primary_station_row(group_id, conversation_id, stations) do
-              nil ->
-                {:ok, station_task_run_without_primary(workspace, hd(stations))}
-
-              primary_station ->
-                {:ok, station_task_run(workspace, primary_station)}
-            end
-        end
+             SalixIM.Conversations.get_group_conversation(group_id, conversation_id) do
+        read_task_run(workspace, conversation)
       else
         {:ok, _not_a_task} -> {:error, :not_found}
         {:error, _reason} = error -> error
       end
     end)
+  end
+
+  @impl true
+  def task_run_for_conversation(workspace, %{"kind" => "agent_task"} = conversation) do
+    observe_salix(:salix_boundary, fn -> read_task_run(workspace, conversation) end)
+  end
+
+  def task_run_for_conversation(_workspace, _conversation), do: {:error, :not_found}
+
+  defp read_task_run(workspace, conversation) do
+    group_id = workspace["default_group_id"]
+    conversation_id = conversation["conversation_id"]
+
+    with {:ok, stations} <- SalixStore.StationTaskSessions.of_task(group_id, conversation_id) do
+      case {conversation, stations} do
+        {%{"runs_on" => %{"kind" => "sandbox"}}, stations} ->
+          {:ok, coding_task_run(workspace, conversation, stations)}
+
+        {_conversation, []} ->
+          {:ok,
+           %{"place" => TaskPlace.salix(), "model" => salix_task_model(workspace, conversation)}}
+
+        {_conversation, [_ | _]} ->
+          case select_primary_station_row(group_id, conversation_id, stations) do
+            nil ->
+              {:ok, station_task_run_without_primary(workspace, hd(stations))}
+
+            primary_station ->
+              {:ok, station_task_run(workspace, primary_station)}
+          end
+      end
+    end
   end
 
   defp resolve_summary_task_model(workspace, conversation, stations, workload, caches) do

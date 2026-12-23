@@ -72,7 +72,8 @@ defmodule Comma.Billing.RouterModels do
 
   def normalize_models(_), do: {:error, :invalid_billing_policy}
 
-  def free_call?(%{model_purpose: :agent_main, surface: "comma"} = fact) do
+  def free_call?(%{model_purpose: model_purpose, surface: "comma"} = fact)
+      when model_purpose in [:agent_main, :proactive] do
     workspace_id = fact[:product_owner_id]
     agent_id = fact[:salix_agent_id]
 

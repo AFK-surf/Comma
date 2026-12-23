@@ -20,7 +20,8 @@ struct TaskDockContent: View {
                 // A dock taken over by another Task starts its conversation afresh, scroll and all.
                 .id(ObjectIdentifier(pane))
                 .safeAreaPadding(.bottom, state.bottomInset)
-                .safeAreaPadding(.horizontal, state.sideInset)
+                .safeAreaPadding(.leading, state.leadingInset)
+                .safeAreaPadding(.trailing, state.trailingInset)
                 .environment(\.conversationKeyboardInset, state.keyboardOverlap)
                 // An iPhone in landscape with the keyboard up leaves less room than an empty conversation's message
                 // needs. Its frame then keeps to the room there is (both bounds, so it never grows to the
@@ -55,6 +56,7 @@ struct TaskDockBrowser: View {
             TaskDockBrowserPage(model: model, close: { state.browser = nil })
                 .safeAreaPadding(.top, state.topInset)
                 .safeAreaPadding(.bottom, state.bottomInset)
+                .safeAreaPadding(.leading, state.browserLeadingInset)
                 .safeAreaPadding(.trailing, state.browserTrailingInset)
                 .accessibilityIdentifier("taskBrowserPanel")
         }
@@ -208,7 +210,8 @@ struct TaskDockRail: View {
             }
             .frame(width: TaskDockViewController.barHeight, height: geometry.size.height)
         }
-        .padding(.leading, state.sideInset)
+        .padding(.leading, state.leadingInset)
+        .padding(.trailing, state.trailingInset)
         .padding(.top, max(state.topInset, CommaTheme.cardRadius))
         .padding(.bottom, max(state.bottomInset, CommaTheme.cardRadius))
         .dynamicTypeSize(...DynamicTypeSize.xLarge)

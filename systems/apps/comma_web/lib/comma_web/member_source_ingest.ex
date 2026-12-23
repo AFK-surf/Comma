@@ -236,16 +236,15 @@ defmodule CommaWeb.MemberSourceIngest do
          {:ok, workspace} <- Comma.Workspaces.authorize(user, %{}, profile.workspace_id),
          true <- workspace["owner_user_id"] == profile.user_id,
          {:ok, true} <- Proactive.automatic?(workspace["default_group_id"], profile.user_id) do
-      if not ProactiveCheck.billing_cooldown_active?(profile.id) do
-        case ingest(workspace, profile.user_id, source_ids: [source_id], proactive: true) do
-          {:ok, outcome} ->
-            Logger.info("member_source_ingest signal outcome=#{inspect(outcome)}")
+      case billing_cooldown_gate(workspace, profile.user_id, SystemsClock.utc_now()) do
+        :proceed ->
+          run_signal_ingest(workspace, profile.user_id, source_id, false)
 
-          {:error, reason} ->
-            Logger.warning(
-              "member_source_ingest signal failed reason=#{inspect(reason, limit: 3)}"
-            )
-        end
+        {:recovered, _denial_id} ->
+          run_signal_ingest(workspace, profile.user_id, source_id, true)
+
+        {:skip, _profile, _remaining_s} ->
+          :ok
       end
 
       :ok
@@ -481,6 +480,22 @@ defmodule CommaWeb.MemberSourceIngest do
   end
 
   defp home_updated_ms(_), do: 0
+
+  defp run_signal_ingest(workspace, user_id, source_id, bypass_billing?) do
+    opts =
+      [source_ids: [source_id], proactive: true]
+      |> then(fn list ->
+        if bypass_billing?, do: Keyword.put(list, :bypass_billing_cooldown, true), else: list
+      end)
+
+    case ingest(workspace, user_id, opts) do
+      {:ok, outcome} ->
+        Logger.info("member_source_ingest signal outcome=#{inspect(outcome)}")
+
+      {:error, reason} ->
+        Logger.warning("member_source_ingest signal failed reason=#{inspect(reason, limit: 3)}")
+    end
+  end
 
   defp billing_cooldown_gate(workspace, owner, now) do
     case Recommendations.get_runtime_profile(workspace["id"], owner) do

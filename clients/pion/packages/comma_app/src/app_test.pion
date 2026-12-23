@@ -432,42 +432,46 @@ test "Chat table: one continuous header fill and full-width row rules without pe
     _ => ([], [])
   }
   debug_assert(head.length() == 3 && rows.length() == 2, "parsed 3x2 table")
-  for dark in [false, true] {
-    comma_ui::set_dark(Some(dark))
-    let t = ui::Tester::tree(fn(root : view::View) { let _ = table_node(root, head, rows) }, w=600.0, h=400.0, dark~, theme=comma_ui::ui_theme, platform=0)
-    t.run_shown(200.0)
-    let c = comma_ui::colors()
-    let mut surf_w = 0.0
-    let mut head_fills = 0
-    let mut head_w = 0.0
-    let mut head_h = 0.0
-    let rule_ws : Array[Double] = []
-    for d in t.drawn() {
-      if d.alpha <= 0.5 { continue }
-      if d.ground == c.markdown_bg_tool && d.w > surf_w {
-        surf_w = d.w
+  for scale in [1.0, 2.0] {
+    let bw = if scale >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }
+    for dark in [false, true] {
+      comma_ui::set_dark(Some(dark))
+      let t = ui::Tester::tree(fn(root : view::View) { let _ = table_node(root, head, rows) }, w=600.0, h=400.0, scale~, dark~, theme=comma_ui::ui_theme, platform=0)
+      t.run_shown(200.0)
+      let c = comma_ui::colors()
+      let mut surf_w = 0.0
+      let mut head_fills = 0
+      let mut head_w = 0.0
+      let mut head_h = 0.0
+      let rule_ws : Array[Double] = []
+      for d in t.drawn() {
+        if d.alpha <= 0.5 { continue }
+        if d.ground == c.markdown_bg_tool && d.w > surf_w {
+          surf_w = d.w
+        }
+        if d.ground == c.markdown_bg_table {
+          head_fills += 1
+          head_w = d.w
+          head_h = d.h
+        }
+        if d.ground == c.markdown_border_table && (d.h - bw).abs() < 0.05 {
+          rule_ws.push(d.w)
+        }
       }
-      if d.ground == c.markdown_bg_table {
-        head_fills += 1
-        head_w = d.w
-        head_h = d.h
+      let inner_w = surf_w - 2.0 * bw
+      let mut rules_full = true
+      for rw in rule_ws {
+        if (rw - inner_w).abs() > 0.5 {
+          rules_full = false
+        }
       }
-      if d.ground == c.markdown_border_table && (d.h - comma_tokens::border_width_0_5).abs() < 0.05 {
-        rule_ws.push(d.w)
-      }
+      debug_assert(surf_w > 100.0, "table surface laid out: \{surf_w}")
+      debug_assert(head_fills == 1, "one continuous header fill (scale=\{scale}, dark=\{dark}), got \{head_fills}")
+      debug_assert((head_w - inner_w).abs() < 0.5, "header fill spans full inner table width (scale=\{scale}): \{head_w} vs \{inner_w}")
+      debug_assert(head_h >= comma_tokens::type_small.line + 2.0 * comma_tokens::space_md - 0.5, "header fill covers header height: \{head_h}")
+      debug_assert(rule_ws.length() == 2 && rules_full, "one full-width rule per body row (scale=\{scale}, dark=\{dark}): count=\{rule_ws.length()} full=\{rules_full}")
+      t.dispose()
     }
-    let mut rules_full = true
-    for rw in rule_ws {
-      if (rw - surf_w).abs() > 0.5 {
-        rules_full = false
-      }
-    }
-    debug_assert(surf_w > 100.0, "table surface laid out: \{surf_w}")
-    debug_assert(head_fills == 1, "one continuous header fill (dark=\{dark}), got \{head_fills}")
-    debug_assert((head_w - surf_w).abs() < 0.5, "header fill spans full table width: \{head_w} vs \{surf_w}")
-    debug_assert(head_h >= comma_tokens::type_small.line + 2.0 * comma_tokens::space_md - 0.5, "header fill covers header height: \{head_h}")
-    debug_assert(rule_ws.length() == 2 && rules_full, "one full-width rule per body row (dark=\{dark}): count=\{rule_ws.length()} full=\{rules_full}")
-    t.dispose()
   }
   // (multi-line wrapping header in a narrow width: still one continuous fill covering the wrapped height)
   let wrap_doc = markdown::parse_document("| Long Wrapping Column Header | State |\n| --- | --- |\n| Web | Done |", markdown::Options::gfm())
@@ -492,29 +496,33 @@ test "Chat table: one continuous header fill and full-width row rules without pe
   let single_h = comma_tokens::type_small.line + 2.0 * comma_tokens::space_md
   debug_assert(w_head_fills == 1 && w_head_w <= 180.5 && w_head_h > single_h + 4.0, "wrapped header stays one band within container and grows: fills=\{w_head_fills} w=\{w_head_w} h=\{w_head_h} single=\{single_h}")
   wt.dispose()
-  // (wide=true mobile mode: full-width header and rules span the container)
-  let mt = ui::Tester::tree(fn(root : view::View) { let _ = table_node(root, head, rows, wide=true) }, w=400.0, h=400.0, dark=false, theme=comma_ui::ui_theme, platform=0)
-  mt.run_shown(200.0)
-  let mut m_head_fills = 0
-  let mut m_head_w = 0.0
-  let mut m_rules = 0
-  let mut m_rules_full = true
-  for d in mt.drawn() {
-    if d.alpha <= 0.5 { continue }
-    if d.ground == wc.markdown_bg_table {
-      m_head_fills += 1
-      m_head_w = d.w
-    }
-    if d.ground == wc.markdown_border_table && (d.h - comma_tokens::border_width_0_5).abs() < 0.05 {
-      m_rules += 1
-      if (d.w - 400.0).abs() > 0.5 {
-        m_rules_full = false
+  // (wide=true mobile mode: full-width header and rules span the container inside its border)
+  for scale in [1.0, 2.0] {
+    let bw = if scale >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }
+    let inner_w = 400.0 - 2.0 * bw
+    let mt = ui::Tester::tree(fn(root : view::View) { let _ = table_node(root, head, rows, wide=true) }, w=400.0, h=400.0, scale~, dark=false, theme=comma_ui::ui_theme, platform=0)
+    mt.run_shown(200.0)
+    let mut m_head_fills = 0
+    let mut m_head_w = 0.0
+    let mut m_rules = 0
+    let mut m_rules_full = true
+    for d in mt.drawn() {
+      if d.alpha <= 0.5 { continue }
+      if d.ground == wc.markdown_bg_table {
+        m_head_fills += 1
+        m_head_w = d.w
+      }
+      if d.ground == wc.markdown_border_table && (d.h - bw).abs() < 0.05 {
+        m_rules += 1
+        if (d.w - inner_w).abs() > 0.5 {
+          m_rules_full = false
+        }
       }
     }
+    debug_assert(m_head_fills == 1 && (m_head_w - inner_w).abs() < 0.5, "wide table header fills inner container (scale=\{scale}): fills=\{m_head_fills} w=\{m_head_w} want=\{inner_w}")
+    debug_assert(m_rules == 2 && m_rules_full, "wide table rules fill inner container (scale=\{scale}): count=\{m_rules} full=\{m_rules_full}")
+    mt.dispose()
   }
-  debug_assert(m_head_fills == 1 && (m_head_w - 400.0).abs() < 0.5, "wide table header fills container: fills=\{m_head_fills} w=\{m_head_w}")
-  debug_assert(m_rules == 2 && m_rules_full, "wide table rules fill container: count=\{m_rules} full=\{m_rules_full}")
-  mt.dispose()
   comma_ui::set_dark(Some(false))
 }
 

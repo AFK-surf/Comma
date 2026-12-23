@@ -21,6 +21,7 @@ fn label_track(parent : view::View, draft : signals::Signal[color::Hsva], hue : 
   let _ = parent.box(fn(track : view::View) -> Unit {
     let height = if hue { comma_tokens::space_lg } else { comma_tokens::space_11xl + comma_tokens::space_6xl }
     let radius = if hue { comma_tokens::radius_full } else { comma_tokens::radius_xs }
+    let before_drag = signals::ref_new(draft.untracked())
     let step = fn(dx : Double, dy : Double) {
       let c = draft.get()
       if hue { commit(label_point(c, true, (c.h + dx - dy) / 360.0, 0.0)) }
@@ -45,18 +46,19 @@ fn label_track(parent : view::View, draft : signals::Signal[color::Hsva], hue : 
         true
       })
       .on_drag(fn(d : view::Drag) {
-        if d.kind == view::DragIs::Down { let _ = track.ask_focus() }
+        if d.kind == view::DragIs::Down { before_drag.v = draft.get(); let _ = track.ask_focus() }
         match d.kind {
           view::DragIs::Down | view::DragIs::Moved => if d.w > 0.0 && d.h > 0.0 {
-            commit(label_point(draft.get(), hue, d.x / d.w, d.y / d.h))
+            draft.set(label_point(draft.get(), hue, d.x / d.w, d.y / d.h))
           }
-          _ => ()
+          view::DragIs::Up => commit(draft.get())
+          view::DragIs::Off => draft.set(before_drag.v)
         }
       }, captures=true)
     let _ = track.box(fn(bg : view::View) -> Unit {
       let _ = bg.over(true).radius(radius).clips(true).points(false)
       if hue {
-        let _ = bg.row(true)
+        let _ = bg.row(true).gap(-comma_tokens::border_width_default)
         for i in 0..<6 {
           let start = i.to_double() * 60.0
           let _ = bg.box(fn(part : view::View) -> Unit {
@@ -74,10 +76,13 @@ fn label_track(parent : view::View, draft : signals::Signal[color::Hsva], hue : 
         })
       }
     })
+    let _ = track.box(fn(rim : view::View) -> Unit {
+      let _ = rim.over(true).points(false).radius(radius).edge((comma_tokens::border_width_default, comma_tokens::palette_alpha_black10))
+    })
     let _ = track.box(fn(thumb : view::View) -> Unit {
       let size = comma_tokens::space_xl
       let _ = thumb.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
-        .width(size).height(size).radius(comma_tokens::radius_full)
+        .width(size).height(size)
         .offset(view::Live::By(fn() {
           let (w, h) = track.laid_size_told().unwrap_or((0.0, height))
           let c = draft.get()
@@ -85,9 +90,163 @@ fn label_track(parent : view::View, draft : signals::Signal[color::Hsva], hue : 
           let y = if hue { 0.5 } else { 1.0 - c.v }
           (x * w - size / 2.0, y * h - size / 2.0)
         }))
-        .ground(view::Live::By(fn() { label_rgba(draft.get()) }))
-        .edge((comma_tokens::space_xxs, comma_tokens::palette_base_white))
-        .ring((comma_tokens::border_width_default, 0.0, comma_tokens::palette_alpha_black20))
+        .ring(view::Live::By(fn() {
+          if track.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) }
+          else { (comma_tokens::border_width_default, 0.0, comma_tokens::palette_alpha_black20) }
+        }))
+      comma_ui::face(thumb, fn() { comma_tokens::radius_full }, fn() { label_rgba(draft.get()) },
+        edge=fn() { (comma_tokens::space_xxs, comma_tokens::palette_base_white) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    })
+  })
+}
+
+// The renderer has linear gradients only. Sample the conic OKLCH ramp clockwise from twelve o'clock.
+fn label_wheel() -> Array[paint::Shape] {
+  let r = comma_tokens::space_3xl / 2.0
+  let out : Array[paint::Shape] = []
+  for i in 0..<72 {
+    let h = i.to_double() * 5.0
+    // Overlap adjacent slices so antialiasing on the radial edges never exposes the panel.
+    let a = (h - 19.0) * 3.141592653589793 / 180.0
+    let b = (h + 5.0) * 3.141592653589793 / 180.0
+    out.push(paint::shape_of([([r,r, r+r*a.sin(),r-r*a.cos(), r+r*b.sin(),r-r*b.cos()], true)],
+      fill=comma_tokens::oklch_rgb(0.72, 0.17, h) | 0xFFL))
+  }
+  out
+}
+
+fn label_hex_input(text : String) -> String {
+  let raw = ascii_lower(text.trim())
+  let body = if raw.starts_with("#") { raw.slice(1, raw.length()).to_string() } else { raw }
+  let mut v = "#" + body
+  if body.length() == 3 {
+    v = "#"
+    for i in 0..<3 { let c = body.slice(i, i + 1).to_string(); v = v + c + c }
+  }
+  v
+}
+
+fn label_color_picker(r : view::View, f : Frame, open : signals::Signal[Bool], chosen : signals::Signal[String], busy : () -> Bool, change : (String) -> Unit) -> Unit {
+  let title = msg("settings_labels_color")
+  // TertiaryGray icon-only Medium, with a theme-independent label dot instead of a tinted glyph.
+  let trigger = comma_ui::plain_button_node(r, fn() { title }, fn() { open.toggle() }, fn(b : view::View) {
+    let side = comma_ui::Size::Medium.height()
+    let _ = b.width(side).height(side).shrink(0.0).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle)
+    let _ = b.box(fn(dot : view::View) -> Unit {
+      let _ = dot.width(comma_ui::tw(2.5)).height(comma_ui::tw(2.5)).radius(comma_tokens::radius_full)
+        .ground(view::Live::By(fn() { label_dot_color(chosen.get()) }))
+    })
+  }, disabled=busy, hover_fill=fn() { comma_ui::colors().button_tertiary_bg_hover })
+  let dropped = signals::ref_new(false)
+  let close = fn(outside : Bool) {
+    dropped.v = !outside
+    if !outside { let _ = trigger.ask_focus() }
+    open.set(false)
+  }
+  label_popover(f, trigger, open, close, fn(p : view::View) {
+    let md = comma_tokens::space_md
+    let sm = comma_tokens::space_sm
+    let xs = comma_tokens::space_xs
+    let size = comma_tokens::space_3xl
+    let width = 11.0 * (size + sm) + comma_tokens::border_width_default + 2.0 * (md + xs)
+    let _ = p.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::Start, offset=xs)
+      .width(width).padding((md,md,md,md)).gap(md).says(Some(view::said(view::Role::Dialog, label=title)))
+    let enter = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+    let _ = p.alpha(view::Live::By(fn() { enter.shown(p) }))
+      .scale(view::Live::By(fn() { comma_tokens::motion_scale_menu_enter + (1.0 - comma_tokens::motion_scale_menu_enter) * enter.shown(p) }))
+      .offset(view::Live::By(fn() { (0.0, -comma_tokens::motion_distance_menu_enter * (1.0 - enter.shown(p))) }))
+    dropped.v = false
+    let initial = chosen.untracked()
+    let custom = signals::signal(is_hex_color(initial))
+    let draft = signals::signal(label_hsb(if is_hex_color(initial) { initial } else { "#6172f3" }))
+    let select = fn(v : String) {
+      if !busy() && v != chosen.get() {
+        chosen.set(v)
+        change(v)
+      }
+    }
+    let current = fn() { if is_hex_color(chosen.get()) { "custom" } else { chosen.get() } }
+    let _ = headless::radio_group(p, fn() { title }, current, fn(v : String) {
+      custom.set(v == "custom")
+      if v != "custom" { select(v) }
+    }, fn(row : view::View, group : headless::RadioGroup[String]) -> Unit {
+      let _ = row.row(true).gap(sm).lines_up(Some(view::Along::Middle))
+      for v in ["gray", "blue", "indigo", "purple", "pink", "orange", "warning", "success", "error", "brand", "custom"] {
+        let wheel = v == "custom"
+        if wheel {
+          let _ = row.box(fn(line : view::View) -> Unit {
+            let _ = line.width(comma_tokens::border_width_default).height(size).margin((xs,0.0,xs,0.0))
+              .ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+          })
+        }
+        let selected = fn() { current() == v }
+        let radio = group.item(row, fn() { v }, fn() { if wheel { msg("settings_labels_custom_color") } else { title + " " + v } },
+          fn(b : view::View, _item : headless::RadioItem) {
+            let _ = b.cursor(Some(view::Cursor::Hand)).width(size).height(size).radius(comma_tokens::radius_full).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle)
+              .ground(view::Live::By(fn() { if !wheel { label_dot_color(v) } else if selected() { label_dot_color(chosen.get()) } else { 0L } }))
+              .ring(view::Live::By(fn() {
+                if b.focus_shown() || b.pointed() || b.pointed_in() { (comma_ui::focus_ring_width(), comma_tokens::space_xxs, comma_ui::focus_ink_gray()) }
+                else { (0.0,0.0,0L) }
+              }))
+            if wheel {
+              let rainbow = label_wheel()
+              let _ = b.shapes(view::Live::By(fn() { if selected() { [] } else { rainbow } }))
+            }
+            b.show(selected, fn(slot : view::View) {
+              // LabelColorPicker.tsx CheckGlyph scales its 2-unit stroke with the 16-unit view box.
+              let check = comma_icons::Icon::{ view: 16.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" fill=\"none\"><path d=\"M3.5 8.5l3 3 6-7\" stroke=\"currentColor\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"2\"/></svg>" }
+              let _ = comma_ui::icon_node(slot, check, comma_tokens::space_lg, fn() { comma_ui::colors().text_white }, stroke=0.0)
+            })
+          }, slop=sm / 2.0)
+        if signals::untracked(selected) { let _ = radio.ask_focus() }
+      }
+    })
+    let reveal = fn(v : view::View, delay : Double) {
+      let e = comma_ui::Eased::new(0.0)
+      signals::untracked(fn() { e.go(v, 1.0, comma_tokens::ms_menu_enter, comma_tokens::ease_surface_smooth_out, delay~) })
+      let _ = v.alpha(view::Live::By(fn() { e.shown(v) }))
+        .offset(view::Live::By(fn() { (0.0, xs * (1.0 - e.shown(v))) }))
+    }
+    p.show(fn() { custom.get() }, fn(panel : view::View) {
+      let _ = panel.gap(md)
+      let _ = panel.box(fn(line : view::View) -> Unit {
+        let _ = line.height(comma_tokens::border_width_0_5).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+      let hex = ui::Field::new()
+      let commit = fn(c : color::Hsva) {
+        draft.set(c)
+        select(hex_of(label_rgba(c)))
+      }
+      panel.reacts(fn() { draft.get() }, fn(c : color::Hsva) { hex.set(hex_of(label_rgba(c))) })
+      let _ = panel.box(fn(area : view::View) -> Unit {
+        reveal(area, 0.0)
+        label_track(area, draft, false, commit)
+      })
+      let _ = panel.box(fn(row : view::View) -> Unit {
+        reveal(row, comma_tokens::ms_reveal_stagger)
+        let _ = row.row(true).gap(md).lines_up(Some(view::Along::Middle))
+        let _ = row.box(fn(track : view::View) -> Unit {
+          let _ = track.grow(1.0).basis(0.0)
+          label_track(track, draft, true, commit)
+        })
+        let _ = row.box(fn(dot : view::View) -> Unit {
+          let _ = dot.width(comma_tokens::space_xl).height(comma_tokens::space_xl).radius(comma_tokens::radius_full)
+            .ground(view::Live::By(fn() { label_rgba(draft.get()) })).edge((comma_tokens::border_width_default, comma_tokens::palette_alpha_black10))
+        })
+        let _ = row.box(fn(box : view::View) -> Unit {
+          let _ = box.width(comma_tokens::space_9xl).height(comma_tokens::space_4xl).radius(comma_tokens::radius_xs)
+            .lies_along(view::Lies::Middle).padding((comma_tokens::space_lg,0.0,comma_tokens::space_lg,0.0))
+            .edge(view::Live::By(fn() { (comma_tokens::border_width_default, if hex.focused() { comma_ui::colors().border_brand } else { comma_ui::colors().border_primary }) }))
+          let submit = fn() {
+            let v = label_hex_input(hex.text())
+            if is_hex_color(v) && v != hex_of(label_rgba(draft.get())) { commit(label_hsb(v)) }
+            hex.set(hex_of(label_rgba(draft.get())))
+          }
+          let _ = label_field(box, hex, msg("settings_labels_hex"), "", submit, mono=true)
+          box.reacts(fn() { hex.focused() }, fn(on : Bool) { if !on && !dropped.v { submit() } }, at_start=false)
+        })
+      })
     })
   })
 }

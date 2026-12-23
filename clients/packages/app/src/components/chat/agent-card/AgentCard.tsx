@@ -187,6 +187,10 @@ export function useAgentCardMorph(): AgentCardMorph {
   return useMemo(() => ({ cardRef, receiptRef }), [cardRef, receiptRef]);
 }
 
+export function useAgentCardMorphContext(): AgentCardMorph | undefined {
+  return useContext(AgentCardMorphContext);
+}
+
 export function AgentCardMorphProvider({ children }: { children: ReactNode }) {
   const morph = useAgentCardMorph();
   return (

@@ -41,8 +41,8 @@ test "input: disabled blocks pointer focus, keyboard tabbing, typing and submiss
       let _ = button_node(w, fn() { "Next" }, fn() { next_hits.v = next_hits.v + 1 })
     })
   })
-  // Tap directly on the disabled field (page padding 40,40; input width 320, height 40)
-  t.tap(200.0, 60.0)
+  // Tap directly on the disabled field (page padding 40,40; input width 320, height 32)
+  t.tap(200.0, 56.0)
   t.type_text("abc")
   t.key(ui::key_enter)
   t.run_shown(200.0)
@@ -226,5 +226,126 @@ test "input_field_node wraps long hint text across multiple lines within field w
   }
   debug_assert(hint_h > comma_tokens::type_small.line * 1.5, "long hint must wrap onto multiple lines (got h=\{hint_h}, single=\{comma_tokens::type_small.line})")
   debug_assert(hint_w <= 241.0, "wrapped hint stays within input_field_node width (got w=\{hint_w})")
+  t.dispose()
+}
+
+test "input: ControlSm=28/r6, ControlMd=32/r8, multiline py=8, read_only surface/guards/edit-menu and placeholder_by" {
+  let f_sm = ui::Field::new()
+  let f_md = ui::Field::new()
+  let f_area = ui::Field::new()
+  let f_ro = ui::Field::new(text="https://example.com")
+  let f_ph = ui::Field::new()
+  let ro = signals::signal(true)
+  let edits = ui::ref_new(0)
+  let submits = ui::ref_new(0)
+  let layer = Layer::new()
+  let t = case(fn(p : view::View) {
+    layer_node(p, layer)
+    edit_menus_in(layer, fn() { ["Copy", "Paste", "Cut", "Select All", "Edit menu"] })
+    let _ = p.box(fn(col : view::View) {
+      let _ = col.width(view::Live::Is(Some(320.0))).gap(view::Live::Is(12.0))
+      let _ = input_node(col, f_sm, placeholder="Small", label="SmField", size=ControlSize::ControlSm)
+      let _ = input_node(col, f_md, placeholder="Medium", label="MdField", size=ControlSize::ControlMd)
+      let _ = text_area_node(col, f_area, placeholder="Notes", label="AreaField", lines=3)
+      let _ = input_node(col, f_ro, placeholder="URL", label="ReadOnlyField", size=ControlSize::ControlSm, read_only=fn() { ro.get() }, edited=fn(_s : String) { edits.v = edits.v + 1 }, submitted=fn(_s : String) { submits.v = submits.v + 1 })
+      let _ = input_node(col, f_ph, placeholder_by=fn() { if ro.get() { "Read-only hint" } else { "Editable placeholder" } }, label="PhField", size=ControlSize::ControlSm, read_only=fn() { ro.get() })
+    })
+  })
+  let box_for = fn(label : String) -> view::Drawn {
+    let r = rect_of(t, view::Role::TextField, label)
+    let mut found = view::Drawn::{ ..t.drawn()[0], h: 0.0, radius: -1.0, ground: 0L, alpha: 0.0 }
+    for d in t.drawn() {
+      if d.w > 300.0 && d.y <= r.1 && d.y + d.h >= r.1 + r.3 && d.ground != 0L {
+        found = d
+      }
+    }
+    found
+  }
+  let sm_d = box_for("SmField")
+  let md_d = box_for("MdField")
+  let area_d = box_for("AreaField")
+  let ro_d = box_for("ReadOnlyField")
+  debug_assert((sm_d.h - 28.0).abs() < 0.01 && (sm_d.radius - 6.0).abs() < 0.01, "ControlSm 28px r=6, got h=\{sm_d.h} r=\{sm_d.radius}")
+  debug_assert((md_d.h - 32.0).abs() < 0.01 && (md_d.radius - 8.0).abs() < 0.01, "ControlMd 32px r=8, got h=\{md_d.h} r=\{md_d.radius}")
+  debug_assert((area_d.h - (3.0 * comma_tokens::type_small.line + 16.0)).abs() < 0.5, "multiline keeps py=8 (total 76px), got h=\{area_d.h}")
+  let c = colors()
+  debug_assert(ro_d.ground == c.bg_primary && (ro_d.alpha - 1.0).abs() < 0.01, "read_only keeps bg_primary and alpha=1.0")
+  debug_assert(t.find("Read-only hint") is Some(_), "placeholder_by renders read-only hint")
+  // Typing, backspace, and Enter do not mutate read_only field or fire edited/submitted
+  let ro_r = rect_of(t, view::Role::TextField, "ReadOnlyField")
+  t.tap(ro_r.0 + 20.0, ro_r.1 + ro_r.3 / 2.0)
+  t.type_text("xyz")
+  t.key(ui::key_code_backspace)
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(f_ro.text() == "https://example.com" && edits.v == 0 && submits.v == 0, "read_only rejects typing, backspace, and submit: text=\{f_ro.text()} edits=\{edits.v} submits=\{submits.v}")
+  // Right-click edit menu omits Cut and Paste while preserving Copy and Select All
+  t.right_click(ro_r.0 + 20.0, ro_r.1 + ro_r.3 / 2.0)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Copy") is Some(_) && t.query(view::Role::MenuItem, label="Select All") is Some(_), "read_only edit menu keeps Copy and Select All")
+  debug_assert(t.query(view::Role::MenuItem, label="Cut") is None && t.query(view::Role::MenuItem, label="Paste") is None, "read_only edit menu hides Cut and Paste")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  // Switching read_only off enables edits, placeholder_by update, and exposes Cut/Paste in edit menu
+  ro.set(false)
+  t.run_shown(400.0)
+  debug_assert(t.find("Editable placeholder") is Some(_), "placeholder_by switches to editable placeholder")
+  t.tap(ro_r.0 + 20.0, ro_r.1 + ro_r.3 / 2.0)
+  t.key(ui::key_code_end)
+  t.type_text("/a")
+  t.run_shown(200.0)
+  debug_assert(f_ro.text() == "https://example.com/a" && edits.v >= 1, "turning read_only off allows editing: \{f_ro.text()}")
+  t.right_click(ro_r.0 + 20.0, ro_r.1 + ro_r.3 / 2.0)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Cut") is Some(_) && t.query(view::Role::MenuItem, label="Paste") is Some(_), "editable menu exposes Cut and Paste")
+  t.dispose()
+}
+
+test "input: flat keeps 36/40px while bordered ControlSm/ControlMd use 28/32px" {
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(col : view::View) {
+      let _ = col.width(view::Live::Is(Some(360.0))).gap(view::Live::Is(12.0))
+      let _ = input_node(col, ui::Field::new(), label="FlatSm", size=ControlSize::ControlSm, flat=true)
+      let _ = input_node(col, ui::Field::new(), label="FlatMd", size=ControlSize::ControlMd, flat=true)
+      let _ = input_node(col, ui::Field::new(), label="BoxSm", size=ControlSize::ControlSm)
+      let _ = input_node(col, ui::Field::new(), label="BoxMd", size=ControlSize::ControlMd)
+    })
+  })
+  let box_h = fn(label : String, is_flat : Bool) -> Double {
+    let r = rect_of(t, view::Role::TextField, label)
+    let mut best = 0.0
+    for d in t.drawn() {
+      // `flat` inputs have transparent ground (0L) and a bottom hairline; pick the outer 360px container box (taller than inner).
+      if d.w >= 359.0 && d.w <= 361.0 && d.h >= 20.0 && d.h < 100.0 && d.y <= r.1 && d.y + d.h >= r.1 + r.3 && (is_flat || d.ground != 0L) && d.h > best {
+        best = d.h
+      }
+    }
+    best
+  }
+  let fsm = box_h("FlatSm", true)
+  let fmd = box_h("FlatMd", true)
+  let bsm = box_h("BoxSm", false)
+  let bmd = box_h("BoxMd", false)
+  t.dispose()
+  debug_assert((fsm - 36.0).abs() < 0.01, "flat ControlSm keeps 36px, got \{fsm}")
+  debug_assert((fmd - 40.0).abs() < 0.01, "flat ControlMd keeps 40px, got \{fmd}")
+  debug_assert((bsm - 28.0).abs() < 0.01, "bordered ControlSm is 28px, got \{bsm}")
+  debug_assert((bmd - 32.0).abs() < 0.01, "bordered ControlMd is 32px, got \{bmd}")
+}
+
+test "input: read_only clears IME composition preedit and preserves committed text" {
+  let f = ui::Field::new(text="hello")
+  let edits = signals::ref_new(0)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(col : view::View) {
+      let _ = col.width(view::Live::Is(Some(320.0)))
+      let _ = input_node(col, f, label="ImeReadOnly", size=ControlSize::ControlSm, read_only=fn() { true }, edited=fn(_s : String) { edits.v = edits.v + 1 })
+    })
+  })
+  let r = rect_of(t, view::Role::TextField, "ImeReadOnly")
+  t.tap(r.0 + 12.0, r.1 + r.3 / 2.0)
+  t.compose("nihao")
+  t.run_shown(200.0)
+  debug_assert(!f.composing() && f.composed_said() == "hello" && f.text() == "hello" && edits.v == 0, "read_only must clear IME preedit: composing=\{f.composing()} composed=\{f.composed_said()} text=\{f.text()} edits=\{edits.v}")
   t.dispose()
 }

@@ -1,5 +1,7 @@
 defmodule SalixAgent.Tools.Browser do
   @moduledoc "Browser Run tools. Credentials and provider IDs remain at the server boundary."
+  require Logger
+
   @operations ~w(open close tabs new_tab close_tab navigate snapshot screenshot click fill press scroll select wait actions dialog request_control)
   @reads ~w(tabs snapshot screenshot wait)
 
@@ -266,6 +268,10 @@ defmodule SalixAgent.Tools.Browser do
             Jason.encode!(%{error: "browser_screenshot_storage_unavailable"})
         end
 
+      {:ok, result} when operation == "request_control" ->
+        maybe_record_browser_control_request(ctx, result)
+        Jason.encode!(result)
+
       {:ok, result} ->
         Jason.encode!(result)
 
@@ -275,5 +281,46 @@ defmodule SalixAgent.Tools.Browser do
       {:error, reason} ->
         Jason.encode!(%{error: to_string(reason)})
     end
+  end
+
+  defp maybe_record_browser_control_request(ctx, result) when is_map(result) do
+    case SalixAgent.Tools.OAuth.conversation_surface(ctx) do
+      %{"surface_kind" => "conversation"} = surface ->
+        owner = SalixAgent.Browser.owner(ctx)
+
+        case SalixAgent.CapabilityRequests.request_browser_control(owner, surface, ctx, result) do
+          {:ok, _} ->
+            # Close TOCTOU window if return_control/close landed between
+            # Browser.execute releasing the binding lock and this insert.
+            case SalixStore.BrowserBindings.get(owner) do
+              %{status: "ready", control: "agent"} ->
+                SalixAgent.CapabilityRequests.complete_browser_control(owner, "returned")
+
+              %{status: "ready"} ->
+                :ok
+
+              _ ->
+                SalixAgent.CapabilityRequests.complete_browser_control(owner, "closed")
+            end
+
+          {:error, reason} ->
+            Logger.warning(
+              "browser_control capability request not recorded for #{owner.agent_id}/#{owner.session_id}: #{inspect(reason)}"
+            )
+        end
+
+        :ok
+
+      _ ->
+        :ok
+    end
+  rescue
+    error ->
+      Logger.warning("browser_control capability request raised: #{inspect(error)}")
+      :ok
+  catch
+    :exit, reason ->
+      Logger.warning("browser_control capability request exited: #{inspect(reason)}")
+      :ok
   end
 end

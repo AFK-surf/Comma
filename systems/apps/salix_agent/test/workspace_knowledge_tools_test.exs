@@ -15,7 +15,21 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
       end
 
       case SystemsRuntime.get_env(:salix_agent, :wk_test_scopes, %{}) do
+        %{{^tenant_id, ^group_id, ^agent_id} => :raise} -> raise "transient db fault"
         %{{^tenant_id, ^group_id, ^agent_id} => result} -> result
+        _ -> :none
+      end
+    end
+
+    @impl true
+    def resolve_workspace_knowledge_read_scope(tenant_id, group_id) do
+      if pid = SystemsRuntime.get_env(:salix_agent, :wk_test_notify_pid) do
+        send(pid, {:read_scope_lookup, tenant_id, group_id})
+      end
+
+      case SystemsRuntime.get_env(:salix_agent, :wk_test_read_scopes, %{}) do
+        %{{^tenant_id, ^group_id} => :raise} -> raise "transient db fault"
+        %{{^tenant_id, ^group_id} => result} -> result
         _ -> :none
       end
     end
@@ -33,6 +47,7 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
   @envs [
     :workspace_knowledge_scope,
     :wk_test_scopes,
+    :wk_test_read_scopes,
     :wk_test_groups,
     :wk_test_notify_pid,
     :group_context_mod
@@ -45,6 +60,7 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     tenant_id = Ids.new_tenant_id()
     group_id = Ids.new_group_id(tenant_id)
     router_id = Ids.new_agent_id(group_id)
+    worker_id = Ids.new_agent_id(group_id)
     project_id = "proj-wk-#{SystemsRuntime.Proc.unique_integer([:positive])}"
     bft_agent_uuid = "bft-agent-uuid-#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
@@ -55,6 +71,10 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     SystemsRuntime.put_env(:salix_agent, :wk_test_scopes, %{
       {tenant_id, group_id, router_id} =>
         {:ok, %{project_id: project_id, agent_id: bft_agent_uuid}}
+    })
+
+    SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{
+      {tenant_id, group_id} => {:ok, %{project_id: project_id}}
     })
 
     SystemsRuntime.put_env(:salix_agent, :wk_test_groups, %{
@@ -72,9 +92,11 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
       tenant_id: tenant_id,
       group_id: group_id,
       router_id: router_id,
+      worker_id: worker_id,
       project_id: project_id,
       bft_agent_uuid: bft_agent_uuid,
-      ctx: %{agent_id: router_id, tenant_id: tenant_id, group_id: group_id, role: "router"}
+      ctx: %{agent_id: router_id, tenant_id: tenant_id, group_id: group_id, role: "router"},
+      worker_ctx: %{agent_id: worker_id, tenant_id: tenant_id, group_id: group_id, role: "worker"}
     }
   end
 
@@ -429,17 +451,25 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     end
   end
 
-  test "ToolDisclosure gates knowledge.* to active CFT Router (@manual) and RoundConfig fingerprint invalidates on project rebinding",
+  test "ToolDisclosure gates knowledge.* to active CFT Router and read-only knowledge.search to standard CFT Worker, and RoundConfig fingerprint tracks rebinding",
        %{
          tenant_id: tenant_id,
          group_id: group_id,
          router_id: router_id,
+         worker_id: worker_id,
          project_id: project_id,
          bft_agent_uuid: bft_agent_uuid
        } do
     cft_router_ctx =
       SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
         agent_id: router_id,
+        tenant_id: tenant_id,
+        group_id: group_id
+      })
+
+    cft_worker_ctx =
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+        agent_id: worker_id,
         tenant_id: tenant_id,
         group_id: group_id
       })
@@ -456,31 +486,82 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
            ]
 
     assert Enum.all?(knowledge_tools, &(&1["prompt_visibility"] == "manual"))
+    router_by_name = Map.new(knowledge_tools, &{&1["name"], &1})
+    refute router_by_name["knowledge.search"]["router_only"] == true
+    assert router_by_name["knowledge.record"]["router_only"] == true
+    assert router_by_name["knowledge.resolve"]["router_only"] == true
 
-    # Hidden for Worker, non-CFT Router, Guest Router, Collaboration Worker, Privacy Worker
+    # Standard CFT Worker gets only knowledge.search (@manual), never record or resolve.
+    worker_disc = ToolDisclosure.materialize_static("worker", :internal, cft_worker_ctx)
+
+    worker_knowledge_tools =
+      Enum.filter(worker_disc["tools"], &String.starts_with?(&1["name"], "knowledge."))
+
+    assert Enum.map(worker_knowledge_tools, & &1["name"]) == ["knowledge.search"]
+    assert hd(worker_knowledge_tools)["prompt_visibility"] == "manual"
+
+    # Hidden for non-CFT Router/Worker, Guest, Collaboration, Privacy, Triage, Cross-Swarm, CXO, Inspector, and cross-group Workers.
+    other_tenant = Ids.new_tenant_id()
     other_group = Ids.new_group_id(tenant_id)
     other_router = Ids.new_agent_id(other_group)
+    other_worker = Ids.new_agent_id(other_group)
+    foreign_tenant_group = Ids.new_group_id(other_tenant)
+    foreign_tenant_worker = Ids.new_agent_id(foreign_tenant_group)
+
+    inspector_policy = %{
+      "artifact_root" => "/artifacts",
+      "slack_connect_ids" => ["imc_1"],
+      "composio_accounts" => %{"linear" => "acc_l", "notion" => "acc_n", "github" => "acc_g"}
+    }
 
     for {role, ctx} <- [
-          {"worker", cft_router_ctx},
-          {"router", %{agent_id: other_router, tenant_id: tenant_id, group_id: other_group}},
+          {"router",
+           SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+             agent_id: other_router,
+             tenant_id: tenant_id,
+             group_id: other_group
+           })},
+          {"worker",
+           SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+             agent_id: other_worker,
+             tenant_id: tenant_id,
+             group_id: other_group
+           })},
+          {"worker", Map.put(cft_worker_ctx, :agent_id, other_worker)},
+          {"worker", Map.put(cft_worker_ctx, :agent_id, foreign_tenant_worker)},
           {"router", Map.put(cft_router_ctx, :guest_policy, :restricted)},
-          {"worker", Map.put(cft_router_ctx, :collaboration_policy, :restricted)},
-          {"worker", Map.put(cft_router_ctx, :privacy_cft_policy, :internal)}
+          {"worker", Map.put(cft_worker_ctx, :guest_policy, :restricted)},
+          {"worker", Map.put(cft_worker_ctx, :collaboration_policy, :restricted)},
+          {"worker", Map.put(cft_worker_ctx, :collaboration_policy, :team_restricted)},
+          {"worker", Map.put(cft_worker_ctx, :collaboration_policy, :sandbox_restricted)},
+          {"worker", Map.put(cft_worker_ctx, :privacy_cft_policy, :internal)},
+          {"worker", Map.put(cft_worker_ctx, :privacy_cft_policy, :external)},
+          {"worker", Map.put(cft_worker_ctx, :privacy_cft_policy, :unbound)},
+          {"worker", Map.put(cft_worker_ctx, :group_triage_policy, :read_only)},
+          {"worker", Map.put(cft_worker_ctx, :cross_swarm_ask_policy, :read_only)},
+          {"worker", Map.put(cft_worker_ctx, :cxo_dreaming_policy, :read_only)},
+          {"worker", Map.put(cft_worker_ctx, :inspector_policy, inspector_policy)}
         ] do
       disc = ToolDisclosure.materialize_static(role, :internal, ctx)
       refute Enum.any?(disc["tools"], &String.starts_with?(&1["name"], "knowledge."))
     end
 
-    # disclosure_fingerprint makes 0 scope lookups for non-router roles
+    # disclosure_fingerprint makes 0 scope lookups for unsupported roles (e.g. meeting)
     SystemsRuntime.put_env(:salix_agent, :wk_test_notify_pid, self())
 
     assert :none ==
-             WorkspaceKnowledge.disclosure_fingerprint("worker", tenant_id, group_id, router_id)
+             WorkspaceKnowledge.disclosure_fingerprint("meeting", tenant_id, group_id, router_id)
 
     refute_received {:scope_lookup, _, _, _}
+    refute_received {:read_scope_lookup, _, _}
 
-    # Project rebinding changes disclosure_fingerprint
+    # Worker disclosure_fingerprint resolves {:worker_read, project_id} and tracks rebinding
+    assert {:worker_read, ^project_id} =
+             WorkspaceKnowledge.disclosure_fingerprint("worker", tenant_id, group_id, worker_id)
+
+    assert_received {:read_scope_lookup, ^tenant_id, ^group_id}
+
+    # Project rebinding changes disclosure_fingerprint for both Router and Worker
     fp_a = WorkspaceKnowledge.disclosure_fingerprint("router", tenant_id, group_id, router_id)
     assert fp_a == {project_id, bft_agent_uuid}
     assert_received {:scope_lookup, ^tenant_id, ^group_id, ^router_id}
@@ -490,10 +571,19 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
         {:ok, %{project_id: "project-B", agent_id: bft_agent_uuid}}
     })
 
+    SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{
+      {tenant_id, group_id} => {:ok, %{project_id: "project-B"}}
+    })
+
     fp_b = WorkspaceKnowledge.disclosure_fingerprint("router", tenant_id, group_id, router_id)
     assert fp_b == {"project-B", bft_agent_uuid}
     assert_received {:scope_lookup, ^tenant_id, ^group_id, ^router_id}
     refute fp_a == fp_b
+
+    assert {:worker_read, "project-B"} ==
+             WorkspaceKnowledge.disclosure_fingerprint("worker", tenant_id, group_id, worker_id)
+
+    assert_received {:read_scope_lookup, ^tenant_id, ^group_id}
 
     # Within a single ReadScope, repeated scope lookups memoize to 1 call
     SalixStore.ReadScope.run(fn ->
@@ -504,6 +594,14 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
 
       assert WorkspaceKnowledge.available?(cft_router_ctx)
       refute_received {:scope_lookup, _, _, _}
+
+      assert {:worker_read, "project-B"} =
+               WorkspaceKnowledge.disclosure_fingerprint("worker", tenant_id, group_id, worker_id)
+
+      assert_received {:read_scope_lookup, ^tenant_id, ^group_id}
+
+      assert WorkspaceKnowledge.available?(Map.put(cft_worker_ctx, :role, "worker"))
+      refute_received {:read_scope_lookup, _, _}
     end)
 
     # Verify Tools.registry() + Schemas contract stays valid for knowledge.*
@@ -512,6 +610,282 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
       assert entry != nil
       assert is_map(Tools.entry_schema(entry))
     end
+  end
+
+  test "standard CFT Worker searches Router-recorded entries read-only, cannot write or resolve, and restricted/cross-group Workers fail closed",
+       %{
+         tenant_id: tenant_id,
+         ctx: router_ctx,
+         worker_ctx: worker_ctx
+       } do
+    recent_ms = SystemsClock.system_time(:millisecond) - 60_000
+
+    created =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "Billing approval owner",
+          "value" => "Route invoice approvals to Jordan",
+          "sources" => [%{"ref" => "feishu://imc1/oc_ops/om_owner", "timestamp" => recent_ms}]
+        },
+        router_ctx
+      )
+      |> Jason.decode!()
+
+    # Standard CFT Worker reads the Router-recorded entry cleanly.
+    found =
+      WorkspaceKnowledge.search(%{"query" => "Billing approval"}, worker_ctx)
+      |> Jason.decode!()
+
+    assert found["untrusted_data"] == true
+
+    assert [%{"entry_id" => entry_id, "value" => "Route invoice approvals to Jordan"}] =
+             found["entries"]
+
+    assert entry_id == created["entry_id"]
+
+    # Worker cannot write or resolve, even if omitting :role or spoofing role: "router".
+    write_args = %{
+      "kind" => "decision",
+      "subject" => "Spoofed",
+      "value" => "Should fail",
+      "sources" => [%{"ref" => "feishu://imc1/oc_ops/om_spoof", "timestamp" => recent_ms + 1_000}]
+    }
+
+    for bad_writer <- [
+          worker_ctx,
+          Map.delete(worker_ctx, :role),
+          Map.put(worker_ctx, :role, "router")
+        ] do
+      assert_raise RuntimeError, ~r/not available in this workspace/, fn ->
+        WorkspaceKnowledge.record(write_args, bad_writer)
+      end
+
+      assert_raise RuntimeError, ~r/not available in this workspace/, fn ->
+        WorkspaceKnowledge.resolve(%{"entry_id" => entry_id}, bad_writer)
+      end
+    end
+
+    # Restricted Workers (top-level or inside tool_disclosure) and cross-group/cross-tenant/non-CFT Workers fail closed on search.
+    other_group = Ids.new_group_id(tenant_id)
+    other_worker = Ids.new_agent_id(other_group)
+    other_tenant = Ids.new_tenant_id()
+    foreign_worker = Ids.new_agent_id(Ids.new_group_id(other_tenant))
+
+    for blocked_ctx <- [
+          Map.put(worker_ctx, :guest_policy, :restricted),
+          Map.put(worker_ctx, :collaboration_policy, :restricted),
+          Map.put(worker_ctx, :collaboration_policy, :team_restricted),
+          Map.put(worker_ctx, :privacy_cft_policy, :internal),
+          Map.put(worker_ctx, :group_triage_policy, :read_only),
+          Map.put(worker_ctx, :cross_swarm_ask_policy, :read_only),
+          Map.put(worker_ctx, :cxo_dreaming_policy, :read_only),
+          Map.put(worker_ctx, :recommendation_policy, :restricted),
+          Map.put(worker_ctx, :inspector_policy, %{"artifact_root" => "/artifacts"}),
+          Map.put(worker_ctx, :tool_disclosure, %{"collaboration_policy" => "restricted"}),
+          Map.put(worker_ctx, :tool_disclosure, %{"privacy_cft_policy" => "internal"}),
+          Map.put(worker_ctx, :agent_id, other_worker),
+          Map.put(worker_ctx, :agent_id, foreign_worker),
+          %{agent_id: other_worker, tenant_id: tenant_id, group_id: other_group, role: "worker"}
+        ] do
+      refute WorkspaceKnowledge.available?(blocked_ctx)
+
+      assert_raise RuntimeError, ~r/not available in this workspace/, fn ->
+        WorkspaceKnowledge.search(%{}, blocked_ctx)
+      end
+    end
+  end
+
+  test "transient scope unavailability is never cached in ReadScope, fails open on available?, and reports temporarily unavailable",
+       %{
+         tenant_id: tenant_id,
+         group_id: group_id,
+         router_id: router_id,
+         worker_id: worker_id,
+         project_id: project_id,
+         bft_agent_uuid: bft_agent_uuid,
+         ctx: router_ctx,
+         worker_ctx: worker_ctx
+       } do
+    alias SalixAgent.Ports.WorkspaceKnowledgeScope
+
+    SystemsRuntime.put_env(:salix_agent, :wk_test_notify_pid, self())
+
+    for fault <- [{:error, :unavailable}, :raise] do
+      SystemsRuntime.put_env(:salix_agent, :wk_test_scopes, %{
+        {tenant_id, group_id, router_id} => fault
+      })
+
+      SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{
+        {tenant_id, group_id} => fault
+      })
+
+      SalixStore.ReadScope.run(fn ->
+        assert {:error, :unavailable} ==
+                 WorkspaceKnowledgeScope.resolve(tenant_id, group_id, router_id)
+
+        assert_received {:scope_lookup, ^tenant_id, ^group_id, ^router_id}
+
+        assert {:error, :unavailable} ==
+                 WorkspaceKnowledgeScope.resolve_read(tenant_id, group_id)
+
+        assert_received {:read_scope_lookup, ^tenant_id, ^group_id}
+
+        # available?/1 fails open on transient unavailability for ordinary Router/Worker,
+        # while restricted policies still fail closed.
+        assert WorkspaceKnowledge.available?(router_ctx)
+        assert_received {:scope_lookup, ^tenant_id, ^group_id, ^router_id}
+
+        assert WorkspaceKnowledge.available?(worker_ctx)
+        assert_received {:read_scope_lookup, ^tenant_id, ^group_id}
+
+        refute WorkspaceKnowledge.available?(Map.put(worker_ctx, :privacy_cft_policy, :internal))
+        refute WorkspaceKnowledge.available?(Map.put(router_ctx, :guest_policy, :restricted))
+
+        assert :unavailable ==
+                 WorkspaceKnowledge.disclosure_fingerprint(
+                   "router",
+                   tenant_id,
+                   group_id,
+                   router_id
+                 )
+
+        assert_received {:scope_lookup, ^tenant_id, ^group_id, ^router_id}
+
+        assert :unavailable ==
+                 WorkspaceKnowledge.disclosure_fingerprint(
+                   "worker",
+                   tenant_id,
+                   group_id,
+                   worker_id
+                 )
+
+        assert_received {:read_scope_lookup, ^tenant_id, ^group_id}
+
+        # Tools raise "temporarily unavailable" instead of "not available in this workspace".
+        for fun <- [
+              fn -> WorkspaceKnowledge.search(%{}, router_ctx) end,
+              fn -> WorkspaceKnowledge.search(%{}, worker_ctx) end,
+              fn ->
+                WorkspaceKnowledge.record(
+                  %{
+                    "kind" => "decision",
+                    "subject" => "S",
+                    "value" => "V",
+                    "sources" => [source("unavail", 1_000)]
+                  },
+                  router_ctx
+                )
+              end,
+              fn -> WorkspaceKnowledge.resolve(%{"entry_id" => "e1"}, router_ctx) end
+            ] do
+          assert_raise RuntimeError, "Workspace knowledge is temporarily unavailable.", fun
+        end
+
+        # Drain lookup notices from the 4 calls above before verifying retry recovery.
+        for _ <- 1..3, do: assert_received({:scope_lookup, ^tenant_id, ^group_id, ^router_id})
+        assert_received {:read_scope_lookup, ^tenant_id, ^group_id}
+
+        # Once storage recovers inside the SAME ReadScope, retry succeeds immediately and caches.
+        SystemsRuntime.put_env(:salix_agent, :wk_test_scopes, %{
+          {tenant_id, group_id, router_id} =>
+            {:ok, %{project_id: project_id, agent_id: bft_agent_uuid}}
+        })
+
+        SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{
+          {tenant_id, group_id} => {:ok, %{project_id: project_id}}
+        })
+
+        assert {:ok, %{project_id: ^project_id, agent_id: ^bft_agent_uuid}} =
+                 WorkspaceKnowledgeScope.resolve(tenant_id, group_id, router_id)
+
+        assert_received {:scope_lookup, ^tenant_id, ^group_id, ^router_id}
+
+        # Second call inside the same ReadScope hits the memo (0 extra lookups).
+        assert {:ok, %{project_id: ^project_id, agent_id: ^bft_agent_uuid}} =
+                 WorkspaceKnowledgeScope.resolve(tenant_id, group_id, router_id)
+
+        refute_received {:scope_lookup, _, _, _}
+
+        assert {:ok, %{project_id: ^project_id}} =
+                 WorkspaceKnowledgeScope.resolve_read(tenant_id, group_id)
+
+        assert_received {:read_scope_lookup, ^tenant_id, ^group_id}
+
+        assert {:ok, %{project_id: ^project_id}} =
+                 WorkspaceKnowledgeScope.resolve_read(tenant_id, group_id)
+
+        refute_received {:read_scope_lookup, _, _}
+      end)
+    end
+  end
+
+  test "RoundConfig never freezes :unavailable into a healthy snapshot and preserves warm snapshots during transient faults" do
+    on_exit(&SalixAgent.TestSupport.stop_all_agents/0)
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    group_id = Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(group_id)
+
+    SystemsRuntime.put_env(:salix_agent, :wk_test_groups, %{
+      {tenant_id, group_id} => %{"group_id" => group_id, "tenant_id" => tenant_id}
+    })
+
+    %{"agent_id" => worker_id} =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        role: "worker"
+      })
+
+    project_id = "proj-rc-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    # 1. Cold snapshot during transient unavailability fails open, marks degraded, and rebuilds once resolved to :none.
+    SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{
+      {tenant_id, group_id} => {:error, :unavailable}
+    })
+
+    {:ok, cold_degraded} = SalixAgent.RoundConfig.build_round_snapshot(worker_id, %{})
+    assert {_, _, :unavailable} = cold_degraded.group_search_fingerprint
+
+    assert Enum.any?(
+             cold_degraded.session_config.tool_disclosure["tools"],
+             &(&1["name"] == "knowledge.search")
+           )
+
+    SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{})
+
+    {:ok, recovered_none} =
+      SalixAgent.RoundConfig.refresh_round_snapshot(worker_id, cold_degraded, %{})
+
+    assert {_, _, :none} = recovered_none.group_search_fingerprint
+
+    refute Enum.any?(
+             recovered_none.session_config.tool_disclosure["tools"],
+             &(&1["name"] == "knowledge.search")
+           )
+
+    # 2. Warm healthy snapshot keeps its definite fingerprint during a transient fault.
+    SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{
+      {tenant_id, group_id} => {:ok, %{project_id: project_id}}
+    })
+
+    {:ok, warm} = SalixAgent.RoundConfig.refresh_round_snapshot(worker_id, recovered_none, %{})
+    assert {_, _, {:worker_read, ^project_id}} = warm.group_search_fingerprint
+
+    assert Enum.any?(
+             warm.session_config.tool_disclosure["tools"],
+             &(&1["name"] == "knowledge.search")
+           )
+
+    SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{
+      {tenant_id, group_id} => {:error, :unavailable}
+    })
+
+    {:ok, still_warm} = SalixAgent.RoundConfig.refresh_round_snapshot(worker_id, warm, %{})
+    assert {_, _, {:worker_read, ^project_id}} = still_warm.group_search_fingerprint
+
+    assert Enum.any?(
+             still_warm.session_config.tool_disclosure["tools"],
+             &(&1["name"] == "knowledge.search")
+           )
   end
 
   test "knowledge.resolve resolves active entries, is idempotent, enforces writer auth, redacts credentials, and rejects unknown/cross-project entries",

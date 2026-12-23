@@ -12,6 +12,10 @@ import "view"
 ///|
 /// The layer floating parts are drawn in.
 pub struct Layer {
+  recorder_rect : signals::Signal[Option[(Double, Double, Double, Double)]]
+  keep_next : signals::Ref[Int]
+  keep_entries : signals::Ref[Array[(Int, (Double, Double, Double, Double))]]
+  keep_version : signals::Signal[Int]
   at : signals::Ref[Option[view::View]]
   // (its first part, under every other: what floats low (`Layer::low_holder`))
   low : signals::Ref[Option[view::View]]
@@ -20,7 +24,14 @@ pub struct Layer {
 ///|
 /// A layer not made yet (`layer_node` makes it).
 pub fn Layer::new() -> Layer {
-  Layer::{ at: signals::ref_new(None), low: signals::ref_new(None) }
+  Layer::{
+    recorder_rect: signals::signal(None),
+    keep_next: signals::ref_new(0),
+    keep_entries: signals::ref_new([]),
+    keep_version: signals::signal(0),
+    at: signals::ref_new(None),
+    low: signals::ref_new(None),
+  }
 }
 
 // (where the layer is among what the window's root holds: over all of it but the toasts, which are over all else
@@ -205,4 +216,102 @@ pub fn escape_closes(h : view::View, open : () -> Bool, close : () -> Unit) -> U
       false
     }
   })
+}
+
+fn Layer::set_keep_clear(self : Layer, id : Int, rect : Option[(Double, Double, Double, Double)]) -> Unit {
+  let clean = match rect {
+    Some((x, y, w, h)) if w > 0.0 && h > 0.0 => Some((x, y, w, h))
+    _ => None
+  }
+  let entries = self.keep_entries.v
+  let mut idx = -1
+  for i in 0..<entries.length() {
+    if entries[i].0 == id {
+      idx = i
+      break
+    }
+  }
+  match clean {
+    Some(r) =>
+      if idx >= 0 {
+        if entries[idx].1 == r { return }
+        entries[idx] = (id, r)
+      } else {
+        entries.push((id, r))
+      }
+    None => {
+      if idx < 0 { return }
+      let next : Array[(Int, (Double, Double, Double, Double))] = []
+      for i in 0..<entries.length() {
+        if i != idx { next.push(entries[i]) }
+      }
+      self.keep_entries.v = next
+    }
+  }
+  self.keep_version.set(self.keep_version.untracked() + 1)
+}
+
+///|
+/// Register a floating view whose window rectangle other floating windows (such as video PiP) keep clear of,
+/// matching Electron's `keepClear.ts`. Active while `active()` holds; while `frozen()` holds (e.g. mid-drag), the
+/// published rectangle stays pinned until drag end so PiP slides once after drop. Automatically unregistered on
+/// unmount.
+pub fn Layer::watch_keep_clear(
+  self : Layer,
+  slot : view::View,
+  active~ : () -> Bool = fn() { true },
+  frozen~ : () -> Bool = fn() { false },
+) -> Unit {
+  let id = self.keep_next.v
+  self.keep_next.v = id + 1
+  let last_rect : signals::Ref[Option[(Double, Double, Double, Double)]] = signals::ref_new(None)
+  let _ = slot.on_layout(fn(x, y, w, h) {
+    let r = (x, y, w, h)
+    if w > 0.0 && h > 0.0 {
+      last_rect.v = Some(r)
+    }
+    if signals::untracked(active) && !signals::untracked(frozen) {
+      self.set_keep_clear(id, Some(r))
+    }
+  })
+  slot.reacts(fn() { (active(), frozen()) }, fn(st : (Bool, Bool)) {
+    let (on, held) = st
+    if !on {
+      self.set_keep_clear(id, None)
+    } else if !held {
+      let rect = match last_rect.v {
+        Some((_, _, w, h)) if w > 0.0 && h > 0.0 => last_rect.v
+        _ => Some(slot.placed_window_now())
+      }
+      self.set_keep_clear(id, rect)
+    }
+  })
+  let _ = slot.owns(fn() { self.set_keep_clear(id, None) })
+}
+
+///|
+/// All currently active keep-clear rectangles in window coordinates (reactive).
+pub fn Layer::keep_clear_bounds(self : Layer) -> Array[(Double, Double, Double, Double)] {
+  let _ = self.keep_version.get()
+  let out : Array[(Double, Double, Double, Double)] = []
+  for entry in self.keep_entries.v {
+    out.push(entry.1)
+  }
+  out
+}
+
+///|
+/// Track the in-window recorder, including its drag offset and leave animation.
+pub fn Layer::watch_recorder(self : Layer, slot : view::View, frozen~ : () -> Bool = fn() { false }) -> Unit {
+  self.watch_keep_clear(slot, frozen~)
+  let _ = slot.on_layout(fn(x, y, w, h) {
+    self.recorder_rect.set(Some((x, y, w, h)))
+  })
+  let _ = slot.owns(fn() { self.recorder_rect.set(None) })
+}
+
+///|
+/// The in-app recorder's current window coordinates, until the card unmounts.
+pub fn Layer::recorder_bounds(self : Layer) -> Option[(Double, Double, Double, Double)] {
+  self.recorder_rect.get()
 }

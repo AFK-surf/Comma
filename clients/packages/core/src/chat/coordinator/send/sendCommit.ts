@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { ChatError } from "../../api";
 import type { ChatEntries } from "../entries/ChatEntries";
 import {
+  assertConversationAvailableForSend,
   assertNoAttachmentIntakeFailure,
   assertNotSent,
   drainAttachmentIntake,
@@ -38,6 +39,7 @@ export function commitSend(
     let transportCommitted = false;
     intent.committing = true;
     return Effect.gen(function* () {
+      assertConversationAvailableForSend(entry);
       const ownsDraft = entry.draftOwnerSurfaceId === input.surfaceId;
       // Omission preserves the existing send contract, including its draft
       // epoch and attachment-intake fences even when this surface is not the
@@ -86,6 +88,7 @@ export function commitSend(
       // Final linearization fence: no terminal outcome or newly claimed
       // intake may appear between the drain and canonical enqueue when this
       // send depends on the draft.
+      assertConversationAvailableForSend(entry);
       if (dependsOnDraft) assertNoAttachmentIntakeFailure(entry);
       if (dependsOnDraft && draftHasFailedAttachment(entry)) {
         return yield* new ChatError(

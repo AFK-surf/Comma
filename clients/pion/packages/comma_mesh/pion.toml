@@ -1,6 +1,7 @@
-# This device's endpoint on the mesh: the clients' iroh (clients/packages/mesh/native, its C ABI), loaded at run time
-# from where the app carries it (native/mesh_native.c), and `comma/mesh/1` (src/wire.pion, no IO) on it to a
-# station. Its end-to-end run is e2e/run.sh.
+# This device's endpoint on the mesh, and `comma/mesh/1` (src/wire.pion, no IO) on it to a station. The endpoint is one
+# of two: the clients' iroh (clients/packages/mesh/native, its C ABI), loaded at run time from where the app carries it
+# (native/mesh_native.c), which is the default; or the one in Pion (src/driver.pion on `iroh_endpoint`, with
+# native/mesh_io.c), where COMMA_MESH_BACKEND is `pion`. Its end-to-end run, e2e/run.sh, takes both.
 [package]
 name = "comma_mesh"
 version = "0.1.0"
@@ -8,19 +9,34 @@ license = "UNLICENSED"
 
 [dependencies]
 json = { workspace = true }
+base64 = { workspace = true }
+iroh_endpoint = { workspace = true }
+iroh_relay = { workspace = true }
+quic = { workspace = true }
+tls13 = { workspace = true }
+mdns = { workspace = true }
+mainline_dht = { workspace = true }
+dns = { workspace = true }
+netaddr = { workspace = true }
+crypto = { workspace = true }
+url = { workspace = true }
+websocket = { workspace = true }
+webpki_roots = { workspace = true }
+udp = { workspace = true }
+netwatch = { workspace = true }
 
 [link.macos]
-c_sources = ["native/mesh_native.c"]
+c_sources = ["native/mesh_native.c", "native/mesh_io.c"]
 
 [link.linux]
-c_sources = ["native/mesh_native.c"]
+c_sources = ["native/mesh_native.c", "native/mesh_io.c"]
 
 [link.windows]
-c_sources = ["native/mesh_native.c"]
+c_sources = ["native/mesh_native.c", "native/mesh_io.c"]
 
 # The phones load nothing at run time (their apps link the library into their engine): there it says unavailable.
 [link.ios]
-c_sources = ["native/mesh_native.c"]
+c_sources = ["native/mesh_native.c", "native/mesh_io.c"]
 
 [link.android]
-c_sources = ["native/mesh_native.c"]
+c_sources = ["native/mesh_native.c", "native/mesh_io.c"]

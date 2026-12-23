@@ -745,14 +745,16 @@ export async function readStoredLocalePreference(filePath: string) {
  * forward once as it opens it; a new install starts at the current one.
  * - 1: Open Comma moved from Option-Space to Option-Comma.
  * - 2: Computers over the mesh (`computerMesh`) went from off to on, so screen cards and views work by default.
+ * - 3: Quick Control Computer switched from Live Control to Skydive.
  *
  * A build from before a revision writes its own, lower revision on its next
  * save, so after a downgrade and an upgrade again the file is carried forward
- * again: revision 2 then turns a mesh chosen off back on. No other mark can
+ * again. Revision 2 can turn the mesh back on and revision 3 can replace a
+ * chosen Live Control engine with Skydive. No other mark can
  * prevent it: an older build parses client settings strictly and reads a file
  * with a field it does not know as all defaults.
  */
-const currentDefaultsRevision = 2;
+const currentDefaultsRevision = 3;
 
 /** Open Comma's default before revision 1. */
 const optionSpace = {
@@ -763,11 +765,9 @@ const optionSpace = {
 /**
  * Carries preferences onto the shipped defaults their file predates (see
  * `currentDefaultsRevision`). The first launch saved every client setting,
- * defaults included, so a setting still equal to an old default is one the
- * user never chose: it takes the new default. Anything the user set stays,
- * and so does whatever they set once this has run, except revision 2's mesh:
- * by the owner's decision every saved off turns on once, chosen or not (Debug
- * was the only place to choose it), and a downgrade can repeat that (above).
+ * defaults included. The file cannot distinguish a saved default from an
+ * explicit choice of the same value. Migrate both once per revision and
+ * keep any later choice unless a downgrade resets the revision (above).
  */
 function withCurrentDefaults(
   preferences: AppPreferences,
@@ -786,12 +786,20 @@ function withCurrentDefaults(
     );
   // (off was the default, and Settings › Debug the only place that changed it)
   const meshOff = fromRevision < 2 && settings.computerMesh === "off";
-  return untouched || meshOff
+  const liveControl =
+    fromRevision < 3 && settings.quickControlComputerEngine === "live_control";
+  return untouched || meshOff || liveControl
     ? {
         ...preferences,
         clientSettings: {
           ...settings,
           ...(untouched ? { openCommaShortcut: defaultOpenCommaShortcut } : {}),
+          ...(liveControl
+            ? {
+                quickControlComputerEngine:
+                  defaultCommaClientSettings.quickControlComputerEngine,
+              }
+            : {}),
           ...(meshOff ? { computerMesh: defaultCommaClientSettings.computerMesh } : {}),
         },
       }

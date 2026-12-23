@@ -15,16 +15,23 @@
 #
 # Plan the BEAM test jobs for a change:
 #
-#   elixir scripts/ci/beam_test_shard.exs --plan CHANGED_FILES|--full
+#   elixir scripts/ci/beam_test_shard.exs --plan CHANGED_FILES|--full|--complement SKIPPED_APPS_JSON
 #
 # CHANGED_FILES lists repository paths, one per line. A path under
 # systems/apps/APP selects APP alone: the apps that depend on it run on main,
-# which always plans `--full`. Markdown files and paths outside systems/ that
+# which always plans `--full` unless `--complement` names the strict subset of
+# apps already verified by Queue CI on this exact commit SHA. Markdown files
+# and paths outside systems/ that
 # the BEAM tests do not read (clients, other workflows, docs) select nothing.
 # Any other path selects every app. Prints the GitHub Actions matrix as JSON.
 # The selected apps' recorded test time decides the number of jobs: one per
-# @max_partitions processes of @target_seconds each. Target one process per
-# CPU on the largest runner within that budget. Each group of selected
+# @max_partitions processes of @target_seconds each. A partial selection that
+# already needs two or more jobs, or covers at least @full_plan_ratio of the
+# full suite's recorded test time, promotes to `--full` so Queue CI covers the
+# whole suite and push:main can reuse it. Target one process per
+# CPU on the largest runner within that budget; when a single-job selection
+# already needs an 8-vCPU runner (6-7 shards), fill all @target_partitions
+# cores instead of leaving 1-2 CPUs idle. Each group of selected
 # apps gets one, and the rest go to the groups with the most time per shard,
 # up to one shard per @target_seconds of a group. A shard holds files of one
 # group only, so the apps that share a `mix test` VM are the apps that always
@@ -51,6 +58,7 @@ defmodule BeamTestShard do
   @target_seconds 95
   @target_partitions 8
   @max_partitions 10
+  @full_plan_ratio 0.75
   @systems_dir Path.expand("../..", __DIR__)
 
   defp systems_dir, do: System.get_env("BEAM_TEST_SHARD_SYSTEMS_DIR", @systems_dir)
@@ -64,18 +72,26 @@ defmodule BeamTestShard do
   @auth_chain_inputs ~r{^(?:clients/packages/core/src/(?:session/|testing/|(?:host|session|core|contract|record|index)\.ts$|hosts/(?:mobile|node|utility-protocol)\.ts$)|clients/packages/(?:core-kernel|session-contract)/|clients/packages/test-utils/src/setup-network\.ts$|scripts/test-network-guard\.mjs$|clients/apps/electron/src/main/modules/session/|clients/apps/electron/src/main/(?:secure-store|clock)\.ts$|clients/apps/electron/src/test-support/in-process-core\.ts$|clients/apps/electron/e2e/auth-abuse-chain|clients/scripts/local-auth-abuse-chain\.mjs$|(?:clients/|clients/apps/electron/|clients/packages/core/|clients/packages/i18n/)?package\.json$|pnpm-(?:lock\.yaml|workspace\.yaml)$|\.npmrc$|patches/)}
 
   @groups [
-    {"salix-runtime-a", ~w(salix_store salix_agent salix_cluster)},
-    {"salix-runtime-b", ~w(salix_calendar salix_env salix_media salix_im salix_analytics salix_llm
-        salix_meet salix_meet_native salix_voice salix_signal_proto salix_signal salix_mcp)},
-    {"salix-web", ~w(salix_web)},
-    {"product-comma",
+    {"salix",
+     ~w(salix_store salix_agent salix_cluster salix_calendar salix_env salix_media salix_im
+        salix_analytics salix_llm salix_meet salix_meet_native salix_voice salix_signal_proto
+        salix_signal salix_mcp salix_web)},
+    {"product",
      ~w(systems_observability comma comma_log alert_router billing_core comma_core comma_tui
         comma_ssh billing_commerce billing_stripe billing_apple comma_web product_analytics
-        systems_clock systems_runtime systems_sim)},
-    {"product-bft", ~w(bridge_for_teams_core bridge_for_teams_web)}
+        systems_clock systems_runtime systems_sim bridge_for_teams_core bridge_for_teams_web)}
   ]
 
   def main(["--plan", "--full"]), do: plan(:all)
+
+  def main(["--plan", "--complement", skipped_apps_file]) do
+    skipped =
+      skipped_apps_file
+      |> File.read!()
+      |> JSON.decode!()
+
+    plan({:complement, skipped})
+  end
 
   def main(["--plan", changed_files]) do
     changed_files
@@ -129,13 +145,17 @@ defmodule BeamTestShard do
   def main(_args) do
     IO.puts(
       :stderr,
-      "usage: beam_test_shard.exs INDEX COUNT TEST_DIR... | --batch DIR SHARDS | --plan CHANGED_FILES|--full | --timings JOB_LOG..."
+      "usage: beam_test_shard.exs INDEX COUNT TEST_DIR... | --batch DIR SHARDS | --plan CHANGED_FILES|--full|--complement SKIPPED_APPS_JSON | --timings JOB_LOG..."
     )
 
     System.halt(2)
   end
 
-  defp select([index, count | dirs], timings) when dirs != [] do
+  defp select(args, timings) do
+    args |> select_files(timings) |> Enum.map(&[&1, "\n"])
+  end
+
+  defp select_files([index, count | dirs], timings) when dirs != [] do
     {index, ""} = Integer.parse(index)
     {count, ""} = Integer.parse(count)
 
@@ -159,7 +179,7 @@ defmodule BeamTestShard do
       raise ArgumentError, "shard #{index}/#{count} is empty; lower the shard count"
     end
 
-    Enum.map(Enum.sort(shard), &[&1, "\n"])
+    Enum.sort(shard)
   end
 
   defp plan(selection) do
@@ -174,37 +194,89 @@ defmodule BeamTestShard do
         raise ArgumentError, "apps with tests but no BEAM group: #{Enum.join(missing, ", ")}"
     end
 
-    apps = if selection == :all, do: tested, else: MapSet.intersection(selection, tested)
+    apps =
+      case selection do
+        :all ->
+          tested
+
+        {:complement, skipped} ->
+          unless is_list(skipped) and skipped != [] and
+                   Enum.all?(skipped, &(is_binary(&1) and &1 != "")) do
+            raise ArgumentError, "complement skipped apps must be a non-empty JSON list of strings"
+          end
+
+          skip_set = MapSet.new(skipped)
+
+          unless MapSet.size(skip_set) == length(skipped) do
+            raise ArgumentError, "complement skipped apps contain duplicates"
+          end
+
+          unknown = MapSet.difference(skip_set, tested) |> Enum.sort()
+
+          if unknown != [] do
+            raise ArgumentError, "complement skipped apps unknown: #{Enum.join(unknown, ", ")}"
+          end
+
+          complement = MapSet.difference(tested, skip_set)
+
+          if MapSet.size(complement) == 0 do
+            raise ArgumentError, "complement skipped apps leave no apps to test"
+          end
+
+          IO.puts(
+            :stderr,
+            "complement: skipping #{MapSet.size(skip_set)} app(s) verified by Queue CI, running #{MapSet.size(complement)} remaining app(s)"
+          )
+
+          complement
+
+        _ ->
+          MapSet.intersection(selection, tested)
+      end
+
     timings = recorded_timings()
+    selected_groups = build_groups(apps, timings)
+    selected_raw = selected_groups |> Enum.map(& &1.raw_load) |> Enum.sum()
+    selected_jobs = max(1, ceil(selected_raw / (@target_seconds * @max_partitions)))
 
     groups =
-      for {group, group_apps} <- @groups,
-          dirs = for(app <- group_apps, app in apps, do: "apps/#{app}/test"),
-          files = native_files(dirs),
-          files != [] do
-        raw_load = files |> Enum.map(&Map.get(timings, &1, @default_seconds)) |> Enum.sum()
-        most = min(length(files), max(1, ceil(raw_load / @target_seconds)))
-        eff_load = raw_load + length(files) * @file_overhead_seconds
+      if not match?(:all, selection) and not match?({:complement, _}, selection) and
+           selected_groups != [] and not MapSet.equal?(apps, tested) do
+        all_groups = build_groups(tested, timings)
+        full_raw = all_groups |> Enum.map(& &1.raw_load) |> Enum.sum()
+        ratio = if full_raw > 0, do: selected_raw / full_raw, else: 0.0
 
-        %{
-          group: group,
-          dirs: dirs,
-          files: length(files),
-          raw_load: raw_load,
-          eff_load: eff_load,
-          app_overhead: length(dirs) * @app_overhead_seconds,
-          most: most,
-          count: 1
-        }
+        if selected_jobs >= 2 or ratio >= @full_plan_ratio do
+          IO.puts(
+            :stderr,
+            "selected #{round(selected_raw)}s/#{round(full_raw)}s (#{Float.round(ratio * 100, 1)}%, #{selected_jobs} job(s)): promoting to full plan"
+          )
+
+          all_groups
+        else
+          selected_groups
+        end
+      else
+        selected_groups
       end
 
     total = groups |> Enum.map(& &1.raw_load) |> Enum.sum()
     target_jobs = max(1, ceil(total / (@target_seconds * @max_partitions)))
     processes = target_jobs * @target_partitions
+    filled = fill(groups, processes)
+
+    # A 6-7 shard single job already runs on blacksmith-8vcpu-ubuntu-2404;
+    # fill all @target_partitions cores instead of leaving 1-2 CPUs idle.
+    filled =
+      if target_jobs == 1 and
+           Enum.sum(Enum.map(filled, & &1.count)) in 6..(@target_partitions - 1) do
+        fill(Enum.map(filled, &%{&1 | most: &1.files}), @target_partitions)
+      else
+        filled
+      end
 
     shards =
-      groups
-      |> fill(processes)
+      filled
       |> Enum.sort_by(&(-&1.eff_load / &1.count))
       |> Enum.flat_map(fn %{group: group, dirs: dirs, files: files, eff_load: load, count: count} ->
         IO.puts(:stderr, "#{group}: #{files} files, #{round(load)}s in #{count} shard(s)")
@@ -223,6 +295,17 @@ defmodule BeamTestShard do
           |> pack(jobs)
           |> Enum.with_index(1)
           |> Enum.map(fn {{job_load, job_shards}, index} ->
+            auth_chain =
+              Enum.any?(job_shards, fn shard ->
+                args = String.split(shard)
+
+                "apps/comma_web/test" in Enum.drop(args, 2) and
+                  "apps/comma_web/test/auth_abuse_client_chain_test.exs" in select_files(
+                    args,
+                    timings
+                  )
+              end)
+
             IO.puts(:stderr, "job #{index}: #{length(job_shards)} shard(s), #{round(job_load)}s")
 
             %{
@@ -230,12 +313,35 @@ defmodule BeamTestShard do
               count: jobs,
               partitions: length(job_shards),
               runner: runner(length(job_shards)),
-              shards: Enum.join(job_shards, ";")
+              shards: Enum.join(job_shards, ";"),
+              auth_chain: auth_chain
             }
           end)
       end
 
     IO.puts(JSON.encode!(%{include: include}))
+  end
+
+  defp build_groups(apps, timings) do
+    for {group, group_apps} <- @groups,
+        dirs = for(app <- group_apps, app in apps, do: "apps/#{app}/test"),
+        files = native_files(dirs),
+        files != [] do
+      raw_load = files |> Enum.map(&Map.get(timings, &1, @default_seconds)) |> Enum.sum()
+      most = min(length(files), max(1, ceil(raw_load / @target_seconds)))
+      eff_load = raw_load + length(files) * @file_overhead_seconds
+
+      %{
+        group: group,
+        dirs: dirs,
+        files: length(files),
+        raw_load: raw_load,
+        eff_load: eff_load,
+        app_overhead: length(dirs) * @app_overhead_seconds,
+        most: most,
+        count: 1
+      }
+    end
   end
 
   defp native_files(dirs) do
@@ -253,7 +359,11 @@ defmodule BeamTestShard do
       groups
     else
       # Each process starts the apps again, even when it runs fewer files.
-      next = Enum.max_by(open, &(&1.eff_load / &1.count + &1.app_overhead))
+      # Rank groups by recorded test time rather than file-count overhead:
+      # empirical within-job slope across 51192504519/51196168299 is ~0.02s/file,
+      # so adding @file_overhead_seconds here over-penalized salix (1,046 files)
+      # relative to product (597 files) and picked 9/7 while product ran slower.
+      next = Enum.max_by(open, &(&1.raw_load / &1.count + &1.app_overhead))
 
       groups
       |> Enum.map(&if(&1.group == next.group, do: %{&1 | count: &1.count + 1}, else: &1))

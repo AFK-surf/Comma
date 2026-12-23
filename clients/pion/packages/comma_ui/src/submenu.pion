@@ -1,0 +1,536 @@
+// The submenus of one menu level: at most one of them open, one row of the level lit, one panel drawn. Invar's
+// `headless::Submenu` keeps each trigger's keys, press, focus and waits on its own and knows nothing of its siblings;
+// what is between them is kept here (React: submenuSafeArea.ts for the pointer aimed at a panel, SharedSubmenu.tsx for
+// one surface that goes from row to row).
+//
+//   opened first      after the submenu's wait, the surface comes in over menu-enter
+//   another row's     at once, the surface kept whole: its rows change and it glides from where it was drawn
+//   closed            the surface leaves over menu-exit
+//
+// The pointer on its way to the open panel (the aim, below) keeps that panel over the rows it crosses.
+
+import "comma_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+// (submenuSafeArea.ts: SUBMENU_SAFE_AREA_CORNER_PADDING_PX, SUBMENU_SAFE_AREA_APEX_LAG_PX,
+// SUBMENU_SAFE_AREA_RETREAT_TOLERANCE_PX, SIDE_OVERLAP_TOLERANCE_PX, VERTICAL_RESET_THRESHOLD_PX)
+let aim_corner_padding : Double = 10.0
+let aim_apex_lag : Double = 8.0
+let aim_retreat : Double = 4.0
+let aim_side_overlap : Double = 4.0
+let aim_vertical_reset : Double = 6.0
+
+// (how many points down or up for each one across still head for the panel: by the panel's edge its corners alone would
+// take a hand going straight down the rows for one going to it)
+let aim_steepest : Double = 3.0
+
+///|
+/// The pointer's way from an open submenu's row to its panel (submenuSafeArea.ts createSubmenuSafeAreaTracker): an apex
+/// following it `aim_apex_lag` behind, and whether it goes on inside the triangle from there to the panel's near edge.
+struct SubmenuAim {
+  mut apex : Option[(Double, Double)]
+  mut last : Option[(Double, Double)]
+  mut furthest : Option[Double]
+  mut drift : Double
+}
+
+fn SubmenuAim::new() -> SubmenuAim {
+  SubmenuAim::{ apex: None, last: None, furthest: None, drift: 0.0 }
+}
+
+fn SubmenuAim::reset(self : SubmenuAim) -> Unit {
+  self.apex = None
+  self.last = None
+  self.furthest = None
+  self.drift = 0.0
+}
+
+// (which way `panel` is from its row: 1 to the right, -1 to the left, 0 over it: nothing to aim at)
+fn aim_side(panel : (Double, Double, Double, Double), row : (Double, Double, Double, Double)) -> Double {
+  if panel.2 <= 0.0 || panel.3 <= 0.0 {
+    return 0.0
+  }
+  let right = panel.0 >= row.0 + row.2 - aim_side_overlap
+  let left = panel.0 + panel.2 <= row.0 + aim_side_overlap
+  if right && !left { 1.0 } else if left && !right { -1.0 } else { 0.0 }
+}
+
+fn SubmenuAim::follow(self : SubmenuAim, x : Double, y : Double, dir : Double) -> Unit {
+  match self.apex {
+    Some((ax, ay)) => {
+      let ahead = dir * (x - ax)
+      if ahead > aim_apex_lag {
+        let k = (ahead - aim_apex_lag) / ahead
+        self.apex = Some((ax + (x - ax) * k, ay + (y - ay) * k))
+      }
+    }
+    None => ()
+  }
+}
+
+// (the pointer at (`x`, `y`) on the open submenu's own row, its panel `dir` of it)
+fn SubmenuAim::on_row(self : SubmenuAim, x : Double, y : Double, dir : Double) -> Unit {
+  self.furthest = None
+  match self.last {
+    Some((lx, ly)) if self.apex is Some(_) && dir != 0.0 => {
+      let step = dir * (x - lx)
+      if step > 0.0 {
+        self.drift = 0.0
+        self.follow(x, y, dir)
+      } else if step < 0.0 {
+        self.drift = 0.0
+        self.apex = Some((x, y))
+      } else {
+        self.drift = self.drift + (y - ly).abs()
+        if self.drift >= aim_vertical_reset {
+          self.drift = 0.0
+          self.apex = Some((x, y))
+        }
+      }
+    }
+    _ => {
+      self.drift = 0.0
+      self.apex = Some((x, y))
+    }
+  }
+  self.last = Some((x, y))
+}
+
+// (whether the pointer, off that row at (`x`, `y`), is on its way to `panel`)
+fn SubmenuAim::holds(self : SubmenuAim, x : Double, y : Double, panel : (Double, Double, Double, Double), row : (Double, Double, Double, Double)) -> Bool {
+  let dir = aim_side(panel, row)
+  guard self.apex is Some((ax, ay)) && dir != 0.0 else { return false }
+  let at = dir * x
+  let ahead = at - dir * ax
+  let edge = if dir > 0.0 { panel.0 } else { panel.0 + panel.2 }
+  let room = dir * (edge - ax)
+  let back = match self.furthest { Some(f) => f - at > aim_retreat; None => false }
+  let on = !back && ahead > 0.0 && room > 0.0 && ahead <= room && (y - ay).abs() <= ahead * aim_steepest && headless::point_in_triangle(x, y, ax, ay, edge, panel.1 - aim_corner_padding, edge, panel.1 + panel.3 + aim_corner_padding)
+  if !on {
+    self.reset()
+    return false
+  }
+  self.furthest = Some(match self.furthest { Some(f) if f > at => f; _ => at })
+  self.follow(x, y, dir)
+  true
+}
+
+// (a row of the level: its submenu's panel while there is one)
+struct SubmenuRow {
+  id : Int
+  node : view::View
+  item : headless::MenuItem
+  opens : Bool
+}
+
+///|
+/// The submenus of the menu `root` (its rows' own node). Made with the menu and let go with it.
+pub struct SubmenuGroup {
+  root : view::View
+  rows : signals::Signal[Array[SubmenuRow]]
+  next : signals::Ref[Int]
+  // (the row whose submenu is open; the one whose panel is drawn, the last opened as it leaves; the row the pointer
+  // crosses on its way to the open panel: -1 none)
+  active : signals::Signal[Int]
+  shown : signals::Signal[Int]
+  held : signals::Signal[Int]
+  // (told to the row it leaves and the row it comes to alone, however many the level has)
+  lit : signals::Keyed[Int]
+  panels : signals::Ref[Array[(Int, view::View)]]
+  below : signals::Ref[Array[SubmenuGroup]]
+  // (how far in the surface is, and how far off its place it is drawn as it glides from the last one's)
+  come : Eased
+  glide : Eased
+  glide_drawn : signals::Ref[Double]
+  glide_from : signals::Ref[Option[Double]]
+  glide_to_at : signals::Ref[(Double, Double)]
+  // (till when another row's submenu still opens at once: the surface on its way out)
+  warm_till : signals::Ref[Double]
+  aim : SubmenuAim
+  idle : signals::Ref[() -> Unit]
+}
+
+///|
+/// A row's submenu in its level: `sub` for the headless parts (`Menu::sub_trigger`, `Submenu::menu`).
+pub struct SubmenuEntry {
+  group : SubmenuGroup
+  id : Int
+  sub : headless::Submenu
+}
+
+///|
+/// The submenus of the menu `root`, kept in `all` so what closes the whole menu closes them (`close_submenus`);
+/// `parent`: the row's submenu whose menu this is.
+pub fn SubmenuGroup::new(root : view::View, all : Array[SubmenuGroup], parent? : SubmenuEntry) -> SubmenuGroup {
+  let rows : signals::Signal[Array[SubmenuRow]] = signals::signal_ref([])
+  let active = signals::signal(-1)
+  let held = signals::signal(-1)
+  let lit_row = signals::computed(fn(_was : Option[Int]) -> Int {
+    let a = active.get()
+    let all_rows = rows.get()
+    // (the keys' row, else the open one while the pointer is on its way to its panel, else the pointer's, else the
+    // open one: the pointer in its panel)
+    for r in all_rows {
+      if r.item.focus_shown() && !r.item.disabled() {
+        return r.id
+      }
+    }
+    if a >= 0 && held.get() >= 0 {
+      return a
+    }
+    for r in all_rows {
+      if lit(r.node, fn() { !r.item.disabled() }) {
+        return r.id
+      }
+    }
+    a
+  })
+  let g = SubmenuGroup::{
+    root,
+    rows,
+    next: signals::ref_new(0),
+    active,
+    shown: signals::signal(-1),
+    held,
+    lit: signals::keyed(),
+    panels: signals::ref_new([]),
+    below: signals::ref_new([]),
+    come: Eased::new(0.0),
+    glide: Eased::new(0.0),
+    glide_drawn: signals::ref_new(0.0),
+    glide_from: signals::ref_new(None),
+    glide_to_at: signals::ref_new((0.0, 0.0)),
+    warm_till: signals::ref_new(-1.0),
+    aim: SubmenuAim::new(),
+    idle: signals::ref_new(fn() { () }),
+  }
+  root.reacts(fn() { lit_row.get() }, fn(id : Int) { g.lit.set(if id >= 0 { [id] } else { [] }) })
+  all.push(g)
+  match parent {
+    Some(p) => p.group.below.v = [g]
+    None => ()
+  }
+  // (told of every move of the pointer in the window, once each, whatever it is over: a node of its own, as Invar's
+  // menu asks its own node its own question)
+  let _ = root.box(fn(w : view::View) -> Unit {
+    let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let at : signals::Ref[(Double, Double)] = signals::ref_new((-1.0, -1.0))
+    let moves : signals::Ref[Int] = signals::ref_new(0)
+    w.reacts(fn() {
+      w.pointer_piece(fn(_x : Double, _y : Double) -> Int {
+        let now = w.tree.pointer_said()
+        if now != at.v {
+          at.v = now
+          moves.v = moves.v + 1
+        }
+        moves.v
+      })
+    }, fn(_n : Int) { signals::untracked(fn() { g.moved() }) }, at_start=false)
+  })
+  g
+}
+
+///|
+/// Every submenu of `all` closed, as the menu they are of closes.
+pub fn close_submenus(all : Array[SubmenuGroup]) -> Unit {
+  for g in all {
+    if signals::untracked(fn() { g.active.get() }) >= 0 {
+      g.shut(false)
+    }
+  }
+}
+
+///|
+/// A submenu for a row to come; `closed_by_escape`: what is done as Escape closes it with the pointer on it or its row
+/// and the keys not in it.
+pub fn SubmenuGroup::entry(self : SubmenuGroup, closed_by_escape? : () -> Unit) -> SubmenuEntry {
+  let id = self.next.v
+  self.next.v = id + 1
+  let sub = headless::Submenu::new(fn() { self.active.get() == id }, fn(on : Bool) {
+    signals::untracked(fn() {
+      if on {
+        self.asked_open(id)
+      } else {
+        self.asked_shut(id, closed_by_escape)
+      }
+    })
+  }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay, corridor_ms=comma_tokens::ms_submenu_safe_area_idle)
+  SubmenuEntry::{ group: self, id, sub }
+}
+
+///|
+/// Whether it is open (`Submenu::open`).
+pub fn SubmenuEntry::open(self : SubmenuEntry) -> Bool {
+  self.group.active.get() == self.id
+}
+
+///|
+/// The row `r` of the level (`entry`: the submenu it opens): whether it is the one lit.
+pub fn SubmenuGroup::row(self : SubmenuGroup, r : view::View, it : headless::MenuItem, entry? : SubmenuEntry) -> () -> Bool {
+  let id = match entry {
+    Some(e) => e.id
+    None => {
+      let n = self.next.v
+      self.next.v = n + 1
+      n
+    }
+  }
+  let next : Array[SubmenuRow] = []
+  for x in signals::untracked(fn() { self.rows.get() }) {
+    if x.node.alive() {
+      next.push(x)
+    }
+  }
+  next.push(SubmenuRow::{ id, node: r, item: it, opens: entry is Some(_) })
+  self.rows.set(next)
+  fn() { self.lit.has(id) }
+}
+
+fn SubmenuGroup::row_of(self : SubmenuGroup, id : Int) -> Option[SubmenuRow] {
+  for r in self.rows.get() {
+    if r.id == id && r.node.alive() {
+      return Some(r)
+    }
+  }
+  None
+}
+
+// (the row that can act under the pointer)
+fn SubmenuGroup::under_pointer(self : SubmenuGroup) -> Option[SubmenuRow] {
+  for r in self.rows.get() {
+    if r.node.alive() && r.node.pointed_in() && !r.item.disabled() {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn SubmenuGroup::panel_of(self : SubmenuGroup, id : Int) -> Option[view::View] {
+  for x in self.panels.v {
+    if x.0 == id && x.1.alive() {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+// (whether the pointer is in, or on its way to, a submenu opened from the open one's panel)
+fn SubmenuGroup::pointer_below(self : SubmenuGroup) -> Bool {
+  for g in self.below.v {
+    let a = g.active.get()
+    if g.root.alive() && a >= 0 {
+      let inside = match g.panel_of(a) { Some(p) => p.pointed_in(); None => false }
+      if inside || g.held.get() >= 0 || g.pointer_below() {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn SubmenuGroup::let_go(self : SubmenuGroup) -> Unit {
+  (self.idle.v)()
+  self.idle.v = fn() { () }
+  if self.held.get() != -1 {
+    self.held.set(-1)
+  }
+}
+
+fn SubmenuGroup::open_now(self : SubmenuGroup, id : Int) -> Unit {
+  let was = self.active.get()
+  if was == id {
+    return
+  }
+  let warm = was >= 0 || self.root.cause_at() < self.warm_till.v
+  self.glide_from.v = match self.panel_of(self.shown.get()) {
+    Some(p) if warm => Some(p.placed_window_now().1)
+    _ => None
+  }
+  self.warm_till.v = -1.0
+  self.aim.reset()
+  cause(fn() {
+    self.let_go()
+    self.shown.set(id)
+    self.active.set(id)
+  })
+  self.come.go(self.root, 1.0, comma_tokens::ms_menu_enter, comma_tokens::ease_surface_smooth_out)
+}
+
+// (`by_pointer`: it left; else Escape, the keys, or the menu itself closing)
+fn SubmenuGroup::shut(self : SubmenuGroup, by_pointer : Bool) -> Unit {
+  self.warm_till.v = if by_pointer { self.root.cause_at() + comma_tokens::ms_menu_exit } else { -1.0 }
+  self.aim.reset()
+  cause(fn() {
+    self.let_go()
+    self.active.set(-1)
+  })
+  self.come.go(self.root, 0.0, comma_tokens::ms_menu_exit, comma_tokens::ease_sharp_in)
+}
+
+// (a row's submenu asks to open: pressed, by the keys, or the pointer rested on its row; the last not while the
+// pointer is only crossing that row)
+fn SubmenuGroup::asked_open(self : SubmenuGroup, id : Int) -> Unit {
+  let keys = match self.row_of(id) { Some(r) => r.item.focus_shown(); None => false }
+  if self.held.get() >= 0 && self.root.tree.press_by_now() is None && !keys {
+    return
+  }
+  self.open_now(id)
+}
+
+// (a row's submenu asks to close: the pointer gone from it by Invar's own count, or the keys)
+fn SubmenuGroup::asked_shut(self : SubmenuGroup, id : Int, closed_by_escape : Option[() -> Unit]) -> Unit {
+  if self.active.get() != id {
+    return
+  }
+  let (on_it, keys_in) = match (self.row_of(id), self.panel_of(id)) {
+    (Some(r), Some(p)) => ((r.node.pointed_in() || p.pointed_in()) && !r.node.pressed(), p.focus_within())
+    _ => (false, false)
+  }
+  if !on_it && !keys_in {
+    let by_keys = self.root.tree.focused_now().1
+    let crossing = match self.row_of(self.held.get()) { Some(r) => r.node.pointed_in(); None => false }
+    if !by_keys && (crossing || self.pointer_below()) {
+      return
+    }
+    self.shut(!by_keys)
+    return
+  }
+  self.shut(false)
+  match closed_by_escape {
+    Some(f) if on_it && !keys_in => f()
+    _ => ()
+  }
+}
+
+// (the pointer moved, and where it is now worked out)
+fn SubmenuGroup::moved(self : SubmenuGroup) -> Unit {
+  if ui::pointing() != ui::Pointing::Mouse || !self.root.alive() {
+    return
+  }
+  let (x, y) = self.root.tree.pointer_said()
+  let over = self.under_pointer()
+  let a = self.active.get()
+  if a < 0 {
+    match over {
+      Some(r) => {
+        if r.opens && self.root.cause_at() < self.warm_till.v {
+          self.open_now(r.id)
+        }
+        if !r.item.focused() {
+          let _ = r.node.ask_focus()
+        }
+      }
+      None => ()
+    }
+    return
+  }
+  guard self.row_of(a) is Some(from) else { return }
+  let row_box = from.node.placed_window_now()
+  let panel_box = match self.panel_of(a) { Some(p) => p.placed_window_now(); None => (0.0, 0.0, 0.0, 0.0) }
+  match over {
+    Some(r) if r.id == a => {
+      cause(fn() { self.let_go() })
+      self.aim.on_row(x, y, aim_side(panel_box, row_box))
+      let typing = match self.panel_of(a) { Some(p) => p.focus_within(); None => false }
+      if !typing && !r.item.focused() {
+        let _ = r.node.ask_focus()
+      }
+    }
+    Some(r) => {
+      if self.aim.holds(x, y, panel_box, row_box) {
+        (self.idle.v)()
+        cause(fn() { self.held.set(r.id) })
+        self.idle.v = self.root.at_moment(self.root.cause_at() + comma_tokens::ms_submenu_safe_area_idle, fn() { signals::untracked(fn() { self.rested() }) })
+        return
+      }
+      self.go_to(r)
+    }
+    // (in the panel, or off the menu: closed as Invar counts it, if it is)
+    None => {
+      cause(fn() { self.let_go() })
+      if self.panel_of(a) is Some(p) && p.pointed_in() {
+        self.aim.reset()
+      }
+    }
+  }
+}
+
+// (the pointer has come to `r`, another row than the open one's)
+fn SubmenuGroup::go_to(self : SubmenuGroup, r : SubmenuRow) -> Unit {
+  if r.opens {
+    self.open_now(r.id)
+  } else {
+    self.shut(true)
+  }
+  if !r.item.focused() {
+    let _ = r.node.ask_focus()
+  }
+}
+
+// (the pointer stopped on its way: the row under it has it)
+fn SubmenuGroup::rested(self : SubmenuGroup) -> Unit {
+  self.idle.v = fn() { () }
+  self.aim.reset()
+  cause(fn() { self.let_go() })
+  match self.under_pointer() {
+    Some(r) if r.id != self.active.get() => self.go_to(r)
+    _ => ()
+  }
+}
+
+///|
+/// Its panel in `layer`, beside its row `trigger`, while it is open: `make` places and fills it, its surface as far in
+/// as the level's is. One surface for the whole level as it is seen: another row's panel opened, this one is drawn no
+/// more from that frame, and that one glides from where this was.
+pub fn SubmenuEntry::panel(self : SubmenuEntry, layer : Layer, trigger : view::View, make : (view::View, Eased) -> Unit) -> Unit {
+  let g = self.group
+  let id = self.id
+  let h = layer.holder(trigger)
+  h.show(fn() { self.open() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+    let kept : Array[(Int, view::View)] = [(id, p)]
+    for x in g.panels.v {
+      if x.0 != id && x.1.alive() {
+        kept.push(x)
+      }
+    }
+    g.panels.v = kept
+    let _ = p.laid_nowhere(view::Live::By(fn() { g.shown.get() != id }))
+    make(p, g.come)
+    // (what goes beside another is placed by that alone, its own offset left out (Invar's Tree::besides_placed): the
+    // offset has it placed again each frame of the glide, `beside_slide` says where)
+    let _ = p.offset(view::Live::By(fn() {
+      let d = g.glide.shown(p)
+      g.glide_drawn.v = d
+      (0.0, d)
+    }))
+    let _ = p.beside_slide(fn() {
+      let d = g.glide_drawn.v
+      if d.abs() < 0.01 { None } else { Some((g.glide_to_at.v.0, g.glide_to_at.v.1 + d, 0.0, 0.0, 0.0)) }
+    })
+    p.reacts(fn() { self.open() }, fn(on : Bool) {
+      if on {
+        // (once what it holds is made and laid out, before it is drawn)
+        let _ = p.at_moment(p.cause_at(), fn() { signals::untracked(fn() { g.glide_to(p) }) })
+      }
+    })
+  })
+}
+
+fn SubmenuGroup::glide_to(self : SubmenuGroup, p : view::View) -> Unit {
+  // (where it goes, none of the last glide counted)
+  self.glide.inner.put(0.0)
+  self.glide_drawn.v = 0.0
+  let (x, y, _, _) = p.laid_window_now()
+  let off = match self.glide_from.v {
+    Some(from) => from - y
+    None => 0.0
+  }
+  self.glide_from.v = None
+  self.glide_to_at.v = (x, y)
+  self.glide.inner.put(off)
+  self.glide_drawn.v = off
+  self.glide.go(p, 0.0, comma_tokens::ms_menu_enter, comma_tokens::ease_surface_smooth_out)
+}

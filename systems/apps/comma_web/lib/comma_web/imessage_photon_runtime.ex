@@ -404,17 +404,19 @@ defmodule CommaWeb.IMessagePhotonRuntime do
     mentions = Enum.flat_map(messages, &List.wrap(&1["mentions"]))
     bot_mentioned = not is_nil(mention_source)
 
-    message_id =
+    primary_source =
       if first["message"]["is_group"] == true do
-        (mention_source && mention_source["message_id"]) ||
-          (reply_source && reply_source["message_id"]) ||
-          first["message"]["message_id"]
+        mention_source || reply_source || first["message"]
       else
-        (reply_source && reply_source["message_id"]) || first["message"]["message_id"]
+        reply_source || first["message"]
       end
 
+    message_id = primary_source["message_id"]
+
     transport_source =
-      messages |> Enum.reverse() |> Enum.find(& &1["message_transport"])
+      if nonblank_string(primary_source["message_transport"]),
+        do: primary_source,
+        else: messages |> Enum.reverse() |> Enum.find(&nonblank_string(&1["message_transport"]))
 
     message =
       first["message"]

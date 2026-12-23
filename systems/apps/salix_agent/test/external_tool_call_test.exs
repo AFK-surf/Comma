@@ -157,7 +157,7 @@ defmodule SalixAgent.ExternalToolCallTest do
       SalixAgent.SessionToolExecution.bind_requester(
         %{trusted_origins: Enum.map(ids, &origins[&1])},
         ["src_b"],
-        origins["src_b"]
+        SalixAgent.ToolCallProvenance.activation_acting([origins["src_b"]])
       )
     end
 
@@ -1606,6 +1606,220 @@ defmodule SalixAgent.ExternalToolCallTest do
 
       assert review_queries == single_read_queries
       assert_received {:personal_report_saved, "connect_1", "U_LIN", "Reviewed personal prep", _}
+    end
+  end
+
+  describe "multi-requester CMFT acting derivation" do
+    defmodule MultiRequesterSchedules do
+      def create(id, params) do
+        if pid = SystemsRuntime.get_env(:salix_agent, :external_tool_call_test_pid) do
+          SystemsRuntime.Proc.send(pid, {:schedule_created, id, params})
+        end
+
+        {:ok, %{"id" => id, "status" => "active"}}
+      end
+    end
+
+    defmodule MultiRequesterTaskRequests do
+      def targets(ctx) do
+        if pid = SystemsRuntime.get_env(:salix_agent, :external_tool_call_test_pid) do
+          SystemsRuntime.Proc.send(
+            pid,
+            {:task_request_targets, SalixStore.ActingPerson.get(ctx),
+             SalixStore.ActingPerson.origin(ctx)}
+          )
+        end
+
+        case SalixStore.ActingPerson.origin(ctx) do
+          %{} -> {:ok, %{"status" => "ok", "targets" => []}}
+          nil -> {:error, :requester_unknown}
+        end
+      end
+    end
+
+    defp with_env(app, key, value) do
+      prev = SystemsRuntime.fetch_env(app, key)
+      SystemsRuntime.put_env(app, key, value)
+
+      on_exit(fn ->
+        case prev do
+          {:ok, v} -> SystemsRuntime.put_env(app, key, v)
+          :error -> SystemsRuntime.delete_env(app, key)
+        end
+      end)
+    end
+
+    test "human plus later non-human requester binds the human with backfilled source_message_id and allows oauth and schedule.create",
+         %{agent_id: agent_id} do
+      use_task_provider()
+      with_env(:salix_agent, :schedules_mod, MultiRequesterSchedules)
+      with_env(:salix_agent, :task_request_adapter_mod, MultiRequesterTaskRequests)
+
+      human_id = "slack:C_A:1700000100.000100"
+      worker_id = "worker:tsk_1:1700000200"
+
+      # Omit source_message_id from the stored origin map to verify key backfill.
+      human_origin =
+        agent_id
+        |> group_origin(human_id, "T_A", "U_ALICE")
+        |> Map.delete("source_message_id")
+
+      worker_origin = %{
+        "provider" => "internal",
+        "source_actor_type" => "agent",
+        "source_participant_id" => "ptp_worker",
+        "agent_group_id" => human_origin["agent_group_id"]
+      }
+
+      stage(agent_id, human_id, "T_A", origin: human_origin)
+      stage(agent_id, worker_id, nil, origin: worker_origin)
+
+      opts = [
+        role: "router",
+        source_message_ids: [human_id, worker_id],
+        requester_source_message_ids: [human_id, worker_id]
+      ]
+
+      # oauth.* runs for human A instead of failing or binding the later non-human source.
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(agent_id, @session, "oauth.list_credentials", %{}, opts)
+
+      # schedule.create runs and seals human A's creator identity (not nil or worker).
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "schedule.create",
+                 %{"interval_minutes" => 60, "prompt" => "Check build", "title" => "Build"},
+                 opts
+               )
+
+      assert_received {:schedule_created, _id, sched_params}
+      assert sched_params[:ifc_creator] == "provider_user|sl_1|U_ALICE"
+
+      # task_request.targets sees human A bound with human A's own backfilled source_message_id.
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(agent_id, @session, "task_request.targets", %{}, opts)
+
+      assert_received {:task_request_targets, {:person, bound_origin, ^human_id}, bound_origin}
+      assert bound_origin["source_message_id"] == human_id
+
+      # Explicit task.create(source_message_id: human_id) also sees the backfilled
+      # source_message_id on trusted_origins (does not fail with task_source_unknown).
+      assert {:ok, %{error: false}} =
+               create_task(agent_id, %{"source_message_id" => human_id}, opts)
+
+      assert_received {:mixed_turn_task_create, task_args}
+      assert task_args["tool_context"]["acting"]["kind"] == "person"
+      assert task_args["tool_context"]["acting"]["source_message_id"] == human_id
+      assert task_args["tool_context"]["source_message_ids"] == [human_id]
+      assert [task_origin] = task_args["tool_context"]["trusted_origins"]
+      assert task_origin["source_message_id"] == human_id
+      assert task_origin["provider_context"] == human_origin["provider_context"]
+
+      # Unnamed task.create in the mixed turn fails closed and includes backfilled human_id in guidance.
+      assert {:ok, %{error: true, error_class: "acting_source_required", content: mixed_guidance}} =
+               create_task(agent_id, %{}, opts)
+
+      assert mixed_guidance =~ human_id
+      refute mixed_guidance =~ "call envelope"
+      refute_received {:mixed_turn_task_create, _}
+
+      # Whitespace-only source_message_id on stored origin is also backfilled.
+      blank_id = "slack:C_BLANK:1700000300.000100"
+
+      blank_origin =
+        agent_id
+        |> group_origin(blank_id, "T_BLANK", "U_CAROL")
+        |> Map.put("source_message_id", "   ")
+
+      stage(agent_id, blank_id, "T_BLANK", origin: blank_origin)
+
+      blank_opts = [
+        role: "router",
+        source_message_ids: [blank_id, worker_id],
+        requester_source_message_ids: [blank_id, worker_id]
+      ]
+
+      assert {:ok, %{error: false}} =
+               create_task(agent_id, %{"source_message_id" => blank_id}, blank_opts)
+
+      assert_received {:mixed_turn_task_create, blank_args}
+      assert blank_args["tool_context"]["acting"]["source_message_id"] == blank_id
+      assert [%{"source_message_id" => ^blank_id}] = blank_args["tool_context"]["trusted_origins"]
+    end
+
+    test "two distinct humans in requester_source_message_ids stay :unnamed and fail closed across person-bound tools while allowing explicit task.create and own_work",
+         %{agent_id: agent_id} do
+      use_task_provider()
+      with_env(:salix_agent, :schedules_mod, MultiRequesterSchedules)
+      with_env(:salix_agent, :task_request_adapter_mod, MultiRequesterTaskRequests)
+
+      id_a = "slack:C_A:1700000100.000100"
+      id_b = "slack:C_B:1700000200.000200"
+      origin_a = group_origin(agent_id, id_a, "T_A", "U_ALICE")
+      origin_b = group_origin(agent_id, id_b, "T_B", "U_BOB")
+      stage(agent_id, id_a, "T_A", origin: origin_a)
+      stage(agent_id, id_b, "T_B", origin: origin_b)
+
+      opts = [
+        role: "router",
+        source_message_ids: [id_a, id_b],
+        requester_source_message_ids: [id_a, id_b]
+      ]
+
+      for {tool, args} <- [
+            {"oauth.list_credentials", %{}},
+            {"calendar.list_items",
+             %{
+               "calendar_id" => "primary",
+               "range_start_ms" => 1_700_000_000_000,
+               "range_end_ms" => 1_700_086_400_000
+             }},
+            {"device.list", %{}},
+            {"schedule.create", %{"interval_minutes" => 60, "prompt" => "hi"}},
+            {"loop.create", %{"path" => "/watch.c"}}
+          ] do
+        assert {:ok, %{error: true, error_class: "acting_source_required", content: guidance}} =
+                 ExternalToolCall.execute(agent_id, @session, tool, args, opts),
+               "expected acting_source_required for #{tool}"
+
+        refute guidance =~ "call envelope",
+               "CMFT guidance must not mention call envelope: #{guidance}"
+
+        refute guidance =~ "call {tool, params, source_message_id}"
+      end
+
+      refute_received {:schedule_created, _, _}
+
+      # task_request.* sees :unnamed (origin nil) and fails closed.
+      assert {:ok, %{error: true}} =
+               ExternalToolCall.execute(agent_id, @session, "task_request.targets", %{}, opts)
+
+      assert_received {:task_request_targets, :unnamed, nil}
+
+      # Unnamed task.create fails closed and lists both signed people + own_work.
+      assert {:ok, %{error: true, error_class: "acting_source_required", content: task_guidance}} =
+               create_task(agent_id, %{}, opts)
+
+      assert task_guidance =~ id_a
+      assert task_guidance =~ id_b
+      assert task_guidance =~ "own_work: true"
+      refute task_guidance =~ "call envelope"
+      refute_received {:mixed_turn_task_create, _}
+
+      # Explicit source_message_id for human A succeeds and binds human A.
+      assert {:ok, %{error: false}} =
+               create_task(agent_id, %{"source_message_id" => id_a}, opts)
+
+      assert_received {:mixed_turn_task_create, args_a}
+      assert args_a["tool_context"]["acting"]["kind"] == "person"
+      assert args_a["tool_context"]["acting"]["source_message_id"] == id_a
+
+      # Explicit own_work: true succeeds and clears people.
+      assert {:ok, %{error: false}} = create_task(agent_id, %{"own_work" => true}, opts)
+      assert_received {:mixed_turn_task_create, own_args}
+      assert own_args["tool_context"]["acting"] == %{"kind" => "none"}
     end
   end
 end

@@ -138,6 +138,21 @@ test "legacy settings: own computers over the mesh kept as said, off only where 
   debug_assert(ls_pref_of(legacy_settings(ls_client(1, "\"computerMesh\": \"on\"", "\"computerMesh\": \"off\"")), "computerMesh") is None, "revision 1 off: on")
 }
 
+test "legacy settings: Live Control only overrides Skydive from revision 3" {
+  let key = "quickControlComputerEngine"
+  for rev in [2, 3] {
+    let src = ls_client(rev, "\"usageAnalyticsEnabled\": true", "\"usageAnalyticsEnabled\": true, \"quickControlComputerEngine\": \"live_control\"")
+    let live = legacy_settings(src)
+    debug_assert(live.valid, "valid Live Control settings")
+    if rev == 2 {
+      debug_assert(ls_pref_of(live, key) is None, "old default omitted")
+    } else {
+      debug_assert(ls_pref_of(live, key) == Some("live_control"), "later choice kept")
+    }
+    debug_assert(ls_pref_of(legacy_settings(src.replace("live_control", "skydive")), key) == Some("skydive"), "Skydive kept")
+  }
+}
+
 test "legacy settings: usage analytics said for every file the old app read, its default on where it has none" {
   debug_assert(ls_pref_of(legacy_settings(ls_client(2, "\"usageAnalyticsEnabled\": true,", "")), "usageAnalyticsEnabled") == Some("true"), "none: the default, on")
   debug_assert(ls_pref_of(legacy_settings(ls_client(2, "\"usageAnalyticsEnabled\": true", "\"usageAnalyticsEnabled\": false")), "usageAnalyticsEnabled") == Some("false"), "off kept")

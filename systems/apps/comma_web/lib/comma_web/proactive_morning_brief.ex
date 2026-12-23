@@ -1293,7 +1293,10 @@ defmodule CommaWeb.ProactiveMorningBrief do
          opts
        ) do
     use_llm? = Keyword.get(opts, :use_llm, true) == true
-    billing_blocked? = ProactiveCheck.billing_cooldown_active?(profile.id, now)
+
+    billing_blocked? =
+      ProactiveCheck.billing_cooldown_active?(profile.id, now) and
+        not ProactiveCheck.billing_recovered?(workspace)
 
     llm_result =
       if use_llm? and not billing_blocked? do
@@ -1311,7 +1314,8 @@ defmodule CommaWeb.ProactiveMorningBrief do
                 model,
                 messages,
                 @llm_max_tokens,
-                @llm_timeout_ms
+                @llm_timeout_ms,
+                "morning_brief"
               )
             else
               _ -> {:error, :model_unavailable}

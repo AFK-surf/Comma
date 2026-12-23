@@ -1458,5 +1458,204 @@ defmodule SalixVerifiedKernel.ProviderRequestTest do
       assert first_text =~ "UNTRUSTED_EVIDENCE"
       refute Enum.any?(body["messages"], &(&1["role"] == "system"))
     end
+
+    test "user message with runtime_trailing: true places Anthropic cache breakpoint on prior user message without leaking the flag" do
+      messages = [
+        %{role: "system", content: "Stable instructions"},
+        %{role: "user", content: "shared owner prefix"},
+        %{role: "user", runtime_trailing: true, content: "volatile candidate suffix"}
+      ]
+
+      anthropic =
+        SalixVerifiedKernel.Provider.body("anthropic", anthropic_cfg(), messages, [], "complete")
+        |> then(&call(:normalize, &1))
+
+      assert [
+               %{
+                 "type" => "text",
+                 "text" => "Stable instructions",
+                 "cache_control" => %{"type" => "ephemeral", "ttl" => "1h"}
+               }
+             ] = anthropic["system"]
+
+      assert [
+               %{
+                 "role" => "user",
+                 "content" => [
+                   %{
+                     "type" => "text",
+                     "text" => "shared owner prefix",
+                     "cache_control" => %{"type" => "ephemeral", "ttl" => "1h"}
+                   }
+                 ]
+               } = prefix_msg,
+               %{
+                 "role" => "user",
+                 "content" => "volatile candidate suffix"
+               } = suffix_msg
+             ] = anthropic["messages"]
+
+      refute Map.has_key?(prefix_msg, "runtime_trailing")
+      refute Map.has_key?(suffix_msg, "runtime_trailing")
+      refute JSON.encode!(suffix_msg) =~ "cache_control"
+      refute JSON.encode!(anthropic) =~ "runtime_trailing"
+
+      # prompt_caching: false emits zero cache_control markers.
+      uncached_cfg = Map.put(anthropic_cfg(), :prompt_caching, false)
+
+      uncached =
+        SalixVerifiedKernel.Provider.body("anthropic", uncached_cfg, messages, [], "complete")
+        |> then(&call(:normalize, &1))
+
+      refute JSON.encode!(uncached) =~ "cache_control"
+      refute JSON.encode!(uncached) =~ "runtime_trailing"
+
+      # Chat and Responses protocols never leak runtime_trailing.
+      chat_cfg =
+        SalixVerifiedKernel.Provider.call(:config, {%{"model" => "deepseek-chat"}, "", ""})
+
+      chat =
+        SalixVerifiedKernel.Provider.body("chat", chat_cfg, messages, [], "complete")
+        |> then(&call(:normalize, &1))
+
+      assert [
+               %{"role" => "system", "content" => "Stable instructions"},
+               %{"role" => "user", "content" => "shared owner prefix"},
+               %{"role" => "user", "content" => "volatile candidate suffix"}
+             ] = chat["messages"]
+
+      refute JSON.encode!(chat) =~ "runtime_trailing"
+
+      responses_cfg = SalixVerifiedKernel.Provider.call(:config, {%{"model" => "gpt-5"}, "", ""})
+
+      responses =
+        SalixVerifiedKernel.Provider.body("responses", responses_cfg, messages, [], "complete")
+        |> then(&call(:normalize, &1))
+
+      assert responses["instructions"] == "Stable instructions"
+
+      assert [
+               %{"role" => "user", "content" => "shared owner prefix"},
+               %{"role" => "user", "content" => "volatile candidate suffix"}
+             ] = responses["input"]
+
+      refute JSON.encode!(responses) =~ "runtime_trailing"
+    end
+
+    test "single user message with runtime_trailing: true does not crash and gets no cache_control" do
+      messages = [
+        %{role: "system", content: "Stable instructions"},
+        %{role: "user", runtime_trailing: true, content: "only volatile suffix"}
+      ]
+
+      anthropic =
+        SalixVerifiedKernel.Provider.body("anthropic", anthropic_cfg(), messages, [], "complete")
+        |> then(&call(:normalize, &1))
+
+      assert [
+               %{
+                 "type" => "text",
+                 "text" => "Stable instructions",
+                 "cache_control" => %{"type" => "ephemeral", "ttl" => "1h"}
+               }
+             ] = anthropic["system"]
+
+      assert [%{"role" => "user", "content" => "only volatile suffix"} = only_msg] =
+               anthropic["messages"]
+
+      refute Map.has_key?(only_msg, "runtime_trailing")
+      refute JSON.encode!(only_msg) =~ "cache_control"
+    end
+
+    test "site_anthropic marks only the requested prefix message with 5m ephemeral cache_control" do
+      base_cfg = %{
+        model: "claude-sonnet-5-5",
+        base_url: "https://api.anthropic.com",
+        api_key: "test-key",
+        max_tokens: 128,
+        prompt_caching: true
+      }
+
+      str_msgs = [
+        %{"role" => "user", "content" => "shared"},
+        %{"role" => "user", "content" => "step"}
+      ]
+
+      {_url, unmarked, _headers} =
+        SalixVerifiedKernel.Provider.site_anthropic(base_cfg, str_msgs, "sys", "", "", "complete")
+
+      assert unmarked["messages"] == str_msgs
+
+      {_url, marked, _headers} =
+        SalixVerifiedKernel.Provider.site_anthropic(
+          Map.put(base_cfg, :site_cache_prefix_messages, 1),
+          str_msgs,
+          "sys",
+          "",
+          "",
+          "complete"
+        )
+
+      assert marked["messages"] == [
+               %{
+                 "role" => "user",
+                 "content" => [
+                   %{
+                     "type" => "text",
+                     "text" => "shared",
+                     "cache_control" => %{"type" => "ephemeral"}
+                   }
+                 ]
+               },
+               %{"role" => "user", "content" => "step"}
+             ]
+
+      list_msgs = [
+        %{
+          "role" => "user",
+          "content" => [%{"type" => "text", "text" => "a"}, %{"type" => "text", "text" => "b"}]
+        }
+      ]
+
+      {_url, list_marked, _headers} =
+        SalixVerifiedKernel.Provider.site_anthropic(
+          Map.put(base_cfg, :site_cache_prefix_messages, 1),
+          list_msgs,
+          nil,
+          "",
+          "",
+          "complete"
+        )
+
+      assert list_marked["messages"] == [
+               %{
+                 "role" => "user",
+                 "content" => [
+                   %{"type" => "text", "text" => "a"},
+                   %{"type" => "text", "text" => "b", "cache_control" => %{"type" => "ephemeral"}}
+                 ]
+               }
+             ]
+
+      # Empty string, empty list, out-of-bounds, and prompt_caching: false stay untouched.
+      for {cfg_extra, msgs} <- [
+            {%{site_cache_prefix_messages: 1}, [%{"role" => "user", "content" => ""}]},
+            {%{site_cache_prefix_messages: 1}, [%{"role" => "user", "content" => []}]},
+            {%{site_cache_prefix_messages: 3}, str_msgs},
+            {%{site_cache_prefix_messages: 1, prompt_caching: false}, str_msgs}
+          ] do
+        {_url, body, _headers} =
+          SalixVerifiedKernel.Provider.site_anthropic(
+            Map.merge(base_cfg, cfg_extra),
+            msgs,
+            "sys",
+            "",
+            "",
+            "complete"
+          )
+
+        assert body["messages"] == msgs
+      end
+    end
   end
 end

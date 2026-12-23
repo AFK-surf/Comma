@@ -1329,6 +1329,13 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         // (the host cannot listen: the button stands down and says why)
         VoiceState::VoiceUnavailable(why) => {
           ui.voice.set(VoiceState::VoiceIdle)
+          // VoiceIdle alone would tell the bridge that capture ended successfully.
+          let before = self.more.dictation.untracked()
+          let (next, _) = dictation_step(before, DictationEvent::Error(why))
+          if next != before {
+            self.more.dictation.set(next)
+            return none
+          }
           self.say("Voice input isn't available", detail=why, tone=NoticeTone::NoticeFailed, title_zh="无法使用语音输入")
         }
         _ => ui.voice.set(v)

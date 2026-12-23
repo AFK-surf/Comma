@@ -787,4 +787,120 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
     refute Map.has_key?(waiting_entry["reply_target"], "source")
     refute Map.has_key?(waiting_entry["reply_target"], "participant")
   end
+
+  test "TerminalReply refusal guides direct send when no person is waiting (after handoff or empty targets)" do
+    empty_state =
+      InternalSession.open(%State{agent_id: "agent", session_id: "session", next_message_id: 1})
+      |> InternalSession.export()
+
+    handed_state =
+      state("internal", %{})
+      |> InternalSession.open()
+      |> InternalSession.apply_events([
+        %{
+          "type" => "provider_reply_obligation_resolved",
+          "handed_off" => true,
+          "outcome" => "handed_off"
+        }
+      ])
+      |> InternalSession.export()
+
+    handed_ctx = Map.put(context(handed_state), :terminal_decision_outcome, "done")
+    assert handed_ctx.terminal_reply_context == nil
+
+    reply = %{
+      id: "reply",
+      name: "im_api.internal.send_message",
+      args: %{
+        "connect_id" => "internal",
+        "conversation_id" => "cnv1_home",
+        "content" => [%{"type" => "text", "text" => "created 12 tasks"}]
+      }
+    }
+
+    contexts = [
+      handed_ctx,
+      empty_state
+      |> context()
+      |> Map.put(:terminal_reply_context, nil)
+      |> Map.put(:terminal_decision_outcome, "done"),
+      empty_state
+      |> context()
+      |> Map.put(:terminal_reply_context, %{
+        "kind" => "ledger",
+        "targets" => [],
+        "telegram" => [],
+        "eligible" => false
+      })
+      |> Map.put(:terminal_decision_outcome, "done")
+    ]
+
+    for ctx <- contexts do
+      assert {:error, reason} = TerminalReply.authorize(reply, ctx)
+      assert reason =~ "No person is waiting for a reply in this activation"
+      assert reason =~ "end_turn"
+      assert reason =~ "call"
+      assert byte_size(reason) <= 450
+
+      base = %{id: "reply", role: "tool", name: "im_api.internal.send_message", content: ""}
+
+      clean_guidance =
+        InternalSession.presentation_policy(:terminal_guidance, {base, reason, :clean})
+
+      assert clean_guidance[:diagnostic_visibility] == "user_reportable"
+      assert clean_guidance[:public_summary] == reason
+
+      repair_guidance =
+        InternalSession.presentation_policy(
+          :terminal_guidance,
+          {base, reason, {:repair_required, 0}}
+        )
+
+      assert repair_guidance[:diagnostic_visibility] == "model_only"
+      assert repair_guidance[:public_summary] == nil
+
+      [sanitized] =
+        SalixAgent.VisibleReplyPolicy.sanitize_context([
+          SalixAgent.VisibleReplyPolicy.label_result(clean_guidance)
+        ])
+
+      assert Jason.decode!(sanitized[:content]) == %{
+               "status" => "error",
+               "public_summary" => reason
+             }
+    end
+
+    # Legacy scopes, scopes with pending Telegram obligations, and malformed targets
+    # keep the waiting-person refusal instead of claiming no person is waiting.
+    for scope <- [
+          %{
+            "kind" => "telegram",
+            "connect_id" => "c",
+            "chat_id" => "1",
+            "eligible" => true
+          },
+          %{
+            "kind" => "ledger",
+            "targets" => [],
+            "telegram" => [%{"obligation_key" => "k"}],
+            "eligible" => true
+          },
+          %{
+            "kind" => "ledger",
+            "targets" => "bad",
+            "eligible" => false
+          }
+        ] do
+      scope_ctx =
+        empty_state
+        |> context()
+        |> Map.put(:terminal_reply_context, scope)
+        |> Map.put(:terminal_decision_outcome, "done")
+
+      assert {:error, kept_reason} = TerminalReply.authorize(reply, scope_ctx)
+
+      assert kept_reason ==
+               "A terminal decision reply must go to a person waiting in this activation."
+    end
+  end
 end

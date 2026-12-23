@@ -3,10 +3,11 @@
 // (`clients/packages/core/src/hosts/mobile-mesh.ts` says each), and a station reached on it over `comma/mesh/1`
 // (`clients/packages/mesh/src/client.ts`: the control stream's `hello`, then a stream for each request).
 //
-// The library is loaded where the app carries it (`mesh_load`); without it the mesh is unavailable, and said so. The
-// mesh answers on its own threads; `MeshCaller` takes the answers on the thread that asks, so it belongs to one
-// thread: the worker that reaches stations. It keeps only the operations it still waits for: an answer to one it gave
-// up or forgot is dropped as it comes, and one aborted never comes.
+// The library is loaded where the app carries it (`mesh_load`); without it the mesh is unavailable, and said so. In its
+// place the mesh in Pion (src/driver.pion) does the same operations where the environment's COMMA_MESH_BACKEND is
+// `pion`; `native`, or none, is the library. The mesh answers on its own threads; `MeshCaller` takes the answers on the
+// thread that asks, so it belongs to one thread: the worker that reaches stations. It keeps only the operations it still
+// waits for: an answer to one it gave up or forgot is dropped as it comes, and one aborted never comes.
 
 import "json"
 
@@ -31,29 +32,42 @@ pub fn mesh_library_name(os : String) -> String {
   }
 }
 
+/// Which mesh runs, or ran last: 0 the library's, 1 the one in Pion.
+let backend : AtomicInt = AtomicInt::new(0)
+
+fn in_pion() -> Bool {
+  backend.load() == 1
+}
+
 ///|
-/// Loads the library at `path` and starts the mesh: false when there is no such library, or it is not the mesh's.
+/// Loads the library at `path` and starts the mesh: false when there is no such library, or it is not the mesh's. The
+/// mesh in Pion asks for no library.
 pub fn mesh_load(path : String) -> Bool {
+  if asks_pion(asked_backend()) {
+    backend.store(1)
+    return pion_mesh_open()
+  }
   if path == "" {
     return false
   }
   if comma_mesh_load(path.as_cstr()) == 0 {
     return false
   }
+  backend.store(0)
   comma_mesh_open() != 0
 }
 
 ///|
 /// Stops the mesh: every endpoint, connection and stream goes, and what was under way is never answered.
 pub fn mesh_close() -> Unit {
-  comma_mesh_close()
+  if in_pion() { pion_mesh_close() } else { comma_mesh_close() }
 }
 
 ///|
 /// Ends the wait of the thread taking the mesh's answers (`MeshCaller::next_or_woken`), or its next one if it is not
 /// waiting yet: that thread has other work. Any thread may call it.
 pub fn mesh_wake() -> Unit {
-  comma_mesh_wake()
+  if in_pion() { the_gate.wake() } else { comma_mesh_wake() }
 }
 
 ///|
@@ -63,6 +77,21 @@ pub struct MeshAnswer {
   pub json : json::Json
   pub error : String
   pub bytes : Option[Bytes]
+}
+
+/// The mesh's next answer, waited for up to `timeout_ms` as `comma_mesh_next` waits.
+fn next_answer(timeout_ms : Int) -> Option[MeshAnswer] {
+  if in_pion() {
+    let said = the_gate.next(timeout_ms)?
+    let mut bytes : Option[Bytes] = None
+    match said.bytes {
+      Some(cell) => cell.with_lock(fn(a : Array[Bytes]) -> Unit { bytes = a.pop() })
+      None => ()
+    }
+    return Some(MeshAnswer::{ id: said.id, json: json::parse(said.json).unwrap_or(json::Json::Null), error: said.error, bytes })
+  }
+  let p = comma_mesh_next(timeout_ms)
+  if ptr_is_null(p) { None } else { Some(take_answer(p)) }
 }
 
 fn take_answer(p : Ptr) -> MeshAnswer {
@@ -115,6 +144,13 @@ pub fn MeshCaller::start(self : MeshCaller, op : String, args : json::Json, byte
     Ok(s) => s
     Err(_) => "{}"
   }
+  if in_pion() {
+    pion_mesh_post(Ask::Run(id, op, text, match bytes {
+      Some(b) => Some(Mutex::new([b]))
+      None => None
+    }))
+    return id
+  }
   let raw = text.to_bytes()
   match bytes {
     Some(b) => comma_mesh_send(id, op.as_cstr(), bytes_data_ptr(raw), raw.length().to_int64(), bytes_data_ptr(b), b.length().to_int64(), 1)
@@ -134,7 +170,7 @@ pub fn MeshCaller::forget(self : MeshCaller, id : Int64) -> Unit {
 ///|
 /// Gives operation `id` up: the mesh stops it, and an answer already on its way is dropped.
 pub fn MeshCaller::cancel(self : MeshCaller, id : Int64) -> Unit {
-  comma_mesh_cancel(id)
+  if in_pion() { pion_mesh_post(Ask::Cancel(id)) } else { comma_mesh_cancel(id) }
   self.forget(id)
 }
 
@@ -158,11 +194,10 @@ pub fn MeshCaller::next_for(self : MeshCaller, want : (Int64) -> Bool, timeout_m
     if left <= 0 {
       return None
     }
-    let p = comma_mesh_next(if left > 100 { 100 } else { left })
-    if ptr_is_null(p) {
-      continue
+    let a = match next_answer(if left > 100 { 100 } else { left }) {
+      Some(a) => a
+      None => continue
     }
-    let a = take_answer(p)
     if !(self.pending.get(a.id) is Some(_)) {
       continue
     }
@@ -199,11 +234,10 @@ pub fn MeshCaller::next_or_woken(self : MeshCaller, want : (Int64) -> Bool, time
       let l = timeout_ms - ((clock_monotonic_us() - t0) / 1000L).to_int()
       if l < 0 { 0 } else { l }
     }
-    let p = comma_mesh_next(left)
-    if ptr_is_null(p) {
-      return None
+    let a = match next_answer(left) {
+      Some(a) => a
+      None => return None
     }
-    let a = take_answer(p)
     if self.pending.get(a.id) is Some(_) {
       self.pending.remove(a.id)
       if want(a.id) {

@@ -20,3 +20,67 @@ test "ASC handoff keeps the existing draft, never sends" {
   let fx = m.dispatch(AppAction::Sidebar(SidebarAct::AscDraft("issue")))
   debug_assert(m.draft_for("home") == "before\n\nissue" && fx.length() == 1 && fx[0] == Effect::More(MoreCmd::SetDraft("home", "before\n\nissue")), "only draft")
 }
+
+test "ASC action_seq emits workspace success toast once, replays never duplicate, consecutive successes both fire" {
+  let m = AppModel::new()
+  let base = comma_protocol::asc_empty("w")
+  let qlen = fn() { signals::untracked(fn() { m.ui.notice_queue.get() }).length() }
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(base)))
+  debug_assert(qlen() == 0, "initial empty")
+  let ok1 = comma_protocol::AscSnapshot::{ ..base, view: "aso", action_done: "xc-started", action_seq: 1 }
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(ok1)))
+  debug_assert(qlen() == 1, "first success toast")
+  let n1 = signals::untracked(fn() { m.ui.notice.get() })
+  debug_assert(match n1 { Some(n) => n.said == "asc_xc_started" && n.tone == NoticeTone::NoticeDone; None => false }, "success payload")
+  // Same action_seq after switching view / re-mounting panel must not replay.
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..ok1, view: "xcode-cloud" })))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(ok1)))
+  debug_assert(qlen() == 1, "replayed seq ignored")
+  // Second consecutive same-named success bumps action_seq -> fires again.
+  let ok2 = comma_protocol::AscSnapshot::{ ..ok1, action_seq: 2 }
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(ok2)))
+  debug_assert(qlen() == 2, "second success toast fired")
+}
+
+test "ASC action_seq emits failure toast once and survives rapid tab switch" {
+  let m = AppModel::new()
+  let base = comma_protocol::asc_empty("w")
+  let qlen = fn() { signals::untracked(fn() { m.ui.notice_queue.get() }).length() }
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..base, view: "app-clips", acting: "clip-edit" })))
+  let failed = comma_protocol::AscSnapshot::{ ..base, view: "aso", acting: "", failed_action: "clip-edit", action_seq: 1 }
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(failed)))
+  debug_assert(qlen() == 1, "failure toast after switch")
+  let n = signals::untracked(fn() { m.ui.notice.get() })
+  debug_assert(match n { Some(x) => x.said == "asc_action_reverted" && x.tone == NoticeTone::NoticeFailed; None => false }, "failure payload")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..failed, view: "app-clips" })))
+  debug_assert(qlen() == 1, "replayed failure seq ignored")
+}
+
+test "ASC review action_seq toasts emit once per seq across all four actions and failures" {
+  let m = AppModel::new()
+  let base = comma_protocol::asc_empty("w")
+  let qlen = fn() { signals::untracked(fn() { m.ui.notice_queue.get() }).length() }
+  let cases = [
+    ("review-submitted", "asc_review_submitted_done"),
+    ("review-withdrawn", "asc_review_withdrawn_done"),
+    ("review-removed", "asc_review_removed_done"),
+    ("review-saved", "asc_review_info_saved"),
+  ]
+  for i, pair in cases {
+    let seq = i + 1
+    let snap = comma_protocol::AscSnapshot::{ ..base, view: "aso", action_done: pair.0, action_seq: seq }
+    let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(snap)))
+    debug_assert(qlen() == seq, "toast emitted for " + pair.0)
+    let cur = signals::untracked(fn() { m.ui.notice.get() })
+    if seq == 1 {
+      debug_assert(match cur { Some(n) => n.said == pair.1 && n.tone == NoticeTone::NoticeDone; None => false }, "first payload")
+    }
+    let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..snap, view: "app-review" })))
+    debug_assert(qlen() == seq, "replay ignored for " + pair.0)
+  }
+  let fail = comma_protocol::AscSnapshot::{ ..base, view: "aso", failed_action: "review-act", action_seq: 5 }
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(fail)))
+  debug_assert(qlen() == 5, "failure toast emitted across tab switch")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..fail, view: "app-review" })))
+  debug_assert(qlen() == 5, "failure replay ignored")
+}

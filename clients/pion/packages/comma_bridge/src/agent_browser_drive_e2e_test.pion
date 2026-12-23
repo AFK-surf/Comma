@@ -130,7 +130,7 @@ test "agent browser independent app instances receive distinct server-admissible
   }
 }
 
-test "agent browser open view supplies unique server-admissible viewer id" {
+test "agent browser open view reuses stable viewer id per session and uses distinct ids across sessions" {
   let r = signed_in()
   r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1"))
   let v1 = match r.app.host.core.browser_view() {
@@ -143,10 +143,16 @@ test "agent browser open view supplies unique server-admissible viewer id" {
     Some(v) => v.viewer
     None => ""
   }
-  debug_assert(v2.length() >= 16 && v2.length() <= 64 && v2 != v1, "second open generates distinct viewer id")
+  debug_assert(v2 == v1, "reopening same session reuses stable viewer id to avoid 409 lease lockout")
+  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_2"))
+  let v3 = match r.app.host.core.browser_view() {
+    Some(v) => v.viewer
+    None => ""
+  }
+  debug_assert(v3.length() >= 16 && v3.length() <= 64 && v3 != v1, "distinct session generates distinct viewer id")
 }
 
-fn ab_projected_frame(data : String) -> comma_app_state::AgentBrowserState {
+fn ab_projected_frame(data : String) -> comma_app_state::AgentBrowserFrame {
   let r = signed_in()
   let h = r.app.host
   let path = "/v1/comma/workspaces/ws_demo/browsers/ag_1/s_1"
@@ -158,8 +164,9 @@ fn ab_projected_frame(data : String) -> comma_app_state::AgentBrowserState {
   debug_assert(h.stream_push(stream, "data: {\"browser\":" + binding + "},\"can_control\":false,\"frame\":{\"data\":\"" + data + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":16,\"deviceHeight\":16}}}\n\n"), "frame delivered")
   r.b.sync()
   let state = r.b.model.agent_browser.get()
-  debug_assert(state.has_frame && state.frame_seq == 1 && state.frame_data == data, "frame pixels projected")
-  state
+  let frame = r.b.model.agent_browser_frame.get()
+  debug_assert(state.has_frame && frame.seq == 1 && frame.data == data, "frame pixels projected")
+  frame
 }
 
 test "agent browser distinct JPEG frames project to distinct panel states" {

@@ -466,6 +466,42 @@ defmodule Salix.Bindings.MeetingMemoryTest do
     assert {:ok, []} = TriageProductRuntime.list_active_context(ctx.project_id)
   end
 
+  test "logs warning without crashing on transient scope unavailability and retries cleanly in the same ReadScope",
+       ctx do
+    SystemsRuntime.put_env(:salix_web, :meeting_memory_test_scope, {:error, :unavailable})
+
+    state = slack_state(ctx, "mtg_unavail", "C_PUBLIC", %{"left_at" => DateTime.to_unix(@now)})
+
+    SalixStore.ReadScope.run(fn ->
+      log =
+        capture_log(fn ->
+          assert :ok = MeetingMemory.project(state)
+        end)
+
+      assert log =~ "[meeting_memory] mtg_unavail knowledge scope temporarily unavailable"
+      assert {:ok, content} = AgentWorkspace.read(ctx.agent_id, "/memory/meetings/mtg_unavail.md")
+      assert content =~ "Keep retries bounded"
+      assert {:ok, []} = TriageProductRuntime.list_active_context(ctx.project_id)
+
+      # Once storage recovers inside the same ReadScope, replay projects decisions cleanly.
+      SystemsRuntime.put_env(
+        :salix_web,
+        :meeting_memory_test_scope,
+        {:ok, %{project_id: ctx.project_id, agent_id: "bft_agent_1"}}
+      )
+
+      assert :ok = MeetingMemory.project(state)
+
+      assert {:ok, [entry]} =
+               TriageProductRuntime.list_active_context(ctx.project_id,
+                 kinds: ["decision"],
+                 knowledge_scopes: ["project"]
+               )
+
+      assert entry.payload["subject"] == "Policy"
+    end)
+  end
+
   defp slack_state(ctx, mid, channel_id, overrides) do
     Map.merge(
       %{

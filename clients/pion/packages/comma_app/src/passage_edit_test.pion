@@ -1,0 +1,112 @@
+// Real editor selection, popup focus and the actual composer send path.
+test "document passage: keyboard, IME, cancellation, empty note and conversation scope" {
+  let (m, _, id) = cd_model()
+  let file = comma_app_state::ChatFile::{ message: "m-2", index: 1, kind: "file", name: "plan.md", mime: "text/markdown", size: 40L, local: false, path: "", hosted: false }
+  let sent = signals::ref_new("")
+  let composer = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(v : view::View) -> Unit {
+      let _ = v.fill()
+      chat_document_view(v, layer, m, id, file, "# Launch\n\nShip **today**.\n")
+    })
+    let _ = compact_composer(root, composer, fn(s : String) { sent.v = s }, model=m, thread="t-doc")
+  }, w=640.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let asking = fn() { t.query(view::Role::Group, label=msg("file_preview_document_edit")) is Some(_) }
+  dft_pick(t, 1, 5, 14)
+  dft_press(t, "file_preview_document_edit_ask")
+  debug_assert(asking(), "Ask opens the question")
+  t.ime_state("ni", 2, 2, ca=0, cb=2)
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(asking() && m.passages_for("t-doc").length() == 0, "Enter belongs to the IME")
+  t.ime_finish()
+  t.key(ui::key_escape)
+  t.run_for(150.0)
+  debug_assert(!asking() && m.passages_for("t-doc").length() == 0, "cancel")
+  dft_pick(t, 1, 5, 14)
+  t.key(1108, mods=ui::mod_cmd)
+  t.run_for(200.0)
+  debug_assert(asking(), "shortcut")
+  t.type_text("Use")
+  t.key(ui::key_enter, mods=ui::mod_shift_key)
+  t.type_text("Friday")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  let first = m.passages_for("t-doc")
+  debug_assert(first.length() == 1 && first[0].quote == "today" && first[0].before == "LaunchShip " && first[0].after == "." && first[0].heading == "Launch", "rendered context")
+  debug_assert(m.passages_for("home").length() == 0 && staged_files(m, "t-doc")[0].name == "Use\nFriday", "only this composer")
+  dft_pick(t, 1, 0, 4)
+  dft_press(t, "file_preview_document_edit_ask")
+  t.key(1108, mods=ui::mod_ctrl)
+  t.run_for(300.0)
+  debug_assert(staged_files(m, "t-doc").length() == 2 && staged_files(m, "t-doc")[1].name == "Ship", "empty note uses quote")
+  composer.focus()
+  t.type_text("Please")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(sent.v.starts_with("Please\n\n1. Use\nFriday\n2. “Ship”\n\n<user-reminder>\n<document_selection_context>\nSelection 1 of 2") && sent.v.contains("Selection 2 of 2") && sent.v.contains("Under the heading: Launch"), "wire: " + sent.v)
+  debug_assert(m.passages_for("t-doc").length() == 0, "consumed once")
+  t.dispose()
+  doc_editing_close("chat-doc:" + comma_app_state::doc_edit_key("t-doc", id, file.name))
+}
+
+fn passage_page(m : comma_app_state::AppModel, md : String) -> ui::Tester {
+  let file = comma_app_state::ChatFile::{ message: "sample", index: 0, kind: "file", name: "example.md", mime: "text/markdown", size: 64L, local: false, path: "", hosted: false }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    chat_document_view(root, layer, m, "att:sample:0", file, md)
+  }, w=640.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t
+}
+
+test "document passage: a Drive preview stays read-only and cannot stage into Home" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let t = passage_page(m, "Read this preview.")
+  debug_assert(t.find("Read this preview.") is Some(_) && t.all(view::Role::TextField).length() == 0, "only rendered Markdown")
+  t.drag(20.0, 22.0, 120.0, 22.0)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_edit_ask")) is None, "no Ask action")
+  t.key(1108, mods=ui::mod_cmd)
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_edit")) is None && m.passages_for("home").length() == 0, "no implicit Home draft")
+  t.dispose()
+}
+
+test "document passage: a code selection keeps its literal delimiters and UTF-16 mark" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let w = "🚀 **a** + `b`"
+  let t = passage_page(m, "# Demo\n\n```\n" + w + "\n```\n")
+  dft_pick(t, 1, 3, 14)
+  t.key(1108, mods=ui::mod_cmd)
+  t.run_for(200.0)
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  let ps = m.passages_for("home")
+  debug_assert(ps.length() == 1 && ps[0].quote == "**a** + `b`" && ps[0].start == 7, "literal code after heading and emoji")
+  let id = "chat-doc:" + comma_app_state::doc_edit_key("home", "att:sample:0", "example.md")
+  let e = match doc_editing(id) { Some(editor) => editor; None => abort("missing editor") }
+  let sets = page_field_sets(e, 1, -1, w, true)
+  debug_assert(sets.length() == 1 && sets[0].from == 3 && sets[0].to == 14 && sets[0].ground != 0L && sets[0].style == ui::words_set_underline, "literal range marked without inline styles")
+  debug_assert(page_field_sets(e, 1, -1, w.replace("a", "z"), true).length() == 0, "stale quote gets no mark")
+  t.dispose()
+  doc_editing_close(id)
+}
+
+test "document passage: code and raw source offer Ask without inline formatting" {
+  for md in ["```\nexample\n```\n", "<details>example</details>\n"] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+    let t = passage_page(m, md)
+    dft_pick(t, 0, 0, 4)
+    debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_format_bold")) is None, "literal text has no marks")
+    dft_press(t, "file_preview_document_edit_ask")
+    debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_edit")) is Some(_), "Ask opens for " + md)
+    t.dispose()
+    doc_editing_close("chat-doc:" + comma_app_state::doc_edit_key("home", "att:sample:0", "example.md"))
+  }
+}

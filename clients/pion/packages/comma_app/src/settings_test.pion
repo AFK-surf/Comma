@@ -163,13 +163,10 @@ test "Settings: Task labels list the host's labels with their filter; New label 
   debug_assert(sent(fx, comma_app_state::SettingsCmd::DeleteLabel("lb1")), "deleted")
   t.tap_text(msg("settings_labels_new"))
   t.run_for(600.0)
-  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NewLabel, "its dialog")
-  t.tap_text(msg("settings_labels_name_placeholder"))
-  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_custom_color")) is Some(_), "custom color opens the area")
   t.type_text("Ops")
-  t.tap_text(msg("settings_profile_save"))
+  t.key(ui::key_enter)
   t.run_for(600.0)
-  debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateLabel("Ops", "#3B82F6", "")), "created")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateLabel("Ops", "gray", "")), "created")
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "closed")
   t.dispose()
 }
@@ -1288,21 +1285,23 @@ test "P-336 Escape cannot dismiss a pending clear and reopening keeps the worksp
   t.dispose()
 }
 
-test "Label color: dragging outside clamps the area and hue, and Save uses the displayed hex" {
+test "Label color: dragging outside clamps the area and hue, and Enter uses the displayed hex" {
   let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([]), label_colors: ["blue", "pink"] })
   t.tap_text(msg("settings_labels_new"))
   t.run_for(400.0)
-  t.tap_text(msg("settings_labels_name_placeholder"))
   t.type_text("Review")
-  t.click(view::Role::Button, label=msg("settings_labels_color") + " pink")
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.click(view::Role::Radio, label=msg("settings_labels_color") + " pink")
   let title = msg("settings_labels_custom_color")
-  t.click(view::Role::Button, label=title)
+  t.click(view::Role::Radio, label=title)
   t.run_for(400.0)
   let hex = fn() { t.get(view::Role::TextField, label=msg("settings_labels_hex")).value }
-  debug_assert(hex() == hex_of(label_dot_color("pink")), "preset to hex " + hex())
+  debug_assert(hex() == "#6172f3", "preset to hex " + hex())
   t.click(view::Role::TextField, label=msg("settings_labels_hex"))
   t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
   t.type_text("#008000")
+  t.key(ui::key_enter)
   t.run_for(200.0)
   let a = t.get(view::Role::Region, label=title).rect
   t.drag(a.0 + a.2 / 2.0, a.1 + a.3 / 2.0, a.0 + a.2 + 8.0, a.1 - 8.0, steps=5)
@@ -1316,7 +1315,10 @@ test "Label color: dragging outside clamps the area and hue, and Save uses the d
   debug_assert(hex() != "#ff0000", "keyboard hue step")
   t.key(ui::key_code_left)
   t.run_for(100.0)
-  t.tap_text(msg("settings_profile_save"))
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_name_placeholder"))
+  t.key(ui::key_enter)
   t.run_for(400.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateLabel("Review", "#ff0000", "")), "committed")
   t.dispose()
@@ -1328,4 +1330,705 @@ test "Labels: saturation and brightness keep the right red endpoint" {
   debug_assert(c.h == 360.0 && c.s == 0.6 && c.v == 0.7, "SV keeps hue at 360")
   let edge = label_point(c, false, 1.2, 1.1)
   debug_assert(edge.h == 360.0 && edge.s == 1.0 && edge.v == 0.0, "clamped at black")
+}
+
+fn label_fixture() -> comma_app_state::LabelRow {
+  comma_app_state::LabelRow::{ id: "work", name: "Launch", color: "blue", description: "Release planning", created_ms: 0L, task_count: Some(1) }
+}
+
+test "Labels: edit in place, cancel with Escape, rename via the menu and clear a description on blur" {
+  let l = label_fixture()
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([l]) })
+  let title = msg("settings_labels_rename")
+  let before = wf_words(t, l.name)
+  let row = t.get(view::Role::Button, label=msg("settings_labels_actions")).rect
+  t.tap_text(l.name)
+  t.run_for(300.0)
+  let input = t.get(view::Role::TextField, label=title).rect
+  debug_assert(t.query(view::Role::TextField, label=title) is Some(_), "inline editor")
+  debug_assert((input.0 - before.0).abs() <= 1.0 && (input.1 - before.1).abs() <= 1.0, "ink stays in place: \{wf_r(before)} -> \{wf_r(input)}")
+  debug_assert(t.get(view::Role::Button, label=msg("settings_labels_actions")).rect == row, "no reflow")
+  let n = fx.length()
+  t.type_text(" discarded")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(fx.length() == n && shows(t, l.name), "Escape keeps the original")
+  t.click(view::Role::Button, label=msg("settings_labels_actions"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=title)
+  t.run_for(300.0)
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("  Ship  ")
+  t.key(ui::key_enter)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel(l.id, "Ship", l.color, l.description)), "trimmed name")
+  t.tap_text(l.description)
+  t.run_for(200.0)
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text(" ")
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel(l.id, l.name, l.color, "")), "clear description")
+  t.dispose()
+}
+
+test "Labels: preset commits immediately and a custom drag sends just one update on release" {
+  let l = label_fixture()
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([l]) })
+  let title = msg("settings_labels_color")
+  let dot = t.get(view::Role::Button, label=title).rect
+  t.click(view::Role::Button, label=title)
+  t.run_for(300.0)
+  let panel = t.get(view::Role::Dialog, label=title).rect
+  debug_assert((dot.0 - panel.0).abs() <= 1.0 && panel.1 >= dot.1 + dot.3, "bottom start")
+  t.click(view::Role::Radio, label=title + " pink")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel(l.id, l.name, "pink", l.description)), "preset sent")
+  let custom = msg("settings_labels_custom_color")
+  t.click(view::Role::Radio, label=custom)
+  t.run_for(300.0)
+  let a = t.get(view::Role::Region, label=custom).rect
+  let n = fx.length()
+  t.hold_drag(a.0 + a.2 / 2.0, a.1 + a.3 / 2.0, a.0, a.1, steps=6)
+  debug_assert(fx.length() == n, "preview only")
+  t.release(a.0, a.1)
+  t.run_for(100.0)
+  debug_assert(fx.length() == n + 1 && sent(fx, comma_app_state::SettingsCmd::UpdateLabel(l.id, l.name, "#ffffff", l.description)), "one update")
+  t.dispose()
+}
+
+test "Labels: draft spans fields, stays after failure, retires on success and cancels on Escape" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([]) }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
+  let add = msg("settings_labels_new")
+  let name = msg("settings_labels_name_placeholder")
+  let desc = msg("settings_labels_description_placeholder")
+  debug_assert(!shows(t, msg("settings_labels_column_name")), "empty catalog")
+  t.tap_text(add)
+  t.run_for(300.0)
+  t.type_text("Cancel")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_labels_none")), "draft cancelled")
+  t.tap_text(add)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_labels_column_name")), "draft brings header")
+  t.type_text("  Launch  ")
+  t.click(view::Role::TextField, label=desc)
+  t.type_text("Release planning")
+  debug_assert(!sent(fx, comma_app_state::SettingsCmd::CreateLabel("Launch", "gray", "")), "still editing")
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(200.0)
+  let create = comma_app_state::SettingsCmd::CreateLabel("Launch", "gray", "Release planning")
+  debug_assert(sent(fx, create), "blur commits")
+  let load = fn(next : comma_app_state::SettingsFeed) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(next)))
+    t.run_for(200.0)
+  }
+  load(comma_app_state::SettingsFeed::{ ..feed, busy: ["label:new"] })
+  load(comma_app_state::SettingsFeed::{ ..feed, failed: Some(("label:new", "failed")) })
+  debug_assert(t.get(view::Role::TextField, label=name).value.trim() == "Launch" && t.get(view::Role::TextField, label=desc).value == "Release planning", "kept both fields")
+  fx.clear()
+  t.click(view::Role::TextField, label=name)
+  t.key(ui::key_enter)
+  debug_assert(sent(fx, create), "retry")
+  load(comma_app_state::SettingsFeed::{ ..feed, busy: ["label:new"] })
+  load(comma_app_state::SettingsFeed::{ ..feed, labels: Some([label_fixture()]) })
+  debug_assert(t.query(view::Role::TextField, label=name) is None && shows(t, "Launch"), "catalog replaces draft")
+  t.dispose()
+}
+
+test "Labels: count updates preserve a draft; a custom value reopens its picker" {
+  let row = label_fixture()
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([row]) }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
+  t.tap_text(msg("settings_labels_new"))
+  t.run_for(300.0)
+  t.type_text("Draft")
+  let title = msg("settings_labels_color")
+  let custom = msg("settings_labels_custom_color")
+  let name = msg("settings_labels_name_placeholder")
+  debug_assert(t.get(view::Role::TextField, label=name).rect.1 < wf_words(t, row.name).1, "draft first")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed, labels: Some([comma_app_state::LabelRow::{ ..row, task_count: Some(9) }]),
+  })))
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::TextField, label=name).value == "Draft", "count refresh preserves text")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=title)
+  t.run_for(300.0)
+  t.key(ui::key_code_right)
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel(row.id, row.name, "indigo", row.description)), "arrow selects next preset")
+  t.click(view::Role::Radio, label=custom)
+  t.run_for(300.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("#AB12CD")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel(row.id, row.name, "#ab12cd", row.description)), "normalized hex")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=title)
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("settings_labels_hex")).value == "#ab12cd", "custom panel restored")
+  t.dispose()
+}
+
+test "Labels: leaving hex for the filter commits a valid custom color" {
+  let l = label_fixture()
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([l]) })
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.click(view::Role::Radio, label=msg("settings_labels_custom_color"))
+  t.run_for(300.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("#ABCD12")
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel(l.id, l.name, "#abcd12", l.description)), "hex saved on blur")
+  t.dispose()
+}
+
+fn label_test_feed(ls : Array[comma_app_state::LabelRow]) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some(ls) }
+}
+
+fn label_test_load(m : comma_app_state::AppModel, t : ui::Tester, f : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+  t.run_for(200.0)
+}
+
+fn label_test_creates(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx { match e { comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::CreateLabel(_, _, _)) => n += 1; _ => () } }
+  n
+}
+
+fn label_test_updates(fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx { match e { comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::UpdateLabel(i, n, c, d)) => out.push(i + "|" + n + "|" + c + "|" + d); _ => () } }
+  out
+}
+
+fn label_test_open(m : comma_app_state::AppModel) -> Bool { m.settings.get() == Some(comma_app_state::SettingsTab::Labels) }
+
+fn label_test_draft_open(t : ui::Tester) -> Bool { t.query(view::Role::TextField, label=msg("settings_labels_name_placeholder")) is Some(_) }
+
+fn label_test_start(ls : Array[comma_app_state::LabelRow]) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let r = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed(ls))
+  r.1.tap_text(msg("settings_labels_new"))
+  r.1.run_for(300.0)
+  r
+}
+
+fn label_test_custom(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.click(view::Role::Radio, label=msg("settings_labels_custom_color"))
+  t.run_for(300.0)
+}
+
+test "Labels RV01 draft: Escape and Enter while composing keep the draft and Settings" {
+  let (m, t, fx) = label_test_start([label_fixture()])
+  t.compose("ni hao")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(label_test_creates(fx) == 0, "Enter composing created")
+  t.compose("ni hao")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(label_test_open(m), "Settings closed by composing Escape")
+  debug_assert(label_test_draft_open(t), "draft lost by composing Escape")
+  t.dispose()
+}
+
+test "Labels RV02 inline editor: Escape while composing keeps editor" {
+  let l = label_fixture()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  t.tap_text(l.name)
+  t.run_for(300.0)
+  t.compose("ni hao")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(label_test_open(m), "Settings closed")
+  debug_assert(t.query(view::Role::TextField, label=msg("settings_labels_rename")) is Some(_), "editor lost by composing Escape")
+  debug_assert(label_test_updates(fx).length() == 0, "no update")
+  t.dispose()
+}
+
+test "Labels RV03 draft: full-width trailing space, server trims it, draft retires" {
+  let (m, t, fx) = label_test_start([])
+  t.type_text("工作\u{3000}")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(label_test_creates(fx) == 1, "one create")
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([]), busy: ["label:new"] })
+  label_test_load(m, t, label_test_feed([comma_app_state::LabelRow::{ ..label_fixture(), id: "n", name: "工作" }]))
+  t.run_for(400.0)
+  debug_assert(!label_test_draft_open(t), "draft stays open after the create succeeded; further Enter sends: " + label_test_creates(fx).to_string())
+  t.dispose()
+}
+
+test "Labels RV04 hex without # is accepted (React Aria ColorField)" {
+  let l = label_fixture()
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  label_test_custom(t)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("AB12CD")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(label_test_updates(fx).contains("work|Launch|#ab12cd|Release planning"), "bare hex refused: " + label_test_updates(fx).length().to_string() + " " + t.get(view::Role::TextField, label=msg("settings_labels_hex")).value)
+  t.dispose()
+}
+
+test "Labels RV05 hex untouched: focus then leave sends nothing" {
+  let l = label_fixture()
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  label_test_custom(t)
+  debug_assert(label_test_updates(fx).length() == 0, "opening custom sends nothing")
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.run_for(100.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(300.0)
+  let u = label_test_updates(fx)
+  debug_assert(u.length() == 0, "untouched hex changed the label: " + (if u.length() > 0 { u[0] } else { "" }))
+  t.dispose()
+}
+
+test "Labels RV05b hex untouched: Escape sends nothing" {
+  let l = label_fixture()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  label_test_custom(t)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.run_for(100.0)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  let u = label_test_updates(fx)
+  debug_assert(label_test_open(m), "Settings stays")
+  debug_assert(u.length() == 0, "Escape from untouched hex changed the label: " + (if u.length() > 0 { u[0] } else { "" }))
+  t.dispose()
+}
+
+test "Labels RV06 typed hex then Escape is dropped" {
+  let l = label_fixture()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  label_test_custom(t)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("#112233")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  let u = label_test_updates(fx)
+  debug_assert(label_test_open(m) && u.length() == 0, "Escape committed: " + (if u.length() > 0 { u[0] } else { "settings closed" }))
+  t.dispose()
+}
+
+test "Labels RV06b invalid hex restores and sends nothing" {
+  let l = comma_app_state::LabelRow::{ ..label_fixture(), color: "#AB12CD" }
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("#zz11")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(label_test_updates(fx).length() == 0 && t.get(view::Role::TextField, label=msg("settings_labels_hex")).value == "#ab12cd", "restored")
+  t.dispose()
+}
+
+test "Labels RV07 failed draft: presses elsewhere do not send it again" {
+  let (m, t, fx) = label_test_start([label_fixture()])
+  t.type_text("Dup")
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(200.0)
+  debug_assert(label_test_creates(fx) == 1, "blur sends once: " + label_test_creates(fx).to_string())
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([label_fixture()]), busy: ["label:new"] })
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([label_fixture()]), failed: Some(("label:new", "conflict")) })
+  debug_assert(label_test_draft_open(t), "kept")
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(200.0)
+  debug_assert(label_test_creates(fx) == 1, "a press in the filter sent it again: " + label_test_creates(fx).to_string())
+  t.click(view::Role::TextField, label=msg("settings_labels_description_placeholder"))
+  t.type_text("Edited")
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(200.0)
+  debug_assert(label_test_creates(fx) == 2, "changing the description allows a new attempt")
+  t.dispose()
+}
+
+test "Labels RV08 draft picker: Escape closes only the picker, then the draft, then not Settings" {
+  let (m, t, fx) = label_test_start([])
+  t.type_text("Ops")
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.click(view::Role::Radio, label=msg("settings_labels_color") + " pink")
+  t.run_for(100.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_labels_color")) is None, "picker closed")
+  debug_assert(label_test_draft_open(t) && t.get(view::Role::TextField, label=msg("settings_labels_name_placeholder")).value == "Ops", "draft kept")
+  debug_assert(label_test_creates(fx) == 0, "not sent")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!label_test_draft_open(t) && label_test_open(m) && label_test_creates(fx) == 0, "draft dropped, Settings stays")
+  t.dispose()
+}
+
+test "Labels RV09 draft picker left by a press outside sends once with the colour" {
+  let (_, t, fx) = label_test_start([])
+  t.type_text("Ops")
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.click(view::Role::Radio, label=msg("settings_labels_color") + " pink")
+  t.run_for(100.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(300.0)
+  debug_assert(label_test_creates(fx) == 1 && sent(fx, comma_app_state::SettingsCmd::CreateLabel("Ops", "pink", "")), "sent once with pink: " + label_test_creates(fx).to_string())
+  t.dispose()
+}
+
+test "Labels RV10 draft picker: a press on the description keeps editing" {
+  let (_, t, fx) = label_test_start([])
+  t.type_text("Ops")
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_description_placeholder"))
+  t.run_for(300.0)
+  t.type_text("why")
+  debug_assert(label_test_creates(fx) == 0 && label_test_draft_open(t), "still editing: " + label_test_creates(fx).to_string())
+  t.key(ui::key_enter)
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(label_test_creates(fx) == 1, "Enter twice sends once: " + label_test_creates(fx).to_string())
+  t.dispose()
+}
+
+test "Labels RV11 inline editor: refresh keeps typed text; empty name and unchanged text send nothing" {
+  let l = label_fixture()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  let title = msg("settings_labels_rename")
+  t.tap_text(l.name)
+  t.run_for(300.0)
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("Typed")
+  label_test_load(m, t, label_test_feed([comma_app_state::LabelRow::{ ..l, task_count: Some(1234567) }]))
+  debug_assert(t.get(view::Role::TextField, label=title).value == "Typed", "text kept over refresh")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("  ")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(label_test_updates(fx).length() == 0 && shows(t, l.name), "empty name dropped")
+  t.tap_text(l.name)
+  t.run_for(300.0)
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(label_test_updates(fx).length() == 0 && label_test_open(m), "unchanged sends nothing")
+  t.dispose()
+}
+
+test "Labels RV12 busy row: color, name and menu are disabled" {
+  let l = label_fixture()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=comma_app_state::SettingsFeed::{ ..label_test_feed([l]), busy: ["label:work"] })
+  t.tap_text(l.name)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TextField, label=msg("settings_labels_rename")) is None, "no editor when busy")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_color"), disabled=true) is Some(_), "color disabled")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_actions"), disabled=true) is Some(_), "menu disabled")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_new"), disabled=true) is Some(_), "New disabled")
+  let _ = (m, fx)
+  t.dispose()
+}
+
+test "Labels RV13 color failure goes back to the saved one, twice" {
+  let l = label_fixture()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  for k in 0..<2 {
+    t.click(view::Role::Radio, label=msg("settings_labels_color") + " pink")
+    t.run_for(100.0)
+    debug_assert(t.query(view::Role::Radio, label=msg("settings_labels_color") + " pink", checked=view::Check::On) is Some(_), "optimistic")
+    debug_assert(label_test_updates(fx).length() == k + 1, "sent \{label_test_updates(fx).length()}")
+    label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([l]), busy: ["label:work"] })
+    label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([l]), failed: Some(("label:work", "x")) })
+    debug_assert(t.query(view::Role::Radio, label=msg("settings_labels_color") + " blue", checked=view::Check::On) is Some(_), "back to blue")
+  }
+  debug_assert(shows(t, msg("settings_labels_save_failed")), "said")
+  t.dispose()
+}
+
+test "Labels RV14 states: loading, error with retry, no match" {
+  let l = label_fixture()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels)
+  debug_assert(shows(t, msg("settings_labels_loading")), "loading")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_new"), disabled=true) is Some(_), "New waits for the catalog")
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels_failed: true })
+  debug_assert(shows(t, msg("settings_labels_error")) && !shows(t, msg("settings_labels_loading")), "error")
+  fx.clear()
+  t.tap_text(msg("tasks_archive_retry"))
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenArea("labels")), "retry")
+  label_test_load(m, t, label_test_feed([l]))
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.type_text("zzz")
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("settings_labels_empty")) && !shows(t, l.name), "no match")
+  t.dispose()
+}
+
+test "Labels RV15 leaving for another category sends the typed draft once" {
+  let (_, t, fx) = label_test_start([])
+  t.type_text("Ops")
+  t.tap_text(msg("settings_general"))
+  t.run_for(300.0)
+  debug_assert(label_test_creates(fx) == 1, "sent once: " + label_test_creates(fx).to_string())
+  t.dispose()
+}
+
+test "Labels RV16 hex survives the hsv round trip" {
+  let mut bad = 0
+  let mut first = ""
+  let d = "0123456789abcdef"
+  let two = fn(n : Int) { d.slice(n / 16, n / 16 + 1).to_string() + d.slice(n % 16, n % 16 + 1).to_string() }
+  for i in 0..<20000 {
+    let n = (i * 7919 + 13) % 16777216
+    let s = "#" + two(n / 65536) + two(n / 256 % 256) + two(n % 256)
+    if hex_of(label_rgba(label_hsb(s))) != s { bad += 1; if first == "" { first = s } }
+  }
+  debug_assert(bad == 0, "\{bad} differ, first " + first)
+}
+
+
+fn label_test_hex_try(text : String) -> Array[String] {
+  let l = label_fixture()
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  label_test_custom(t)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text(text)
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  let u = label_test_updates(fx)
+  t.dispose()
+  u
+}
+
+test "Labels RV20 three digit hex" {
+  debug_assert(label_hex_input(" AB12CD ") == "#ab12cd", "canonical six digit input")
+  debug_assert(label_test_hex_try("abc").contains("work|Launch|#aabbcc|Release planning"), "abc refused")
+  debug_assert(label_test_hex_try("#abc").contains("work|Launch|#aabbcc|Release planning"), "#abc refused")
+}
+
+test "Labels RV21 a stored uppercase custom color: hex focus and leave sends nothing" {
+  let l = comma_app_state::LabelRow::{ ..label_fixture(), color: "#AB12CD" }
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(300.0)
+  debug_assert(label_test_updates(fx).length() == 0, "sent")
+  t.dispose()
+}
+
+test "Labels RV22 draft: hex untouched in the draft's picker must not recolour the draft" {
+  let (_, t, fx) = label_test_start([])
+  t.type_text("Ops")
+  label_test_custom(t)
+  t.click(view::Role::TextField, label=msg("settings_labels_hex"))
+  t.run_for(100.0)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.click(view::Role::TextField, label=msg("settings_labels_name_placeholder"))
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateLabel("Ops", "gray", "")), "draft recoloured")
+  t.dispose()
+}
+
+test "Labels RV23 failed draft: three outside clicks never retry" {
+  let (m, t, fx) = label_test_start([label_fixture()])
+  t.type_text("Dup")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  for _k in 0..<3 {
+    label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([label_fixture()]), busy: ["label:new"] })
+    label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([label_fixture()]), failed: Some(("label:new", "conflict")) })
+    t.tap_text(msg("settings_labels_title"))
+    t.run_for(100.0)
+  }
+  debug_assert(label_test_creates(fx) == 1, "creates sent: " + label_test_creates(fx).to_string())
+  t.dispose()
+}
+
+test "Labels RV24 failed draft: changing category after a failure does not retry" {
+  let (m, t, fx) = label_test_start([label_fixture()])
+  t.type_text("Dup")
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.run_for(200.0)
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([label_fixture()]), busy: ["label:new"] })
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([label_fixture()]), failed: Some(("label:new", "timeout")) })
+  t.tap_text(msg("settings_general"))
+  t.run_for(300.0)
+  debug_assert(label_test_creates(fx) == 1, "leaving the page sent it again: " + label_test_creates(fx).to_string())
+  t.dispose()
+}
+
+test "Labels RV25 two rows: each picker and editor acts on its own row; view tasks closes Settings" {
+  let a = label_fixture()
+  let b = comma_app_state::LabelRow::{ ..a, id: "b", name: "Beta", description: "bd", color: "pink" }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([a, b]))
+  t.tap_text("Beta")
+  t.run_for(300.0)
+  t.type_text("2")
+  t.tap_text(a.name)
+  t.run_for(300.0)
+  debug_assert(label_test_updates(fx).length() == 1 && label_test_updates(fx)[0] == "b|Beta2|pink|bd", "one commit on row b: " + label_test_updates(fx).join(";"))
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  label_test_load(m, t, label_test_feed([b]))
+  t.click(view::Role::Button, label=msg("settings_labels_actions"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("settings_labels_view_tasks"))
+  t.run_for(300.0)
+  debug_assert(m.settings.get() is None, "Settings closed")
+  t.dispose()
+}
+
+test "Labels RV26 picker stays usable with the keyboard after a write settles" {
+  let l = label_fixture()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed([l]))
+  t.click(view::Role::Button, label=msg("settings_labels_color"))
+  t.run_for(300.0)
+  t.key(ui::key_code_right)
+  t.run_for(50.0)
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([l]), busy: ["label:work"] })
+  t.key(ui::key_code_right)
+  t.run_for(50.0)
+  debug_assert(label_test_updates(fx).length() == 1, "busy key ignored")
+  label_test_load(m, t, label_test_feed([comma_app_state::LabelRow::{ ..l, color: "indigo" }]))
+  t.key(ui::key_code_right)
+  t.run_for(50.0)
+  debug_assert(label_test_updates(fx).length() == 2, "keyboard dead after the write: " + label_test_updates(fx).join(";") + " focus: " + t.focus_said())
+  t.dispose()
+}
+
+test "Labels RV27 editor open over a 64 row catalog keeps its text through count refreshes and new rows" {
+  let mk = fn(n : Int, extra : Int) {
+    let ls : Array[comma_app_state::LabelRow] = []
+    for i in 0..<n { ls.push(comma_app_state::LabelRow::{ ..label_fixture(), id: "l\{i}", name: "Label \{i}", task_count: Some(i + extra) }) }
+    ls
+  }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed(mk(59, 0)))
+  t.tap_text("Label 0")
+  t.run_for(300.0)
+  t.type_text(" typed")
+  for k in 1..<6 { label_test_load(m, t, label_test_feed(mk(59 + k, k * 1000))) }
+  t.wheel(760.0, 480.0, 5000.0)
+  t.run_for(600.0)
+  debug_assert(shows(t, "Label 63") && !shows(t, "Label 31"), "last row visible and middle unmounted")
+  t.wheel(760.0, 480.0, -5000.0)
+  t.run_for(600.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("settings_labels_rename")).value == "Label 0 typed", "text kept")
+  debug_assert(label_test_updates(fx).length() == 0, "nothing sent")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.tap_text(msg("settings_labels_new"))
+  t.run_for(300.0)
+  t.type_text("Draft")
+  debug_assert(label_test_draft_open(t) && shows(t, "Label 0"), "draft above a full catalog")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.wheel(760.0, 480.0, 5000.0)
+  t.run_for(600.0)
+  t.tap_text("Label 63")
+  t.run_for(300.0)
+  t.type_text(" last")
+  t.key(ui::key_enter)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel("l63", "Label 63 last", label_fixture().color, label_fixture().description)), "last row receives its own edit")
+  t.dispose()
+}
+
+test "Labels: two Enter presses before busy starts create only once" {
+  let (_, t, fx) = label_test_start([])
+  t.type_text("Once")
+  t.key(ui::key_enter)
+  t.key(ui::key_enter)
+  debug_assert(label_test_creates(fx) == 1, "one request before the first busy feed")
+  t.dispose()
+}
+
+test "Labels: neither field can cancel the draft while composing" {
+  let field = ui::Field::new()
+  let other = ui::Field::new()
+  field.compose("ni")
+  debug_assert(!label_can_cancel(field, other) && !label_can_cancel(other, field), "Escape belongs to the IME")
+}
+
+test "Labels: a create by another view cannot retire this draft" {
+  let (m, t, fx) = label_test_start([])
+  t.type_text("Mine")
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([]), busy: ["label:new"] })
+  label_test_load(m, t, label_test_feed([label_fixture()]))
+  debug_assert(label_test_draft_open(t) && label_test_creates(fx) == 0, "this draft has not been submitted")
+  t.dispose()
+}
+
+test "Labels RV62 a second draft opens 50 ms after creation with fresh fields and focus" {
+  let (m, t, fx) = label_test_start([])
+  t.type_text("Launch")
+  t.key(ui::key_enter)
+  label_test_load(m, t, comma_app_state::SettingsFeed::{ ..label_test_feed([]), busy: ["label:new"] })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(label_test_feed([label_fixture()]))))
+  t.run_for(50.0)
+  t.tap_text(msg("settings_labels_new"))
+  t.run_for(50.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("settings_labels_name_placeholder")).value == "", "empty second draft")
+  t.type_text("Next")
+  t.key(ui::key_enter)
+  debug_assert(label_test_creates(fx) == 2 && sent(fx, comma_app_state::SettingsCmd::CreateLabel("Next", "gray", "")), "second name has focus and submits")
+  t.dispose()
+}
+
+fn label_test_catalog() -> Array[comma_app_state::LabelRow] {
+  let rows : Array[comma_app_state::LabelRow] = []
+  for i in 0..<64 {
+    rows.push(comma_app_state::LabelRow::{ ..label_fixture(), id: "l\{i}", name: "Label \{i}", description: "Note \{i}" })
+  }
+  rows
+}
+
+test "Labels RV60 an edited description survives scrolling away and back" {
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed(label_test_catalog()))
+  t.tap_text("Note 0")
+  t.run_for(300.0)
+  t.type_text(" edited")
+  t.wheel(760.0, 480.0, 5000.0)
+  t.run_for(600.0)
+  debug_assert(shows(t, "Label 63"), "reached the last row")
+  t.wheel(760.0, 480.0, -5000.0)
+  t.run_for(600.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("settings_labels_column_description")).value == "Note 0 edited" && label_test_updates(fx).is_empty(), "still editing")
+  t.dispose()
+}
+
+test "Labels RV61 reordering 64 rows moves each editor target with its label" {
+  let rows = label_test_catalog()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed(rows))
+  let top = wf_words(t, "Label 0").1
+  let swapped = label_test_catalog()
+  swapped[0] = rows[1]
+  swapped[1] = rows[0]
+  label_test_load(m, t, label_test_feed(swapped))
+  debug_assert(wf_words(t, "Label 1").1 == top && wf_words(t, "Label 0").1 > top, "rows exchanged positions")
+  t.tap_text("Label 1")
+  t.run_for(300.0)
+  t.type_text(" moved")
+  t.key(ui::key_enter)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel("l1", "Label 1 moved", rows[1].color, "Note 1")), "edited the new first row")
+  t.dispose()
 }

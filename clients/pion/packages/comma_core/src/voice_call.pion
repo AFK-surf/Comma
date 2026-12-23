@@ -184,6 +184,7 @@ struct VoiceCallState {
   mut resume_timer : Option[Int]
   mut deadline_timer : Option[Int]
   mut metrics_timer : Option[Int]
+  mut rtt_ms : Option[Int]
   mut stats : Option[comma_protocol::VoiceCallAudioStats]
   mut transcript_seq : Int
   mut interim_len : Int
@@ -242,6 +243,7 @@ fn new_voice_call_state(available : Bool) -> VoiceCallState {
     resume_timer: None,
     deadline_timer: None,
     metrics_timer: None,
+    rtt_ms: None,
     stats: None,
     transcript_seq: 0,
     interim_len: 0,
@@ -365,6 +367,7 @@ fn Core::voice_call_start(self : Core, raw_ws : String, cua : Option[Option[Stri
   vc.last_reason = None
   vc.drop_deadline = 0L
   vc.drop_attempts = 0
+  vc.rtt_ms = None
   vc.stats = None
   vc.interim_len = 0
   vc.asked_mode = match cua {
@@ -859,7 +862,17 @@ fn Core::voice_call_delete_key(self : Core, ws : String, key_id : String) -> Uni
 
 fn Core::on_voice_call_opened(self : Core, conn_id : Int) -> Unit {
   // First frame (`session.start` or `session.resume`) was sent on open by the host.
-  let _ = conn_id
+  let vc = self.voice_call
+  if conn_id == vc.conn_id && vc.view.phase != VoiceCallPhase::Idle {
+    vc.rtt_ms = None
+  }
+}
+
+fn Core::on_voice_call_rtt(self : Core, conn_id : Int, rtt_ms : Int) -> Unit {
+  let vc = self.voice_call
+  if vc.view.phase != VoiceCallPhase::Idle && conn_id == vc.conn_id {
+    vc.rtt_ms = Some(rtt_ms)
+  }
 }
 
 fn Core::on_voice_call_message(self : Core, conn_id : Int, text : String) -> Unit {
@@ -1017,6 +1030,7 @@ fn Core::on_voice_call_closed(self : Core, conn_id : Int, code : Int, close_reas
 
 fn Core::voice_call_reconnect(self : Core) -> Unit {
   let vc = self.voice_call
+  vc.rtt_ms = None
   let now = self.now
   if vc.drop_deadline == 0L {
     vc.drop_deadline = now + VOICE_RESUME_WINDOW_MS
@@ -1092,6 +1106,7 @@ fn Core::voice_call_finish(self : Core, last_end : Option[VoiceCallLastEnd], gra
   vc.last_reason = None
   self.voice_call_stop_resume(true)
   self.voice_call_stop_metrics()
+  vc.rtt_ms = None
   vc.stats = None
   vc.resume_token = ""
   vc.socket_url = ""
@@ -1161,7 +1176,7 @@ fn Core::voice_call_send_metrics(self : Core) -> Unit {
     return
   }
   match vc.stats {
-    Some(s) => self.emit(Effect::VoiceCallSend(vc.conn_id, comma_protocol::encode_voice_client_metrics(s)))
+    Some(s) => self.emit(Effect::VoiceCallSend(vc.conn_id, comma_protocol::encode_voice_client_metrics(s, rtt_ms=vc.rtt_ms)))
     None => ()
   }
 }
@@ -1835,4 +1850,57 @@ test "B9 pending task stops retain the newest 32 and expire on logout" {
   vc_eq(h.core.voice_call.pending_cancels[0].task, "t1")
   h.cmd(.SignOut)
   vc_ok(h.core.voice_call.pending_cancels.is_empty())
+}
+
+test "voice_call rtt_ms: omitted without probe, reported when present, reset on open/reconnect/new call, ignores stale conn_id" {
+  let h = vc_signed_in_host()
+  let stats = comma_protocol::VoiceCallAudioStats::{ underruns: 2, buffer_ms: 120, jitter_ms: 18 }
+  // Idle ignores RTT.
+  h.voice_rtt(1, 55)
+  vc_eq(h.core.voice_call.rtt_ms, None)
+
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+  let cid1 = vc_mint(h, "vk_rtt_1")
+  h.voice_open(cid1)
+  h.voice_msg(cid1, "{\"type\":\"session.started\",\"call_id\":\"c-rtt\",\"audio_format\":\"pcm16_24k\",\"resume_token\":\"rt_1\"}")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::ReportAudio(stats)))
+  // Without RTT, field is omitted.
+  h.advance(10000L)
+  vc_eq(h.voice_sends[0].1, "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":18,\"buffer_ms\":120}")
+
+  // Stale conn_id ignored; matching conn_id stored and emitted.
+  h.voice_rtt(cid1 + 99, 999)
+  h.voice_rtt(cid1, 42)
+  h.advance(10000L)
+  vc_eq(h.voice_sends[1].1, "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":18,\"buffer_ms\":120,\"rtt_ms\":42}")
+
+  // Reconnect resets rtt_ms until a new probe arrives on the resumed socket.
+  h.voice_close(cid1, 1006, "")
+  vc_eq(h.core.voice_call.rtt_ms, None)
+  h.advance(500L)
+  let cid2 = h.voice_opens[1].0
+  h.voice_open(cid2)
+  h.voice_msg(cid2, "{\"type\":\"session.started\",\"call_id\":\"c-rtt\",\"audio_format\":\"pcm16_24k\",\"resume_token\":\"rt_2\",\"resumed\":true}")
+  // Old socket RTT ignored on resumed connection.
+  h.voice_rtt(cid1, 88)
+  h.advance(10000L)
+  vc_eq(h.voice_sends[2].1, "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":18,\"buffer_ms\":120}")
+
+  // Fresh RTT on resumed socket reported; reopen clears it.
+  h.voice_rtt(cid2, 31)
+  h.voice_open(cid2)
+  vc_eq(h.core.voice_call.rtt_ms, None)
+  h.voice_rtt(cid2, 27)
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+  vc_eq(h.core.voice_call.rtt_ms, None)
+  vc_ok(h.voice_sends[3].1.contains("\"rtt_ms\":27"))
+
+  // New call starts with rtt_ms = None.
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+  let cid3 = vc_mint(h, "vk_rtt_2")
+  h.voice_open(cid3)
+  h.voice_msg(cid3, "{\"type\":\"session.started\",\"call_id\":\"c-rtt-2\",\"audio_format\":\"pcm16_24k\",\"resume_token\":\"rt_3\"}")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::ReportAudio(stats)))
+  h.advance(10000L)
+  vc_ok(!h.voice_sends[5].1.contains("rtt_ms"))
 }

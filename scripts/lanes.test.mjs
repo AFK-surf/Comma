@@ -158,7 +158,6 @@ test("Workflow Checks runs each assigned script suite once", async (t) => {
   const elsewhere = [
     "../scripts/generate-model-catalog.test.mjs", // profiles.yml
     "../scripts/publish-runtime-bundles.test.mjs", // systems-docker.yml
-    "../scripts/wait-pion-ci.test.mjs", // comma-pion-desktop-staging.yml
     "../scripts/prompt-ab-compare.test.mjs", // standalone prompt-ab-compare.mjs
   ];
   const files = readdirSync(join(root, "scripts")).filter((name) => name.endsWith(".test.mjs"));
@@ -171,6 +170,7 @@ test("Workflow Checks runs each assigned script suite once", async (t) => {
     ".github/scripts/test_write_gke_kubeconfig.py",
     ".github/scripts/test_queue_changes.py",
     ".github/scripts/test_queue_ci_reuse.py",
+    ".github/scripts/test_github_changed_files.py",
     ".github/scripts/test_selfhost_prepare.py",
     ".github/scripts/test_systems_e2e_gate.py",
     "clients/apps/electron/scripts/test_configure_macos_signing.py",

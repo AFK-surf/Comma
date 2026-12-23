@@ -180,7 +180,8 @@ defmodule CommaWeb.IMessageIntegration do
       message_id: info.message_id,
       space_id: info.space_id,
       content_type: info.content_type,
-      failure_code: info.failure_code
+      failure_code: info.failure_code,
+      failure_status: info[:failure_status]
     )
   end
 
@@ -190,6 +191,9 @@ defmodule CommaWeb.IMessageIntegration do
       space_id: info.space_id,
       content_type: info.content_type,
       failure_code: info.failure_code,
+      failure_status: info[:failure_status],
+      failure_title: info[:failure_title],
+      failure_detail: info[:failure_detail],
       failure_message: info.failure_message,
       message_transport: info.message_transport
     )

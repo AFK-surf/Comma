@@ -176,4 +176,39 @@ defmodule SalixAgent.ToolCallProvenanceTest do
     assert guidance =~ "top level"
     assert guidance =~ "own_work: true"
   end
+
+  test "CMFT :unnamed acting stays :unnamed in bind_fresh and returns CMFT-accurate guidance for non-task tools" do
+    person = fn id, subj ->
+      %{
+        "provider" => "slack",
+        "source_message_id" => id,
+        "source_actor_type" => "provider_user",
+        "agent_group_id" => "group",
+        "principal_ref" => %{"connect_id" => "sl_1", "subject_id" => subj}
+      }
+    end
+
+    context = %{
+      group_id: "group",
+      role: "router",
+      source_message_ids: ["src_a", "src_b"],
+      admitted_source_message_ids: ["src_a", "src_b"],
+      requester_source_message_ids: ["src_a", "src_b"],
+      trusted_origins: [person.("src_a", "U_A"), person.("src_b", "U_B")],
+      acting: :unnamed
+    }
+
+    for tool <-
+          ~w(oauth.list_credentials calendar.list_items device.list schedule.create loop.create) do
+      call = %{name: tool, args: %{}}
+
+      assert {:error, "acting_source_required" = reason} =
+               ToolCallProvenance.select(call, context)
+
+      guidance = ToolCallProvenance.acting_source_guidance(reason, call, context)
+      assert guidance =~ "acting_source_required"
+      refute guidance =~ "call envelope"
+      refute guidance =~ "call {tool, params, source_message_id}"
+    end
+  end
 end

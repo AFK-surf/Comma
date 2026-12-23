@@ -36,7 +36,11 @@ test "agent browser floats over chat, docks into Chat Sidebar, and pops out agai
   // Popping the agent browser out of the Chat Sidebar closes the right sidebar, widening the task header by its width.
   ui::sizes_across_known([("", 2)])
   t.run_for(300.0)
-  // Trigger in task header opens floating panel.
+  // Trigger in Properties panel (folded behind Show task details at 1440px) opens floating panel.
+  if t.query(view::Role::Button, label=msg("chat_browser_open")) is None {
+    t.click(view::Role::Button, label=msg("task_panel_toggle"))
+    t.run_for(300.0)
+  }
   t.click(view::Role::Button, label=msg("chat_browser_open"))
   t.run_for(300.0)
   debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "trigger opens floating panel")
@@ -280,7 +284,7 @@ test "agent browser releases superseded and closed JPEG frame keys from global i
   t.run_shown(300.0)
   let keys : Array[String] = []
   for seq in 2..<14 {
-    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(), frame_seq: seq })))
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(), frame_seq: seq, frame_data: red_jpeg })))
     t.run_shown(40.0)
     let k = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
     if ui::has_image(k) && !keys.contains(k) {
@@ -314,4 +318,222 @@ test "agent browser floats inside the route's card with the Chat Sidebar open, t
   // (`FloatingAgentBrowser.tsx` EDGE: 16 from the route card's right edge, not 8 into the gap)
   debug_assert(rx + rw - (panel.0 + panel.2) == comma_app_state::agent_browser_edge, "16 from the card's right edge: card \{rx + rw}, panel \{panel.0 + panel.2}")
   t.dispose()
+}
+
+test "agent browser toolbar aligns address bar and Take control at 28px with read-only address and no 120px min width" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "App Store Connect", url: "https://appstoreconnect.apple.com/login?targetUrl=%2Faccess%2Fintegrations%2Fapi&auth=1" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Waiting,
+    controlling: false,
+    error: None,
+    has_frame: true,
+  })))
+  let t = page(m)
+  t.run_for(300.0)
+  let take_btn = t.get(view::Role::Button, label=msg("chat_browser_take_control"))
+  debug_assert((take_btn.rect.3 - 28.0).abs() < 0.01, "Take control height is 28px: \{take_btn.rect.3}")
+  debug_assert(take_btn.rect.2 < 120.0, "Take control has no 120px min width: \{take_btn.rect.2}")
+  for lbl in [msg("common_refresh"), msg("chat_browser_dock"), msg("chat_browser_more"), msg("chat_browser_hide")] {
+    let r = t.get(view::Role::Button, label=lbl).rect
+    debug_assert((r.2 - 28.0).abs() < 0.01 && (r.3 - 28.0).abs() < 0.01, "\{lbl} icon button is 28x28: \{r.2}x\{r.3}")
+  }
+  let addr_node = t.get(view::Role::TextField, label=msg("chat_browser_address"))
+  debug_assert(!addr_node.disabled, "address bar is non-disabled read-only when not controlling")
+  let mut addr_h = 0.0
+  let mut addr_r = -1.0
+  let mut addr_bg = 0L
+  let mut addr_alpha = 0.0
+  for d in t.drawn() {
+    if d.y <= addr_node.rect.1 && d.y + d.h >= addr_node.rect.1 + addr_node.rect.3 && d.x <= addr_node.rect.0 && d.x + d.w >= addr_node.rect.0 + addr_node.rect.2 && d.w > 80.0 && d.w < 500.0 && d.ground != 0L {
+      addr_h = d.h
+      addr_r = d.radius
+      addr_bg = d.ground
+      addr_alpha = d.alpha
+    }
+  }
+  debug_assert((addr_h - 28.0).abs() < 0.01 && (addr_r - 6.0).abs() < 0.01, "address bar is 28px tall r=6: h=\{addr_h} r=\{addr_r}")
+  debug_assert(addr_bg == comma_ui::colors().bg_primary && (addr_alpha - 1.0).abs() < 0.01, "read-only address bar keeps bg_primary and alpha=1.0")
+  // Typing and Enter while not controlling do not navigate
+  fx.clear()
+  t.tap(addr_node.rect.0 + 10.0, addr_node.rect.1 + addr_node.rect.3 / 2.0)
+  t.type_text("https://evil.example")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  let mut navs = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Command("navigate")) => navs += 1
+      _ => ()
+    }
+  }
+  debug_assert(navs == 0, "read-only address bar emits no navigate command")
+  // Empty URL shows read-only hint when not controlling, editable placeholder when controlling
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "", url: "about:blank" }],
+  })))
+  t.run_for(400.0)
+  debug_assert(t.find(msg("chat_browser_address_hint")) is Some(_), "read-only address bar shows hint placeholder")
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+  })))
+  t.run_for(400.0)
+  debug_assert(t.find(msg("chat_browser_address_placeholder")) is Some(_), "controlling address bar switches to editable placeholder")
+  t.dispose()
+}
+
+test "agent browser read-only long URL renders from domain start without scrolling to tail" {
+  let m = ab_model_on_task()
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "App Store Connect", url: "https://appstoreconnect.apple.com/login?targetUrl=%2Faccess%2Fintegrations%2Fapi&auth=1" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Waiting,
+    controlling: false,
+    error: None,
+    has_frame: true,
+  })))
+  let t = page(m)
+  t.run_for(300.0)
+  let r = t.get(view::Role::TextField, label=msg("chat_browser_address")).rect
+  let mut min_gx = 999999.0
+  let mut count = 0
+  for g in t.presented_glyphs() {
+    if g.1 >= r.1 - 2.0 && g.1 <= r.1 + r.3 + 2.0 && g.0 >= r.0 - 400.0 && g.0 <= r.0 + r.2 {
+      count += 1
+      if g.0 < min_gx {
+        min_gx = g.0
+      }
+    }
+  }
+  debug_assert(count > 0, "expected glyphs in read-only address bar rect=(\{r.0}, \{r.1}, \{r.2}, \{r.3})")
+  debug_assert(min_gx >= r.0 - 0.5, "long read-only URL must start at left edge (not scrolled negative): min_gx=\{min_gx} rect_x=\{r.0} count=\{count}")
+  t.dispose()
+}
+
+test "agent browser returning control clears unsubmitted address draft and error" {
+  let m = ab_model_on_task()
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Example", url: "https://example.com/real" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+    error: None,
+    has_frame: true,
+  })))
+  let t = page(m)
+  t.run_for(300.0)
+  // Step 1: invalid draft + Enter sets error, then returning control clears error & reverts URL.
+  let r1 = t.get(view::Role::TextField, label=msg("chat_browser_address")).rect
+  t.tap(r1.0 + 10.0, r1.1 + r1.3 / 2.0)
+  t.key(ui::key_code_select_all)
+  t.type_text("not a url")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(t.find(msg("chat_browser_address_invalid")) is Some(_), "invalid URL shows error while controlling")
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    status: comma_app_state::AgentBrowserStatus::Waiting,
+    controlling: false,
+  })))
+  t.run_for(300.0)
+  let after_err = t.get(view::Role::TextField, label=msg("chat_browser_address")).value
+  debug_assert(after_err == "example.com/real", "returning control reverts invalid draft to real URL: \{after_err}")
+  debug_assert(t.find(msg("chat_browser_address_invalid")) is None, "returning control clears address_invalid error")
+  // Step 2: take control, edit draft WITHOUT pressing Enter, return control -> reverts to real URL.
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+  })))
+  t.run_for(300.0)
+  let r2 = t.get(view::Role::TextField, label=msg("chat_browser_address")).rect
+  t.tap(r2.0 + 10.0, r2.1 + r2.3 / 2.0)
+  t.key(ui::key_code_select_all)
+  t.type_text("https://unsubmitted.example")
+  t.run_for(200.0)
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    status: comma_app_state::AgentBrowserStatus::Waiting,
+    controlling: false,
+  })))
+  t.run_for(300.0)
+  let after_draft = t.get(view::Role::TextField, label=msg("chat_browser_address")).value
+  debug_assert(after_draft == "example.com/real", "returning control reverts unsubmitted draft to real URL: \{after_draft}")
+  t.dispose()
+}
+
+test "agent browser inline chat card embeds live browser, pops out to floating, and settles to receipt" {
+  let ask = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask(
+      "rq:browser-1",
+      comma_app_state::AskKind::AskBrowserControl("ag_1", "s_1", "https://example.com/login"),
+      msg("agent_request_browser_title"),
+      reason=msg("agent_request_browser_body"),
+    ),
+    icon: "GlobeIcon",
+    name: msg("agent_request_browser_title"),
+  }
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(ask))
+  // Without an authoritative workspace binding, the card stays compact and never emits OpenView with empty workspace_id.
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed, "waits for authoritative binding")
+  debug_assert(t.query(view::Role::Button, label=msg("agent_request_browser_open")) is Some(_), "compact open button while waiting for binding")
+
+  // Once the authoritative header_binding arrives, the card automatically mounts the live Cloud browser inline.
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetBinding(Some(comma_app_state::AgentBrowserBinding::{
+    workspace_id: "w_1",
+    agent_id: "ag_1",
+    session_id: "s_1",
+    conversation_id: "c_1",
+    participant_id: "p_1",
+    shared_storage: false,
+  }))))
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "mounted inline in chat")
+  debug_assert(t.query(view::Role::Region, label=msg("chat_browser_panel")) is Some(_), "inline browser panel visible")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_pop_out")) is Some(_), "pop out button visible on inline panel")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_hide")) is None, "no hide button on inline panel")
+
+  // Clicking Pop out promotes to Floating and leaves a compact Show browser card in chat (no browser_hint).
+  fx.clear()
+  t.click(view::Role::Button, label=msg("chat_browser_pop_out"))
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "promoted to floating")
+  debug_assert(fx.length() == 0, "popping out keeps stream alive without CloseView/OpenView")
+  debug_assert(t.query(view::Role::Button, label=msg("agent_request_browser_focus")) is Some(_), "focus button shown in chat when popped out")
+  debug_assert(t.find(msg("agent_request_browser_hint")) is None, "no wrong browser_hint copy on popped-out card")
+
+  // Clicking Hide on Floating returns seamlessly to Inline without dropping the view.
+  t.click(view::Role::Button, label=msg("chat_browser_hide"))
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "hide floating returned to inline")
+  debug_assert(fx.length() == 0, "returning to inline from floating emits no CloseView/OpenView")
+
+  // Pop out -> Dock into sidebar, then click Show browser in chat card to return seamlessly to Inline.
+  t.click(view::Role::Button, label=msg("chat_browser_pop_out"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("chat_browser_dock"))
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "docked in sidebar")
+  t.click(view::Role::Button, label=msg("agent_request_browser_focus"))
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "returned to inline from docked")
+  debug_assert(fx.length() == 0, "returning to inline from docked emits no CloseView/OpenView")
+  t.dispose()
+
+  // Settled browser_control request renders the returned receipt.
+  let done_ask = comma_app_state::AgentAsk::{ ..ask, status: "completed", outcome: "returned" }
+  let (_m2, _fx2, t2) = rp_card_page(comma_app_state::Card::Agent(done_ask))
+  debug_assert(shows(t2, msg("agent_request_browser_returned")), "returned receipt shown once settled")
+  t2.dispose()
 }

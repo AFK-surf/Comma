@@ -1,6 +1,7 @@
 defmodule BillingCore.Metering.PendingChargeSweepTest do
   use SystemsClock.Case, async: false
 
+  import ExUnit.CaptureLog
   import SystemsClock.Assertions, only: [settle_receive: 1]
 
   alias BillingCore.Metering.PricingBackfill
@@ -490,6 +491,202 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     for key <- ["before", "retried", "microsecond", "live-retry", "vm-ended-early"] do
       refute Map.has_key?(ledger, key)
     end
+  end
+
+  test "fresh missing-pricing ingest logs without PII and emits ingest telemetry, while retry and replay do not" do
+    events = :ets.new(:missing_pricing_ingest_events, [:duplicate_bag, :public])
+    handler_id = "repo-charges-missing-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:billing, :pricing, :missing],
+        fn _event, measurements, metadata, _config ->
+          :ets.insert(events, {measurements, metadata})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    account_id = ensure_account("example-ba-missing-ingest")
+    source_key = "src_missing_ingest_secret_key"
+
+    event = %{
+      repo: @repo,
+      billing_account_id: account_id,
+      source_key: source_key,
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: account_id,
+      resource_kind: "llm",
+      provider: "unpriced_provider",
+      sku: "unpriced_model_x",
+      quantity: 100,
+      metered_at: ~U[2026-07-09 12:00:00Z]
+    }
+
+    ingest_log =
+      capture_log(fn ->
+        assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(event)
+      end)
+
+    assert ingest_log =~
+             ~s(billing meter event missing pricing provider="unpriced_provider" sku="unpriced_model_x" resource_kind="llm")
+
+    refute ingest_log =~ account_id
+    refute ingest_log =~ source_key
+
+    assert [{%{count: 1}, %{surface: "comma", phase: "ingest"}}] = :ets.tab2list(events)
+
+    :ets.delete_all_objects(events)
+
+    retry_log =
+      capture_log(fn ->
+        assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(event)
+
+        assert %{
+                 selected_count: 1,
+                 backed_off_count: 1,
+                 unpriced: %{"unpriced_provider/unpriced_model_x" => 1}
+               } =
+                 PricingBackfill.run(%{repo: @repo, now: ~U[2026-07-09 12:00:00Z], limit: 10})
+      end)
+
+    refute retry_log =~ "billing meter event missing pricing"
+    assert :ets.tab2list(events) == []
+  end
+
+  test "a single unpriced row warns through PendingChargeWorker on attempt 5 across real backoff" do
+    account_id = ensure_account("example-ba-solo-unpriced-warn")
+    metered_at = ~U[2026-07-09 12:00:00Z]
+
+    assert {:pending, _} =
+             BillingCore.RepoCharges.charge_meter_event(%{
+               repo: @repo,
+               billing_account_id: account_id,
+               source_key: "solo-unpriced-backoff",
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: account_id,
+               entrypoint: "agent",
+               tenant_id: "example-tenant",
+               group_id: "example-group",
+               actor_type: "system",
+               resource_kind: "llm",
+               provider: "unpriced_provider",
+               sku: "unpriced_solo_backoff",
+               metered_at: metered_at,
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 100}]
+             })
+
+    # Real schedule: attempt 1 at +0s (next +60s), 2 at +60s (next +300s),
+    # 3 at +360s (next +1800s), 4 at +2160s (next +7200s), 5 at +9360s.
+    offsets = [0, 30, 60, 120, 360, 600, 2160, 3000, 9360, 30960]
+    calls = :counters.new(1, [])
+
+    run = fn opts ->
+      idx = :counters.get(calls, 1)
+      :counters.add(calls, 1, 1)
+      offset = Enum.fetch!(offsets, idx)
+
+      PricingBackfill.run(%{
+        repo: @repo,
+        now: DateTime.add(metered_at, offset, :second),
+        limit: opts[:limit]
+      })
+    end
+
+    log =
+      capture_log(fn ->
+        {:ok, state} =
+          BillingCore.Metering.PendingChargeWorker.init(
+            enabled: false,
+            run: run,
+            stuck_sweep_threshold: 5,
+            interval_ms: :timer.hours(1)
+          )
+
+        Enum.reduce(offsets, state, fn _offset, acc_state ->
+          {:noreply, next_state} =
+            BillingCore.Metering.PendingChargeWorker.handle_info(:run, acc_state)
+
+          next_state
+        end)
+      end)
+
+    assert %{attempts: 6} = pending_row(account_id, "solo-unpriced-backoff")
+
+    assert length(Regex.scan(~r/billing pending charges remain unpriced/, log)) == 1
+
+    assert log =~
+             ~s(billing pending charges remain unpriced sweeps=1 unpriced=1 selected=1 charged=0 pending=1 backed_off=1 failed=0 top_unpriced="unpriced_provider/unpriced_solo_backoff"/1 max_unpriced_attempts=5)
+  end
+
+  test "missing_pricing clears a stale pool_window_grant_pending reason from snapshot and return" do
+    account_id = ensure_account("example-ba-stale-grant-reason")
+    source_key = "stale-grant-reason"
+    metered_at = ~U[2026-07-09 12:00:00Z]
+
+    stale_snapshot = %{
+      "billing_account_id" => account_id,
+      "source_key" => source_key,
+      "surface" => "comma",
+      "product_owner_type" => "workspace",
+      "product_owner_id" => account_id,
+      "entrypoint" => "agent",
+      "tenant_id" => "example-tenant",
+      "group_id" => "example-group",
+      "actor_type" => "system",
+      "resource_kind" => "llm",
+      "provider" => "unpriced_provider",
+      "sku" => "unpriced_stale_grant",
+      "metered_at" => DateTime.to_iso8601(metered_at),
+      "meter_components" => [%{"component" => "input", "meter_unit" => "token", "quantity" => 50}],
+      "pending_reason" => "pool_window_grant_pending"
+    }
+
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO pending_meter_charges (
+        id, billing_account_id, source_key, resource_kind, provider, sku,
+        meter_snapshot, status, metered_at, expires_at, inserted_at
+      ) VALUES ($1, $2, $3, 'llm', 'unpriced_provider', 'unpriced_stale_grant',
+                $4, 'pending', $5, $6, now())
+      """,
+      [
+        "pmc_stale_grant_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        account_id,
+        source_key,
+        stale_snapshot,
+        metered_at,
+        DateTime.add(metered_at, 365 * 86_400, :second)
+      ]
+    )
+
+    assert %{
+             selected_count: 1,
+             backed_off_count: 1,
+             unpriced: %{"unpriced_provider/unpriced_stale_grant" => 1},
+             max_unpriced_attempts: 1,
+             pending: [next_pending]
+           } = PricingBackfill.run(%{repo: @repo, now: metered_at, limit: 100})
+
+    refute Map.has_key?(next_pending, :pending_reason)
+
+    assert [[snapshot_json, expires_at]] =
+             Ecto.Adapters.SQL.query!(
+               @repo,
+               "SELECT meter_snapshot, expires_at FROM pending_meter_charges WHERE billing_account_id = $1 AND source_key = $2",
+               [account_id, source_key]
+             ).rows
+
+    snapshot =
+      if is_binary(snapshot_json), do: Jason.decode!(snapshot_json), else: snapshot_json
+
+    refute Map.has_key?(snapshot, "pending_reason")
+    assert DateTime.diff(expires_at, metered_at, :day) <= 32
   end
 
   test "an expired L4ES source key stays expired after pricing starts" do

@@ -625,7 +625,11 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
     assert Map.has_key?(default_props, "decision")
     refute Map.has_key?(default_props, "card")
 
-    [_, %{role: "user", content: payload}] =
+    [
+      _,
+      %{role: "user", content: _prefix},
+      %{role: "user", runtime_trailing: true, content: payload}
+    ] =
       CommaWeb.RecommendationRenderer.attention_messages(
         %{"candidates" => []},
         "en",
@@ -643,6 +647,7 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
       "suggested_actions" => [
         %{
           "kind" => "sandbox_pr",
+          "runs_on" => %{"kind" => "sandbox"},
           "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7730}
         }
       ]

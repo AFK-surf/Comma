@@ -67,6 +67,27 @@ defmodule SalixIM.LarkRegistrationTest do
     :ok
   end
 
+  test "Feishu and Lark use bounded timeouts and report registration timeouts" do
+    original = Req.default_options()
+    on_exit(fn -> Req.default_options(original) end)
+
+    adapter = fn request ->
+      assert request.options.connect_options[:timeout] == 2_000
+      assert request.options.pool_timeout == 1_000
+      assert request.options.receive_timeout == 5_000
+      assert request.options.retry == false
+      {request, %Req.TransportError{reason: :timeout}}
+    end
+
+    Req.default_options(Keyword.put(original, :adapter, adapter))
+
+    for domain <- ~w(feishu lark) do
+      assert {:error, reason} = Registration.poll(domain, "dc")
+      assert reason =~ domain
+      assert reason =~ "timeout"
+    end
+  end
+
   test "begins on Feishu and links Lark's page with the app's name and what the connect needs" do
     assert {:ok, begun} = Registration.begin("lark", "Comma for Ada")
 

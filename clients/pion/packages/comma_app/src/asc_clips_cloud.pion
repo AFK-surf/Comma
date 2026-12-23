@@ -1,0 +1,480 @@
+// App Clips & Xcode Cloud detail pages (1:1 port of AscAppClips.tsx and AscXcodeCloud.tsx).
+import "color"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+fn asc_well_bg() -> Int64 { let c = comma_ui::colors(); if comma_ui::is_dark() { color::mix_rgba_oklab(c.bg_primary, 0.70, c.main_panel_bg) } else { c.bg_tertiary } }
+fn asc_plain_section(p : view::View, title : String, body : (view::View) -> Unit, hint~ : String = "") -> Unit {
+  let _ = p.box(fn(s : view::View) {
+    let _ = s.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = s.box(fn(h : view::View) {
+      asc_row(h, comma_tokens::space_md); let _ = h.height(view::Live::Is(Some(comma_ui::tw(6.0)))); asc_pad(h, comma_tokens::space_lg, 0.0); asc_label(h, title)
+      if hint != "" { let _ = spring_node(h); let _ = words_node(h, fn() { hint }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }) }
+    })
+    body(s)
+  })
+}
+fn asc_primary_btn(p : view::View, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, leading? : comma_icons::Icon, compact~ : Bool = false) -> Unit {
+  let _ = plain_button(p, label, press, fn(b : view::View) {
+    asc_row(b, comma_tokens::space_sm); asc_pad(b, if compact { comma_ui::tw(3.0) } else { comma_tokens::space_lg }, 0.0)
+    let _ = b.height(view::Live::Is(Some(if compact { comma_ui::tw(8.0) } else { comma_ui::Size::Medium.height() }))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); if disabled() { c.bg_disabled } else if b.pointed() { color::mix_rgba_oklab(c.fg_primary, 0.86, c.bg_primary) } else { c.fg_primary } })
+    let ink = fn() { let c = comma_ui::colors(); if disabled() { c.text_disabled } else { c.bg_primary } }
+    if leading is Some(icon) { let _ = comma_ui::icon_node(b, icon, comma_ui::tw(4.0), ink) }
+    let _ = words_node(b, label, if compact { comma_tokens::type_small } else { comma_ui::Size::Medium.type_role() }, ink, weight=comma_tokens::weight_medium)
+  }, disabled=disabled)
+}
+fn asc_text_action(p : view::View, label : String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = comma_ui::plain_button_node(p, fn() { label }, press, fn(b : view::View) {
+    asc_row(b, 0.0); asc_pad(b, comma_tokens::space_sm, 0.0); let _ = b.height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).lies_along(view::Live::Is(view::Lies::Middle))
+    let _ = words_node(b, fn() { label }, comma_tokens::type_small, fn() { if b.pointed() { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } }, weight=comma_tokens::weight_medium, max_lines=1)
+  }, radius=fn() { comma_tokens::radius_sm }, hover_fill=fn() { asc_mix(0.06, 0.08) }, disabled=disabled)
+}
+fn asc_confirm_subject(p : view::View, label : String, value : String, detail : String) -> Unit {
+  let _ = p.box(fn(box : view::View) {
+    let _ = box.radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(asc_well_bg)).gap(view::Live::Is(comma_tokens::space_xxs))
+    asc_pad(box, comma_tokens::space_md, comma_tokens::space_sm); asc_note(box, label)
+    let _ = words_node(box, fn() { value }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+    if detail != "" { asc_note(box, detail, wrap=true) }
+  })
+}
+fn asc_field_wrap(b : view::View, label : String, body : (view::View) -> Unit) -> Unit {
+  let _ = b.box(fn(g : view::View) { let _ = g.gap(view::Live::Is(comma_tokens::space_xs)); asc_note(g, label); body(g) })
+}
+fn asc_lang_name(code : String) -> String {
+  if code == "" { return msg("asc_clip_language_unknown") }
+  let hit = asc_name(code, [
+    ("en|en-CA|zh-Hans|zh-CN|zh-Hant|zh-TW|zh-HK", "英语|加拿大英语|简体中文|简体中文|繁体中文|繁体中文|香港繁体中文", "English|Canadian English|Chinese (Simplified)|Chinese (Simplified)|Chinese (Traditional)|Chinese (Traditional)|Chinese (Hong Kong)"),
+    ("ja|ja-JP|ko|ko-KR|fr-FR|fr-CA|de-DE|pt-PT", "日语|日语|韩语|韩语|法语（法国）|加拿大法语|德语|葡萄牙语（葡萄牙）", "Japanese|Japanese|Korean|Korean|French (France)|Canadian French|German|Portuguese (Portugal)"),
+    ("it|it-IT|nl|nl-NL|ru|ru-RU|ar|ar-SA|vi|th|id", "意大利语|意大利语|荷兰语|荷兰语|俄语|俄语|阿拉伯语|阿拉伯语|越南语|泰语|印度尼西亚语", "Italian|Italian|Dutch|Dutch|Russian|Russian|Arabic|Arabic|Vietnamese|Thai|Indonesian"),
+    ("pl|sv|da|fi|no|nb|cs|uk|he|ms", "波兰语|瑞典语|丹麦语|芬兰语|挪威语|挪威语|捷克语|乌克兰语|希伯来语|马来语", "Polish|Swedish|Danish|Finnish|Norwegian|Norwegian|Czech|Ukrainian|Hebrew|Malay"),
+  ])
+  if hit != code { hit } else { voice_locale_name(code) }
+}
+let clip_actions : Array[String] = ["OPEN", "VIEW", "PLAY"]
+fn clip_action_label(action : String) -> String { msg_or("asc_kind_" + ascii_lower(if action == "" { "open" } else { action }), msg("asc_kind_open")) }
+fn clip_card_loc(exp : comma_protocol::AscClipExp, primary : String) -> Option[comma_protocol::AscClipLoc] {
+  for l in exp.localizations { if primary != "" && l.locale == primary { return Some(l) } }
+  let prefix = if primary == "" { "" } else { primary.split("-")[0] }
+  if prefix != "" { for l in exp.localizations { if l.locale.starts_with(prefix) { return Some(l) } } }
+  if exp.localizations.is_empty() { None } else { Some(exp.localizations[0]) }
+}
+
+#derive(Eq)
+struct ClipDlgState { exp_id : String; loc_id : String; locale : String; lang : String; orig : String }
+
+fn asc_clip_dialog(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, current : () -> comma_protocol::AscSnapshot) -> (comma_protocol::AscClipExp, comma_protocol::AscClipLoc) -> Unit {
+  let open = signals::signal(false)
+  let info = signals::signal(ClipDlgState::{ exp_id: "", loc_id: "", locale: "", lang: "", orig: "" })
+  let sub = ui::Field::new()
+  let act_idx = signals::signal(0)
+  let asc_ws = " \t\r\n\u{000B}\u{000C}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
+  let trimmed = fn() { sub.text().trim(asc_ws).to_string() }
+  let can_save = fn() { current().acting == "" && trimmed() != "" }
+  let save = fn() {
+    let text = trimmed()
+    if text == "" { return }
+    let d = signals::untracked(fn() { info.get() })
+    let body = comma_protocol::encode(comma_protocol::jobj([("experience_id", comma_protocol::jstr(d.exp_id)), ("localization_id", comma_protocol::jstr(d.loc_id)), ("locale", comma_protocol::jstr(d.locale)), ("subtitle", comma_protocol::jstr(text)), ("clip_action", comma_protocol::jstr(clip_actions[signals::untracked(fn() { act_idx.get() })]))]))
+    comma_ui::cause(fn() { open.set(false) })
+    asc_act(m, comma_app_state::SidebarAct::AscDo("clip-edit", body))
+  }
+  let labels = [clip_action_label("OPEN"), clip_action_label("VIEW"), clip_action_label("PLAY")]
+  comma_ui::dialog_node(layer, open, owner=p, fn() { msg("asc_clip_edit_title") }, description=fn() { msg("asc_clip_edit_desc", args=[("max", "56")]) },
+    enter_by=fn() { Some((save, can_save)) },
+    body=fn(b : view::View) {
+      b.switch_by(fn() { info.get() }, fn(v : view::View, d : ClipDlgState) {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
+        asc_confirm_subject(v, msg("asc_subject_card"), d.lang, d.orig)
+        asc_field_wrap(v, msg("asc_clip_subtitle"), fn(g : view::View) { let _ = comma_ui::input_node(g, sub, label=msg("asc_clip_subtitle"), size=comma_ui::ControlSize::ControlSm, max_length=56) })
+        asc_field_wrap(v, msg("asc_clip_button"), fn(g : view::View) { let _ = comma_ui::dropdown_node(g, layer, labels, act_idx, label=msg("asc_clip_button"), size=comma_ui::ControlSize::ControlSm) })
+      })
+    }, actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("asc_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, keycap=false)
+      asc_primary_btn(a, fn() { msg("asc_save") }, save, disabled=fn() { !can_save() }, compact=true)
+    })
+  fn(exp : comma_protocol::AscClipExp, loc : comma_protocol::AscClipLoc) {
+    sub.set(loc.subtitle); let mut idx = 0
+    for i in 0..<clip_actions.length() { if clip_actions[i] == exp.action { idx = i } }
+    comma_ui::cause(fn() { info.set(ClipDlgState::{ exp_id: exp.id, loc_id: loc.id, locale: loc.locale, lang: asc_lang_name(loc.locale), orig: loc.subtitle }); act_idx.set(idx); open.set(true) })
+  }
+}
+
+fn asc_app_clips(p : view::View, m : comma_app_state::AppModel, current : () -> comma_protocol::AscSnapshot, clips : Array[comma_protocol::AscClip], edit : (comma_protocol::AscClipExp, comma_protocol::AscClipLoc) -> Unit) -> Unit {
+  if clips.is_empty() { asc_empty_view(p, "app-clips", msg("asc_clip_empty_title"), msg("asc_clip_empty_body")); return }
+  let app = match current().status { Some(s) => s.app(); None => None }
+  let primary = match app { Some(a) => a.primary_locale.unwrap_or(""); None => "" }
+  for clip in clips {
+    let fallback = match app { Some(a) => a; None => comma_protocol::AscApp::{ id: clip.id, name: clip.bundle_id, bundle_id: clip.bundle_id, sku: None, primary_locale: None, icon_url: None } }
+    for exp in clip.default_experiences {
+      let card_sub = match clip_card_loc(exp, primary) { Some(l) if l.subtitle != "" => l.subtitle; _ => msg("asc_clip_no_subtitle") }
+      asc_plain_section(p, msg("asc_clip_card"), fn(s : view::View) {
+        let _ = s.box(fn(well : view::View) {
+          let _ = well.radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(asc_well_bg)); asc_pad(well, comma_tokens::space_xl, comma_tokens::space_xl)
+          let _ = well.box(fn(surf : view::View) {
+            asc_card_face(surf, comma_tokens::radius_2xl); asc_row(surf, comma_tokens::space_md); asc_pad(surf, comma_tokens::space_lg, comma_tokens::space_lg)
+            asc_app_icon(surf, m, fallback, comma_ui::tw(11.0))
+            let _ = surf.box(fn(col : view::View) {
+              let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+              asc_label(col, fallback.name)
+              let _ = comma_ui::title_swap_node(col, fn() { card_sub }, fn() { comma_ui::words_in(comma_tokens::type_mini, max_lines=1) }, fn() { comma_ui::colors().text_tertiary }, identity=fn() { exp.id })
+            })
+            let _ = surf.box(fn(pill : view::View) {
+              let _ = pill.shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().fg_primary })); asc_pad(pill, comma_tokens::space_lg, comma_tokens::space_xs)
+              let _ = comma_ui::title_swap_node(pill, fn() { clip_action_label(exp.action) }, fn() { comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold, max_lines=1) }, fn() { comma_ui::colors().bg_primary }, identity=fn() { exp.id })
+            })
+          })
+        })
+      })
+      if !exp.localizations.is_empty() {
+        asc_section(p, msg("asc_clip_subtitles"), fn(c : view::View) {
+          for i in 0..<exp.localizations.length() {
+            let loc = exp.localizations[i]
+            if i > 0 { asc_divider(c, comma_tokens::space_lg) }
+            let _ = c.box(fn(row : view::View) {
+              asc_row(row, comma_tokens::space_lg); asc_pad(row, comma_tokens::space_lg, comma_tokens::space_md); let _ = row.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+              let _ = row.box(fn(col : view::View) {
+                let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+                asc_medium(col, asc_lang_name(loc.locale))
+                let _ = comma_ui::title_swap_node(col, fn() { if loc.subtitle != "" { loc.subtitle } else { msg("asc_clip_no_subtitle") } }, fn() { comma_ui::words_in(comma_tokens::type_mini, max_lines=1) }, fn() { comma_ui::colors().text_tertiary }, identity=fn() { loc.id })
+              })
+              asc_text_action(row, msg("asc_clip_edit"), fn() { edit(exp, loc) })
+            })
+          }
+        })
+      }
+    }
+  }
+}
+
+fn xc_phase(run : comma_protocol::AscXcRun) -> String {
+  if run.execution_progress == "PENDING" { "pending" } else if run.execution_progress == "RUNNING" { "running" }
+  else { match run.completion_status { "SUCCEEDED" => "succeeded"; "FAILED" | "ERRORED" => "failed"; "CANCELED" | "SKIPPED" => "canceled"; _ => "other" } }
+}
+fn xc_phase_title(run : comma_protocol::AscXcRun) -> String {
+  match xc_phase(run) {
+    "pending" => msg("asc_xc_phase_pending"); "running" => msg("asc_xc_phase_running"); "succeeded" => msg("asc_xc_phase_succeeded")
+    "failed" => msg(if run.completion_status == "ERRORED" { "asc_xc_phase_errored" } else { "asc_xc_phase_failed" })
+    "canceled" => msg(if run.completion_status == "SKIPPED" { "asc_xc_phase_skipped" } else { "asc_xc_phase_canceled" })
+    _ => msg("asc_xc_phase_other")
+  }
+}
+fn xc_phase_mark(p : view::View, run : comma_protocol::AscXcRun, large~ : Bool = false) -> Unit {
+  let side = comma_ui::tw(if large { 5.0 } else { 4.0 })
+  match xc_phase(run) {
+    "pending" | "running" => comma_ui::task_status_spin(comma_ui::icon_node(p, ic("LoaderIcon"), side, fn() { comma_ui::colors().fg_quaternary }))
+    "succeeded" => { let _ = comma_ui::icon_node(p, ic("CircleCheckFilledIcon"), side, fn() { comma_ui::colors().fg_success_primary }) }
+    "failed" => { let _ = comma_ui::icon_node(p, comma_icons::filled_circle_x, side, fn() { comma_ui::colors().fg_error_primary }) }
+    _ => { let _ = comma_ui::icon_node(p, comma_icons::filled_circle_minus, side, fn() { comma_ui::colors().fg_quaternary }) }
+  }
+}
+fn xc_took(run : comma_protocol::AscXcRun) -> String {
+  guard comma_protocol::parse_iso_timestamp_ms(run.started_date) is Some(s) && comma_protocol::parse_iso_timestamp_ms(run.finished_date) is Some(e) else { return "" }
+  let mins = ((e - s).to_double() / 60000.0).round().to_int()
+  if mins < 0 { "" } else if mins < 1 { msg("asc_xc_took_under_minute") } else if mins < 60 { msg("asc_xc_took_minutes", args=[("minutes", mins.to_string())]) }
+  else { msg("asc_xc_took_hours", args=[("hours", (mins / 60).to_string()), ("minutes", (mins % 60).to_string())]) }
+}
+fn xc_when(run : comma_protocol::AscXcRun, day_only : Bool) -> String {
+  let raw = if run.finished_date != "" { run.finished_date } else if run.started_date != "" { run.started_date } else { run.created_date }
+  guard parse_iso_date(raw) is Some(d) else { return "" }
+  if locale() == comma_i18n::Locale::ZhCn {
+    let base = d.1.to_string() + "月" + d.2.to_string() + "日"; if day_only || !d.5 { base } else { base + " " + two_digits(d.3) + ":" + two_digits(d.4) }
+  } else {
+    let base = short_month(d.1) + " " + d.2.to_string(); if day_only || !d.5 { base } else { base + ", " + ((d.3 + 11) % 12 + 1).to_string() + ":" + two_digits(d.4) + (if d.3 < 12 { " AM" } else { " PM" }) }
+  }
+}
+fn xc_place(path : String, line : Option[Int]) -> String {
+  if path == "" { return "" }; let parts = path.split("/"); let name = parts[parts.length() - 1]
+  match line { Some(n) if n > 0 => name + ":" + n.to_string(); _ => name }
+}
+fn xc_tab_note(p : view::View, text : String, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular) -> Unit {
+  let _ = words_node(p, fn() { text }, comma_tokens::type_mini, ink, weight~, max_lines=1).words_tabular(view::Live::Is(Some(true)))
+}
+fn xc_collect_reasons(build : comma_protocol::AscXcBuild) -> Array[(String, String, String, String)] {
+  let out : Array[(String, String, String, String)] = []
+  for act in build.actions {
+    for iss in act.issues { if iss.issue_type == "ERROR" { out.push((act.name, if iss.message != "" { iss.message } else { msg("asc_xc_unnamed") }, "", xc_place(iss.file_path, iss.line_number))) } }
+    for tr in act.test_results {
+      if tr.status == "FAILURE" || tr.status == "MIXED" {
+        let title = if tr.class_name != "" && tr.name != "" { tr.class_name + "." + tr.name } else if tr.name != "" { tr.name } else { tr.class_name }
+        out.push((act.name, title, tr.message, xc_place(tr.file_path, tr.line_number)))
+      }
+    }
+  }
+  out
+}
+fn xc_run_details(p : view::View, m : comma_app_state::AppModel, current : () -> comma_protocol::AscSnapshot, run : comma_protocol::AscXcRun, primary : Bool, with_commit : Bool, on_rerun : () -> Unit) -> Unit {
+  if with_commit { xc_commit(p, m, run) }; xc_counts(p, run)
+  if xc_phase(run) == "failed" { xc_reasons(p, m, current, run.id) }
+  xc_run_next(p, m, current, run, primary, on_rerun)
+}
+
+fn xc_run_facts(p : view::View, run : comma_protocol::AscXcRun, with_wf : Bool, with_dur : Bool, day_only : Bool) -> Unit {
+  let when = xc_when(run, day_only); let dur = if with_dur { xc_took(run) } else { "" }
+  let _ = p.box(fn(row : view::View) {
+    asc_row(row, comma_tokens::space_md); let _ = row.min_width(view::Live::Is(Some(0.0))).wraps(view::Live::Is(Some(comma_tokens::space_xs)))
+    if with_wf && run.workflow_name != "" { xc_tab_note(row, run.workflow_name, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium) }
+    if run.git_reference != "" {
+      let _ = row.box(fn(tag : view::View) {
+        asc_row(tag, comma_tokens::space_xxs); asc_pad(tag, comma_tokens::space_sm, 0.0)
+        let _ = tag.height(view::Live::Is(Some(comma_ui::tw(5.0)))).max_width(view::Live::Is(Some(comma_ui::tw(48.0)))).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { asc_mix(0.06, 0.08) }))
+        let _ = comma_ui::icon_node(tag, ic(if run.git_reference_kind == "TAG" { "TagLabelIcon" } else { "BranchIcon" }), comma_ui::tw(3.0), fn() { comma_ui::colors().text_quaternary })
+        let _ = plugin_source_mono(tag, run.git_reference, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+      })
+    }
+    if run.number is Some(n) { xc_tab_note(row, msg("asc_xc_run", args=[("number", n.to_string())]), fn() { comma_ui::colors().text_secondary }) }
+    if when != "" { xc_tab_note(row, when, fn() { comma_ui::colors().text_tertiary }) }
+    if dur != "" { let _ = row.box(fn(d : view::View) { asc_row(d, comma_tokens::space_xxs); let _ = comma_ui::icon_node(d, ic("HistoryIcon"), comma_ui::tw(3.0), fn() { comma_ui::colors().text_quaternary }); xc_tab_note(d, dur, fn() { comma_ui::colors().text_tertiary }) }) }
+  })
+}
+fn xc_commit(p : view::View, m : comma_app_state::AppModel, run : comma_protocol::AscXcRun) -> Unit {
+  guard run.source_commit is Some(cm) && (cm.message != "" || cm.sha != "") else { return }
+  let first = cm.message.split("\n")[0]; let sha = if cm.sha.length() > 7 { cm.sha.slice(0, 7).to_string() } else { cm.sha }
+  let _ = p.box(fn(row : view::View) {
+    asc_row(row, comma_tokens::space_sm); let _ = row.min_width(view::Live::Is(Some(0.0)))
+    if first != "" { let _ = words_node(row, fn() { first }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))) }
+    if sha != "" {
+      let chip = fn(parent : view::View) { let _ = parent.radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() { asc_mix(0.06, 0.08) })); asc_pad(parent, comma_tokens::space_xs, 0.0); let _ = plugin_source_mono(parent, sha, fn() { comma_ui::colors().text_tertiary }, max_lines=1) }
+      if cm.html_url != "" { let _ = plain_button(row, fn() { msg("asc_xc_open_commit", args=[("sha", sha)]) }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(cm.html_url))) }, chip) } else { let _ = row.box(chip) }
+    }
+    if cm.author != "" { asc_note(row, cm.author) }
+  })
+}
+fn xc_counts(p : view::View, run : comma_protocol::AscXcRun) -> Unit {
+  let c = run.issue_counts; let items : Array[(Bool, String)] = []
+  for row in [(true, "asc_xc_errors", c.errors), (true, "asc_xc_test_failures", c.test_failures), (false, "asc_xc_warnings", c.warnings), (false, "asc_xc_analyzer_warnings", c.analyzer_warnings)] { if row.2 > 0 { items.push((row.0, asc_count(row.1, row.2))) } }
+  if items.is_empty() { return }
+  let _ = p.box(fn(row : view::View) {
+    asc_row(row, comma_tokens::space_xs); let _ = row.wraps(view::Live::Is(Some(comma_tokens::space_xs)))
+    for item in items { let _ = comma_ui::badge_node(row, fn() { item.1 }, tone=if item.0 { comma_ui::Tone::Error } else { comma_ui::Tone::Gray }, kind=comma_ui::BadgeKind::BadgeColor) }
+  })
+}
+fn xc_lookup(details : Array[(String, comma_protocol::AscXcBuildState)], id : String) -> Option[comma_protocol::AscXcBuildState] { for pair in details { if pair.0 == id { return Some(pair.1) } }; None }
+fn xc_reasons(p : view::View, m : comma_app_state::AppModel, current : () -> comma_protocol::AscSnapshot, build_id : String) -> Unit {
+  p.switch_by(fn() { xc_lookup(current().xc_details, build_id) }, fn(slot : view::View, state : Option[comma_protocol::AscXcBuildState]) {
+    match state {
+      None | Some(comma_protocol::AscXcBuildState::Loading) => { let _ = slot.box(fn(c : view::View) { let _ = c.min_height(view::Live::Is(Some(comma_ui::tw(16.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)); loading_indicator_node(c, fn() { msg("asc_xc_reasons_loading") }) }) }
+      Some(comma_protocol::AscXcBuildState::Error) => {
+        let _ = slot.box(fn(c : view::View) {
+          let _ = c.min_height(view::Live::Is(Some(comma_ui::tw(16.0)))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(asc_well_bg)).gap(view::Live::Is(comma_tokens::space_xs)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          asc_pad(c, comma_tokens::space_md, comma_tokens::space_md); asc_note(c, msg("asc_xc_reasons_failed"), wrap=true)
+          asc_text_action(c, msg("asc_retry"), fn() { asc_act(m, comma_app_state::SidebarAct::AscDo("xc-build-retry", build_id)) })
+        })
+      }
+      Some(comma_protocol::AscXcBuildState::Ready(build)) => {
+        let reasons = xc_collect_reasons(build); if reasons.is_empty() { asc_note(slot, msg("asc_xc_reasons_none"), wrap=true); return }
+        let shown = if reasons.length() > 5 { 5 } else { reasons.length() }
+        let _ = slot.box(fn(wrap : view::View) {
+          let _ = wrap.gap(view::Live::Is(comma_tokens::space_sm))
+          let _ = wrap.box(fn(list : view::View) {
+            let _ = list.radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(asc_well_bg)).clips(view::Live::Is(true))
+            for i in 0..<shown {
+              let r = reasons[i]; if i > 0 { asc_divider(list, comma_tokens::space_md) }
+              let _ = list.box(fn(item : view::View) {
+                asc_pad(item, comma_tokens::space_md, comma_tokens::space_sm); let _ = item.gap(view::Live::Is(comma_tokens::space_xs))
+                let _ = words_node(item, fn() { r.1 }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+                if r.2 != "" { let _ = words_node(item, fn() { r.2 }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=2) }
+                if r.0 != "" || r.3 != "" {
+                  let _ = item.box(fn(meta : view::View) {
+                    asc_row(meta, comma_tokens::space_md); let _ = meta.wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+                    if r.0 != "" { asc_note(meta, r.0) }
+                    if r.3 != "" { let _ = meta.box(fn(loc : view::View) { asc_row(loc, comma_tokens::space_xxs); let _ = loc.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); let _ = comma_ui::icon_node(loc, ic("FileIcon"), comma_ui::tw(3.0), fn() { comma_ui::colors().text_quaternary }); let _ = plugin_source_mono(loc, r.3, fn() { comma_ui::colors().text_tertiary }, max_lines=1) }) }
+                  })
+                }
+              })
+            }
+          })
+          if reasons.length() > 5 { asc_note(wrap, asc_count("asc_xc_reasons_more", reasons.length() - 5)) }
+        })
+      }
+    }
+  })
+}
+
+fn xc_run_next(p : view::View, m : comma_app_state::AppModel, current : () -> comma_protocol::AscSnapshot, run : comma_protocol::AscXcRun, primary : Bool, on_rerun : () -> Unit) -> Unit {
+  let ph = xc_phase(run)
+  if ph == "pending" || ph == "running" { asc_note(p, msg("asc_xc_cancel_elsewhere"), wrap=true); return }
+  if run.id.starts_with("pending-") { return }
+  let busy = fn() { current().acting != "" }
+  let _ = p.box(fn(row : view::View) {
+    asc_row(row, comma_tokens::space_sm); let _ = row.wraps(view::Live::Is(Some(comma_tokens::space_sm)))
+    if primary { asc_primary_btn(row, fn() { msg("asc_xc_rerun") }, on_rerun, disabled=busy, leading=ic("ReloadIcon")) }
+    else { let _ = comma_ui::button_node(row, fn() { msg("asc_xc_rerun") }, on_rerun, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("ReloadIcon"), disabled=busy) }
+    let host = comma_app_state::sidebar_host(m.route.untracked())
+    if ph == "failed" && !host.starts_with("place:") && host != "" {
+      let app_name = match current().status { Some(s) => match s.app() { Some(a) => a.name; None => "" }; None => "" }
+      let num = match run.number { Some(n) => n.to_string(); None => "" }
+      let wf = if run.workflow_name != "" { run.workflow_name } else { msg("asc_xc_unnamed") }
+      let prompt = msg("asc_agent_prompt", args=[("app", app_name), ("view", asc_title("xcode-cloud")), ("issue", wf + " #" + num + ": " + xc_phase_title(run))])
+      asc_text_action(row, msg("asc_agent_action"), fn() { asc_act(m, comma_app_state::SidebarAct::AscDraft(prompt)); m.say(msg("asc_agent_drafted")) })
+    }
+  })
+}
+
+#derive(Eq)
+struct XcAskState { is_rerun : Bool; run_id : String; run_num : String; wf_id : String; wf_name : String; git_ref : String; refs : Array[comma_protocol::AscXcRef] }
+
+fn asc_xc_dialog(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, current : () -> comma_protocol::AscSnapshot) -> (XcAskState, Bool) -> Unit {
+  let open = signals::signal(false)
+  let ask = signals::signal(XcAskState::{ is_rerun: false, run_id: "", run_num: "", wf_id: "", wf_name: "", git_ref: "", refs: [] })
+  let clean = signals::signal(false)
+  let ref_idx = signals::signal(0)
+  let confirm = fn() {
+    let a = signals::untracked(fn() { ask.get() })
+    let is_clean = signals::untracked(fn() { clean.get() })
+    let fields : Array[(String, json::Json)] = if a.is_rerun {
+      [("action", comma_protocol::jstr("rerun")), ("build_run_id", comma_protocol::jstr(a.run_id)), ("clean", json::Json::Bool(is_clean))]
+    } else {
+      let base : Array[(String, json::Json)] = [("action", comma_protocol::jstr("start")), ("workflow_id", comma_protocol::jstr(a.wf_id)), ("clean", json::Json::Bool(is_clean))]
+      let i = signals::untracked(fn() { ref_idx.get() })
+      if i >= 0 && i < a.refs.length() { base.push(("git_reference_id", comma_protocol::jstr(a.refs[i].id))) }
+      base
+    }
+    comma_ui::cause(fn() { open.set(false) })
+    asc_act(m, comma_app_state::SidebarAct::AscDo("xc-builds", comma_protocol::encode(comma_protocol::jobj(fields))))
+  }
+  comma_ui::dialog_node(layer, open, owner=p,
+    fn() { msg(if ask.get().is_rerun { "asc_xc_rerun_title" } else { "asc_xc_start_title" }) },
+    description=fn() {
+      let a = ask.get()
+      if !a.is_rerun { msg("asc_xc_start_desc") }
+      else if a.git_ref != "" { msg("asc_xc_rerun_desc_ref", args=[("workflow", a.wf_name), ("ref", a.git_ref)]) }
+      else { msg("asc_xc_rerun_desc", args=[("workflow", a.wf_name)]) }
+    },
+    enter_by=fn() { Some((confirm, fn() { current().acting == "" })) },
+    body=fn(b : view::View) {
+      b.switch_by(fn() { ask.get() }, fn(v : view::View, a : XcAskState) {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
+        asc_confirm_subject(v, msg(if a.is_rerun { "asc_subject_build" } else { "asc_subject_workflow" }), if a.is_rerun { "#" + a.run_num } else { a.wf_name }, if a.is_rerun { a.wf_name } else { "" })
+        if !a.is_rerun && !a.refs.is_empty() {
+          let opts : Array[String] = []
+          for r in a.refs { opts.push(r.name + " (" + msg(if r.kind == "TAG" { "asc_xc_tag" } else { "asc_xc_branch" }) + ")") }
+          asc_field_wrap(v, msg("asc_xc_ref"), fn(g : view::View) { let _ = comma_ui::dropdown_node(g, layer, opts, ref_idx, label=msg("asc_xc_ref"), size=comma_ui::ControlSize::ControlSm) })
+        }
+        let _ = comma_ui::check_node(v, fn() { clean.get() }, fn(c : Bool) { clean.set(c) }, fn() { msg("asc_xc_clean") }, hint=msg("asc_xc_clean_hint"), show_label=true, size=comma_ui::ControlSize::ControlSm)
+      })
+    }, actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("asc_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, keycap=false)
+      asc_primary_btn(a, fn() { msg(if ask.get().is_rerun { "asc_xc_rerun" } else { "asc_xc_start" }) }, confirm, disabled=fn() { current().acting != "" }, compact=true)
+    })
+  fn(next : XcAskState, initial_clean : Bool) { comma_ui::cause(fn() { ask.set(next); clean.set(initial_clean); ref_idx.set(0); open.set(true) }) }
+}
+
+fn xc_sort_runs(raw : Array[comma_protocol::AscXcRun]) -> Array[comma_protocol::AscXcRun] {
+  let runs = raw.copy()
+  for i in 1..<runs.length() {
+    let cur = runs[i]
+    let ck = match cur.number { Some(n) => n; None => 2147483647 }
+    let mut j = i
+    while j > 0 && (match runs[j - 1].number { Some(n) => n; None => 2147483647 }) < ck { runs[j] = runs[j - 1]; j -= 1 }
+    runs[j] = cur
+  }
+  runs
+}
+
+fn asc_xcode_cloud(p : view::View, m : comma_app_state::AppModel, current : () -> comma_protocol::AscSnapshot, xc : comma_protocol::AscXcodeCloud,
+  open_id : signals::Signal[String], ask : (XcAskState, Bool) -> Unit) -> Unit {
+  if !xc.configured { asc_empty_view(p, "xcode-cloud", msg("asc_xc_empty_title"), msg("asc_xc_empty_body")); return }
+  let runs = xc_sort_runs(xc.build_runs)
+  let latest_failed = if !runs.is_empty() && xc_phase(runs[0]) == "failed" { runs[0].id } else { "" }
+  p.reacts(fn() { latest_failed }, fn(id : String) { if id != "" { asc_act(m, comma_app_state::SidebarAct::AscDo("xc-build", id)) } })
+  let ask_rerun = fn(run : comma_protocol::AscXcRun) {
+    let mut init_clean = false
+    for w in xc.workflows { if w.id == run.workflow_id { init_clean = w.clean } }
+    let num = match run.number { Some(n) => n.to_string(); None => "" }
+    ask(XcAskState::{ is_rerun: true, run_id: run.id, run_num: num, wf_id: run.workflow_id, wf_name: run.workflow_name, git_ref: run.git_reference, refs: [] }, init_clean)
+  }
+  if !runs.is_empty() {
+    let latest = runs[0]
+    asc_plain_section(p, msg("asc_xc_latest"), fn(s : view::View) {
+      asc_card(s, fn(c : view::View) {
+        asc_pad(c, comma_tokens::space_lg, comma_tokens::space_lg); let _ = c.gap(view::Live::Is(comma_tokens::space_lg))
+        let _ = c.box(fn(head : view::View) {
+          let _ = head.gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+          let _ = head.box(fn(top : view::View) {
+            asc_row(top, comma_tokens::space_sm); xc_phase_mark(top, latest, large=true)
+            let _ = comma_ui::title_swap_node(top, fn() { xc_phase_title(latest) }, fn() { comma_ui::words_in(comma_tokens::type_regular, weight=comma_tokens::weight_semibold, max_lines=1) }, fn() { comma_ui::colors().text_primary }, identity=fn() { "latest" })
+          })
+          xc_run_facts(head, latest, true, true, false)
+          xc_commit(head, m, latest)
+        })
+        xc_run_details(c, m, current, latest, xc_phase(latest) == "failed", false, fn() { ask_rerun(latest) })
+      }, hero=true)
+    })
+  }
+  if runs.length() > 1 {
+    let end = if runs.length() > 9 { 9 } else { runs.length() }
+    let inset = comma_tokens::space_lg * 2.0 + comma_ui::tw(4.0)
+    asc_section(p, msg("asc_xc_earlier"), fn(c : view::View) {
+      for i in 1..<end {
+        let run = runs[i]
+        let failed = xc_phase(run) == "failed"
+        let dur = if xc_phase(run) == "succeeded" { xc_took(run) } else { "" }
+        let row_name = (if run.workflow_name != "" { run.workflow_name } else { msg("asc_xc_unnamed") }) + " " + xc_phase_title(run)
+        if i > 1 { asc_divider(c, inset) }
+        let _ = c.box(fn(wrap : view::View) {
+          let _ = comma_ui::plain_button_node(wrap, fn() { row_name }, fn() {
+            let next = if open_id.get() == run.id { "" } else { run.id }
+            comma_ui::cause(fn() { open_id.set(next) })
+            if next != "" && failed { asc_act(m, comma_app_state::SidebarAct::AscDo("xc-build", run.id)) }
+          }, fn(b : view::View) {
+            asc_row(b, comma_tokens::space_lg); asc_pad(b, comma_tokens::space_lg, comma_tokens::space_md)
+            let _ = b.min_height(view::Live::Is(Some(comma_ui::tw(11.0)))).says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=row_name, expanded=open_id.get() == run.id)) }))
+            xc_phase_mark(b, run)
+            let _ = b.box(fn(mid : view::View) {
+              let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+              asc_medium(mid, if run.workflow_name != "" { run.workflow_name } else { msg("asc_xc_unnamed") })
+              xc_run_facts(mid, run, false, false, true)
+            })
+            let _ = b.box(fn(right : view::View) {
+              asc_row(right, comma_tokens::space_sm); let _ = right.shrink(view::Live::Is(0.0))
+              if dur != "" {
+                let _ = comma_ui::icon_node(right, ic("HistoryIcon"), comma_ui::tw(3.0), fn() { comma_ui::colors().text_quaternary })
+                xc_tab_note(right, dur, fn() { comma_ui::colors().text_tertiary })
+              } else { let _ = words_node(right, fn() { xc_phase_title(run) }, comma_tokens::type_mini, fn() { if failed { comma_ui::colors().utility_error_700 } else { comma_ui::colors().text_tertiary } }, max_lines=1) }
+              let turned = comma_ui::eased_by(right, fn() { open_id.get() == run.id }, comma_tokens::ms_disclosure_turn, comma_tokens::ease_smooth_out)
+              let chev = comma_ui::icon_node(right, ic("ChevronRightSmallIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+              let _ = chev.turn(view::Live::By(fn() { 1.5707963267948966 * turned.shown(chev) }))
+            })
+          }, radius=fn() { 0.0 }, hover_fill=fn() { asc_mix(0.03, 0.04) })
+          wrap.show(fn() { open_id.get() == run.id }, at_once=true, fn(body : view::View) {
+            let _ = body.padding(view::Live::Is((inset, 0.0, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
+            xc_run_details(body, m, current, run, false, true, fn() { ask_rerun(run) })
+          })
+        })
+      }
+    })
+  }
+  if !xc.workflows.is_empty() {
+    asc_plain_section(p, msg("asc_xc_workflows"), fn(s : view::View) {
+      if runs.is_empty() { let _ = s.box(fn(note : view::View) { asc_pad(note, comma_tokens::space_lg, 0.0); asc_note(note, msg("asc_xc_no_runs"), wrap=true) }) }
+      asc_card(s, fn(c : view::View) {
+        for i in 0..<xc.workflows.length() {
+          let wf = xc.workflows[i]
+          if i > 0 { asc_divider(c, comma_tokens::space_lg) }
+          let _ = c.box(fn(row : view::View) {
+            asc_row(row, comma_tokens::space_lg); asc_pad(row, comma_tokens::space_lg, comma_tokens::space_md); let _ = row.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+            let _ = row.box(fn(col : view::View) {
+              let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = words_node(col, fn() { if wf.name != "" { wf.name } else { msg("asc_xc_unnamed") } }, comma_tokens::type_small, fn() { if wf.is_enabled { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=comma_tokens::weight_medium, max_lines=1).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              if wf.description != "" { asc_note(col, wf.description, wrap=true) }
+            })
+            if wf.is_enabled {
+              let _ = comma_ui::button_node(row, fn() { msg("asc_xc_start") }, fn() {
+                ask(XcAskState::{ is_rerun: false, run_id: "", run_num: "", wf_id: wf.id, wf_name: wf.name, git_ref: "", refs: xc.git_references }, wf.clean)
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, leading=ic("PlayIcon"), disabled=fn() { current().acting != "" })
+            } else { asc_tag(row, msg("asc_xc_disabled")) }
+          })
+        }
+      })
+    }, hint=xc.product_name)
+  }
+}

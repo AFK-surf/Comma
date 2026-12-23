@@ -11,10 +11,18 @@ let package = Package(
         .executable(name: "MicCaptureHost", targets: ["MicCaptureHost"]),
     ],
     targets: [
+        .target(
+            name: "MicCaptureCore",
+            linkerSettings: [
+                .linkedFramework("CoreAudio"),
+            ]
+        ),
         .executableTarget(
             name: "MicCaptureHost",
+            dependencies: ["MicCaptureCore"],
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreAudio"),
                 // A bare executable has no bundle; embed Info.plist so macOS
                 // finds NSMicrophoneUsageDescription and can show the TCC prompt.
@@ -25,6 +33,10 @@ let package = Package(
                     "-Xlinker", "Info.plist",
                 ]),
             ]
+        ),
+        .testTarget(
+            name: "MicCaptureHostTests",
+            dependencies: ["MicCaptureCore"]
         ),
     ]
 )

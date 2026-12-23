@@ -113,6 +113,212 @@ defmodule BillingCore.Metering.PendingChargeWorkerTest do
                ~s( top_failed="billing_account_surface_mismatch"/1)
   end
 
+  test "warns and emits replay missing-pricing telemetry when unpriced rows persist despite partial progress" do
+    events = :ets.new(:missing_pricing_worker_events, [:duplicate_bag, :public])
+    handler_id = "worker-missing-pricing-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:billing, :pricing, :missing],
+        fn _event, measurements, metadata, _config ->
+          :ets.insert(events, {measurements, metadata})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    run = fn _opts ->
+      %{
+        selected_count: 3,
+        charged_count: 1,
+        backed_off_count: 2,
+        failed_count: 0,
+        pending_count: 2,
+        expired_count: 0,
+        unpriced: %{"anthropic/claude-x" => 2}
+      }
+    end
+
+    worker =
+      start_supervised!(
+        {PendingChargeWorker,
+         name: unique_name(), run: run, stuck_sweep_threshold: 2, interval_ms: :timer.hours(1)}
+      )
+
+    log =
+      capture_log(fn ->
+        SystemsRuntime.Proc.send(worker, :run)
+        settle_refute_receive(:never, 25)
+        SystemsRuntime.Proc.send(worker, :run)
+        settle_refute_receive(:never, 25)
+      end)
+
+    refute log =~ "backlog made no progress"
+
+    assert log =~
+             ~s(billing pending charges remain unpriced sweeps=2 unpriced=2 selected=3 charged=1 pending=2 backed_off=2 failed=0 top_unpriced="anthropic/claude-x"/2)
+
+    recorded = :ets.tab2list(events)
+    assert length(recorded) == 4
+
+    assert Enum.all?(recorded, fn {measurements, metadata} ->
+             measurements == %{count: 1} and metadata.surface == "system" and
+               metadata.phase == "replay"
+           end)
+  end
+
+  test "no-progress warning suppresses duplicate unpriced warning while still emitting replay telemetry" do
+    events = :ets.new(:missing_pricing_worker_noprog, [:duplicate_bag, :public])
+    handler_id = "worker-missing-noprog-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:billing, :pricing, :missing],
+        fn _event, measurements, metadata, _config ->
+          :ets.insert(events, {measurements, metadata})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    run = fn _opts ->
+      %{
+        selected_count: 2,
+        charged_count: 0,
+        backed_off_count: 2,
+        failed_count: 0,
+        pending_count: 2,
+        expired_count: 0,
+        unpriced: %{"openai/gpt-z" => 2}
+      }
+    end
+
+    worker =
+      start_supervised!(
+        {PendingChargeWorker,
+         name: unique_name(), run: run, stuck_sweep_threshold: 1, interval_ms: :timer.hours(1)}
+      )
+
+    log =
+      capture_log(fn ->
+        SystemsRuntime.Proc.send(worker, :run)
+        settle_refute_receive(:never, 25)
+      end)
+
+    assert log =~ "backlog made no progress"
+    refute log =~ "billing pending charges remain unpriced"
+    assert length(:ets.tab2list(events)) == 2
+  end
+
+  test "warns when a single unpriced row crosses the attempt threshold across empty backoff sweeps" do
+    calls = :counters.new(1, [])
+
+    summaries = [
+      %{
+        selected_count: 1,
+        charged_count: 0,
+        backed_off_count: 1,
+        failed_count: 0,
+        pending_count: 1,
+        expired_count: 0,
+        unpriced: %{"anthropic/claude-solo" => 1},
+        max_unpriced_attempts: 4
+      },
+      %{
+        selected_count: 0,
+        charged_count: 0,
+        backed_off_count: 0,
+        failed_count: 0,
+        pending_count: 0,
+        expired_count: 0,
+        unpriced: %{},
+        max_unpriced_attempts: 0
+      },
+      %{
+        selected_count: 1,
+        charged_count: 0,
+        backed_off_count: 1,
+        failed_count: 0,
+        pending_count: 1,
+        expired_count: 0,
+        unpriced: %{"anthropic/claude-solo" => 1},
+        max_unpriced_attempts: 5
+      }
+    ]
+
+    run = fn _opts ->
+      idx = :counters.get(calls, 1)
+      :counters.add(calls, 1, 1)
+      Enum.at(summaries, idx)
+    end
+
+    worker =
+      start_supervised!(
+        {PendingChargeWorker,
+         name: unique_name(), run: run, stuck_sweep_threshold: 5, interval_ms: :timer.hours(1)}
+      )
+
+    log =
+      capture_log(fn ->
+        for _ <- 1..3 do
+          SystemsRuntime.Proc.send(worker, :run)
+          settle_refute_receive(:never, 25)
+        end
+      end)
+
+    assert log =~
+             ~s(billing pending charges remain unpriced sweeps=1 unpriced=1 selected=1 charged=0 pending=1 backed_off=1 failed=0 top_unpriced="anthropic/claude-solo"/1 max_unpriced_attempts=5)
+  end
+
+  test "grant-pending summary with empty unpriced emits zero missing-pricing telemetry and no unpriced warning" do
+    events = :ets.new(:grant_pending_worker_events, [:duplicate_bag, :public])
+    handler_id = "worker-grant-pending-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:billing, :pricing, :missing],
+        fn _event, measurements, metadata, _config ->
+          :ets.insert(events, {measurements, metadata})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    run = fn _opts ->
+      %{
+        selected_count: 1,
+        charged_count: 0,
+        backed_off_count: 1,
+        failed_count: 0,
+        pending_count: 1,
+        expired_count: 0,
+        unpriced: %{},
+        max_unpriced_attempts: 0
+      }
+    end
+
+    worker =
+      start_supervised!(
+        {PendingChargeWorker,
+         name: unique_name(), run: run, stuck_sweep_threshold: 2, interval_ms: :timer.hours(1)}
+      )
+
+    log =
+      capture_log(fn ->
+        SystemsRuntime.Proc.send(worker, :run)
+        settle_refute_receive(:never, 25)
+      end)
+
+    refute log =~ "billing pending charges remain unpriced"
+    assert :ets.tab2list(events) == []
+  end
+
   test "disabled worker emits a bounded startup warning and never sweeps" do
     test_pid = SystemsRuntime.Proc.self()
 

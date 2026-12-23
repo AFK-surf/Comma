@@ -47,6 +47,20 @@ defmodule CommaWeb.SalixClientTaskRunTest do
     }
   end
 
+  defp assert_snapshot_run(f, id, run) do
+    assert {:ok, %{"conversation" => snapshot}} =
+             SalixClient.get_group_conversation_with_messages(f.workspace, id, [])
+
+    assert {:ok, ^run} = SalixClient.task_run_for_conversation(f.workspace, snapshot)
+    snapshot
+  end
+
+  test "a Task without a station has the same Salix run in its transcript", f do
+    id = task!(f)
+    assert {:ok, %{"place" => %{"kind" => "salix"}} = run} = SalixClient.task_run(f.workspace, id)
+    assert_snapshot_run(f, id, run)
+  end
+
   test "a coding sandbox reports its subscription runtime default rather than the platform model",
        f do
     conversation =
@@ -65,8 +79,17 @@ defmodule CommaWeb.SalixClientTaskRunTest do
         start: %{"runtime" => "codex"}
       })
 
-    assert {:ok, %{"place" => %{"kind" => "sandbox"}, "model" => model}} =
+    assert {:ok, %{"place" => %{"kind" => "sandbox"}, "model" => model} = run} =
              SalixClient.task_run(f.workspace, conversation)
+
+    snapshot = assert_snapshot_run(f, conversation, run)
+
+    # A second conversation read would restore the stored repo.
+    repo = %{"owner" => "acme", "name" => "snapshot"}
+    snapshot = Map.put(snapshot, "repo", repo)
+
+    assert {:ok, %{"place" => %{"repo" => ^repo}}} =
+             SalixClient.task_run_for_conversation(f.workspace, snapshot)
 
     assert model == %{
              "kind" => "runtime",
@@ -252,8 +275,10 @@ defmodule CommaWeb.SalixClientTaskRunTest do
     conversation = task!(f)
     join!(f, conversation, "physical-task-run", %{"runtime" => "codex"})
 
-    assert {:ok, %{"place" => %{"kind" => "station"}, "model" => model}} =
+    assert {:ok, %{"place" => %{"kind" => "station"}, "model" => model} = run} =
              SalixClient.task_run(f.workspace, conversation)
+
+    assert_snapshot_run(f, conversation, run)
 
     assert model == %{
              "kind" => "runtime",

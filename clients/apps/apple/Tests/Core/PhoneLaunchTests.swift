@@ -191,4 +191,203 @@ final class PhoneLaunchTests: XCTestCase {
         XCTAssertEqual(recentSelects, ["w1", "w2"])
         XCTAssertEqual(publishedWorkspaceIDs, ["w2"])
     }
+
+    func testColdStartHoldsLaunchUntilRouterChatIsReadyAndReleasesOnFailure() async throws {
+        let harness = try StoreHarness()
+        let gate = AsyncGate()
+        harness.core.onAsync("chat.resolveWorkspaceChat") { _ in
+            await gate.wait()
+            return ["status": "ready", "workspaceId": "w1", "groupId": "g1", "conversationId": "router"]
+        }
+        harness.core.serve("chatView") { topic in
+            ["revision": 1, "state": ["status": "loading", "loaded": false, "draft": "",
+                                      "conversation": ["id": topic["conversation"] as? String ?? ""]]]
+        }
+
+        await harness.store.start()
+        await until { harness.store.initialized }
+        XCTAssertNotNil(harness.store.session)
+        XCTAssertNil(harness.store.router.pane)
+        XCTAssertFalse(harness.store.isLaunchChatReady, "Cold start stays on LaunchLoading while router pane resolves")
+
+        await gate.open()
+        await until { harness.store.router.pane != nil }
+        XCTAssertFalse(harness.store.isLaunchChatReady, "Cold start waits for first chatView frame to avoid spinner flash")
+
+        harness.core.publish("chatView", [
+            "revision": 2,
+            "state": ["status": "ready", "loaded": true, "draft": "", "conversation": ["id": "router"]],
+        ])
+        await until { harness.store.isLaunchChatReady }
+        XCTAssertTrue(harness.store.isLaunchChatReady)
+
+        // Failure releases launch gate so the user sees the retry state instead of hanging.
+        let failing = try StoreHarness()
+        failing.core.on("chat.resolveWorkspaceChat") { _ in
+            throw NSError(domain: "Core", code: 503, userInfo: [NSLocalizedDescriptionKey: "offline"])
+        }
+        await failing.store.start()
+        await until { failing.store.productFailed }
+        XCTAssertTrue(failing.store.isLaunchChatReady)
+    }
+
+    func testCachedColdStartPremountsAndReusesRouterPaneBeforeResolutionFinishes() async throws {
+        let suite = UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+
+        // First launch resolves and caches (w1, g1, router-1).
+        let firstCore = FakeCore()
+        let firstCustody = try SessionCustody(record: MemoryRecord(), apiOrigin: testOrigin)
+        let firstStore = CommaStore(
+            configuration: AppConfiguration(baseURL: URL(string: testOrigin)!, credentialService: "PhoneLaunchTests"),
+            core: firstCore, custody: firstCustody, apple: AppleSignInSheet(), workspacePreferences: preferences
+        )
+        firstCore.on("chat.resolveWorkspaceChat") { _ in
+            ["status": "ready", "workspaceId": "w1", "groupId": "g1", "conversationId": "router-1"]
+        }
+        firstCore.on("workspace.select") { [weak firstCore] _ in
+            firstCore?.publish("workspaces", [
+                "status": "ready", "activeWorkspaceId": "w1",
+                "workspaces": [["id": "w1", "groupId": "g1", "name": "Personal"]],
+            ])
+            return nil
+        }
+        firstCore.serve("workspaces") { _ in
+            ["status": "ready", "activeWorkspaceId": "w1",
+             "workspaces": [["id": "w1", "groupId": "g1", "name": "Personal"]]]
+        }
+        firstCore.serve("chatView") { topic in
+            ["revision": 1, "state": ["status": "ready", "loaded": true, "draft": "",
+                                      "conversation": ["id": topic["conversation"] as? String ?? ""]]]
+        }
+        firstCore.serve("session") { _ in StoreHarness.signedIn }
+        await firstStore.start()
+        await until { firstStore.workspace?.id == "w1" && firstStore.router.pane?.conversationID == "router-1" }
+
+        // Second launch holds chat.resolveWorkspaceChat open: cached pane mounts immediately and becomes ready.
+        let secondCore = FakeCore()
+        let secondCustody = try SessionCustody(record: MemoryRecord(), apiOrigin: testOrigin)
+        let secondStore = CommaStore(
+            configuration: AppConfiguration(baseURL: URL(string: testOrigin)!, credentialService: "PhoneLaunchTests"),
+            core: secondCore, custody: secondCustody, apple: AppleSignInSheet(), workspacePreferences: preferences
+        )
+        let gate = AsyncGate()
+        secondCore.onAsync("chat.resolveWorkspaceChat") { _ in
+            await gate.wait()
+            return ["status": "ready", "workspaceId": "w1", "groupId": "g1", "conversationId": "router-1"]
+        }
+        secondCore.on("workspace.select") { [weak secondCore] _ in
+            secondCore?.publish("workspaces", [
+                "status": "ready", "activeWorkspaceId": "w1",
+                "workspaces": [["id": "w1", "groupId": "g1", "name": "Personal"]],
+            ])
+            return nil
+        }
+        secondCore.serve("workspaces") { _ in
+            ["status": "ready", "activeWorkspaceId": "w1",
+             "workspaces": [["id": "w1", "groupId": "g1", "name": "Personal"]]]
+        }
+        secondCore.serve("chatView") { topic in
+            ["revision": 1, "state": ["status": "ready", "loaded": true, "draft": "",
+                                      "conversation": ["id": topic["conversation"] as? String ?? ""]]]
+        }
+        secondCore.serve("session") { _ in StoreHarness.signedIn }
+
+        await secondStore.start()
+        await until { secondStore.isLaunchChatReady }
+        let premounted = try XCTUnwrap(secondStore.router.pane)
+        XCTAssertEqual(premounted.conversationID, "router-1")
+        XCTAssertNil(secondStore.workspace, "Core workspace resolution is still in flight")
+
+        await gate.open()
+        await until { secondStore.workspace?.id == "w1" }
+        XCTAssertTrue(secondStore.router.pane === premounted, "Confirming the cached chat reuses the mounted pane")
+    }
+
+    func testCachedColdStartReplacesPaneWhenCachedWorkspaceIsHidden() async throws {
+        let suite = UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+
+        // Seed cache with w-old.
+        let seedCore = FakeCore()
+        let seedCustody = try SessionCustody(record: MemoryRecord(), apiOrigin: testOrigin)
+        let seedStore = CommaStore(
+            configuration: AppConfiguration(baseURL: URL(string: testOrigin)!, credentialService: "PhoneLaunchTests"),
+            core: seedCore, custody: seedCustody, apple: AppleSignInSheet(), workspacePreferences: preferences
+        )
+        seedCore.on("chat.resolveWorkspaceChat") { _ in
+            ["status": "ready", "workspaceId": "w-old", "groupId": "g-old", "conversationId": "router-old"]
+        }
+        seedCore.on("workspace.select") { [weak seedCore] _ in
+            seedCore?.publish("workspaces", [
+                "status": "ready", "activeWorkspaceId": "w-old",
+                "workspaces": [["id": "w-old", "groupId": "g-old", "name": "Old"]],
+            ])
+            return nil
+        }
+        seedCore.serve("workspaces") { _ in
+            ["status": "ready", "activeWorkspaceId": "w-old",
+             "workspaces": [["id": "w-old", "groupId": "g-old", "name": "Old"]]]
+        }
+        seedCore.serve("chatView") { topic in
+            ["revision": 1, "state": ["status": "ready", "loaded": true, "draft": "",
+                                      "conversation": ["id": topic["conversation"] as? String ?? ""]]]
+        }
+        seedCore.serve("session") { _ in StoreHarness.signedIn }
+        await seedStore.start()
+        await until { seedStore.workspace?.id == "w-old" }
+
+        // Next launch: w-old is hidden, fallback resolves to w-new.
+        let core = FakeCore()
+        let custody = try SessionCustody(record: MemoryRecord(), apiOrigin: testOrigin)
+        let store = CommaStore(
+            configuration: AppConfiguration(baseURL: URL(string: testOrigin)!, credentialService: "PhoneLaunchTests"),
+            core: core, custody: custody, apple: AppleSignInSheet(), workspacePreferences: preferences
+        )
+        core.on("chat.resolveWorkspaceChat") { params in
+            if (params["workspaceId"] as? String) == "w-old" {
+                return ["status": "hidden"]
+            }
+            return ["status": "ready", "workspaceId": "w-new", "groupId": "g-new", "conversationId": "router-new"]
+        }
+        core.on("workspace.select") { [weak core] _ in
+            core?.publish("workspaces", [
+                "status": "ready", "activeWorkspaceId": "w-new",
+                "workspaces": [["id": "w-new", "groupId": "g-new", "name": "New"]],
+            ])
+            return nil
+        }
+        core.serve("workspaces") { _ in
+            ["status": "ready", "activeWorkspaceId": "w-new",
+             "workspaces": [["id": "w-new", "groupId": "g-new", "name": "New"]]]
+        }
+        core.serve("chatView") { topic in
+            ["revision": 1, "state": ["status": "ready", "loaded": true, "draft": "",
+                                      "conversation": ["id": topic["conversation"] as? String ?? ""]]]
+        }
+        core.serve("session") { _ in StoreHarness.signedIn }
+
+        await store.start()
+        await until { store.workspace?.id == "w-new" }
+        XCTAssertEqual(store.router.pane?.conversationID, "router-new")
+    }
+}
+
+private actor AsyncGate {
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        opened = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
 }

@@ -10,6 +10,7 @@ import { Effect } from "effect";
 import type { QuestionAnswer } from "../model/conversationChannel";
 import type { ChatEntries } from "./entries/ChatEntries";
 import type { ChatPublisher } from "./entries/ChatPublisher";
+import { assertConversationAvailableForSend } from "./send/sendGates";
 
 /**
  * Leased commands on the conversation itself rather than its draft, so their
@@ -27,6 +28,7 @@ export class ConversationCommands {
   retry(input: ChatLeasedClientRequestInput): Effect.Effect<ChatCommandReceipt, Error> {
     return Effect.suspend(() => {
       const entry = this.#entries.required(input);
+      assertConversationAvailableForSend(entry);
       return entry.channel.retry(input.clientRequestId).pipe(
         Effect.map(() => {
           entry.boundary.assertCurrent();

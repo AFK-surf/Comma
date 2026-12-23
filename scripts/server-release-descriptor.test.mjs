@@ -160,11 +160,17 @@ action=""
 key=""
 body=""
 destination=""
+checksum_mode=""
+checksum_alg=""
+checksum_sha256=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     head-object|get-object|put-object) action="$1" ;;
     --key) shift; key="$1" ;;
     --body) shift; body="$1" ;;
+    --checksum-mode) shift; checksum_mode="$1" ;;
+    --checksum-algorithm) shift; checksum_alg="$1" ;;
+    --checksum-sha256) shift; checksum_sha256="$1" ;;
     --endpoint-url|--bucket|--if-none-match) shift ;;
     s3api) ;;
     *) destination="$1" ;;
@@ -180,13 +186,33 @@ transfer() {
   sleep 0.1
   rm "$FAKE_R2_INFLIGHT/$$"
 }
+sha256_b64() {
+  node -e 'const fs=require("node:fs"),c=require("node:crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("base64"));' "$1"
+}
 case "$action" in
-  head-object) test -f "$object" ;;
+  head-object)
+    test -f "$object"
+    transfer
+    size="$(wc -c < "$object" | tr -d '[:space:]')"
+    if [ "$checksum_mode" = "ENABLED" ] && [ "\${FAKE_R2_OMIT_CHECKSUM:-}" != "1" ]; then
+      printf '{"ContentLength":%s,"ChecksumSHA256":"%s"}\n' "$size" "$(sha256_b64 "$object")"
+    else
+      printf '{"ContentLength":%s}\n' "$size"
+    fi
+    ;;
   get-object)
+    [ -n "\${FAKE_R2_GET_LOG:-}" ] && echo "$key" >> "$FAKE_R2_GET_LOG"
     transfer
     cp "$object" "$destination"
     ;;
-  put-object) transfer; mkdir -p "$(dirname "$object")"; test ! -e "$object"; cp "$body" "$object" ;;
+  put-object)
+    test "$checksum_alg" = "SHA256"
+    test "$checksum_sha256" = "$(sha256_b64 "$body")"
+    transfer
+    mkdir -p "$(dirname "$object")"
+    test ! -e "$object"
+    cp "$body" "$object"
+    ;;
   *) exit 2 ;;
 esac
 `);
@@ -240,22 +266,36 @@ esac
     }
     assert.equal(peak(), 3, "uploads run three at a time");
 
-    // Existing objects with the published bytes are checked, not replaced.
+    // Existing objects with matching SHA-256 checksum are verified via HEAD without GET.
+    const getLog = join(root, "get.log");
+    const envWithGetLog = { ...env, FAKE_R2_GET_LOG: getLog };
     const again = spawnSync("bash", [join(import.meta.dirname, "publish-server-install-artifacts.sh"), root], {
       encoding: "utf8",
-      env,
+      env: envWithGetLog,
     });
     assert.equal(again.status, 0, again.stderr);
     assert.equal(peak(), 3, "checks run three at a time");
+    assert.throws(() => readFileSync(getLog, "utf8"), { code: "ENOENT" }, "HEAD checksum hit skips get-object");
 
     writeFileSync(join(transport, key), "transport was mutated\n");
     const changed = spawnSync("bash", [join(import.meta.dirname, "publish-server-install-artifacts.sh"), root], {
       encoding: "utf8",
-      env,
+      env: envWithGetLog,
     });
     assert.notEqual(changed.status, 0);
     assert.match(changed.stderr, /immutable R2 object differs/);
     assert.equal(peak(), 3, "the other objects are still checked");
+    assert.throws(() => readFileSync(getLog, "utf8"), { code: "ENOENT" }, "HEAD checksum mismatch fails without get-object");
+
+    // Legacy objects without ChecksumSHA256 still fall back to GET and SHA-256 verification.
+    const legacy = spawnSync("bash", [join(import.meta.dirname, "publish-server-install-artifacts.sh"), root], {
+      encoding: "utf8",
+      env: { ...envWithGetLog, FAKE_R2_OMIT_CHECKSUM: "1" },
+    });
+    assert.notEqual(legacy.status, 0);
+    assert.match(legacy.stderr, /immutable R2 object differs/);
+    assert.equal(peak(), 3, "legacy fallback checks run three at a time");
+    assert.ok(readFileSync(getLog, "utf8").trim().split("\n").length >= 1, "legacy fallback calls get-object");
     assert.deepEqual(readdirSync(runnerTemp), [], "downloaded objects are removed");
 
   } finally {

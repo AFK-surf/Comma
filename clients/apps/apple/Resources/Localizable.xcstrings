@@ -18028,6 +18028,23 @@
         }
       }
     },
+    "This task is no longer available." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This task is no longer available."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此任务已不可用。"
+          }
+        }
+      }
+    },
     "This device" : {
       "extractionState" : "manual",
       "localizations" : {

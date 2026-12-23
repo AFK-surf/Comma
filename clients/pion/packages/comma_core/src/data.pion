@@ -446,6 +446,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     for id in self.recent_tasks { self.drop_idle_task(id) }
     self.recent_tasks = []
     self.run_memory = []
+    self.task_edits.run_groups.clear()
     self.lc_close_inner(true)
     for id in self.live.qc_point_bindings.keys() { self.drop_point_request(id) }
     self.live.home = new_home()
@@ -458,6 +459,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.forget_team_files()
     self.clear_session_history(self.chatx.history)
     self.clear_session_history(self.chatx.cu_history)
+    self.clear_session_history(self.chatx.preview_history)
     self.clear_worker_steps()
     self.devices.workspace = ""
     self.close_repo_picker(true)

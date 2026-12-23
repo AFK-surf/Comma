@@ -2594,6 +2594,76 @@ defmodule CommaWeb.CommaEventsContractTest do
              409
   end
 
+  test "a browser_control card: projected on request, deduplicated while pending, and settled on return" do
+    %{workspace: workspace, session: session, conversation: conversation} =
+      create_fixture("browser-control-card@example.com")
+
+    group = workspace["default_group_id"]
+    {:ok, %{"salix_tenant_id" => tenant}} = Comma.Workspaces.get_by_group(group)
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, group, %{
+        "role" => "worker",
+        "runtime_config" => %{"kind" => "internal"}
+      })
+
+    owner = %{
+      agent_id: agent["agent_id"],
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: group,
+      tenant_id: tenant
+    }
+
+    surface = %{
+      "surface_kind" => "conversation",
+      "surface_ref" => %{"conversation_id" => conversation["id"], "message_id" => "msg-1"}
+    }
+
+    {:ok, first} =
+      SalixAgent.CapabilityRequests.request_browser_control(
+        owner,
+        surface,
+        %{tool_call_id: "call-browser-1"},
+        %{"url" => "https://appstoreconnect.apple.com/login", "title" => "App Store Connect"}
+      )
+
+    {:ok, second} =
+      SalixAgent.CapabilityRequests.request_browser_control(
+        owner,
+        surface,
+        %{tool_call_id: "call-browser-2"},
+        %{"url" => "https://appstoreconnect.apple.com/access/integrations/api", "title" => "Keys"}
+      )
+
+    assert second["request_id"] == first["request_id"]
+
+    path = "/v1/comma/groups/#{group}/conversations/#{conversation["id"]}/requests"
+    assert %{"data" => [listed]} = user_req(session["token"], :get, path) |> expect_status(200)
+
+    assert %{
+             "id" => id,
+             "type" => "browser_control",
+             "status" => "pending",
+             "outcome" => nil,
+             "source_message_id" => "msg-1",
+             "browser" => %{
+               "agent_id" => agent_id,
+               "session_id" => session_id,
+               "url" => "https://appstoreconnect.apple.com/access/integrations/api",
+               "title" => "Keys"
+             }
+           } = listed
+
+    assert id == first["request_id"]
+    assert agent_id == owner.agent_id
+    assert session_id == owner.session_id
+
+    :ok = SalixAgent.CapabilityRequests.complete_browser_control(owner, "returned")
+
+    assert %{"data" => [settled]} = user_req(session["token"], :get, path) |> expect_status(200)
+    assert %{"id" => ^id, "status" => "completed", "outcome" => "returned"} = settled
+  end
+
   test "a New task parameter card: listed, completed with created result, or declined" do
     %{workspace: workspace, session: session, conversation: conversation} =
       create_fixture("task-create-card@example.com")

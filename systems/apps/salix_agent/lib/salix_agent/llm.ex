@@ -884,15 +884,15 @@ defmodule SalixAgent.LLM do
 
   def dispatch_meter_result(context, result, duration_ms) do
     meta = response_meta(result)
+    fact = LLMMetering.served_by(context, meta)
 
-    context
-    |> LLMMetering.served_by(meta)
+    fact
     |> Map.merge(%{
       status: dispatch_status(result),
       duration_ms: duration_ms,
       completed_at_ms: SystemsClock.system_time(:millisecond),
       response_kind: elem_or(result, 0),
-      usage: dispatch_usage(meta, context, result),
+      usage: dispatch_usage(meta, fact, result),
       provider_model: meta["model"] || meta[:model]
     })
     |> maybe_put(:llm_error, meta["llm_error"] || meta[:llm_error])
@@ -919,12 +919,22 @@ defmodule SalixAgent.LLM do
   defp response_meta({:ok, meta}) when is_map(meta), do: meta
 
   # Raw decisions responses belong only in the encrypted archive, never billing diagnostics.
-  defp response_meta({:error, %{decide_error: code, usage: usage}}),
-    do: %{"llm_error" => %{"code" => Atom.to_string(code)}, "usage" => usage}
+  defp response_meta({:error, %{decide_error: code, usage: usage} = meta}) do
+    %{"llm_error" => %{"code" => Atom.to_string(code)}, "usage" => usage}
+    |> lift_served_route(meta)
+  end
 
-  defp response_meta({:error, %{} = meta}), do: %{"llm_error" => meta}
+  defp response_meta({:error, %{} = meta}) do
+    %{"llm_error" => meta}
+    |> lift_served_route(meta)
+  end
 
   defp response_meta(_response), do: %{}
+
+  defp lift_served_route(out, %{"served_route" => %{} = route}),
+    do: Map.put(out, "served_route", route)
+
+  defp lift_served_route(out, _meta), do: out
 
   defp dispatch_status({:error, _meta}), do: "error"
   defp dispatch_status(_result), do: "ok"
@@ -1081,6 +1091,9 @@ defmodule SalixAgent.LLM do
 
     cond do
       not (is_binary(session_id) and session_id != "") ->
+        llm_opts
+
+      SalixAgent.AccountPool.catalog_route?(llm_opts) ->
         llm_opts
 
       LLMProvider.provider(llm_opts) != "openai" ->

@@ -666,12 +666,28 @@ defmodule CommaWeb.RouterTest do
     plain = :get |> conn(path) |> user_auth(session["token"]) |> call() |> expect_json(200)
     refute Map.has_key?(plain, "bound_worker")
 
-    panel =
-      :get
-      |> conn(path <> "?include_worker=true")
-      |> user_auth(session["token"])
-      |> call()
-      |> expect_json(200)
+    read_panel = fn id ->
+      detail_path = "/v1/comma/groups/#{group}/conversations/#{id}"
+
+      preview =
+        :get
+        |> conn(detail_path <> "/preview?include_worker=true")
+        |> user_auth(session["token"])
+        |> call()
+        |> expect_json(200)
+
+      detail =
+        :get
+        |> conn(detail_path)
+        |> user_auth(session["token"])
+        |> call()
+        |> expect_json(200)
+
+      assert detail["run"] == preview["run"]
+      preview
+    end
+
+    panel = read_panel.(task_id)
 
     assert panel["id"] == task_id
     assert panel["status"] == plain["status"]
@@ -696,11 +712,7 @@ defmodule CommaWeb.RouterTest do
       })
 
     assert %{"run" => %{"place" => %{"kind" => "cloud_vm"}, "model" => %{"kind" => "platform"}}} =
-             :get
-             |> conn(path <> "?include_worker=true")
-             |> user_auth(session["token"])
-             |> call()
-             |> expect_json(200)
+             read_panel.(task_id)
 
     # Another station runs its runtime's model; the run names that model's maker.
     for {start, model} <- [
@@ -729,13 +741,7 @@ defmodule CommaWeb.RouterTest do
         })
 
       assert %{"run" => %{"place" => %{"kind" => "station"}, "model" => shown}} =
-               :get
-               |> conn(
-                 "/v1/comma/groups/#{group}/conversations/#{station_task["conversation_id"]}/preview?include_worker=true"
-               )
-               |> user_auth(session["token"])
-               |> call()
-               |> expect_json(200)
+               read_panel.(station_task["conversation_id"])
 
       assert Map.take(shown, Map.keys(model)) == model
     end

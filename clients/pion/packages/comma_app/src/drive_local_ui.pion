@@ -400,12 +400,12 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
                 let _ = tr.box(fn(c : view::View) -> Unit {
                   let _ = c.width(view::Live::Is(Some(80.0))).shrink(view::Live::Is(0.0))
                   let sz = match e.size { Some(n) => comma_app_state::drive_size_label(n); None => "-" }
-                  let _ = words_node(c, fn() { sz }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+                  let _ = words_node(c, fn() { sz }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1, tabular=true)
                 })
                 // Time
                 let _ = tr.box(fn(c : view::View) -> Unit {
                   let _ = c.width(view::Live::Is(Some(130.0))).shrink(view::Live::Is(0.0))
-                  let _ = words_node(c, fn() { comma_app_state::drive_stamp_short(e.at_ms, zh) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+                  let _ = words_node(c, fn() { comma_app_state::drive_stamp_short(e.at_ms, zh) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1, tabular=true)
                 })
               })
             }
@@ -627,12 +627,10 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
   }
   let btn = toolbar_icon_button(box, "Filter2Icon", fn() { msg("drive_filters") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=filtered)
   let h = f.layer.holder(btn)
-  let subs : Array[signals::Signal[Bool]] = []
+  let subs : Array[comma_ui::SubmenuGroup] = []
   h.reacts(fn() { open.get() }, fn(o : Bool) {
     if !o {
-      for sb in subs {
-        sb.set(false)
-      }
+      comma_ui::close_submenus(subs)
     }
   }, at_start=false)
   comma_ui::escape_closes(h, fn() { open.get() }, close)
@@ -644,6 +642,7 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
     filter_surface(p, e)
     subs.clear()
     let _ = headless::menu(p, in_node=true, label=fn() { msg("drive_filters") }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+      let level = comma_ui::SubmenuGroup::new(p, subs)
       let device_items = fn() {
         let loc = m.ui.drive_local.get()
         let out : Array[(String, String)] = []
@@ -679,18 +678,14 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
       ]
       for x in sections {
         let (glyph, label, value, items, chosen, choose) = x
-        let sub_open : signals::Signal[Bool] = signals::signal(false)
-        subs.push(sub_open)
-        let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::set_submenu_open(subs, sub_open, v) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
-        let trigger = menu.sub_trigger(p, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit { drive_filter_row_look(r, it, glyph, label, value) })
-        let sh = f.layer.holder(trigger)
-        comma_ui::show_submenu(sh, subs, sub_open, fn(sp : view::View) -> Unit {
-          let se = comma_ui::opening(sp, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+        let entry = level.entry()
+        let trigger = menu.sub_trigger(p, entry.sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit { drive_filter_row_look(r, level.row(r, it, entry=entry), glyph, label, value) })
+        entry.panel(f.layer, trigger, fn(sp : view::View, se : comma_ui::Eased) -> Unit {
           let _ = sp.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=0.0)
           // (FilterOptionsPanel's default `w-56`)
           let _ = sp.width(view::Live::Is(Some(comma_ui::tw(56.0))))
           filter_surface(sp, se)
-          drive_filter_panel(sp, sub, label, items, chosen, choose)
+          drive_filter_panel(sp, entry.sub, label, items, chosen, choose)
         })
       }
     })
@@ -700,9 +695,8 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
 // (a first-level row of the Drive filter menu: MenuItem `appearance="sidebar" contentClassName="h-8" gutter="none"`:
 // `rounded-sm px-md gap-lg font-medium text-sm text-sidebar-text-secondary`, active `bg-secondary-hover
 // text-sidebar-text-highlight`; its icon `size-xl text-sidebar-icon-primary`; at its end what is in force and a chevron)
-fn drive_filter_row_look(r : view::View, it : headless::MenuItem, glyph : String, label : String, value : () -> String) -> Unit {
-  let on = fn() { it.focus_shown() || comma_ui::lit(r, fn() { true }) }
-  let hand = comma_ui::eased_by(r, on, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+// `on`: whether it is the menu's lit row (`SubmenuGroup::row`), lit and unlit at once
+fn drive_filter_row_look(r : view::View, on : () -> Bool, glyph : String, label : String, value : () -> String) -> Unit {
   let _ = r
   .row(view::Live::Is(true))
   .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -711,8 +705,7 @@ fn drive_filter_row_look(r : view::View, it : headless::MenuItem, glyph : String
   .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
   .radius(view::Live::Is(comma_tokens::radius_sm))
   .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
-  .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(r)) }))
-  .on_pointer_moved(fn() { if !it.focused() { let _ = r.ask_focus() } })
+  .ground(view::Live::By(fn() { if on() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
   let _ = comma_ui::icon_node(r, ic(glyph), comma_tokens::space_xl, fn() { comma_ui::colors().sidebar_icon_primary })
   let _ = r.box(fn(w : view::View) -> Unit {
     let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))

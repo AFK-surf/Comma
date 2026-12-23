@@ -1,0 +1,130 @@
+// The Tasks filter as the pointer goes down its sections and back (comma_app tasks_filter_menu, TaskStatusFilter): the
+// first section's panel opened, every other passed over, one entered aslant, the menu left; light and dark. The
+// pointer's own way is `filter_submenus_way`: one place each frame at 60 fps, given as the film's script.
+//
+//   filter-submenus-{switch,sweep,aslant}-<mode>.png     filter-submenus-<mode>.mp4 (with COMMA_SHOTS_FILM=1)
+
+import "comma_app"
+import "comma_app_state"
+import "comma_icons"
+import "comma_ui"
+import "film"
+import "signals"
+import "ui"
+import "view"
+
+fn filter_submenus_meta(id : String) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+}
+
+fn filter_submenus_page(root : view::View) -> Unit {
+  comma_app::set_web_views(None)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let label = fn(id : String, name : String, color : String) { comma_app_state::LabelRow::{ id, name, color, description: "", created_ms: 0L, task_count: None } }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([label("l1", "Work", "blue"), label("l2", "Personal", "success"), label("l3", "Research", "blue"), label("l4", "Urgent", "error"), label("l5", "Coding", "pink"), label("l6", "Meeting", "blue")]) })))
+  let daily = comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 8 * * *", "Asia/Shanghai"), next_run_ms: 0L }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..filter_submenus_meta("t-q4"), labels: ["l1"], origin: "slack", client_platform: "macos", repeats: Some(daily) },
+    comma_app_state::TaskMeta::{ ..filter_submenus_meta("t-trip"), labels: ["l5"], origin: "comma", client_platform: "macos" },
+    comma_app_state::TaskMeta::{ ..filter_submenus_meta("t-smoke"), origin: "comma", client_platform: "web" },
+  ]))))
+  comma_app::app_root(root, m)
+  filter_submenus_pointer(root)
+}
+
+// (the pointer, drawn: the film has none of its own)
+fn filter_submenus_pointer(root : view::View) -> Unit {
+  let at = signals::signal((-100.0, -100.0))
+  let _ = root.box(fn(p : view::View) -> Unit {
+    let _ = p.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).stacked(view::Live::Is(9)).points(view::Live::Is(false)).width(view::Live::Is(Some(20.0))).height(view::Live::Is(Some(20.0)))
+    let moves = signals::ref_new(0)
+    p.reacts(fn() {
+      p.pointer_piece(fn(_x : Double, _y : Double) -> Int {
+        let now = p.tree.pointer_said()
+        if now != signals::untracked(fn() { at.get() }) {
+          moves.v = moves.v + 1
+        }
+        moves.v
+      })
+    }, fn(_n : Int) { at.set(p.tree.pointer_said()) })
+    let _ = p.offset(view::Live::By(fn() { let (x, y) = at.get(); (x - 3.0, y - 3.0) }))
+    let _ = comma_ui::icon_node(p, comma_icons::Icon::{ ..comma_icons::stroke15_cursor_1, svg: comma_icons::stroke15_cursor_1.svg.replace("\" stroke=", "\" fill=\"currentColor\" stroke=") }, 20.0, fn() { comma_ui::colors().text_primary })
+  })
+}
+
+// (where the pointer is each frame: `rows` the middles of the first section's row and the last's, `x` their middle)
+fn filter_submenus_way(x : Double, y0 : Double, y1 : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  let at = ui::ref_new((x + 60.0, y1 + 70.0))
+  let rest = fn(frames : Int) { for _i in 0..<frames { out.push(at.v) } }
+  // (a hand's way: gathering and giving way, a drift of a few points across)
+  let go = fn(tx : Double, ty : Double, frames : Int) {
+    let (fx, fy) = at.v
+    for i in 1..=frames {
+      let u = i.to_double() / frames.to_double()
+      let k = u * u * (3.0 - 2.0 * u)
+      out.push((fx + (tx - fx) * k, fy + (ty - fy) * k))
+    }
+    at.v = (tx, ty)
+  }
+  rest(12)
+  go(x + 10.0, y0, 18)
+  rest(36)
+  go(x + 2.0, y1, 54)
+  rest(24)
+  go(x + 8.0, y0, 30)
+  rest(24)
+  // (aslant into the open panel, over the rows under its own)
+  go(x - 190.0, y0 + 92.0, 24)
+  rest(30)
+  go(x + 6.0, y0 + 28.0, 18)
+  rest(12)
+  go(x, y0 + 84.0, 16)
+  rest(24)
+  go(x - 20.0, y1 + 150.0, 14)
+  rest(36)
+  out
+}
+
+// (the script of the first `frames` of that way, all of it by default)
+fn filter_submenus_script(frames~ : Int = 0) -> String {
+  let script = StringBuilder::new()
+  for i, p in filter_submenus_way(1195.0, 104.0, 272.0) {
+    if frames > 0 && i >= frames {
+      break
+    }
+    script.write_string("move \{p.0} \{p.1}\n")
+  }
+  script.to_string()
+}
+
+fn filter_submenus_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let prepare = "wait 600\ntap " + comma_app::msg("tasks_filter_by_status") + "\nwait 500"
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    // (a row just passed to, halfway down, and over a row on the way into the open panel)
+    for x in [("switch", 83), ("sweep", 103), ("aslant", 208)] {
+      let name = "filter-submenus-\{x.0}-\{mode}"
+      if wanted(name) {
+        let path = "\{dir}/\{name}.png"
+        let ok = film::picture(filter_submenus_page, path=path, w=1440.0, h=900.0, scale=2.0, dark=dark, prepare=prepare, script=filter_submenus_script(frames=x.1), at=0.0, theme=comma_ui::ui_theme)
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok {
+          failed += 1
+        }
+      }
+    }
+    let name = "filter-submenus-\{mode}"
+    if comma_ui_shots_film() && wanted(name) {
+      let out = "\{dir}/\{name}.mp4"
+      let ok = film::film(filter_submenus_page, script=filter_submenus_script(), out=out, w=1440.0, h=900.0, scale=2.0, dark=dark, prepare=prepare, theme=comma_ui::ui_theme)
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

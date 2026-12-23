@@ -986,13 +986,30 @@ pub fn share_card_height(s : SharePayload) -> Double {
   h.ceil()
 }
 
+// (where the baseline of a line of the card's words, `size` on `line` in `weight`, falls from its top: by the ascent and
+// descent of the face they are drawn in, Geist Mono's where `mono`)
+fn sh_line_baseline(size : Double, line : Double, weight : Int, mono~ : Bool = false) -> Double {
+  if !mono {
+    return ui::line_baseline(line, size~, weight~)
+  }
+  let m = FixedArray::make(6, -1.0)
+  hostapi::font_metrics_base(size, weight, hostapi::style_mono, m)
+  if m[0] > 0.0 && m[1] >= 0.0 {
+    ui::line_baseline(line, size~, weight~, em=(m[0] / size, m[1] / size))
+  } else {
+    ui::line_baseline(line, size~, weight~)
+  }
+}
+
 // (words in the card: `size`, `weight`, `sh_ink`, their baseline at `baseline`, from `x` (or ending at `x` where `right`),
-// all at `k` points a point; Inter's ascent 0.969 em over its 1.21 em line)
+// all at `k` points a point)
 fn sh_card_words(parent : view::View, words : String, size : Double, weight : Int, ink_ : Int64, x : Double, baseline : Double, k : Double, right~ : Bool = false, tracking~ : Double = 0.0, mono~ : Bool = false) -> Unit {
   let line = size * 1.21
   let _ = parent.box(fn(w : view::View) -> Unit {
-    let top = (baseline - size * 0.969) * k
-    let _ = w.over(view::Live::Is(true), edges=(if right { None } else { Some(x * k) }, Some(top), if right { Some(sh_page_width * k - x * k) } else { None }, None))
+    let _ = w.over_at(view::Live::By(fn() {
+      let top = baseline * k - sh_line_baseline(size * k, line * k, weight, mono~)
+      if right { (None, Some(top), Some(sh_page_width * k - x * k), None) } else { (Some(x * k), Some(top), None, None) }
+    }))
     let look = view::WordsLook::{ size: size * k, weight, line: line * k, wrap: false, tracking: view::Spacing::Points(tracking * k), balance: false, max_lines: 1, tabular: None, diagonal_fractions: false }
     if mono {
       let _ = w.words_runs(view::Live::Is([text::span(words, mono=true, color=ink_)]), look~)
@@ -1064,7 +1081,7 @@ pub fn share_card_node(parent : view::View, s : SharePayload, title : String, da
         runs.push(text::span(r.0, color=if r.1 { sh_ink } else { comma_ui::alpha(sh_context_ink, a) }))
       }
       let _ = page.box(fn(w : view::View) -> Unit {
-        let _ = w.over(view::Live::Is(true), edges=(Some(sh_page_margin * k), Some((baseline - size * 0.969) * k), None, None))
+        let _ = w.over_at(view::Live::By(fn() { (Some(sh_page_margin * k), Some(baseline * k - sh_line_baseline(size * k, size * 1.21 * k, 450)), None, None) }))
         let look = view::WordsLook::{ size: size * k, weight: 450, line: size * 1.21 * k, wrap: false, tracking: view::Spacing::Points(0.0), balance: false, max_lines: 1, tabular: None, diagonal_fractions: false }
         let _ = w.words_runs(view::Live::Is(runs), look~)
       })

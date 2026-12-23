@@ -1,5 +1,5 @@
 // Custom-drawn desktop system tray menu (1:1 port of Electron's StatusMenuController.swift, status-tray.ts and
-// status-tray-usage.ts): 260pt (at least: wider where a row's shortcut or usage figure needs it) solid popover surface drawn in pure Invar, shared by comma_desktop's floating MBPanel
+// status-tray-usage.ts): 260pt (at least: wider where a row's shortcut or usage figure needs it) solid popover surface (Windows 11: over the system's acrylic) drawn in pure Invar, shared by comma_desktop's floating MBPanel
 // and comma_ui_shots' 2x offscreen verification.
 
 import "comma_app_state"
@@ -8,6 +8,7 @@ import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
+import "hostapi"
 import "signals"
 import "ui"
 import "view"
@@ -23,6 +24,11 @@ pub let TRAY_MENU_WIDTH_WINDOWS : Double = 288.0
 ///|
 /// Transparent shadow gutter around the 260pt card inside the floating `MBPanel` so `shadow_lg` never clips.
 pub let TRAY_SHADOW_PAD : Double = 12.0
+
+///|
+/// The Windows card's corner radius in logical points (Windows 11's menus), and its panel's `cornerRadius`
+/// (comma_desktop's `tray_menu_spec`).
+pub let TRAY_CARD_RADIUS_WINDOWS : Double = 8.0
 
 ///|
 /// Maximum In-progress Tasks listed in the tray menu (`status-tray.ts` `statusTrayTaskLimit = 5`).
@@ -96,6 +102,8 @@ pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
 pub struct TraySkin {
   pub windows : Bool
   pub dark : Bool
+  // (over the system's blurred backdrop: `tray_acrylic_skin`)
+  pub acrylic : Bool
   pub width : Double
   pub card_radius : Double
   pub card_bg : Int64
@@ -145,8 +153,9 @@ pub fn tray_menu_skin(platform : comma_app_state::Platform, dark : Bool) -> Tray
       TraySkin::{
         windows: true,
         dark: true,
+        acrylic: false,
         width: TRAY_MENU_WIDTH_WINDOWS,
-        card_radius: 8.0,
+        card_radius: TRAY_CARD_RADIUS_WINDOWS,
         card_bg: 0x1F1F1FFFL,
         card_border: 0xFFFFFF1AL,
         card_border_width: 1.0,
@@ -178,8 +187,9 @@ pub fn tray_menu_skin(platform : comma_app_state::Platform, dark : Bool) -> Tray
       TraySkin::{
         windows: true,
         dark: false,
+        acrylic: false,
         width: TRAY_MENU_WIDTH_WINDOWS,
-        card_radius: 8.0,
+        card_radius: TRAY_CARD_RADIUS_WINDOWS,
         card_bg: 0xFFFFFFFFL,
         card_border: 0x00000017L,
         card_border_width: 1.0,
@@ -215,6 +225,7 @@ pub fn tray_menu_skin(platform : comma_app_state::Platform, dark : Bool) -> Tray
     TraySkin::{
       windows: false,
       dark,
+      acrylic: false,
       width: TRAY_MENU_WIDTH,
       card_radius: comma_tokens::radius_xl,
       card_bg: c.bg_popup_secondary,
@@ -245,6 +256,154 @@ pub fn tray_menu_skin(platform : comma_app_state::Platform, dark : Bool) -> Tray
       capsule_err_bg: comma_ui::alpha(c.bg_error_solid, if dark { 0.22 } else { 0.12 }),
     }
   }
+}
+
+///|
+/// `skin` over Windows 11's acrylic, the system's blurred backdrop under the card: the card a film of its colour
+/// (82%), and what lies on it (hover, separators, second words) a share of black or white rather than a solid grey, so
+/// it stays readable (4.5:1) whatever is behind, black and white included. Any skin but Windows' is given back as it is.
+pub fn tray_acrylic_skin(skin : TraySkin) -> TraySkin {
+  if !skin.windows {
+    skin
+  } else if skin.dark {
+    TraySkin::{
+      ..skin,
+      acrylic: true,
+      card_bg: 0x202020D1L,
+      sep_color: 0xFFFFFF18L,
+      row_hover_bg: 0xFFFFFF12L,
+      row_hover_danger_bg: 0xF9706629L,
+      text_muted: 0xFFFFFFC5L,
+      text_shortcut: 0xFFFFFFC5L,
+      text_disabled: 0xFFFFFF5DL,
+      // (the ramp's error 200: 300 falls under 4.5:1 on its pill in a hovered row over a white desktop)
+      text_error: 0xFECDCAFFL,
+      capsule_bg: 0xFFFFFF0FL,
+      capsule_err_bg: 0xF9706629L,
+    }
+  } else {
+    TraySkin::{
+      ..skin,
+      acrylic: true,
+      card_bg: 0xFCFCFCD1L,
+      sep_color: 0x00000014L,
+      row_hover_bg: 0x0000000FL,
+      row_hover_danger_bg: 0xD92D201AL,
+      text_muted: 0x0000009EL,
+      text_shortcut: 0x0000009EL,
+      text_disabled: 0x0000005CL,
+      text_error: 0x912018FFL,
+      capsule_err_bg: 0xD92D2010L,
+    }
+  }
+}
+
+// The card's shadow. On acrylic, one of no spread: only such a shadow is cut out of the card's outline
+// (`View::shadow_outside`), any other would show through the card as a dark film; `md`'s two layers end within
+// `TRAY_SHADOW_PAD`.
+fn tray_card_shadow(s : TraySkin) -> Array[comma_tokens::ShadowLayer] {
+  if s.acrylic {
+    let layers = if s.dark { comma_tokens::shadow_dark_md() } else { comma_tokens::shadow_md() }
+    let out : Array[comma_tokens::ShadowLayer] = []
+    for l in layers {
+      out.push(comma_tokens::ShadowLayer::{ ..l, spread: 0.0 })
+    }
+    out
+  } else if s.dark {
+    comma_tokens::shadow_dark_lg()
+  } else {
+    comma_tokens::shadow_lg()
+  }
+}
+
+// Keeps the system's blurred backdrop (`hostapi::set_window_backdrop_rect`) under `card`, and `on` whether the host
+// shows it. The host puts it under the window it has in place, which only the window's own frames make this one
+// (`ui::as_window` does not): so it is called in the tray's own frames alone, never in what a shared signal reruns while
+// the main window is in place, whose own material it would let go of. Asked once the card is laid out and before it is
+// drawn, so a frame never shows the film without the blur, nor the solid card first: where the card or its radius
+// changed, and afresh as the menu opens, as the system turns light or dark and as the host starts or stops having the
+// material (transparency effects turned off, a remote session, a lost GPU). The host lets go of it with a hidden or
+// closed window; a frame drawn after the menu hides lets go of it too.
+fn tray_card_backdrop(card : view::View, on : signals::Signal[Bool], radius : () -> Double, visible : () -> Bool, open_rev : () -> Int) -> Unit {
+  let own = ui::current_window_id()
+  let in_own_frame = fn() {
+    own > 0 && ui::current_window_id() == own && hostapi::window_current() == own && ui::window_of_view(card) == Some(own)
+  }
+  // (the rect the host holds or refused; None: none asked since the menu hid)
+  let asked : signals::Ref[Option[(Double, Double, Double, Double, Double)]] = signals::ref_new(None)
+  let again = signals::ref_new(true)
+  let pending_release = signals::ref_new(false)
+  // (laid out while another window is in place, which it is told of once: asked in its own next frame)
+  let owed = signals::ref_new(false)
+  let let_go = fn() { let _ = hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) }
+  let ask = fn() {
+    if !visible() {
+      return
+    }
+    if !in_own_frame() {
+      owed.v = true
+      return
+    }
+    owed.v = false
+    let (x, y, w, h) = card.rect()
+    if w <= 0.0 || h <= 0.0 {
+      return
+    }
+    pending_release.v = false
+    let rect = (x, y, w, h, radius())
+    if !again.v && asked.v == Some(rect) {
+      return
+    }
+    again.v = false
+    asked.v = Some(rect)
+    let took = hostapi::set_window_backdrop_rect(x, y, w, h, rect.4)
+    if !took {
+      // (refused, the host keeps the rect it had)
+      let_go()
+    }
+    if on.get() != took {
+      on.set(took)
+    }
+  }
+  let ask_again = fn() {
+    again.v = true
+    let _ = card.after_layout(ask)
+  }
+  let _ = card.on_layout(fn(_x : Double, _y : Double, _w : Double, _h : Double) { ask() })
+  // (run wherever the signal is set, the main window's click on the tray icon included: no host call here)
+  card.reacts(
+    fn() { (visible(), open_rev(), ui::system_dark()) },
+    fn(now : (Bool, Int, Bool)) -> Unit {
+      if now.0 {
+        pending_release.v = false
+        ask_again()
+      } else if asked.v is Some(_) {
+        asked.v = None
+        pending_release.v = true
+      }
+    },
+    at_start=false,
+  )
+  let had = signals::ref_new(hostapi::window_backdrop_supported())
+  let hook = ui::on_before_frame(fn() {
+    if !in_own_frame() {
+      return
+    }
+    if visible() {
+      pending_release.v = false
+      let has = hostapi::window_backdrop_supported()
+      if has != had.v {
+        had.v = has
+        ask_again()
+      } else if owed.v {
+        let _ = card.after_layout(ask)
+      }
+    } else if pending_release.v {
+      pending_release.v = false
+      let_go()
+    }
+  })
+  let _ = card.owns(fn() { ui::remove_before_frame(hook) })
 }
 
 ///|
@@ -1304,8 +1463,13 @@ pub fn tray_menu_tree(
     },
     loc="tray_menu.pion:shape",
   )
+  // (acrylic in the floating panel alone, where the card stands over the desktop: `tray_card_backdrop`)
+  let acrylic_panel = m.platform == comma_app_state::Platform::Windows && shadow_pad > 0.0
+  let acrylic = signals::signal(false)
+  acrylic.set_broadcast(true)
   let skin = fn() -> TraySkin {
-    tray_menu_skin(m.platform, tray_menu_is_dark(m.platform))
+    let s = tray_menu_skin(m.platform, tray_menu_is_dark(m.platform))
+    if acrylic_panel && acrylic.get() { tray_acrylic_skin(s) } else { s }
   }
   // (as wide as the rows ask as the menu opens: `tray_menu_content_width`, held while it is open)
   let card_w = fn() { shape_sig.get().width }
@@ -1323,8 +1487,11 @@ pub fn tray_menu_tree(
         fn() { skin().card_radius },
         fn() { skin().card_bg },
         edge=fn() { let s = skin(); (s.card_border_width, s.card_border) },
-        shadow=fn() { if skin().dark { comma_tokens::shadow_dark_lg() } else { comma_tokens::shadow_lg() } },
+        shadow=fn() { tray_card_shadow(skin()) },
       )
+      if acrylic_panel {
+        tray_card_backdrop(card, acrylic, fn() { skin().card_radius }, visible, open_rev)
+      }
       let _ = card.box(fn(inner : view::View) -> Unit {
         let _ = inner
         .width(view::Live::By(fn() { Some(card_w()) }))

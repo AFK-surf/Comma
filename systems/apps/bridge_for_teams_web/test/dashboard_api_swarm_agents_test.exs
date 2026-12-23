@@ -400,7 +400,15 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       project: project,
       user: admin
     } do
-      opus = %{"kind" => "catalog", "model" => "claude-opus-5-5", "allow_paid" => false}
+      anthropic =
+        Enum.find(
+          SalixAgent.Models.listed(),
+          &(&1["vendor"] == "anthropic" and Map.has_key?(&1["routes"], "claude"))
+        ) || raise("no listed anthropic model with claude route found")
+
+      opus_id = anthropic["id"]
+      opus_key = "catalog:#{opus_id}"
+      opus = %{"kind" => "catalog", "model" => opus_id, "allow_paid" => false}
       {:ok, agent} = Agents.current_router(project)
 
       config =
@@ -413,7 +421,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       assert %{"key" => "", "choice" => nil, "label" => "Default (" <> _} =
                hd(config["models"])
 
-      assert %{"key" => "catalog:claude-opus-5-5", "group" => "Anthropic"} =
+      assert %{"key" => ^opus_key, "group" => "Anthropic"} =
                Enum.find(config["models"], &(&1["choice"] == opus))
 
       assert %{"notice" => "Agent configuration saved."} =
@@ -430,7 +438,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       assert reloaded.salix["model"] == opus
       assert reloaded.salix["router_system_prompt"] == "Be helpful."
 
-      assert %{"model_key" => "catalog:claude-opus-5-5", "system_prompt" => "Be helpful."} =
+      assert %{"model_key" => ^opus_key, "system_prompt" => "Be helpful."} =
                conn
                |> get(agent_path(org, project, agent, "/config"))
                |> json_response(200)
@@ -463,7 +471,13 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       org: org,
       project: project
     } do
-      opus = %{"kind" => "catalog", "model" => "claude-opus-5-5", "allow_paid" => false}
+      anthropic =
+        Enum.find(
+          SalixAgent.Models.listed(),
+          &(&1["vendor"] == "anthropic" and Map.has_key?(&1["routes"], "claude"))
+        ) || raise("no listed anthropic model with claude route found")
+
+      opus = %{"kind" => "catalog", "model" => anthropic["id"], "allow_paid" => false}
 
       {:ok, agent} =
         create_agent(project, %{"name" => "Router", "role" => "router", "model" => opus})
@@ -537,29 +551,38 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
 
     test "a Router on the platform Router keeps it until an admin picks another model, for good",
          %{conn: conn, org: org, project: project} do
+      codex =
+        Enum.find(SalixAgent.Models.listed(), &Map.has_key?(&1["routes"], "codex")) ||
+          raise("no listed codex model found")
+
+      sol_id = codex["id"]
+      sol_name = codex["name"] || sol_id
+      sol_key = "catalog:#{sol_id}"
+      sol_platform_key = "catalog:#{sol_id}+platform"
+      sol_platform_label = "#{sol_name} (provided by the platform)"
       tenant = org.salix_tenant_id
-      put_platform_router!(tenant, "gpt-6.1-sol")
-      marked = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "platform" => true}
+      put_platform_router!(tenant, sol_id)
+      marked = %{"kind" => "catalog", "model" => sol_id, "platform" => true}
       {:ok, agent} = Agents.current_router(project)
       assert agent.salix["model"] == marked
 
-      assert %{"agent" => %{"model" => "GPT-6.1 Sol", "model_platform_provided" => true}} =
+      assert %{"agent" => %{"model" => ^sol_name, "model_platform_provided" => true}} =
                conn |> get(agent_path(org, project, agent)) |> json_response(200) |> data()
 
       config =
         conn |> get(agent_path(org, project, agent, "/config")) |> json_response(200) |> data()
 
       assert config["platform_provided"] == true
-      assert config["model_key"] == "catalog:gpt-6.1-sol+platform"
+      assert config["model_key"] == sol_platform_key
 
       assert %{
                "disabled" => true,
                "group" => "Platform",
-               "label" => "GPT-6.1 Sol (provided by the platform)"
+               "label" => ^sol_platform_label
              } = Enum.find(config["models"], &(&1["key"] == config["model_key"]))
 
       assert %{"choice" => plain} =
-               Enum.find(config["models"], &(&1["key"] == "catalog:gpt-6.1-sol"))
+               Enum.find(config["models"], &(&1["key"] == sol_key))
 
       # Saving with the model untouched keeps the mark.
       assert conn
@@ -587,7 +610,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
              |> patch(agent_path(org, project, agent), %{"model" => marked})
              |> json_response(422)
 
-      assert %{"platform_provided" => false, "model_key" => "catalog:gpt-6.1-sol"} =
+      assert %{"platform_provided" => false, "model_key" => ^sol_key} =
                conn
                |> get(agent_path(org, project, agent, "/config"))
                |> json_response(200)

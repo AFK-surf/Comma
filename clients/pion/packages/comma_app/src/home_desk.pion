@@ -801,7 +801,7 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
   let _ = col.min_width(view::Live::Is(Some(0.0)))
   let _ = col.box(fn(head : view::View) -> Unit {
     let _ = head.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
-    let _ = words_node(head, fn() { greeting_date(m.clock.get(), locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+    let _ = words_node(head, fn() { greeting_date(m.clock.get(), locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium, tabular=true)
     let _ = head.box(fn(t : view::View) -> Unit {
       let _ = t.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
       let _ = words_node(t, fn() { greeting_title(greeting_name(m.account.get()), m.clock.get()) }, comma_tokens::type_scale_text_lg, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
@@ -810,7 +810,7 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
       let _ = sub.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
       sub.switch_by(fn() { deck_folded() && deck_count(m) > 0 }, fn(s : view::View, press : Bool) -> Unit {
         if !press {
-          let _ = words_node(s, fn() { greeting_subtitle(m) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          let _ = words_node(s, fn() { greeting_subtitle(m) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_tertiary }, wrap=true, tabular=true)
           return
         }
         // (`.comma-fp-greeting-subtitle-button`: as wide as its words, `padding xxs sm` hung `sm` out to the left,
@@ -823,7 +823,7 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
           let _ = b.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs))).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
           comma_ui::press_scale(b, 0.98)
-          let _ = words_node(b, fn() { greeting_subtitle(m) }, comma_tokens::type_scale_text_sm, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) }, wrap=true)
+          let _ = words_node(b, fn() { greeting_subtitle(m) }, comma_tokens::type_scale_text_sm, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) }, wrap=true, tabular=true)
         })
         let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=greeting_subtitle(m), expanded=deck_shown())) }))
       })
@@ -1119,7 +1119,7 @@ fn group_head(g : view::View, label : String, count : () -> Int) -> Unit {
     let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
     let _ = words_node(h, fn() { label }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
     h.show(fn() { count() > 0 }, fn(c : view::View) -> Unit {
-      let _ = words_node(c, fn() { count().to_string() }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary })
+      let _ = words_node(c, fn() { count().to_string() }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, tabular=true)
     })
   })
 }
@@ -1183,7 +1183,7 @@ fn daily_row(list : view::View, label : String, press : Option[() -> Unit], glyp
     if time != "" {
       let _ = b.box(fn(t : view::View) -> Unit {
         let _ = t.shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line))).lines_up(view::Live::Is(Some(view::Along::Middle)))
-        let _ = words_node(t, fn() { time }, comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_tokens::type_scale_text_sm.line), fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+        let _ = words_node(t, fn() { time }, comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_tokens::type_scale_text_sm.line), fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, tabular=true)
       })
     }
   }

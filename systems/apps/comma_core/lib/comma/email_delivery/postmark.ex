@@ -7,6 +7,8 @@ defmodule Comma.EmailDelivery.Postmark do
   retries because an interrupted response can leave message acceptance unknown.
   """
 
+  require Logger
+
   @behaviour Comma.EmailDelivery
 
   # Postmark documents 422/ErrorCode 406 as an inactive/suppressed recipient.
@@ -27,29 +29,56 @@ defmodule Comma.EmailDelivery.Postmark do
       message.text,
       html_body: message.html
     )
-    |> normalize_result()
+    |> normalize_result(:login_code)
   end
 
   @impl true
   def send_notice(email, subject, text, html) do
     from_email()
     |> SalixStore.Postmark.send_email([email], subject, text, html_body: html)
-    |> normalize_result()
+    |> normalize_result(:notice)
   end
 
-  defp normalize_result(:ok), do: :ok
+  defp normalize_result(:ok, _operation), do: :ok
 
-  defp normalize_result({:error, {:transport, _reason} = error}),
-    do: {:error, error}
+  defp normalize_result({:error, {:transport, reason}} = result, operation) do
+    warn(operation, :transport_error, transport_reason: transport_reason(reason))
+    result
+  end
 
-  defp normalize_result({:error, {:postmark, 422, error_code}})
-       when error_code in @recipient_rejection_error_codes,
-       do: {:error, :recipient_rejected}
+  defp normalize_result({:error, {:postmark, status, code}}, operation)
+       when is_integer(status) and (is_integer(code) or is_nil(code)) do
+    outcome =
+      if status == 422 and code in @recipient_rejection_error_codes,
+        do: :recipient_rejected,
+        else: :provider_unavailable
 
-  defp normalize_result({:error, _provider_or_configuration_error}),
-    do: {:error, :provider_unavailable}
+    warn(operation, outcome, http_status: status, postmark_error_code: code)
+    {:error, outcome}
+  end
 
-  defp normalize_result(_unknown_result), do: {:error, :provider_unavailable}
+  defp normalize_result({:error, :not_configured}, operation) do
+    warn(operation, :not_configured, [])
+    {:error, :provider_unavailable}
+  end
+
+  defp normalize_result(_unknown_result, operation) do
+    warn(operation, :provider_unavailable, [])
+    {:error, :provider_unavailable}
+  end
+
+  defp warn(operation, outcome, details) do
+    Logger.warning(
+      "Postmark email delivery failed",
+      [event: :email_delivery_failed, operation: operation, outcome: outcome] ++ details
+    )
+  end
+
+  defp transport_reason(%{reason: reason})
+       when reason in [:timeout, :closed, :econnrefused, :econnreset, :nxdomain],
+       do: reason
+
+  defp transport_reason(_reason), do: :other
 
   defp from_email do
     :comma_core

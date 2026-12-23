@@ -917,9 +917,15 @@ defmodule CommaWeb.ProactiveTr do
     }
 
     cmd =
-      case observe_scope(root) do
+      case observe_scope(root, read) do
         %{} = site_scope -> Map.put(cmd, "scope", site_scope)
         nil -> cmd
+      end
+
+    cmd =
+      case observe_source_refs(scope, root, read) do
+        [_ | _] = refs -> Map.put(cmd, "source_refs", refs)
+        [] -> cmd
       end
 
     cmd =
@@ -949,7 +955,37 @@ defmodule CommaWeb.ProactiveTr do
 
   defp observe_provider_ids(_root, _read), do: %{}
 
-  defp observe_scope(%{anchor: %{"type" => "desktop_note", "site_host" => host}})
+  defp observe_source_refs(scope, root, read) do
+    local? = root.anchor_type == "desktop_note" or read["local_writing"] == true
+
+    root_ref =
+      if local? do
+        [%{"id" => "desktop_note", "toolkit" => "desktop_note", "subject" => "desktop_note"}]
+      else
+        tk = ProactiveAnchorRead.toolkit(root.anchor_type)
+        id = ProactiveAnchorRead.source_id(scope, root.anchor_type)
+        subj = Map.get(root, :subject) || get_in(scope, [:grants, tk, :subject])
+
+        if is_binary(id) and id != "" and is_binary(subj) and subj != "" do
+          [%{"id" => id, "toolkit" => tk, "subject" => subj}]
+        else
+          []
+        end
+      end
+
+    edge_refs =
+      for %{"read_status" => "verified", "type" => type} = edge <- List.wrap(read["edges"]),
+          tk = ProactiveAnchorRead.toolkit(type),
+          id = ProactiveAnchorRead.source_id(scope, type),
+          subj = edge["subject"] || get_in(scope, [:grants, tk, :subject]),
+          is_binary(id) and id != "" and is_binary(subj) and subj != "" do
+        %{"id" => id, "toolkit" => tk, "subject" => subj}
+      end
+
+    root_ref ++ edge_refs
+  end
+
+  defp observe_scope(%{anchor: %{"type" => "desktop_note", "site_host" => host}}, _read)
        when is_binary(host) do
     case ProactiveScope.key_from_anchor(%{"type" => "desktop_note", "site_host" => host}) do
       "site_host:" <> clean = key -> %{"key" => key, "label" => clean}
@@ -957,14 +993,32 @@ defmodule CommaWeb.ProactiveTr do
     end
   end
 
-  defp observe_scope(%{anchor: %{"type" => type} = anchor}) when type in ["notion", "drive"] do
+  defp observe_scope(%{anchor: %{"type" => type} = anchor}, _read)
+       when type in ["notion", "drive"] do
     case ProactiveScope.key_from_anchor(anchor) do
       "site_host:" <> clean = key -> %{"key" => key, "label" => clean}
       _ -> nil
     end
   end
 
-  defp observe_scope(_root), do: nil
+  defp observe_scope(%{anchor_type: type}, %{} = read) when type in ~w(gmail outlook) do
+    read["messages"]
+    |> List.wrap()
+    |> Enum.reverse()
+    |> Enum.find_value(fn
+      %{"author_id" => "mail:" <> email} when is_binary(email) ->
+        down = email |> String.trim() |> String.downcase()
+
+        if down != "" do
+          ProactiveScope.compact(%{"key" => "mail_sender:" <> down, "label" => down})
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp observe_scope(_root, _read), do: nil
 
   # Claim once, then compare the live evidence before issuing the Home command.
   defp deliver_claim(

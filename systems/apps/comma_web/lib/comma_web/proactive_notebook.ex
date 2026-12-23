@@ -23,6 +23,7 @@ defmodule CommaWeb.ProactiveNotebook do
   @needs_you_ms 3 * 24 * 60 * 60 * 1000
   @open_thread_fresh_ms 7 * 24 * 60 * 60 * 1000
   @threads_shown 5
+  @desktop_focus_shown 5
   @context_bytes 10_000
 
   @doc "The canonical virtual path of the owner's proactive notebook."
@@ -68,6 +69,21 @@ defmodule CommaWeb.ProactiveNotebook do
             CommaWeb.MemberPortrait.statements(workspace)
           end)
 
+        desktop_focus =
+          Map.get_lazy(preloaded, :desktop_focus, fn ->
+            if profile do
+              CommaWeb.ProactiveOwnerContext.desktop_focus(
+                workspace,
+                owner,
+                conversation,
+                profile,
+                DateTime.from_unix!(now, :millisecond)
+              )
+            else
+              []
+            end
+          end)
+
         facts = %{
           now: now,
           locale: Comma.Accounts.locale(owner),
@@ -89,6 +105,7 @@ defmodule CommaWeb.ProactiveNotebook do
             ),
           briefing: briefing(workspace, owner, conversation),
           portrait: portrait,
+          desktop_focus: desktop_focus,
           open_threads: if(profile, do: Comma.OpenThreads.list(profile.id), else: [])
         }
 
@@ -114,7 +131,7 @@ defmodule CommaWeb.ProactiveNotebook do
         skipped =
           for locale <- ["zh-CN", "en"],
               t = text(locale),
-              h <- [t.quiet, t.done, t.portrait],
+              h <- [t.desktop_focus, t.quiet, t.done, t.portrait],
               do: "## " <> h
 
         body
@@ -574,6 +591,7 @@ defmodule CommaWeb.ProactiveNotebook do
       section(t.later, rows(matters, "later", facts, t) ++ next_actions(facts, t), nil),
       section(t.waiting, rows(matters, "waiting", facts, t) ++ others_move(facts, t), nil),
       section(t.open_threads, open_threads(facts, t), nil),
+      section(t.desktop_focus, desktop_focus_rows(facts, t), nil),
       section(t.watching, watching(facts, t), t.empty_watching),
       section(t.portrait, portrait(facts), nil),
       section(t.quiet, rows(matters, "quiet", facts, t) ++ judged(facts, t), nil),
@@ -645,6 +663,31 @@ defmodule CommaWeb.ProactiveNotebook do
       more -> rows ++ ["- " <> t.thread_more.(more)]
     end
   end
+
+  defp desktop_focus_rows(facts, t) do
+    (Map.get(facts, :desktop_focus) || [])
+    |> Enum.filter(&(is_map(&1) and &1["status"] in ~w(draft_ready draft_steered accepted_task)))
+    |> Enum.take(@desktop_focus_shown)
+    |> Enum.map(fn item ->
+      "- " <> link(item["title"], item["url"]) <> " — " <> desktop_focus_status_label(item, t)
+    end)
+  end
+
+  defp desktop_focus_status_label(%{"status" => "draft_ready"} = item, t) do
+    t.desktop_focus_draft_ready.(desktop_focus_kind_label(item["kind"], t))
+  end
+
+  defp desktop_focus_status_label(%{"status" => "draft_steered"} = item, t) do
+    t.desktop_focus_draft_steered.(desktop_focus_kind_label(item["kind"], t))
+  end
+
+  defp desktop_focus_status_label(%{"status" => "accepted_task"}, t),
+    do: t.desktop_focus_accepted_task
+
+  defp desktop_focus_kind_label(kind, t) when is_binary(kind) and kind != "",
+    do: t.desktop_focus_kind.(kind) || kind
+
+  defp desktop_focus_kind_label(_kind, _t), do: nil
 
   @overdue_visible_days 14
 
@@ -1133,6 +1176,15 @@ defmodule CommaWeb.ProactiveNotebook do
       empty_today: "现在没有需要你处理的事。",
       later: "接下来",
       waiting: "等待与跟进中",
+      desktop_focus: "桌面近期在忙",
+      desktop_focus_draft_ready: fn kind ->
+        if is_binary(kind) and kind != "", do: "草稿就绪（#{kind}）", else: "草稿就绪"
+      end,
+      desktop_focus_draft_steered: fn kind ->
+        if is_binary(kind) and kind != "", do: "草稿已按要求调整（#{kind}）", else: "草稿已按要求调整"
+      end,
+      desktop_focus_accepted_task: "已转为桌面任务",
+      desktop_focus_kind: &%{"prd" => "PRD", "demo" => "Demo", "image" => "图片"}[&1],
       watching: "我在盯着",
       portrait: "我对你的了解（存在精简工作区里，说错了请告诉我）",
       open_threads: "你可能还没结的事（包括待办任务与你答应/发起的事；已经结了或不归你，告诉我一声）",
@@ -1233,6 +1285,15 @@ defmodule CommaWeb.ProactiveNotebook do
       empty_today: "Nothing needs you right now.",
       later: "Coming up",
       waiting: "Waiting and in progress",
+      desktop_focus: "Active on desktop",
+      desktop_focus_draft_ready: fn kind ->
+        if is_binary(kind) and kind != "", do: "draft ready (#{kind})", else: "draft ready"
+      end,
+      desktop_focus_draft_steered: fn kind ->
+        if is_binary(kind) and kind != "", do: "draft updated (#{kind})", else: "draft updated"
+      end,
+      desktop_focus_accepted_task: "started as desktop task",
+      desktop_focus_kind: &%{"prd" => "PRD", "demo" => "demo", "image" => "image"}[&1],
       watching: "Watching",
       portrait:
         "What I know about you (kept in the Condensed Workspace; tell me if something is wrong)",

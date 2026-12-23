@@ -42,10 +42,44 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .comma-agent-card {
+  .comma-agent-card,
+  .comma-agent-browser-inline {
+    scale: none !important;
     translate: none !important;
     transition: none !important;
   }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-agent-card,
+:root[data-comma-reduced-motion="true"] .comma-agent-browser-inline {
+  scale: none !important;
+  translate: none !important;
+  transition: none !important;
+}
+
+/* Inline cloud browser card in the conversation stream: shares the Agent card's
+   rhythm, elevation, and 2xl corner radius. Entrance animation is triggered
+   imperatively only for ontological events (live arrival or FLIP return) so
+   epistemic renders (initial load, chat switch, history scroll) stay silent. */
+.comma-agent-browser-inline {
+  overflow: hidden;
+  width: 100%;
+  max-width: 640px;
+  margin-block: var(--spacing-lg)
+    calc(var(--spacing-lg) - var(--comma-chat-consecutive-message-gap));
+  border-radius: var(--radius-2xl);
+  background: var(--color-bg-primary);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.55),
+    0 0 0 var(--border-width-default) var(--color-border-primary),
+    var(--shadow-sm);
+}
+
+:where(.dark, [data-theme="Dark mode"]) .comma-agent-browser-inline {
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 0.08),
+    0 0 0 var(--border-width-default) var(--color-border-primary),
+    var(--shadow-sm);
 }
 
 .comma-agent-card-head {

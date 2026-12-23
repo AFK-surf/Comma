@@ -1,10 +1,12 @@
 import type {
+  AgentBrowserControlRequest,
   AgentLocationRequest,
   AgentOAuthRequest,
   AgentPhoneRequest,
   AgentPluginRequest,
   AgentRequest,
   AgentTaskCreateRequest,
+  SessionBrowserBinding,
 } from "@comma/core-client";
 import { useCall, useTopic } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
@@ -28,7 +30,16 @@ import {
   XIcon,
 } from "@comma/ui/components/icons";
 import { uiClock } from "@comma/ui/clock";
-import { memo, useEffect, useId, useState } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { openNativePlatformExternalUrl } from "../../../nativePlatformActions";
 import { location as devicePosition } from "../../apps/miniAppDevices";
 import { authorizeSystemLocation } from "../../location/locationSharing";
@@ -44,6 +55,44 @@ import {
   AgentCardMorphProvider,
   AgentReceipt,
 } from "../agent-card/AgentCard";
+import { AgentBrowserPanel } from "../conversation/browser/AgentBrowserPanel";
+import {
+  agentBrowserId,
+  consumeAgentBrowserOrigin,
+  recordAgentBrowserOrigin,
+  type AgentBrowserPlace,
+} from "../conversation/browser/agentBrowserPlace";
+
+/** Live cloud browser surface context so a pending `browser_control` request can render inline in chat. */
+export interface InlineAgentBrowserContext {
+  workspaceId: string;
+  binding: SessionBrowserBinding;
+  place: AgentBrowserPlace;
+  canDock: boolean;
+  /** The single pending `browser_control` request id allowed to render inline (newest matching). */
+  activeRequestId?: string | undefined;
+  /** Live newly arrived request ids that should play an ontological entrance animation. */
+  animateEntranceIds?: ReadonlySet<string> | undefined;
+  onRefresh: () => void;
+  onPlace: (place: AgentBrowserPlace) => void;
+}
+
+/**
+ * Isolated context for cloud browser request cards so browser state changes or
+ * polling updates never invalidate `AgentRequestCardsContext` or re-render
+ * unrelated request cards (OAuth, location, plugin, etc.).
+ */
+export interface AgentBrowserRequestContextValue {
+  onOpenBrowser?:
+    | ((browser: { agentId: string; sessionId: string }) => void)
+    | undefined;
+  browserOpen?: boolean | undefined;
+  inlineBrowser?: InlineAgentBrowserContext | undefined;
+}
+
+export const AgentBrowserRequestContext = createContext<
+  AgentBrowserRequestContextValue | undefined
+>(undefined);
 
 /** The account names the cards show for the providers an Agent connects; others show their id, capitalized. */
 const PROVIDER_NAMES: Record<string, string> = {
@@ -103,6 +152,16 @@ function requestTitle(
   });
 }
 
+function browserSiteLabel(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.host || null;
+  } catch {
+    return null;
+  }
+}
+
 /** Localized title of any pending AgentRequest, shared between the card and the composer dock. */
 export function agentRequestTitle(
   request: AgentRequest,
@@ -121,6 +180,12 @@ export function agentRequestTitle(
       return messages.agent_request_plugin_title({ name: request.plugin.name });
     case "task_create":
       return request.taskCreate.title || messages.agent_request_task_create_title();
+    case "browser_control": {
+      const site = browserSiteLabel(request.browser.url);
+      return site
+        ? messages.agent_request_browser_title_site({ site })
+        : messages.agent_request_browser_title();
+    }
   }
 }
 
@@ -464,11 +529,19 @@ export const AgentRequestCard = memo(function AgentRequestCard({
   groupId,
   conversationId,
   workspaceId,
+  onOpenBrowser,
+  browserOpen,
+  inlineBrowser,
 }: {
   request: AgentRequest;
   groupId: string;
   conversationId: string;
   workspaceId?: string | undefined;
+  onOpenBrowser?:
+    | ((browser: { agentId: string; sessionId: string }) => void)
+    | undefined;
+  browserOpen?: boolean | undefined;
+  inlineBrowser?: InlineAgentBrowserContext | undefined;
 }) {
   return (
     <AgentCardMorphProvider>
@@ -497,6 +570,13 @@ export const AgentRequestCard = memo(function AgentRequestCard({
           groupId={groupId}
           request={request}
         />
+      ) : request.type === "browser_control" ? (
+        <BrowserControlRequestCard
+          browserOpen={browserOpen}
+          inlineBrowser={inlineBrowser}
+          onOpenBrowser={onOpenBrowser}
+          request={request}
+        />
       ) : (
         <AccountRequestCard
           conversationId={conversationId}
@@ -507,6 +587,233 @@ export const AgentRequestCard = memo(function AgentRequestCard({
     </AgentCardMorphProvider>
   );
 });
+
+function BrowserControlRequestCard({
+  request,
+  onOpenBrowser: propOnOpenBrowser,
+  browserOpen: propBrowserOpen,
+  inlineBrowser: propInlineBrowser,
+}: {
+  request: AgentBrowserControlRequest;
+  onOpenBrowser?:
+    | ((browser: { agentId: string; sessionId: string }) => void)
+    | undefined;
+  browserOpen?: boolean | undefined;
+  inlineBrowser?: InlineAgentBrowserContext | undefined;
+}) {
+  const browserContext = useContext(AgentBrowserRequestContext);
+  const onOpenBrowser = propOnOpenBrowser ?? browserContext?.onOpenBrowser;
+  const browserOpen = propBrowserOpen ?? browserContext?.browserOpen ?? false;
+  const inlineBrowser = propInlineBrowser ?? browserContext?.inlineBrowser;
+  const messages = useCommaMessages();
+  const titleId = useId();
+  const panelId = useId();
+  const inlineElRef = useRef<HTMLDivElement | null>(null);
+  const activeAnim = useRef<Animation | null>(null);
+  const site = browserSiteLabel(request.browser.url);
+  const about = site
+    ? messages.agent_request_browser_title_site({ site })
+    : messages.agent_request_browser_title();
+  const pending = request.status === "pending";
+  const matchesInline = Boolean(
+    pending &&
+    inlineBrowser &&
+    inlineBrowser.binding.agent_id === request.browser.agentId &&
+    inlineBrowser.binding.session_id === request.browser.sessionId &&
+    (inlineBrowser.activeRequestId === undefined ||
+      inlineBrowser.activeRequestId === request.id)
+  );
+  const inlineKey =
+    matchesInline && inlineBrowser
+      ? agentBrowserId(inlineBrowser.workspaceId, inlineBrowser.binding)
+      : undefined;
+  const showInline = Boolean(matchesInline && inlineBrowser?.place === "closed");
+  const shouldAnimateEntrance = Boolean(
+    inlineBrowser?.animateEntranceIds?.has(request.id)
+  );
+
+  // Ontological-only entrance: either an isotropic FLIP return from a floating
+  // window, or a crisp compositor entrance when the request arrives live.
+  // Epistemic renders (initial load, chat switch, history scroll) stay silent.
+  useLayoutEffect(() => {
+    if (!showInline || !inlineKey || !inlineElRef.current) return;
+    const node = inlineElRef.current;
+    const origin = consumeAgentBrowserOrigin(inlineKey);
+    const reduced =
+      document.documentElement.dataset.commaReducedMotion === "true" ||
+      (typeof matchMedia === "function" &&
+        matchMedia("(prefers-reduced-motion: reduce)").matches);
+    if (reduced || typeof node.animate !== "function") return;
+    if (!origin && !shouldAnimateEntrance) return;
+    activeAnim.current?.cancel();
+    let anim: Animation;
+    if (origin) {
+      const target = node.getBoundingClientRect();
+      if (target.width <= 0 || target.height <= 0) return;
+      const dx = origin.left - target.left;
+      const dy = origin.top - target.top;
+      const scale = Math.max(0.5, Math.min(1.6, origin.width / target.width));
+      node.style.transformOrigin = "top left";
+      anim = node.animate(
+        [
+          {
+            transform: `translate(${dx}px, ${dy}px) scale(${scale})`,
+            opacity: 0.92,
+          },
+          { transform: "translate(0px, 0px) scale(1)", opacity: 1 },
+        ],
+        {
+          duration: 240,
+          easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+        }
+      );
+    } else {
+      node.style.transformOrigin = "top center";
+      anim = node.animate(
+        [
+          { opacity: 0, transform: "translateY(10px) scale(0.96)" },
+          { opacity: 1, transform: "translateY(0px) scale(1)" },
+        ],
+        {
+          duration: 220,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        }
+      );
+    }
+    activeAnim.current = anim;
+    const cleanup = () => {
+      if (activeAnim.current === anim) {
+        activeAnim.current = null;
+        node.style.removeProperty("transform-origin");
+      }
+    };
+    void anim.finished.then(cleanup, cleanup);
+    return () => {
+      if (activeAnim.current === anim) {
+        anim.cancel();
+        activeAnim.current = null;
+        node.style.removeProperty("transform-origin");
+      }
+    };
+  }, [inlineKey, shouldAnimateEntrance, showInline]);
+
+  if (!pending) {
+    if (request.status === "completed" && request.outcome === "returned") {
+      return (
+        <AgentReceipt
+          about={about}
+          label={about}
+          outcome={messages.agent_request_browser_returned()}
+          testId="agent-request-receipt"
+        />
+      );
+    }
+    return (
+      <AgentReceipt
+        about={about}
+        icon={
+          request.status === "expired" ? (
+            <ClockIcon aria-hidden="true" />
+          ) : (
+            <XIcon aria-hidden="true" />
+          )
+        }
+        label={about}
+        muted
+        outcome={
+          request.status === "expired"
+            ? messages.agent_request_expired()
+            : request.outcome === "closed"
+              ? messages.agent_request_browser_closed()
+              : messages.agent_request_failed()
+        }
+        testId="agent-request-receipt"
+      />
+    );
+  }
+  if (showInline && inlineBrowser) {
+    const handleInlinePlace = (next: AgentBrowserPlace) => {
+      if (next === "floating" && inlineKey && inlineElRef.current) {
+        recordAgentBrowserOrigin(
+          inlineKey,
+          inlineElRef.current.getBoundingClientRect()
+        );
+      }
+      inlineBrowser.onPlace(next);
+    };
+    return (
+      <div
+        className="comma-agent-browser-inline"
+        data-testid="agent-browser-inline-card"
+        ref={inlineElRef}
+      >
+        <AgentBrowserPanel
+          binding={inlineBrowser.binding}
+          canDock={inlineBrowser.canDock}
+          id={panelId}
+          onPlace={handleInlinePlace}
+          onRefresh={inlineBrowser.onRefresh}
+          place="inline"
+          workspaceId={inlineBrowser.workspaceId}
+        />
+      </div>
+    );
+  }
+  const subtitle =
+    request.browser.title && request.browser.title !== site
+      ? request.browser.title
+      : messages.agent_request_browser_body();
+  return (
+    <AgentCard state="pending" testId="agent-request-card" titleId={titleId}>
+      <AgentCardHead
+        mark={<GlobeIcon />}
+        reason={subtitle}
+        title={about}
+        titleId={titleId}
+      />
+      <AgentCardFoot
+        actions={
+          <Button
+            hierarchy="primary"
+            iconLeading={<GlobeIcon />}
+            isDisabled={!onOpenBrowser}
+            onPress={() => {
+              if (matchesInline && inlineBrowser && inlineBrowser.place !== "closed") {
+                if (inlineKey && inlineBrowser.place === "floating") {
+                  const floatingEl = document.querySelector<HTMLElement>(
+                    "[data-agent-browser-floating]"
+                  );
+                  if (floatingEl) {
+                    recordAgentBrowserOrigin(
+                      inlineKey,
+                      floatingEl.getBoundingClientRect()
+                    );
+                  }
+                }
+                inlineBrowser.onPlace("closed");
+                return;
+              }
+              onOpenBrowser?.({
+                agentId: request.browser.agentId,
+                sessionId: request.browser.sessionId,
+              });
+            }}
+            size="small"
+          >
+            {browserOpen
+              ? messages.agent_request_browser_focus()
+              : messages.agent_request_browser_open()}
+          </Button>
+        }
+        lead={
+          site ? (
+            <span className="truncate text-text-xs text-tertiary">{site}</span>
+          ) : null
+        }
+      />
+    </AgentCard>
+  );
+}
 
 /**
  * A request for this device's position. Sharing asks the system first, sends the position once, and the card becomes

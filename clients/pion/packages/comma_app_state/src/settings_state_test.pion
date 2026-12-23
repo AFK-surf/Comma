@@ -42,7 +42,7 @@ test "settings: a preference shows at once and goes to the host; a dialog closes
   m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SaveName("Lin Q"))))
   debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog, "closed after Save")
   m.act(AppAction::OpenSettings(SettingsTab::Labels))
-  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::NewLabel)))
+  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::EditName)))
   m.act(AppAction::CloseSettings)
   debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog, "Close Settings closes its dialog")
 }

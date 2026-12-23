@@ -4,6 +4,7 @@ import type {
   BrowserViewInput as BrowserInput,
   SessionBrowserBinding as BrowserBinding,
 } from "@comma/core/contract";
+import { agentBrowserId, agentBrowserViewerId } from "./agentBrowserPlace";
 import { useBrowserStream } from "./useBrowserStream";
 
 const ignore = () => undefined;
@@ -20,16 +21,17 @@ export function useBrowserSession(
   onRefresh: () => void
 ) {
   const call = useCall();
-  const [viewerId] = useState(() => crypto.randomUUID());
   const [browser] = useState(binding);
+  const viewerId = agentBrowserViewerId(agentBrowserId(workspaceId, browser));
   const view = {
     workspace: workspaceId,
     agent: browser.agent_id,
     session: browser.session_id,
     viewer: viewerId,
   };
-  // The stream stops as soon as the panel closes.
-  const { value } = useTopic({ topic: "browserView", ...view }, { lingerMs: 0 });
+  // Brief linger preserves the live stream, frame, and control lease across
+  // synchronous inline <-> floating <-> docked surface transitions.
+  const { value } = useTopic({ topic: "browserView", ...view }, { lingerMs: 50 });
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;

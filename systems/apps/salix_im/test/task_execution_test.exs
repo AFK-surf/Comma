@@ -778,7 +778,7 @@ defmodule SalixIM.TaskExecutionTest do
        f do
     {_task, context} = create_task(f)
     command = SalixStore.ActingPerson.source_message_id(context)
-    origin = SalixStore.ActingPerson.origin(context)
+    acting = SalixStore.ActingPerson.get(context)
 
     # Another input of the same Session is still pending and is the last
     # source the call names, as in a CMFT call bound to the Task command.
@@ -789,7 +789,7 @@ defmodule SalixIM.TaskExecutionTest do
       |> runtime_context(context, "worker")
       |> Map.merge(%{source_message_ids: replies})
 
-    bound = SalixAgent.SessionToolExecution.bind_requester(pending, [command], origin)
+    bound = SalixAgent.SessionToolExecution.bind_requester(pending, [command], acting)
     unbound = SalixAgent.SessionToolExecution.bind_requester(pending, [], nil)
 
     # Replies keep the call's sources; the grant pairs the command with its origin.

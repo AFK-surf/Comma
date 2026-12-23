@@ -1,0 +1,276 @@
+// Shared AscKit rows. The scroll owner and local controls live above the response.
+import "comma_app_state"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "comma_i18n"
+import "signals"
+import "view"
+import "ui"
+
+fn asc_detail(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, current : () -> comma_protocol::AscSnapshot, name : String) -> Unit {
+  let range = signals::signal(0)
+  let focus = signals::ref_new(-1)
+  let expanded = signals::signal(false)
+  let xc_open = signals::signal("")
+  let clip_dlg = asc_clip_dialog(p, m, layer, current)
+  let xc_dlg = asc_xc_dialog(p, m, layer, current)
+  let review_leaving : signals::Signal[Array[String]] = signals::signal([])
+  let review_last_seq = signals::ref_new(signals::untracked(fn() { current().action_seq }))
+  let (review_confirm, close_review_confirm) = asc_review_confirm_dialog(p, m, layer, current, review_leaving)
+  let (review_edit, close_review_edit) = asc_review_dialog(p, m, layer, current)
+  p.reacts(fn() {
+    let v = current()
+    let app_id = match v.status {
+      Some(s) => s.default_app_id.unwrap_or("") + "|" + match s.app() { Some(a) => a.id; None => "" }
+      None => ""
+    }
+    let sub_id = match v.detail {
+      Some(comma_protocol::AscDetail::AppReview(rev)) => {
+        let sorted = review_sort_submissions(rev.submissions)
+        if sorted.is_empty() { "" } else { sorted[0].id }
+      }
+      _ => ""
+    }
+    v.workspace + "\u{0}" + m.user_id() + "\u{0}" + app_id + "\u{0}" + sub_id
+  }, fn(_scope : String) {
+    if !signals::untracked(fn() { review_leaving.get() }).is_empty() {
+      comma_ui::cause(fn() { review_leaving.set([]) })
+    }
+    close_review_confirm()
+    close_review_edit()
+  }, at_start=false)
+  p.reacts(fn() {
+    let v = current()
+    (v.action_seq, v.failed_action, v.action_done)
+  }, fn(ev : (Int, String, String)) {
+    if ev.0 < review_last_seq.v {
+      review_last_seq.v = ev.0
+    } else if ev.0 > review_last_seq.v {
+      review_last_seq.v = ev.0
+      if ev.1 == "review-act" || ev.2 == "review-removed" {
+        comma_ui::cause(fn() { review_leaving.set([]) })
+      }
+    }
+  }, at_start=false)
+  p.switch_by(fn() { current().detail }, fn(page : view::View, detail : Option[comma_protocol::AscDetail]) {
+    let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
+    match detail {
+      Some(comma_protocol::AscDetail::Info(info)) => asc_info_page(page, m, info)
+      Some(comma_protocol::AscDetail::Purchases(groups)) => asc_purchases(page, layer, groups)
+      Some(comma_protocol::AscDetail::Sales(vendor, days, countries)) =>
+        asc_sales(page, m, vendor, days, countries, range, expanded, focus)
+      Some(comma_protocol::AscDetail::AppClips(clips)) => asc_app_clips(page, m, current, clips, clip_dlg)
+      Some(comma_protocol::AscDetail::XcodeCloud(xc)) => asc_xcode_cloud(page, m, current, xc, xc_open, xc_dlg)
+      Some(comma_protocol::AscDetail::AppReview(rev)) => asc_app_review(page, m, layer, current, rev, review_leaving, review_confirm, review_edit)
+      _ => asc_note(page, asc_description(name), wrap=true)
+    }
+  })
+}
+
+fn asc_count(key : String, n : Int) -> String {
+  comma_i18n::plural(locale(), comma_i18n::require_key(key), n, [("count", n.to_string()), ("formattedCount", browser_import_format_count(n))])
+}
+
+fn asc_section(p : view::View, title : String, body : (view::View) -> Unit, hint~ : String = "") -> Unit {
+  let _ = p.box(fn(s : view::View) {
+    let _ = s.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = s.box(fn(h : view::View) {
+      asc_row(h, comma_tokens::space_md)
+      let _ = h.height(view::Live::Is(Some(comma_ui::tw(6.0))))
+      asc_pad(h, comma_tokens::space_lg, 0.0)
+      asc_label(h, title)
+      if hint != "" { let _ = spring_node(h); let _ = words_node(h, fn() { hint }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }) }
+    })
+    asc_card(s, body)
+  })
+}
+
+fn asc_field(p : view::View, label : String, value : String, first~ : Bool = false, badge~ : Bool = false) -> Unit {
+  if !first { asc_divider(p, comma_tokens::space_lg) }
+  let _ = p.box(fn(r : view::View) {
+    asc_row(r, comma_tokens::space_lg)
+    asc_pad(r, comma_tokens::space_lg, comma_tokens::space_md)
+    let _ = r.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+    let _ = words_node(r, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    let _ = spring_node(r)
+    if badge { asc_badge(r, value) } else {
+      let text = words_node(r, fn() { value }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+      let _ = text.words_tabular(view::Live::Is(Some(true))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+  })
+}
+
+fn asc_badge(p : view::View, state : String) -> Unit {
+  let tone = match state {
+    "IN_BETA_TESTING" | "BETA_APPROVED" | "APPROVED" | "ACCEPTED" | "COMPLETE" | "READY_FOR_SALE" |
+    "SUCCEEDED" | "ACCEPTED_INVITE" | "INSTALLED" => comma_ui::Tone::Success
+    "BETA_REJECTED" | "REJECTED" | "UNRESOLVED_ISSUES" | "MISSING_EXPORT_COMPLIANCE" |
+    "PROCESSING_EXCEPTION" | "MISSING_METADATA" | "DEVELOPER_ACTION_NEEDED" | "FAILED" | "ERRORED" => comma_ui::Tone::Warning
+    _ => comma_ui::Tone::Gray
+  }
+  let _ = comma_ui::badge_node(p, fn() { msg_or("asc_state_" + ascii_lower(state), msg("asc_state_other")) }, tone~)
+}
+
+fn asc_message(p : view::View, title : String, body : String) -> Unit {
+  let _ = p.box(fn(copy : view::View) {
+    // AscStateMessage max-w-[300px].
+    let _ = copy.max_width(view::Live::Is(Some(300.0))).gap(view::Live::Is(comma_tokens::space_xs))
+    centered_words(copy, title, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+    centered_words(copy, body, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+  })
+}
+
+fn asc_empty_view(p : view::View, name : String, title : String, body : String) -> Unit {
+  let attention = name == "sales-reports"
+  let _ = p.gap(view::Live::Is(comma_tokens::space_lg)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+  let _ = p.fill()
+  asc_pad(p, comma_tokens::space_xl, comma_tokens::space_4xl)
+  let _ = p.box(fn(mark : view::View) {
+    let side = comma_ui::tw(12.0)
+    let _ = mark.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    if attention {
+      comma_ui::face(mark, fn() { comma_tokens::radius_2xl }, fn() { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) })
+    } else { asc_card_face(mark, comma_tokens::radius_2xl) }
+    let _ = comma_ui::icon_node(mark, ic(asc_icon(name)), comma_ui::tw(6.0), fn() {
+      if attention { comma_ui::colors().utility_warning_700 } else { comma_ui::colors().text_tertiary }
+    })
+  })
+  asc_message(p, title, body)
+}
+
+fn asc_tag(p : view::View, kind : String) -> Unit {
+  let _ = p.box(fn(tag : view::View) {
+    asc_row(tag, comma_tokens::space_xs)
+    asc_pad(tag, comma_tokens::space_sm, 0.0)
+    let _ = tag.height(view::Live::Is(Some(comma_ui::tw(5.0)))).radius(view::Live::Is(comma_tokens::radius_sm))
+      .ground(view::Live::By(fn() { asc_mix(0.06, 0.08) }))
+    let _ = words_node(tag, fn() { kind }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+  })
+}
+
+fn asc_track(p : view::View, n : Int, total : Int, country~ : Bool = false) -> Unit {
+  let share = if total <= 0 { 0.0 } else { n.to_double() / total.to_double() }
+  let _ = p.box(fn(bar : view::View) {
+    let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_ui::tw(1.0)))).clips(view::Live::Is(true))
+    comma_ui::face(bar, fn() { comma_tokens::radius_full }, fn() { asc_mix(0.08, 0.09) })
+    let _ = bar.box(fn(fill : view::View) {
+      let _ = fill.grow(view::Live::Is(share))
+      comma_ui::face(fill, fn() { comma_tokens::radius_full }, fn() { if country { comma_ui::colors().fg_primary } else { comma_ui::colors().fg_tertiary } })
+    })
+    let _ = bar.box(fn(rest : view::View) { let _ = rest.grow(view::Live::Is(1.0 - share)) })
+  })
+}
+
+fn asc_category(code : String) -> String {
+  if code == "" { msg("asc_info_none") } else { msg_or("asc_category_" + ascii_lower(code), msg("asc_category_other")) }
+}
+
+fn asc_info_page(p : view::View, m : comma_app_state::AppModel, info : comma_protocol::AscInfo) -> Unit {
+  if info.listing is None && info.pricing is None && info.availability is None {
+    asc_empty_view(p, "app-info", msg("asc_info_empty_title"), msg("asc_info_empty_body"))
+    return
+  }
+  if info.listing is Some(row) {
+    asc_section(p, msg("asc_info_store"), fn(c : view::View) {
+      asc_field(c, msg("asc_info_status"), row.0, first=true, badge=true)
+      asc_field(c, msg("asc_info_primary"), asc_category(row.1))
+      asc_field(c, msg("asc_info_secondary"), asc_category(row.2))
+    })
+  }
+  if info.availability is Some(a) {
+    asc_section(p, msg("asc_info_availability"), fn(c : view::View) {
+      let _ = c.box(fn(b : view::View) {
+        asc_pad(b, comma_tokens::space_lg, comma_tokens::space_md)
+        let _ = b.gap(view::Live::Is(comma_tokens::space_sm))
+        let _ = b.box(fn(row : view::View) {
+          asc_row(row, 0.0)
+          let _ = words_node(row, fn() { msg("asc_info_territories_label") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+          let _ = spring_node(row)
+          asc_label(row, browser_import_format_count(a.0), big=true)
+          let _ = words_node(row, fn() { " / " + browser_import_format_count(a.1) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        })
+        asc_track(b, a.0, a.1)
+      })
+      asc_field(c, msg("asc_info_new_territories"), if a.2 { msg("asc_info_new_yes") } else { msg("asc_info_new_no") })
+    })
+  }
+  if info.pricing is Some(price) {
+    asc_section(p, msg("asc_info_price"), fn(c : view::View) {
+      asc_field(c, msg("asc_info_base_territory"), if price.0 == "" { msg("asc_info_none") } else { asc_region(price.0) }, first=true)
+      asc_field(c, msg("asc_info_other_territories"), if price.1 > 1 { asc_count("asc_info_manual_prices", price.1 - 1) } else { msg("asc_info_auto_prices") })
+    })
+  }
+  if info.app_id != "" {
+    let url = "https://appstoreconnect.apple.com/apps/" + comma_protocol::enc(info.app_id) + "/distribution/info"
+    let _ = p.box(fn(r : view::View) {
+      asc_row(r, 0.0)
+      let _ = comma_ui::button_node(r, fn() { msg("asc_info_edit_in_asc") }, fn() {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
+      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, trailing=ic("ArrowUpRightIcon"))
+    })
+  }
+}
+
+fn asc_copy_value(p : view::View, layer : comma_ui::Layer, value : String) -> Unit {
+  let copied = signals::signal(false)
+  let attempt = signals::ref_new(0)
+  let button = plain_button(p, fn() { msg("asc_iap_copy_id") + ": " + value }, fn() {
+    attempt.v += 1
+    let n = attempt.v
+    ui::clipboard_set_then(value, fn(ok : Bool) {
+      if !p.alive() || n != attempt.v { return }
+      copied.set(ok)
+      if ok { let _ = ui::after(p, 1600.0, fn() { if n == attempt.v { copied.set(false) } }) }
+    })
+  }, fn(b : view::View) {
+    asc_row(b, comma_tokens::space_xs)
+    let xs = comma_tokens::space_xs
+    let _ = b.margin(view::Live::Is((-xs, 0.0, -xs, 0.0)))
+      .ground(view::Live::By(fn() { if b.pointed() || b.focus_shown() { comma_ui::colors().bg_secondary } else { 0L } }))
+    asc_pad(b, xs, 0.0)
+    let _ = plugin_source_mono(b, value, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    b.switch_by(fn() { copied.get() }, fn(g : view::View, done : Bool) {
+      let reveal = comma_ui::opening(g, fn() { true }, comma_tokens::ms_state_change, comma_tokens::ms_state_change)
+      let _ = g.alpha(view::Live::By(fn() { reveal.shown(g) })).scale(view::Live::By(fn() { 0.5 + 0.5 * reveal.shown(g) }))
+      if done { let _ = g.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("asc_iap_copied"))))) }
+      let _ = comma_ui::icon_node(g, ic(if done { "CheckIcon" } else { "CopyIcon" }), comma_ui::tw(3.5),
+        fn() { if done { comma_ui::colors().fg_success_primary } else { comma_ui::colors().fg_quaternary } })
+    })
+  })
+  comma_ui::tooltip_node(layer, button, fn() { if copied.get() { msg("asc_iap_copied") } else { msg("asc_iap_copy_id") } })
+}
+
+fn asc_purchases(p : view::View, layer : comma_ui::Layer, groups : Array[comma_protocol::AscGroup]) -> Unit {
+  if groups.is_empty() { asc_empty_view(p, "iap", msg("asc_iap_empty_title"), msg("asc_iap_empty_body")) }
+  for group in groups {
+    let title = if !group.subscriptions { msg("asc_iap_products") } else if group.title == "" { msg("asc_iap_subscriptions") }
+      else { msg("asc_iap_group", args=[("group", group.title)]) }
+    asc_section(p, title, fn(c : view::View) {
+      for i in 0..<group.products.length() {
+        let item = group.products[i]
+        if i > 0 { asc_divider(c, comma_tokens::space_lg) }
+        let _ = c.box(fn(row : view::View) {
+          asc_row(row, comma_tokens::space_lg)
+          asc_pad(row, comma_tokens::space_lg, comma_tokens::space_md)
+          let _ = row.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+          let _ = row.box(fn(col : view::View) {
+            let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = col.box(fn(line : view::View) {
+              asc_row(line, comma_tokens::space_sm)
+              let _ = line.height(view::Live::Is(Some(comma_ui::tw(5.0))))
+              let _ = line.box(fn(n : view::View) {
+                let _ = n.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+                asc_medium(n, if item.name == "" { msg("asc_iap_unnamed") } else { item.name })
+              })
+              let kind = msg_or("asc_kind_" + ascii_lower(item.kind), "")
+              if kind != "" { asc_tag(line, kind) }
+            })
+            if item.product_id != "" { asc_copy_value(col, layer, item.product_id) }
+          })
+          asc_badge(row, item.state)
+        })
+      }
+    })
+  }
+}

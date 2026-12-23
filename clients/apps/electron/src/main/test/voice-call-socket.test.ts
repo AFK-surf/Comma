@@ -9,6 +9,10 @@ import { ManualMainClock } from "../test-clock";
 // marks reach Salix.
 
 class FakeSocket implements VoiceSocketLike {
+  readonly probes: string[] = [];
+  ping(data: string): void {
+    this.probes.push(data);
+  }
   readonly sent: (string | number)[] = [];
   closed: number | "terminated" | null = null;
   readonly #listeners = new Map<string, (...args: never[]) => void>();
@@ -187,4 +191,25 @@ it("keeps a text-only call alive with silence and plays its marks itself, with n
   const sent = socket.sent.length;
   await clock.advanceTo(clock.now() + 60_000);
   expect(socket.sent).toHaveLength(sent);
+});
+
+it("measures matching pongs only on the current voice socket", async () => {
+  const clock = new ManualMainClock();
+  const t = setup(clock);
+  t.voice.command({ op: "open", url, key: "test" });
+  const { socket } = t.opened[0]!;
+  socket.emit("open");
+  await clock.advanceTo(clock.now() + 42);
+  socket.emit("pong", Buffer.from("unrelated"));
+  socket.emit("ping");
+  expect(socket.probes).toHaveLength(1);
+  expect(t.told).toHaveLength(1);
+  socket.emit("pong", Buffer.from(socket.probes[0]!));
+  expect(t.told.at(-1)).toEqual({ kind: "rtt", ms: 42 });
+  await clock.advanceTo(clock.now() + 15_000);
+  socket.emit("ping");
+  expect(socket.probes).toHaveLength(2);
+  t.voice.command({ op: "close" });
+  socket.emit("pong", Buffer.from(socket.probes[1]!));
+  expect(t.told).toHaveLength(2);
 });

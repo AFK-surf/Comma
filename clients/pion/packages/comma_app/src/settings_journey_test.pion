@@ -157,10 +157,9 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
   })))
   t.run_for(200.0)
   debug_assert(shows(t, "Urgent") && shows(t, msg("settings_labels_save_failed")), "Labels renders host row and async create error banner")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NewLabel)))
+  t.tap_text(msg("settings_labels_new"))
   t.run_for(200.0)
-  // Try clicking Save with blank name -> must NOT emit CreateLabel
-  t.click(view::Role::Button, label="Save")
+  t.key(ui::key_enter)
   t.run_for(150.0)
   let mut created_blank = false
   for e in fx {
@@ -169,8 +168,7 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
       _ => ()
     }
   }
-  debug_assert(!created_blank, "New Label dialog blocks blank label creation")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  debug_assert(!created_blank, "An empty draft blocks blank label creation")
   // Models: profile rendered
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
   t.run_for(200.0)

@@ -65,6 +65,8 @@ struct AgentBrowserState {
   mut stream_reader : comma_protocol::SseReader
   mut queue : Array[comma_protocol::BrowserViewInput]
   mut draining : Bool
+  // Stable per-browser viewer UUIDs keyed by `ws:agent:session` so reopens keep the control lease.
+  mut viewers : Map[String, String]
 }
 
 fn new_agent_browser() -> AgentBrowserState {
@@ -96,6 +98,7 @@ fn new_agent_browser() -> AgentBrowserState {
     stream_reader: comma_protocol::SseReader::new(),
     queue: [],
     draining: false,
+    viewers: Map::new(),
   }
 }
 
@@ -268,7 +271,20 @@ fn Core::on_session_browser_poll(self : Core, epoch : Int) -> Unit {
 fn Core::open_browser_view(self : Core, workspace : String, agent : String, session : String, viewer : String) -> Unit {
   self.close_agent_browser_stream()
   let b = self.live.agent_browser
-  let vid = if viewer != "" { viewer } else { self.uuid_v4() }
+  let key = workspace + ":" + agent + ":" + session
+  let vid = if viewer != "" {
+    b.viewers.set(key, viewer)
+    viewer
+  } else {
+    match b.viewers.get(key) {
+      Some(existing) if existing != "" => existing
+      _ => {
+        let fresh = self.uuid_v4()
+        b.viewers.set(key, fresh)
+        fresh
+      }
+    }
+  }
   b.view_open = true
   b.view_conv = if b.watch_ws == workspace && b.watch_conv != "" { b.watch_conv } else { "" }
   b.view_part = if b.watch_ws == workspace && b.watch_conv != "" { b.watch_part } else { "" }

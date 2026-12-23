@@ -108,6 +108,168 @@ describe("archiving a Task", () => {
     expect(t.api.seen("GET", "/v1/comma/groups/g/task-summaries")).toHaveLength(1);
   });
 
+  it("keeps the rolled-back Task in its original position when 409 reread returns the same updated_at", async () => {
+    const t = setup();
+    t.api.on("GET", list, {
+      data: [
+        task("t1", { updated_at: 300 }),
+        task("t2", { updated_at: 200 }),
+        task("t3", { updated_at: 100 }),
+      ],
+    });
+    t.api.on("GET", "/v1/comma/groups/g/task-summaries", {
+      data: [task("t1", { updated_at: 300 })],
+    });
+    const tasks = t.watch<ProductInboxListResult>({ topic: "tasks", workspace: "wsp" });
+    await t.time.pass(100);
+    expect(tasks().items.map((item) => item.conversationId)).toEqual([
+      "t1",
+      "t2",
+      "t3",
+    ]);
+
+    t.api.on("POST", archive, json(409, { error: "conversation_changed" }));
+    const release = t.api.hold("POST", archive);
+    const done = t.call("archive", 300).then(
+      () => null,
+      (error: { code: string }) => error.code
+    );
+    await t.time.pass(100);
+    expect(statusOf(tasks())).toBe("archived");
+    release();
+    await t.time.pass(100);
+    expect(await done).toBe("conversation_changed");
+    expect(statusOf(tasks())).toBe("completed");
+    expect(tasks().items.map((item) => item.conversationId)).toEqual([
+      "t1",
+      "t2",
+      "t3",
+    ]);
+  });
+
+  it("reorders an exact reread Task when its updated_at changed and inserts an off-page Task in descending order", async () => {
+    const t = setup();
+    t.api.on("GET", list, {
+      data: [
+        task("t1", { updated_at: 300 }),
+        task("t2", { updated_at: 200 }),
+        task("t3", { updated_at: 100 }),
+      ],
+    });
+    const tasks = t.watch<ProductInboxListResult>({ topic: "tasks", workspace: "wsp" });
+    await t.time.pass(100);
+    expect(tasks().items.map((item) => item.conversationId)).toEqual([
+      "t1",
+      "t2",
+      "t3",
+    ]);
+
+    // t3 gained a newer updated_at than t1, and t4 was not on the first page.
+    t.api.on("GET", "/v1/comma/groups/g/task-summaries", {
+      data: [task("t3", { updated_at: 400 }), task("t4", { updated_at: 250 })],
+    });
+    await t.client.call("tasks.refresh", {
+      workspace: "wsp",
+      conversations: ["t3", "t4"],
+    });
+    await t.time.pass(100);
+    expect(tasks().items.map((item) => item.conversationId)).toEqual([
+      "t3",
+      "t1",
+      "t4",
+      "t2",
+    ]);
+  });
+
+  it("deduplicates repeated IDs in pageData and exactData on exact reread", async () => {
+    const t = setup();
+    t.api.on("GET", list, {
+      data: [
+        task("t1", { title: "initial-t1", updated_at: 300 }),
+        task("t2", { updated_at: 200 }),
+      ],
+    });
+    const tasks = t.watch<ProductInboxListResult>({ topic: "tasks", workspace: "wsp" });
+    await t.time.pass(100);
+
+    // Next reread returns duplicate t1 in both pageData and exactData; merge must emit only one t1 in place.
+    t.api.on("GET", list, {
+      data: [
+        task("t1", { title: "first-t1", updated_at: 300 }),
+        task("t2", { updated_at: 200 }),
+        task("t1", { title: "dup-t1", updated_at: 300 }),
+      ],
+    });
+    t.api.on("GET", "/v1/comma/groups/g/task-summaries", {
+      data: [
+        task("t1", { title: "exact-old", updated_at: 300 }),
+        task("t1", { title: "exact-latest", updated_at: 300 }),
+      ],
+    });
+    await t.client.call("tasks.refresh", {
+      workspace: "wsp",
+      conversations: ["t1"],
+    });
+    await t.time.pass(100);
+    expect(tasks().items.map((item) => item.conversationId)).toEqual(["t1", "t2"]);
+    expect(tasks().items[0]!.title).toBe("exact-latest");
+  });
+
+  it("removes a requested Task when exact reread no longer returns it", async () => {
+    const t = setup();
+    t.api.on("GET", list, {
+      data: [
+        task("t1", { updated_at: 300 }),
+        task("t2", { updated_at: 200 }),
+        task("t3", { updated_at: 100 }),
+      ],
+    });
+    const tasks = t.watch<ProductInboxListResult>({ topic: "tasks", workspace: "wsp" });
+    await t.time.pass(100);
+
+    t.api.on("GET", "/v1/comma/groups/g/task-summaries", { data: [] });
+    await t.client.call("tasks.refresh", {
+      workspace: "wsp",
+      conversations: ["t2"],
+    });
+    await t.time.pass(100);
+    expect(tasks().items.map((item) => item.conversationId)).toEqual(["t1", "t3"]);
+  });
+
+  it("keeps unchanged tied timestamps in place and places off-page ties after existing ties", async () => {
+    const t = setup();
+    t.api.on("GET", list, {
+      data: [
+        task("t1", { updated_at: 300 }),
+        task("t2", { updated_at: 200 }),
+        task("t3", { updated_at: 200 }),
+        task("t4", { updated_at: 100 }),
+      ],
+    });
+    const tasks = t.watch<ProductInboxListResult>({ topic: "tasks", workspace: "wsp" });
+    await t.time.pass(100);
+
+    t.api.on("GET", "/v1/comma/groups/g/task-summaries", {
+      data: [
+        task("t2", { title: "t2-refreshed", updated_at: 200 }),
+        task("t5", { title: "t5-offpage-tie", updated_at: 200 }),
+      ],
+    });
+    await t.client.call("tasks.refresh", {
+      workspace: "wsp",
+      conversations: ["t2", "t5"],
+    });
+    await t.time.pass(100);
+    expect(tasks().items.map((item) => item.conversationId)).toEqual([
+      "t1",
+      "t2",
+      "t3",
+      "t5",
+      "t4",
+    ]);
+    expect(tasks().items[1]!.title).toBe("t2-refreshed");
+  });
+
   it("sends one request while one is under way for the same Task", async () => {
     const t = setup();
     t.api.on("POST", archive, task("t1", { status: "archived", updated_at: 2 }));

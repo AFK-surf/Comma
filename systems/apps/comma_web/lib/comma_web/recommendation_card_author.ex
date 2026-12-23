@@ -252,7 +252,10 @@ defmodule CommaWeb.RecommendationCardAuthor do
                    evidence,
                    locale,
                    llm_opts,
-                   group["billing_owner"] || %{}
+                   RecommendationRenderer.ensure_billing_tenant_id(
+                     group["billing_owner"] || %{},
+                     tenant_id
+                   )
                  )
                end,
                timeout_ms: llm_timeout_ms
@@ -466,12 +469,14 @@ defmodule CommaWeb.RecommendationCardAuthor do
       %{
         role: "user",
         content:
-          Jason.encode!(%{
-            "outputLanguage" => output_language(locale),
-            "currentTime" => DateTime.to_iso8601(now),
-            "items" => items,
-            "contentSchema" => response_schema()
-          })
+          Jason.encode!(
+            Jason.OrderedObject.new([
+              {"outputLanguage", output_language(locale)},
+              {"contentSchema", response_schema()},
+              {"currentTime", DateTime.to_iso8601(now)},
+              {"items", items}
+            ])
+          )
       }
     ]
   end
@@ -774,16 +779,21 @@ defmodule CommaWeb.RecommendationCardAuthor do
       |> Map.put("billing_context", billing)
       |> Map.put("entrypoint", "comma_recommendation_briefs")
       |> Map.put("actor_type", "system")
+      |> Map.put("model_purpose", :proactive)
+      |> Map.put("prompt_caching", false)
       |> Map.delete("response_format")
 
     started = SystemsClock.monotonic_time(:millisecond)
 
-    result =
-      LLM.complete_stream(messages, [], fn _delta -> :ok end, llm_opts,
+    identity =
+      [
         agent_id: RecommendationRenderer.agent_id(workspace, run),
         round_id: run.id <> ":briefs",
         tenant_id: workspace["salix_tenant_id"]
-      )
+      ]
+      |> maybe_put_session_id(workspace)
+
+    result = LLM.complete_stream(messages, [], fn _delta -> :ok end, llm_opts, identity)
 
     duration_ms = SystemsClock.monotonic_time(:millisecond) - started
 
@@ -801,6 +811,18 @@ defmodule CommaWeb.RecommendationCardAuthor do
        }}
     end
   end
+
+  defp maybe_put_session_id(identity, workspace) when is_map(workspace) do
+    case workspace["id"] || workspace["router_agent_id"] do
+      ws_key when is_binary(ws_key) and ws_key != "" ->
+        Keyword.put(identity, :session_id, "proactive:card_author:" <> ws_key)
+
+      _ ->
+        identity
+    end
+  end
+
+  defp maybe_put_session_id(identity, _workspace), do: identity
 
   defp response_schema do
     %{

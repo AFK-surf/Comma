@@ -2,6 +2,11 @@ import CommaCore
 import Foundation
 import Observation
 
+@MainActor
+private final class ViewDrain {
+    var draining = false
+}
+
 /**
  * One open conversation as the client core shows it to this app: its `chatView` topic and the `chatView.*` calls, the
  * same ones the desktop's windows and the Android app use. The core keeps the conversation (the event stream, history
@@ -18,7 +23,7 @@ final class ConversationPane {
     static let maxAttachments = 8
 
     let kind: Kind
-    let workspace: Workspace
+    private(set) var workspace: Workspace
     let conversationID: String
     /// What the core shows of the conversation, read off its `chatView` topic.
     private(set) var state = ChatViewState()
@@ -40,13 +45,21 @@ final class ConversationPane {
     /// Text a pre-task just placed at the end of the draft, until the composer reveals it (`fillDraft`).
     var draftFill: DraftFill?
     /// Routine items staged for the next message, each a tile above the text, sent as attached texts.
-    private(set) var draftTexts: [DraftText] = []
+    private(set) var draftTexts: [DraftText] = [] {
+        didSet { if draftRestored, !closed, draftTexts != oldValue { draftVersion &+= 1 } }
+    }
     /// Tasks picked from the @ menu, shown as @Title; sent and saved as `[Title](comma:task/<id>)`.
-    @ObservationIgnored var draftMentions: [TaskMention] = []
+    @ObservationIgnored var draftMentions: [TaskMention] = [] {
+        didSet { if draftRestored, !closed, draftMentions != oldValue { draftVersion &+= 1 } }
+    }
     /// Models picked from the router chat's @ menu, shown as @GPT 5.5; sent and saved as `[GPT 5.5](comma:model/<id>)`.
-    @ObservationIgnored var draftModels: [ModelMention] = []
+    @ObservationIgnored var draftModels: [ModelMention] = [] {
+        didSet { if draftRestored, !closed, draftModels != oldValue { draftVersion &+= 1 } }
+    }
     /// Agent commands picked from the / menu, shown as /status; sent as `<salix-command>status</salix-command>`.
-    @ObservationIgnored var draftCommands: [AgentCommand] = []
+    @ObservationIgnored var draftCommands: [AgentCommand] = [] {
+        didSet { if draftRestored, !closed, draftCommands != oldValue { draftVersion &+= 1 } }
+    }
     /// The thread gathered above the composer for a reply, iMessage style; nil when no thread is open.
     var replyThread: ReplyThreadSelection?
     /// Sends this pane started that the core has not shown yet, by request id: their text for the send motion.
@@ -71,11 +84,15 @@ final class ConversationPane {
 
     @ObservationIgnored weak var store: CommaStore?
     @ObservationIgnored private(set) var closed = false
-    @ObservationIgnored private var showing: Task<Void, Never>?
+    @ObservationIgnored private var showing: (task: Task<Void, Never>, drain: ViewDrain)?
     @ObservationIgnored private var requestWatch: Task<Void, Never>?
     @ObservationIgnored private var foreground = true
     @ObservationIgnored private var draftRestored = false
+    @ObservationIgnored private var draftVersion = 0
     @ObservationIgnored private var draftSave: Task<Void, Never>?
+    @ObservationIgnored private var lastDraftWrite: Task<Void, Never>?
+    @ObservationIgnored private var lastDraftWriteToken: UUID?
+    @ObservationIgnored private var preSendDraftSave: [String: Task<Void, Never>] = [:]
     /// A read problem was reported, and no read has succeeded since.
     @ObservationIgnored private var problemReported = false
     @ObservationIgnored private var hasInstalledState = false
@@ -123,7 +140,7 @@ final class ConversationPane {
         // The new timeline is followed before the old one is let go, so the core keeps the conversation (its lease and
         // event stream) throughout; the Agent's requests do not depend on the scope and keep their watch.
         showing = followView(store)
-        previous.cancel()
+        previous.task.cancel()
     }
 
     // MARK: What the core shows
@@ -146,7 +163,11 @@ final class ConversationPane {
     var workerSessions: [ChatWorkerSession] { state.workerSessions }
     /// The maker of the model the Task runs, whose logo stands for its Worker.
     var workerVendor: String? { state.workerVendor }
-    var canSend: Bool { store?.session != nil && !closed }
+    /// The server permanently refused this conversation as gone or inaccessible.
+    var isUnavailable: Bool {
+        state.problem == .notFound || state.problem == .forbidden
+    }
+    var canSend: Bool { store?.session != nil && !closed && !isUnavailable }
 
     /// What the reply bubble says while a reply is coming: this device's own send waiting, then the agent working.
     var replyActivity: String? {
@@ -247,6 +268,12 @@ final class ConversationPane {
         followSummary()
     }
 
+    /// Updates Workspace metadata in place when resolution confirms the same pre-mounted conversation.
+    func updateWorkspace(_ value: Workspace) {
+        guard workspace.id == value.id, workspace.groupID == value.groupID else { return }
+        workspace = value
+    }
+
     /// A Task's summary, from the list in focus or the core's summary cache.
     private func followSummary() {
         guard let store, isTask, summaryWatch == nil else { return }
@@ -264,18 +291,45 @@ final class ConversationPane {
 
     /// Retires the pane: the core lets the conversation go, and late values reach nothing.
     func close() {
-        flushDraft()
+        let holdingPendingDraft = outgoingDraft.isEmpty && pendingSends.contains {
+            $0.consumeDraft
+                && $0.draftSnapshot?.versionAfterClear == draftVersion
+                && !($0.draftSnapshot?.outgoing.isEmpty ?? true)
+        }
+        if !holdingPendingDraft {
+            _ = flushDraft()
+        } else {
+            draftSave?.cancel(); draftSave = nil
+        }
+        let pendingWrite = lastDraftWrite
+        lastDraftWrite = nil
+        lastDraftWriteToken = nil
+        preSendDraftSave.removeAll()
+        retireShowing(waitingFor: pendingWrite)
         closed = true
         let waiting = revisionWaiters
         revisionWaiters = []
         for waiter in waiting { waiter.resume.resume() }
-        showing?.cancel(); showing = nil
         requestWatch?.cancel(); requestWatch = nil
         labelWatch?.cancel(); labelWatch = nil
         summaryWatch?.cancel(); summaryWatch = nil
         suggestionWatch?.cancel(); suggestionWatch = nil
         suggestionKey = nil; suggestionsVisible = false; suggestions = []
         replyRows = ReplyRowIdentity()
+    }
+
+    private func retireShowing(waitingFor write: Task<Void, Never>?) {
+        guard let sub = showing else { return }
+        showing = nil
+        guard let write else {
+            sub.task.cancel()
+            return
+        }
+        sub.drain.draining = true
+        Task {
+            await write.value
+            sub.task.cancel()
+        }
     }
 
     /// The core keeps the event stream only while the conversation is visible; coming back resumes it and fills any gap.
@@ -287,7 +341,7 @@ final class ConversationPane {
 
     private func show() {
         guard !closed, foreground, let store else {
-            showing?.cancel(); showing = nil
+            retireShowing(waitingFor: lastDraftWrite)
             requestWatch?.cancel(); requestWatch = nil
             return
         }
@@ -306,16 +360,20 @@ final class ConversationPane {
 
     /// Follows the `chatView` topic for the current scope. A value read for a scope the pane has since left is
     /// dropped, so the old timeline's last values never land over the new one.
-    private func followView(_ store: CommaStore) -> Task<Void, Never> {
+    private func followView(_ store: CommaStore) -> (task: Task<Void, Never>, drain: ViewDrain) {
         let reader = ChatViewReader()
         let boundary = store.boundaryToken
         let scope = threadScope
         var topic = view
         topic["topic"] = "chatView"
         let updates = store.core.subscribe(topic, read: reader.read)
-        return Task { [weak self] in
+        let drain = ViewDrain()
+        let task = Task { [weak self, weak store] in
             for await value in updates {
-                guard let self, !self.closed, self.store?.isCurrent(boundary) == true else { return }
+                if Task.isCancelled { return }
+                guard let store, store.isCurrent(boundary) else { return }
+                if drain.draining { continue }
+                guard let self, !self.closed else { return }
                 guard self.threadScope == scope else { continue }
                 switch value {
                 case .value(let next): self.install(next)
@@ -323,6 +381,7 @@ final class ConversationPane {
                 }
             }
         }
+        return (task, drain)
     }
 
     /// Where the request cards go among the messages shown.
@@ -485,6 +544,7 @@ final class ConversationPane {
     /// Keeps the draft, picks included, in the core (which keeps it on the device) a moment after the last edit.
     private func scheduleDraftSave() {
         guard draftRestored, !closed else { return }
+        draftVersion &+= 1
         draftSave?.cancel()
         draftSave = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
@@ -493,12 +553,31 @@ final class ConversationPane {
         }
     }
 
-    private func flushDraft() {
-        guard draftRestored, let store, !closed else { return }
-        draftSave?.cancel(); draftSave = nil
+    @discardableResult
+    private func enqueueDraftWrite(_ draft: String) -> Task<Void, Never>? {
+        guard let store, !closed else { return nil }
+        let previous = lastDraftWrite
         var params = view
-        params["draft"] = outgoingDraft
-        Task { _ = try? await store.core.call("chatView.setDraft", params) }
+        params["draft"] = draft
+        let token = UUID()
+        let task = Task { [weak self] in
+            await previous?.value
+            _ = try? await store.core.call("chatView.setDraft", params)
+            if let self, self.lastDraftWriteToken == token {
+                self.lastDraftWrite = nil
+                self.lastDraftWriteToken = nil
+            }
+        }
+        lastDraftWrite = task
+        lastDraftWriteToken = token
+        return task
+    }
+
+    @discardableResult
+    private func flushDraft() -> Task<Void, Never>? {
+        guard draftRestored, !closed else { return nil }
+        draftSave?.cancel(); draftSave = nil
+        return enqueueDraftWrite(outgoingDraft)
     }
 
     /// Installs the draft the core kept once the conversation shows. Text typed meanwhile joins it.
@@ -531,7 +610,7 @@ final class ConversationPane {
 
     /// Stages a Routine item for the next message, as the desktop stages its tile; the same text is staged once.
     func attachText(_ attached: ChatAttachedText) {
-        guard !draftTexts.contains(where: { $0.attached.text == attached.text }) else { return }
+        guard !isUnavailable, !draftTexts.contains(where: { $0.attached.text == attached.text }) else { return }
         draftTexts.append(DraftText(attached: attached))
     }
 
@@ -575,32 +654,50 @@ final class ConversationPane {
         await deliver(attempt)
     }
 
+    private static let preEnqueueSendErrorCodes: Set<String> = [
+        "chat_refused", "attachment_not_ready", "draft_changed",
+        "send_not_reserved", "send_in_progress", "not_retained",
+    ]
+
     /// Takes the draft as a send without waiting for the core, so the view can start the send motion for this exact
     /// send before `deliver(_:)`. Picked Tasks go as their links, picked agent commands as their control text, and each
     /// catalog skill the text names is tagged, as on the desktop.
     func enqueueSend() -> PendingSend? {
-        let text = outgoingDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outgoing = outgoingDraft
+        let text = outgoing.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSend, !attachmentsBlockSend, !text.isEmpty || !drafts.isEmpty || !draftTexts.isEmpty else { return nil }
         let skills = Skill.mentionedLocations(in: text, catalog: store?.skills.catalog ?? [])
+        let snapshot = PendingSend.DraftSnapshot(
+            text: draftText, mentions: draftMentions, models: draftModels, commands: draftCommands,
+            outgoing: outgoing, versionAfterClear: draftVersion
+        )
         let attempt = PendingSend(text: text, files: drafts.map(\.file.filename), skills: skills, attachedTexts: draftTexts,
-                                  replyToMessageID: replyTargetID)
+                                  replyToMessageID: replyTargetID, draftSnapshot: snapshot)
         pendingSends.append(attempt)
         dismissSuggestions()
-        draftTexts = []
         // The first reply answers the chosen message; later ones answer the thread's newest message.
         if replyThread?.targetID != nil { replyThread?.targetID = nil }
         draftSave?.cancel(); draftSave = nil
+        let wasRestored = draftRestored
         draftRestored = false
+        draftTexts = []
         draftText = ""
         draftMentions = []
         draftModels = []
         draftCommands = []
-        draftRestored = true
+        draftRestored = wasRestored
+        if attempt.consumeDraft, !outgoing.isEmpty, !closed, let save = enqueueDraftWrite(outgoing) {
+            preSendDraftSave[attempt.id] = save
+        }
         return attempt
     }
 
     /// Sends `attempt` with the draft's files: the core shows it as being sent, then sent.
     func deliver(_ attempt: PendingSend) async {
+        if let save = preSendDraftSave[attempt.id] {
+            await save.value
+            preSendDraftSave.removeValue(forKey: attempt.id)
+        }
         var params: [String: Any] = ["text": attempt.text, "clientRequestId": attempt.id]
         if !attempt.consumeDraft { params["consumeDraft"] = false }
         if let reply = attempt.replyToMessageID { params["replyToMessageId"] = reply }
@@ -616,14 +713,34 @@ final class ConversationPane {
             try await call("send", params)
         } catch {
             pendingSends.removeAll { $0.id == attempt.id }
-            // A refused send's staged items come back to the composer.
-            let staged = Set(draftTexts.map(\.id))
-            draftTexts.insert(contentsOf: attempt.attachedTexts.filter { !staged.contains($0.id) }, at: 0)
+            let rejectedBeforeEnqueue = (error is CancellationError)
+                || ((error as? CoreError).map { Self.preEnqueueSendErrorCodes.contains($0.code) } ?? false)
+            let requestKey = ChatViewReader.requestKey(attempt.id)
+            let messageKey = "m:" + attempt.id
+            let enqueuedInCore = state.timeline.contains { $0.key == requestKey || $0.key == messageKey }
+            if !closed, rejectedBeforeEnqueue, !enqueuedInCore,
+               attempt.consumeDraft, let snapshot = attempt.draftSnapshot,
+               snapshot.versionAfterClear == draftVersion,
+               draftText.isEmpty, draftTexts.isEmpty, draftMentions.isEmpty, draftModels.isEmpty, draftCommands.isEmpty {
+                draftSave?.cancel(); draftSave = nil
+                let wasRestored = draftRestored
+                draftRestored = false
+                draftTexts = attempt.attachedTexts
+                draftText = snapshot.text
+                draftMentions = snapshot.mentions
+                draftModels = snapshot.models
+                draftCommands = snapshot.commands
+                draftRestored = wasRestored
+                if !outgoingDraft.isEmpty, let write = enqueueDraftWrite(outgoingDraft) {
+                    await write.value
+                }
+            }
             present(error, as: .send(attempt.id))
         }
     }
 
     func retry(_ clientRequestID: String) async {
+        guard !isUnavailable else { return }
         if errorOrigin == .send(clientRequestID) { dismissError() }
         do { try await call("retry", ["clientRequestId": clientRequestID]) } catch { present(error, as: .send(clientRequestID)) }
     }
@@ -656,6 +773,7 @@ final class ConversationPane {
     /// the draft); the core uploads it. The task ends once the core shows its row.
     @discardableResult
     func attach(_ file: AttachmentPayload, thumbnail: Data?, questionMessageID: String? = nil) -> Task<Void, Never> {
+        guard !isUnavailable else { return Task {} }
         guard attachmentRoom(questionMessageID) > 0 else {
             showError(String(localized: "You can attach up to eight files to a message."))
             return Task {}
@@ -686,6 +804,10 @@ final class ConversationPane {
     /// it is read, of any size the server takes. The draft row's id is its ref.
     @discardableResult
     func attachLocalFile(ref: String, name: String, size: Int64, mediaType: String) -> Task<Void, Never> {
+        guard !isUnavailable else {
+            store?.localFiles?.release(ref)
+            return Task {}
+        }
         guard attachmentRoom > 0 else {
             store?.localFiles?.release(ref)
             showError(String(localized: "You can attach up to eight files to a message."))
@@ -741,7 +863,8 @@ final class ConversationPane {
 
     /// How many more files the draft, or question card `questionMessageID`'s other answer, takes.
     func attachmentRoom(_ questionMessageID: String?) -> Int {
-        max(0, Self.maxAttachments - attachments(questionMessageID).count)
+        guard !isUnavailable else { return 0 }
+        return max(0, Self.maxAttachments - attachments(questionMessageID).count)
     }
 
     /// The draft's files, or question card `questionMessageID`'s, as the core uploads them.
@@ -852,6 +975,15 @@ extension ConversationPane {
 
 /// A send this pane started, until the core shows it (then its row is the core's).
 struct PendingSend: Identifiable, Equatable {
+    struct DraftSnapshot: Equatable {
+        let text: String
+        let mentions: [TaskMention]
+        let models: [ModelMention]
+        let commands: [AgentCommand]
+        let outgoing: String
+        let versionAfterClear: Int
+    }
+
     let id = UUID().uuidString.lowercased()
     let text: String
     /// The names of the draft's files it carries.
@@ -863,6 +995,8 @@ struct PendingSend: Identifiable, Equatable {
     /// The message this send answers.
     let replyToMessageID: String?
     var consumeDraft = true
+    /// The composer draft consumed when this send was enqueued, restored if core refuses before enqueueing.
+    var draftSnapshot: DraftSnapshot? = nil
 }
 
 /// The thread a member chose to reply in. `targetID` is the message they picked; once their first reply is sent it

@@ -4,7 +4,7 @@
 // chat/useBrowserSettingsCategory.tsx), each a column of sections of rows (settings.pion `section`, `row`) over the
 // model's `settings_feed` (what the host read) and `prefs` (this device's preferences); what a row does goes to the host
 // as a `SettingsCmd`. The dialogs over Settings (the name, the email, the account's deletion, the avatar's crop, a plan
-// change's confirmation, the system prompt, a provider's key, a label) are made in the root's layer after Settings, so
+// change's confirmation, the system prompt, a provider's key) are made in the root's layer after Settings, so
 // over it.
 
 import "comma_app_state"
@@ -1110,7 +1110,7 @@ fn allowance_meter(parent : view::View, percent : Int) -> Unit {
         let _ = fill.width_share(view::Live::Is(part)).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
       })
     })
-    let _ = words_node(w, fn() { msg("electron_tray_usage_credits_left", args=[("credits", percent.to_string() + "%")]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+    let _ = words_node(w, fn() { msg("electron_tray_usage_credits_left", args=[("credits", percent.to_string() + "%")]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, tabular=true)
   })
 }
 
@@ -2006,119 +2006,7 @@ fn labels_category(c : view::View, f : Frame) -> Unit {
       let _ = choice(x, f.layer, msg("settings_label_changes"), fn() { [("ask", msg("settings_label_changes_ask")), ("auto", msg("settings_label_changes_auto"))] }, fn() { if m.settings_feed.get().label_auto { "auto" } else { "ask" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetLabelPolicy(id == "auto")) })
     }, last=true)
   })
-  label_proposals(c, m)
-  // (TaskLabelsSettings: the filter (`w-96`, sm) and New label (primary sm with its +), then the labels' table: Name,
-  // When to add, Tasks, Created, each row its colour, name, rule (or the rule's placeholder), its actions)
-  let filter = ui::Field::new()
-  let _ = c.box(fn(bar : view::View) -> Unit {
-    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
-    let _ = bar.box(fn(w : view::View) -> Unit {
-      let _ = w.width(view::Live::Is(Some(comma_ui::tw(96.0)))).shrink(view::Live::Is(1.0))
-      let _ = comma_ui::input_node(w, filter, placeholder=msg("settings_labels_filter_placeholder"), label=msg("settings_labels_filter_placeholder"), size=comma_ui::ControlSize::ControlSm)
-    })
-    let _ = spring_node(bar)
-    let _ = comma_ui::button_node(bar, fn() { msg("settings_labels_new") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::NewLabel) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("PlusIcon"))
-  })
-  let _ = c.box(fn(list : view::View) -> Unit {
-    list.switch_by(fn() { let x = m.settings_feed.get(); (x.labels, x.labels_failed, filter.text(), x.failed) }, fn(s : view::View, k : (Option[Array[comma_app_state::LabelRow]], Bool, String, Option[(String, String)])) -> Unit {
-      let (rows, failed, q, _last_failed) = k
-      let cell = fn(r : view::View, share : Double, body : (view::View) -> Unit) {
-        let _ = r.box(fn(x : view::View) -> Unit {
-          let _ = x.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(share)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-          body(x)
-        })
-      }
-      // (`.comma-task-labels-head`: text-tertiary; the Tasks column right-aligned, `.comma-task-labels-num`, the cells'
-      // `padding: spacing-sm spacing-md` keeping it off the Created column)
-      let head_word = fn(x : view::View, key : String) { let _ = words_node(x, fn() { msg(key) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }) }
-      let _ = s.box(fn(h : view::View) -> Unit {
-        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_ui::tw(14.0), 0.0, comma_tokens::space_5xl, 0.0)))
-        cell(h, 0.2, fn(x : view::View) { head_word(x, "settings_labels_column_name") })
-        cell(h, 0.55, fn(x : view::View) { head_word(x, "settings_labels_column_description") })
-        cell(h, 0.1, fn(x : view::View) { let _ = x.lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xl, 0.0))); head_word(x, "settings_labels_column_tasks") })
-        cell(h, 0.15, fn(x : view::View) { head_word(x, "settings_labels_column_created") })
-        let _ = h.box(fn(rule : view::View) -> Unit {
-          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-        })
-      })
-      match rows {
-        None => {
-          let _ = s.box(fn(e : view::View) -> Unit {
-            let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_7xl, 0.0, comma_tokens::space_7xl)))
-            let _ = words_node(e, fn() { if failed { msg("settings_labels_error") } else { msg("settings_labels_loading") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-            if failed {
-              row_button(e, fn() { msg("tasks_archive_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) })
-            }
-          })
-        }
-        Some(all) => {
-          let ql = ascii_lower(q.trim(" ").to_string())
-          let ls : Array[comma_app_state::LabelRow] = []
-          for l in all {
-            if ql == "" || ascii_lower(l.name).contains(ql) {
-              ls.push(l)
-            }
-          }
-          if ls.length() == 0 {
-            let _ = s.box(fn(e : view::View) -> Unit {
-              let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_7xl, 0.0, comma_tokens::space_7xl)))
-              let _ = words_node(e, fn() { if all.length() == 0 { msg("settings_labels_none") } else { msg("settings_labels_empty") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-            })
-          }
-          for l in ls {
-            let id = l.id
-            let menu_open = signals::signal(false)
-            let _ = s.box(fn(r : view::View) -> Unit {
-              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_ui::tw(12.0)))).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
-              // (`.comma-task-labels-row:hover`: bg-secondary under a mouse)
-              let _ = r.ground(view::Live::By(fn() { if ui::pointing() == ui::Pointing::Mouse && (r.pointed() || r.pointed_in()) { comma_ui::colors().bg_secondary } else { 0L } }))
-              let _ = r.box(fn(dot : view::View) -> Unit {
-                let _ = dot.width(view::Live::Is(Some(comma_ui::tw(9.0)))).height(view::Live::Is(Some(comma_ui::tw(9.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("settings_labels_color")))))
-                let _ = dot.box(fn(d : view::View) -> Unit {
-                  let _ = d.width(view::Live::Is(Some(comma_tokens::space_lg - comma_tokens::space_xxs))).height(view::Live::Is(Some(comma_tokens::space_lg - comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(l.color)))
-                })
-              })
-              let _ = r.box(fn(nm : view::View) -> Unit {
-                let _ = nm.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.2)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
-                let _ = words_node(nm, fn() { l.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-              })
-              cell(r, 0.55, fn(x : view::View) {
-                let _ = words_node(x, fn() { if l.description == "" { msg("settings_labels_description_placeholder") } else { l.description } }, comma_tokens::type_small, fn() { if l.description == "" { comma_ui::colors().text_placeholder } else { comma_ui::colors().text_secondary } }, max_lines=1)
-              })
-              // Task count computed from loaded tasks (`taskLabelCounts` parity; "—" while unknown).
-              cell(r, 0.1, fn(x : view::View) { let _ = x.lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xl, 0.0))); let _ = words_node(x, fn() { match l.task_count { Some(n) => n.to_string(); None => "—" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }) })
-              cell(r, 0.15, fn(x : view::View) { let _ = words_node(x, fn() { if l.created_ms <= 0L { "—" } else { date_of(l.created_ms) } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }) })
-              let more = comma_ui::icon_button_node(r, ic("MoreHorizontalIcon"), fn() { msg("settings_labels_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!menu_open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium)
-              // (its menu made in Settings' own layer the first time it opens: that layer is made after the page)
-              let made = [false]
-              more.reacts(fn() { menu_open.get() }, fn(on : Bool) {
-                if on && !made[0] {
-                  made[0] = true
-                  comma_ui::menu_node(f.layer, more, menu_open, fn() {
-                    [
-                      comma_ui::menu_item(msg("settings_labels_rename"), fn() { open_dialog(m, comma_app_state::SettingsDialog::EditLabel(id)) }, icon=ic("EditBigIcon")),
-                      // (TaskLabelsSettings.tsx `onViewTasks`: Settings closes on the Tasks narrowed to this label)
-                      comma_ui::menu_item(msg("settings_labels_view_tasks"), fn() {
-                        m.act(comma_app_state::AppAction::CloseSettings)
-                        open_tasks_filtered(m, comma_app_state::task_by_label, id)
-                      }, icon=ic("TagLabelIcon")),
-                      comma_ui::menu_item(msg("settings_labels_delete"), fn() { act_do(m, comma_app_state::SettingsCmd::DeleteLabel(id)) }, danger=true, icon=ic("TrashCanIcon"), disabled=m.settings_busy("label:" + id)),
-                    ]
-                  }, label=msg("settings_labels_actions"), width=comma_ui::tw(48.0))
-                }
-              })
-              let _ = r.box(fn(rule : view::View) -> Unit {
-                let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-              })
-            })
-          }
-          if signals::untracked(fn() { m.settings_failed_prefix("label:") && !m.settings_failed("label:policy") }) {
-            let _ = words_node(s, fn() { msg("settings_labels_save_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary })
-          }
-        }
-      }
-    })
-  })
+  labels_table(c, f)
 }
 
 // --- Voice ---------------------------------------------------------------------------------------------------------
@@ -2906,122 +2794,6 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     let _ = comma_ui::text_area_node(b, prompt, placeholder=msg("settings_system_prompt_placeholder"), label=msg("settings_system_prompt"), lines=8)
     failed_words(b, m, "instructions", msg("settings_system_prompt_failed"))
   }, fn() { msg("settings_system_prompt_save") }, fn() { act_do(m, comma_app_state::SettingsCmd::SaveInstructions(prompt.text())) }, on_open=fn() { prompt.set(signals::untracked(held)) }, busy=fn() { m.settings_busy("instructions") }, disabled=fn() { let t = prompt.text(); t.trim(" \t\r\n").to_string() == "" || t == held() }, first=(fn() { msg("settings_system_prompt_reset") }, fn() { act_do(m, comma_app_state::SettingsCmd::SaveInstructions("")) }, fn() { held() != "" }))
-  // (a label, new or changed: its name, colour and description)
-  let lname = ui::Field::new()
-  let ldesc = ui::Field::new()
-  let lcolor = signals::signal("#3B82F6")
-  // (a custom colour typed as `#rrggbb`: taken as soon as it is one)
-  let lhex = ui::Field::new()
-  let custom = signals::signal(false)
-  let draft = signals::signal(label_hsb("#6172f3"))
-  let choose = fn(hex : String) {
-    lcolor.set(hex)
-    let rgb = if is_hex_color(hex) { hex } else { hex_of(label_dot_color(hex)) }
-    lhex.set(rgb)
-    draft.set(label_hsb(rgb))
-  }
-  let commit_color = fn(c : color::Hsva) {
-    let hex = hex_of(label_rgba(c))
-    draft.set(c)
-    lcolor.set(hex)
-    lhex.set(hex)
-  }
-  let editing = fn() -> String { match m.settings_dialog.get() { comma_app_state::SettingsDialog::EditLabel(id) => id; _ => "" } }
-  // (whether it was opened to rename a label, kept while it leaves: closed, Rename label never flashes New label)
-  let shown_editing = signals::signal("")
-  settings_dialog(f, fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::NewLabel | comma_app_state::SettingsDialog::EditLabel(_) => true; _ => false } }, fn() { if shown_editing.get() == "" { msg("settings_labels_new") } else { msg("settings_labels_rename") } }, fn() { msg("settings_labels_description") }, fn(b : view::View) {
-    let _ = comma_ui::input_node(b, lname, placeholder=msg("settings_labels_name_placeholder"), label=msg("settings_labels_column_name"))
-    let _ = comma_ui::input_node(b, ldesc, placeholder=msg("settings_labels_description_placeholder"), label=msg("settings_labels_column_description"))
-    let _ = b.box(fn(sw : view::View) -> Unit {
-      let _ = sw.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-      sw.switch_by(fn() { m.settings_feed.get().label_colors }, fn(row_box : view::View, colors : Array[String]) -> Unit {
-        let _ = row_box.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-        let all = if colors.length() == 0 { ["gray", "blue", "indigo", "purple", "pink", "orange", "warning", "success", "error", "brand"] } else { colors }
-        for col in all {
-          let cc = col
-          let _ = plain_button(row_box, fn() { msg("settings_labels_color") + " " + cc }, fn() { choose(cc); custom.set(false) }, fn(k : view::View) {
-            let _ = k.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(cc))).ring(view::Live::By(fn() { if lcolor.get() == cc { (2.0, 1.0, comma_ui::colors().border_brand) } else if comma_ui::lit(k, fn() { true }) { (2.0, 1.0, comma_ui::colors().border_primary) } else { (0.0, 0.0, 0L) } }))
-          })
-        }
-      })
-      let _ = sw.box(fn(divider : view::View) -> Unit {
-        let _ = divider.width(comma_tokens::border_width_default).height(comma_tokens::space_3xl)
-          .margin((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))
-          .ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
-      })
-      let _ = plain_button(sw, fn() { msg("settings_labels_custom_color") }, fn() { custom.set(true) }, fn(k : view::View) {
-        let _ = k.width(comma_tokens::space_3xl).height(comma_tokens::space_3xl).radius(comma_tokens::radius_full)
-          .lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle)
-          .ground(view::Live::By(fn() { label_dot_color(lcolor.get()) }))
-          .gradient(view::Live::By(fn() {
-            if custom.get() { None } else { Some(paint::linear_gradient(from=comma_tokens::palette_pink_400, to=comma_tokens::palette_blue_light_500, angle=135.0)) }
-          }))
-        k.show(fn() { custom.get() }, fn(slot : view::View) {
-          let _ = comma_ui::icon_node(slot, ic("CheckIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_white })
-        })
-      })
-    })
-    b.show(fn() { custom.get() }, fn(panel : view::View) -> Unit {
-      let _ = panel.gap(comma_tokens::space_lg)
-      label_track(panel, draft, false, commit_color)
-      let _ = panel.box(fn(hx : view::View) -> Unit {
-        let _ = hx.row(true).lines_up(Some(view::Along::Middle)).gap(comma_tokens::space_md)
-        let _ = hx.box(fn(slot : view::View) -> Unit {
-          let _ = slot.grow(1.0).basis(0.0)
-          label_track(slot, draft, true, commit_color)
-        })
-        let _ = hx.box(fn(sw : view::View) -> Unit {
-          let _ = sw.width(comma_tokens::space_xl).height(comma_tokens::space_xl).radius(comma_tokens::radius_full)
-            .ground(view::Live::By(fn() { label_dot_color(lcolor.get()) }))
-        })
-        let _ = hx.box(fn(w : view::View) -> Unit {
-          let _ = w.width(comma_tokens::space_9xl)
-          let _ = comma_ui::input_node(w, lhex, placeholder="#12ab34", label=msg("settings_labels_hex"), size=comma_ui::ControlSize::ControlSm)
-        })
-        hx.reacts(fn() { lhex.text() }, fn(t : String) {
-          let v = t.trim()
-          if is_hex_color(v) && v != signals::untracked(fn() { lcolor.get() }) {
-            lcolor.set(v)
-            draft.set(label_hsb(v))
-          }
-        }, at_start=false)
-      })
-    })
-  }, fn() { msg("settings_profile_save") }, fn() {
-    let trimmed = lname.text().trim(" \t\r\n").to_string()
-    if trimmed == "" {
-      return
-    }
-    let id = signals::untracked(editing)
-    let c = signals::untracked(fn() { lcolor.get() })
-    if id == "" {
-      act_do(m, comma_app_state::SettingsCmd::CreateLabel(trimmed, c, ldesc.text()))
-    } else {
-      act_do(m, comma_app_state::SettingsCmd::UpdateLabel(id, trimmed, c, ldesc.text()))
-    }
-  }, on_open=fn() {
-    let id = signals::untracked(editing)
-    shown_editing.set(id)
-    let mut n = ""
-    let mut d = ""
-    choose("#3B82F6")
-    custom.set(false)
-    match signals::untracked(fn() { m.settings_feed.get().labels }) {
-      Some(ls) => {
-        for l in ls {
-          if l.id == id {
-            n = l.name
-            d = l.description
-            choose(l.color)
-            custom.set(is_hex_color(l.color) && !signals::untracked(fn() { m.settings_feed.get().label_colors.contains(l.color) }))
-          }
-        }
-      }
-      None => ()
-    }
-    lname.set(n)
-    ldesc.set(d)
-  })
   // Settings › Devices' rename and removal (settings_devices.pion).
   devices_dialogs(f)
   // Add device › Comma device: its Bluetooth setup (add_device.pion).
@@ -5916,7 +5688,7 @@ fn org_members_category(c : view::View, f : Frame) -> Unit {
     // (`ms-auto text-sm text-tertiary tabular-nums`)
     top.show(fn() { seat_fact() != "" }, fn(w : view::View) -> Unit {
       let _ = w.shrink(view::Live::Is(0.0))
-      let _ = words_node(w, seat_fact, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      let _ = words_node(w, seat_fact, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, tabular=true)
     })
     let inviting = signals::signal(false)
     // (`manage`: an owner or admin whom the server lets manage members; nobody else is offered Invite. A full org
@@ -6100,7 +5872,7 @@ fn org_members_category(c : view::View, f : Frame) -> Unit {
             }, fn(a : view::View) {
               if !admin_view {
                 // (the month they joined: `text-tertiary tabular-nums`)
-                let _ = words_node(a, fn() { joined_month(p.joined_at) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                let _ = words_node(a, fn() { joined_month(p.joined_at) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1, tabular=true)
               } else {
                 // (`MemberUsage`: No usage; else a custom limit's badge and the amount used, of the cap where there
                 // is one, the warning colour at or past nine tenths of it)

@@ -5,17 +5,17 @@ Code.require_file("support/workers.ex", __DIR__)
 
 Code.require_file("support/auth_abuse.ex", __DIR__)
 Code.require_file("support/router_client.ex", __DIR__)
+Code.require_file("support/task_request_support.ex", __DIR__)
+Code.require_file("support/task_request_accepted_support.ex", __DIR__)
+Code.require_file("support/local_recommendation_flow_support.ex", __DIR__)
+Code.require_file("support/swarm_task_request_support.ex", __DIR__)
 
 ExUnit.start(exclude: [:live_llm])
 
-# Seed the migrated Salix baseline (cutover markers) in this VM's partition
-# database. CI can run CommaWeb's files in a VM without any Salix or `comma`
-# suite, and then nothing else seeds it.
-SalixStore.RepoTestSetup.ensure!()
-
-# Match the completed online-release state used by the other product suites,
-# including when CommaWeb tests run without loading the BFT test helpers or
-# after a suite that left other cutover markers behind.
+# Seed the migrated Salix baseline (cutover markers) and match the completed
+# online-release state used by the other product suites, including when
+# CommaWeb tests run without loading the BFT test helpers or after a suite
+# that left other cutover markers behind.
 SalixStore.RepoTestSetup.ensure!()
 :ok = SalixStore.AgentConfigurationRollout.open()
 :ok = SalixStore.AgentConfigurationRollout.complete()

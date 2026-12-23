@@ -190,9 +190,9 @@ test "plugins attempt: a check in flight at its end is let go, and it is given u
     at += 2000L
     let _ = h.respond("POST", pa_install("linear"), 200, pa_waits("linear", false, "attempt-1"))
   }
-  h.advance(2000L)
+  h.advance(6000L)
   debug_assert(h.has_request("POST", pa_install("linear")), "a check that hangs")
-  h.advance(8000L)
+  h.advance(4000L)
   debug_assert(pa_attempt(h) == "" && pa_told(h).starts_with("authorization_timed_out:ws_1:linear:"), "given up at 120 s")
   let _ = h.respond("POST", pa_install("linear"), 200, pa_done("linear"))
   h.advance(10000L)

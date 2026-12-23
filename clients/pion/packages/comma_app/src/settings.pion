@@ -2173,14 +2173,14 @@ pub fn settings_modal(f : Frame) -> Unit {
               let wide = fn() { let t = shown_tab(); t == Some(comma_app_state::SettingsTab::InboundApi) || t == Some(comma_app_state::SettingsTab::Labels) }
               let _ = col.width(view::Live::By(fn() { if wide() { None } else { Some(fit(640.0, card_w() - (if tabs() { 0.0 } else { settings_rail_width }))) } })).max_width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).fills_across(view::Live::By(wide)).margin(view::Live::By(fn() { if wide() { (comma_tokens::space_5xl - comma_tokens::space_xl, 0.0, comma_tokens::space_5xl - comma_tokens::space_xl, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } })).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::By(fn() { if (match shown_tab() { Some(t) => settings_detail_shown(m, t); None => false }) { 0.0 } else { comma_tokens::space_3xl } }))
               let _ = col.box(fn(h : view::View) -> Unit {
-                let _ = h.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+                let _ = h.padding(view::Live::By(fn() { if shown_tab() == Some(comma_app_state::SettingsTab::Labels) { (0.0,0.0,0.0,0.0) } else { (comma_tokens::space_xl,0.0,comma_tokens::space_xl,0.0) } }))
                 // (the title, a page's own action beside it (Devices' Add device) and its description under it)
                 // (a page of the category's own (Tailscale's connection settings) brings its own head)
                 h.switch_by(fn() { let t = shown_tab(); (match t { Some(x) => if settings_detail_shown(m, x) { None } else { t }; None => None }, locale()) }, fn(hv : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
                   match k.0 {
                     Some(t) => {
                       let (action, about) = category_head(t)
-                      let _ = hv.gap(view::Live::Is(comma_tokens::space_xxs))
+                      let _ = hv.gap(if t == comma_app_state::SettingsTab::Labels { comma_tokens::space_xs } else { comma_tokens::space_xxs })
                       let _ = hv.box(fn(r : view::View) -> Unit {
                         // (its end clear of the close button over the card's corner, where a narrow card brings the
                         // column under it: `settings_head_clearance`)

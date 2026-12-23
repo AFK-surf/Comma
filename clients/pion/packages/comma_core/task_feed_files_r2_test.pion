@@ -1,0 +1,92 @@
+// R2 tests for Core::load_task_files group resolution, in-flight dedup, indexing, and terminal error states (P-413).
+
+fn r2_feed_only_entry(id : String, conv : String, group : String, status : String, at : Int) -> String {
+  "{\"id\":\"" + id + "\",\"conversation_id\":\"" + conv + "\",\"group_id\":\"" + group + "\",\"cluster_key\":\"k_" + id + "\",\"trigger_kind\":\"run\",\"task_title\":\"T " + conv + "\",\"task_status\":\"" + status + "\",\"task_updated_at\":" + at.to_string() + ",\"occurred_at\":" + at.to_string() + ",\"milestones\":[],\"milestone_count\":0,\"media\":[],\"files\":[]}"
+}
+
+test "P-413 R2: load_task_files resolves unlisted Feed task group_id and deduplicates in-flight GETs" {
+  let h = tf_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  let page = "{\"entries\":[" + r2_feed_only_entry("e-fo", "t-feed-only", "g_1", "completed", 1720000000) + "],\"has_more\":false}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, page), "feed answered")
+  h.cmd(CoreCmd::LoadTaskFiles("t-feed-only"))
+  h.cmd(CoreCmd::LoadTaskFiles("t-feed-only"))
+  let mut hits = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path.starts_with("/v1/comma/groups/g_1/task-files") {
+      hits = hits + 1
+    }
+  }
+  debug_assert(hits == 1, "expected exactly 1 GET for unlisted Feed task, got \{hits}")
+  debug_assert(h.core.task_edit("t-feed-only").files_status == "" && h.core.task_edit("t-feed-only").files_loading, "status stays empty and files_loading true while initial GET is in flight, got \{h.core.task_edit("t-feed-only").files_status}")
+  let body = "{\"data\":[{\"conversation_id\":\"t-feed-only\",\"task_title\":\"T\",\"message_id\":\"m1\",\"seq\":1,\"index\":0,\"type\":\"file\",\"file_name\":\"a.txt\",\"mime_type\":\"text/plain\",\"size\":12,\"created_at\":1720000000}],\"next_cursor\":null}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, body), "task-files answered")
+  let ed = h.core.task_edit("t-feed-only")
+  debug_assert(ed.files_status == "ready" && !ed.files_loading && ed.files.length() == 1, "status ready with file and files_loading cleared")
+}
+
+test "P-413 R2: load_task_files terminates with error for unknown conv, preserves indexing on 503, and errors when signed out" {
+  let h = tf_host()
+  h.cmd(CoreCmd::LoadTaskFiles("t-unknown"))
+  debug_assert(h.core.task_edit("t-unknown").files_status == "error", "unknown conv terminates in error, got \{h.core.task_edit("t-unknown").files_status}")
+
+  h.cmd(CoreCmd::LoadTaskFiles("t1"))
+  debug_assert(h.core.task_edit("t1").files_status == "" && h.core.task_edit("t1").files_loading, "t1 stays empty and files_loading true while in flight")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files", 503, "{\"error\":{\"code\":\"task_files_indexing\",\"message\":\"indexing\"}}"), "503 answered")
+  debug_assert(h.core.task_edit("t1").files_status == "indexing" && !h.core.task_edit("t1").files_loading, "503 task_files_indexing sets indexing and clears files_loading")
+
+  let h_out = FakeHost::new(test_host_info())
+  h_out.start()
+  h_out.cmd(CoreCmd::LoadTaskFiles("t-signed-out"))
+  debug_assert(h_out.core.task_edit("t-signed-out").files_status == "error" && !h_out.core.task_edit("t-signed-out").files_loading, "signed-out load_task_files terminates in error")
+}
+
+test "P-413 R3: load_task_files keeps ready files across slow reread and 500, resets error/indexing to empty during retry, and deduplicates" {
+  let h = tf_host()
+  let count_gets = fn() {
+    let mut n = 0
+    for r in h.sent {
+      if r.req.method == "GET" && r.req.path.starts_with("/v1/comma/groups/g_1/task-files") {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let ok_body = "{\"data\":[{\"conversation_id\":\"t1\",\"task_title\":\"T\",\"message_id\":\"m1\",\"seq\":1,\"index\":0,\"type\":\"file\",\"file_name\":\"keep.txt\",\"mime_type\":\"text/plain\",\"size\":7,\"created_at\":1720000000}],\"next_cursor\":null}"
+  // (a) Initial slow GET stays "" and deduplicates concurrent loads.
+  h.cmd(CoreCmd::LoadTaskFiles("t1"))
+  h.cmd(CoreCmd::LoadTaskFiles("t1"))
+  debug_assert(count_gets() == 1, "concurrent initial loads send 1 GET, got \{count_gets()}")
+  debug_assert(h.core.task_edit("t1").files_status == "", "initial slow GET keeps files_status empty")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, ok_body), "initial 200")
+  debug_assert(h.core.task_edit("t1").files_status == "ready" && h.core.task_edit("t1").files.length() == 1, "ready with keep.txt")
+
+  // (b) Ready -> re-read in flight keeps "ready" and old files -> 500 still keeps "ready" and old files.
+  h.cmd(CoreCmd::LoadTaskFiles("t1"))
+  h.cmd(CoreCmd::LoadTaskFiles("t1"))
+  debug_assert(count_gets() == 2, "re-read deduplicates to 1 new GET, got \{count_gets()}")
+  let mid = h.core.task_edit("t1")
+  debug_assert(mid.files_status == "ready" && mid.files.length() == 1 && mid.files[0].file_name == "keep.txt", "re-read in flight preserves ready and old files")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files", 500, "{\"error\":{\"code\":\"internal\"}}"), "re-read 500")
+  let after_err = h.core.task_edit("t1")
+  debug_assert(after_err.files_status == "ready" && after_err.files.length() == 1 && after_err.files[0].file_name == "keep.txt", "500 on re-read preserves ready and old files")
+
+  // (d) error/indexing retries clear files_status to "" while in flight and restore terminal state on response.
+  let h2 = tf_host()
+  h2.cmd(CoreCmd::LoadTaskFiles("t1"))
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/task-files", 503, "{\"error\":{\"code\":\"task_files_indexing\",\"message\":\"indexing\"}}"), "503 indexing")
+  debug_assert(h2.core.task_edit("t1").files_status == "indexing", "indexing state")
+  h2.cmd(CoreCmd::LoadTaskFiles("t1"))
+  debug_assert(h2.core.task_edit("t1").files_status == "", "indexing retry clears files_status to empty")
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/task-files", 500, "{\"error\":{\"code\":\"boom\"}}"), "500 error")
+  debug_assert(h2.core.task_edit("t1").files_status == "error", "error terminal state")
+  h2.cmd(CoreCmd::LoadTaskFiles("t1"))
+  debug_assert(h2.core.task_edit("t1").files_status == "", "error retry clears files_status to empty")
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/task-files", 200, ok_body), "retry 200")
+  debug_assert(h2.core.task_edit("t1").files_status == "ready" && !h2.core.task_edit("t1").files_loading, "ready after error retry")
+  // (e) forget_task_devices clears task_edits.by including files_loading.
+  h2.cmd(CoreCmd::LoadTaskFiles("t1"))
+  debug_assert(h2.core.task_edit("t1").files_loading, "loading before forget")
+  h2.core.forget_task_devices()
+  debug_assert(!h2.core.task_edit("t1").files_loading && h2.core.task_edit("t1").files_status == "", "forget_task_devices resets files_loading")
+}

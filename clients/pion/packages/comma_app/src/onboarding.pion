@@ -311,13 +311,15 @@ pub fn onboarding_node(f : Frame) -> Unit {
             for j, key in labels {
               let below = j + 1
               let _ = cell.box(fn(g : view::View) -> Unit {
-                // (the button's `px-md` and its label's `px-0.5`)
-                let pad = comma_ui::Size::Small.pad() + comma_ui::tw(0.5)
+                // (the button's `px-md`, its label's `px-0.5`, and left/right border width to match bordered auto-width)
                 let _ = g
                 .height(view::Live::Is(Some(row_h)))
                 .row(view::Live::Is(true))
                 .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                .padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+                .padding(view::Live::By(fn() {
+                  let pad = comma_ui::Size::Small.pad() + comma_ui::tw(0.5) + comma_ui::default_border_width(g)
+                  (pad, 0.0, pad, 0.0)
+                }))
                 .offset(view::Live::Is((0.0, 0.0 - below.to_double() * row_h)))
                 .alpha(view::Live::Is(0.0))
                 .points(view::Live::Is(false))

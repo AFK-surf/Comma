@@ -7,7 +7,7 @@ defmodule BridgeForTeams.Triage do
 
   alias BridgeForTeams.Schema.{Agent, Organization, Project}
   alias BridgeForTeams.{Agents, Orgs, Projects, Repo}
-  alias SalixStore.AgentPGStore
+  alias SalixStore.{AgentPGStore, CasRecord, Keys}
 
   @scope_max_concurrency 8
 
@@ -58,27 +58,116 @@ defmodule BridgeForTeams.Triage do
 
   def resolve_scope(_tenant_id, _group_id, _router_agent_id), do: :none
 
-  @doc "Resolves active non-paused, non-operator `{project_id, agent_id}` for Router workspace knowledge."
+  @doc """
+  Resolves active non-paused, non-operator standard `{project_id, agent_id}` for
+  Router workspace knowledge. Returns `:none` when inactive, archived, paused,
+  operator-templated, non-standard, or missing in Salix, and
+  `{:error, :unavailable}` on storage failure.
+  """
   @spec resolve_workspace_knowledge_scope(String.t(), String.t(), String.t()) ::
-          {:ok, %{project_id: String.t(), agent_id: String.t()}} | :none
-  def resolve_workspace_knowledge_scope(tenant_id, group_id, router_agent_id) do
-    with {:ok, %{project_id: pid} = scope} <- resolve_scope(tenant_id, group_id, router_agent_id),
-         %Project{
-           status: "active",
-           kind: "standard",
-           archived_at: nil,
-           operator_role_template: nil,
-           operator_paused_at: nil
-         } <-
-           Repo.get(Project, pid) do
-      {:ok, scope}
-    else
-      _ -> :none
+          {:ok, %{project_id: String.t(), agent_id: String.t()}}
+          | :none
+          | {:error, :unavailable}
+  def resolve_workspace_knowledge_scope(tenant_id, group_id, router_agent_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             is_binary(router_agent_id) and router_agent_id != "" do
+    query =
+      from(o in Organization,
+        join: p in Project,
+        on: p.org_id == o.id,
+        join: a in Agent,
+        on: a.project_id == p.id,
+        where:
+          o.salix_tenant_id == ^tenant_id and
+            o.status == "active" and
+            p.salix_group_id == ^group_id and
+            p.status == "active" and
+            p.kind == "standard" and
+            is_nil(p.archived_at) and
+            is_nil(p.operator_role_template) and
+            is_nil(p.operator_paused_at) and
+            a.salix_agent_id == ^router_agent_id and
+            a.role == "router",
+        select: %{project_id: p.id, agent_id: a.id},
+        limit: 1
+      )
+
+    case Repo.one(query) do
+      %{project_id: project_id, agent_id: agent_id} ->
+        case verify_active_salix_router(router_agent_id, tenant_id, group_id) do
+          :ok -> {:ok, %{project_id: project_id, agent_id: agent_id}}
+          :none -> :none
+          {:error, :unavailable} -> {:error, :unavailable}
+        end
+
+      nil ->
+        :none
     end
   rescue
-    _ -> :none
+    _exception -> {:error, :unavailable}
   catch
-    _, _ -> :none
+    _kind, _reason -> {:error, :unavailable}
+  end
+
+  def resolve_workspace_knowledge_scope(_tenant_id, _group_id, _router_agent_id), do: :none
+
+  @doc """
+  Resolves read-only standard CFT workspace knowledge scope `%{project_id}` for
+  Workers in `(tenant_id, group_id)`. Reads the authoritative Salix Group
+  record (`ctl_group`) to locate the active configured Router agent, then
+  delegates to `resolve_workspace_knowledge_scope/3`. Returns `:none` when not
+  eligible and `{:error, :unavailable}` on storage failure.
+  """
+  @spec resolve_workspace_knowledge_read_scope(String.t(), String.t()) ::
+          {:ok, %{project_id: String.t()}} | :none | {:error, :unavailable}
+  def resolve_workspace_knowledge_read_scope(tenant_id, group_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    case CasRecord.get(Keys.ctl_group(group_id)) do
+      {:ok, %{"tenant_id" => ^tenant_id, "router_agent_id" => router_agent_id}}
+      when is_binary(router_agent_id) ->
+        case String.trim(router_agent_id) do
+          "" ->
+            :none
+
+          trimmed ->
+            case resolve_workspace_knowledge_scope(tenant_id, group_id, trimmed) do
+              {:ok, %{project_id: project_id}} -> {:ok, %{project_id: project_id}}
+              :none -> :none
+              {:error, :unavailable} -> {:error, :unavailable}
+            end
+        end
+
+      {:ok, _other} ->
+        :none
+
+      {:error, :not_found} ->
+        :none
+
+      {:error, _reason} ->
+        {:error, :unavailable}
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    _kind, _reason -> {:error, :unavailable}
+  end
+
+  def resolve_workspace_knowledge_read_scope(_tenant_id, _group_id), do: :none
+
+  defp verify_active_salix_router(router_agent_id, tenant_id, group_id) do
+    case AgentPGStore.read_config(router_agent_id) do
+      {:ok, %{record: %{"tenant_id" => ^tenant_id, "group_id" => ^group_id} = record}} ->
+        if Map.has_key?(record, "archived_at"), do: :none, else: :ok
+
+      {:ok, %{record: _mismatch}} ->
+        :none
+
+      {:error, :not_found} ->
+        :none
+
+      {:error, _reason} ->
+        {:error, :unavailable}
+    end
   end
 
   @doc """

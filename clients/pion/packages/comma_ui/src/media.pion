@@ -1330,6 +1330,38 @@ pub fn pip_clamp(ww : Double, wh : Double, w : Double, h : Double, x : Double, y
   (if cx < m { m } else { cx }, if cy < m { m } else { cy })
 }
 
+// clearOfKeepClear: the nearest legal translation across all keep-clear areas, ties in above/below/left/right order.
+// Keep the preferred placement untouched so the video returns when the obstructing windows move or close.
+fn pip_clear(ww : Double, wh : Double, w : Double, h : Double, pos : (Double, Double), keeps : Array[(Double, Double, Double, Double)]) -> (Double, Double) {
+  let mut next = pos
+  let gap = comma_tokens::space_md
+  for keep in keeps {
+    let (left, top, width, height) = keep
+    let (x, y) = next
+    if x >= left + width + gap || x + w <= left - gap || y >= top + height + gap || y + h <= top - gap {
+      continue
+    }
+    let above = top - gap - h
+    let below = top + height + gap
+    let before = left - gap - w
+    let after = left + width + gap
+    let mut best = next
+    let mut best_squared = ww * ww + wh * wh
+    for candidate in [(x, above), (x, below), (before, y), (after, y)] {
+      let (cx, cy) = candidate
+      if cx >= gap && cy >= gap && cx + w <= ww - gap && cy + h <= wh - gap {
+        let step = (cx - x) * (cx - x) + (cy - y) * (cy - y)
+        if step < best_squared {
+          best = candidate
+          best_squared = step
+        }
+      }
+    }
+    next = best
+  }
+  next
+}
+
 // (where the person last put the picture-in-picture window: its nearest corner (right, foot) and its distances from it;
 // the windows after open there too (readerPlacement); a first one docks `xl` from the top right corner)
 let pip_put : signals::Ref[(Bool, Bool, Double, Double)] = signals::ref_new((true, false, comma_tokens::space_xl, comma_tokens::space_xl))
@@ -1622,6 +1654,9 @@ pub fn media_player_node(
   let rate_open = signals::signal(false)
   let pinned = fn() { vol_open.get() || rate_open.get() }
   let play_button : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let expand_button : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let return_focus : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let full_close_keys : signals::Ref[Bool] = signals::ref_new(false)
   // (the speed's digits coming in as a pointer changes it (PlaybackRateValue): from `xs` lower at the pressed scale)
   let rate_in = Eased::new(1.0)
   // (the bar in `at`; `own_pip`: the bar of the picture-in-picture window, `full_bar` the full window's)
@@ -1683,10 +1718,79 @@ pub fn media_player_node(
           let part = fn() { sl.part() }
           // (its thumb `xxs × 1.5` wide: the track inset half of it each side, `h-sm`)
           let thumb_w = comma_tokens::space_xxs * 1.5
+          // (P-423: independent 1px pointer hover indicator inside visual track, below thumb)
+          let hover_part : signals::Signal[Option[Double]] = signals::signal(None)
+          let last_source : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { match media.native() { Some(n) => n.id(); None => -1 } }))
+          let last_pressed : signals::Ref[Bool] = signals::ref_new(false)
+          let hover_allowed = fn() {
+            let st = status()
+            ui::pointing() == ui::Pointing::Mouse && attached() && st.duration > 0.0 && st.state >= 0 && (in_window || (!in_pip.get() && !full.get()))
+          }
+          let set_hover = fn(next : Option[Double]) {
+            if signals::untracked(fn() { hover_part.get() }) != next {
+              hover_part.set(next)
+            }
+          }
+          let hover_at = fn(pos : Option[(Double, Double)]) -> Option[Double] {
+            let local = match pos {
+              Some(p) => Some(p)
+              None => s.pointer_here()
+            }
+            match local {
+              Some((x, _)) => media_hover_fraction(x, s.laid_size().0, thumb_w)
+              None => None
+            }
+          }
+          // Electron clears on pointerdown, then updates and clamps on subsequent mouse pointermove even while dragging.
+          let sync_hover = fn(pos : Option[(Double, Double)], allow_drag : Bool) {
+            let pressed = signals::untracked(fn() { s.pressed() })
+            let pointed = signals::untracked(fn() { s.pointed() })
+            let ok = signals::untracked(hover_allowed) && (pointed || (allow_drag && pressed))
+            set_hover(if ok { hover_at(pos) } else { None })
+          }
+          let _ = s.on_window_pointer(fn(pos : Option[(Double, Double)]) {
+            match pos {
+              None => set_hover(None)
+              Some(p) => sync_hover(Some(p), true)
+            }
+          })
+          s.reacts(fn() {
+            let src = match media.native() { Some(n) => n.id(); None => -1 }
+            (hover_allowed(), s.pointed(), s.pressed(), src)
+          }, fn(w : (Bool, Bool, Bool, Int)) -> Unit {
+            let pressed = w.2
+            let just_pressed = pressed && !last_pressed.v
+            last_pressed.v = pressed
+            if w.3 != last_source.v {
+              last_source.v = w.3
+              set_hover(None)
+              return
+            }
+            if just_pressed || !w.0 {
+              set_hover(None)
+              return
+            }
+            if !pressed {
+              sync_hover(None, false)
+            }
+          })
           let _ = s.box(fn(r : view::View) -> Unit {
             let _ = r.over(view::Live::Is(true), edges=(Some(thumb_w / 2.0), Some((comma_tokens::space_2xl - comma_tokens::space_sm) / 2.0), Some(thumb_w / 2.0), Some((comma_tokens::space_2xl - comma_tokens::space_sm) / 2.0))).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().markdown_sound_video_bg_progress })).row(view::Live::Is(true))
             let _ = r.box(fn(f : view::View) -> Unit {
               let _ = f.width_share(view::Live::By(part)).ground(view::Live::By(active))
+            })
+            r.show(fn() { hover_part.get() is Some(_) }, fn(ind : view::View) -> Unit {
+              let _ = ind.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).points(view::Live::Is(false)).width(view::Live::Is(Some(media_hover_indicator_width))).ground(view::Live::By(active)).offset(view::Live::By(fn() {
+                let track_w = match r.laid_size_told() {
+                  Some((w, _)) => w
+                  None => r.laid_size().0
+                }
+                let left = match hover_part.get() {
+                  Some(p) => media_hover_indicator_left(p, track_w, media_hover_indicator_width)
+                  None => 0.0
+                }
+                (left, 0.0)
+              }))
             })
           })
           let thumb = eased_by(s, fn() { video || status().playing || sl.hovered() || sl.in_hand() || sl.focus_shown() || ui::pointing() == ui::Pointing::Finger }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
@@ -1733,7 +1837,11 @@ pub fn media_player_node(
         None => ()
       }
       if video && !in_window {
-        let ex = media_control(b, [comma_icons::filled_expand_simple], fn() { 0 }, fn() { labels().expand }, fn() { cause(fn() { full.set(true) }) }, video~)
+        let ex = media_control(b, [comma_icons::filled_expand_simple], fn() { 0 }, fn() { labels().expand }, fn() {
+          return_focus.v = expand_button.v
+          cause(fn() { full.set(true) })
+        }, video~)
+        expand_button.v = Some(ex)
         media_tip(layer, ex, fn() { labels().expand }, keys=if ui::platform() == 0 { ["⌘", "Click"] } else { ["Ctrl", "Click"] })
         let pp = media_control(b, [comma_icons::outlined_picture_in_picture], fn() { 0 }, fn() { "Picture in picture" }, fn() { cause(fn() { in_pip.set(true) }) }, video~)
         media_tip(layer, pp, fn() { "Picture in picture" })
@@ -1862,7 +1970,19 @@ pub fn media_player_node(
               let _ = stage.over(view::Live::Is(true))
             }
             let _ = stage.radius(view::Live::Is(stage_corner)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().markdown_sound_video_bg_preview }))
-            picture(stage, fn() { !in_pip.get() && !full.get() }, stage_corner)
+            // (P-422: Cmd+Click on macOS / Ctrl+Click elsewhere opens full window without making plain click interactive.
+            // Electron ChatPanelMedia.tsx / ChatPanelMediaPlayer.tsx:1182 also keep full window available in error state.)
+            let _ = stage.box(fn(surface : view::View) -> Unit {
+              let _ = surface.over(view::Live::Is(true)).as_ground()
+              .presses(view::Live::By(fn() { !in_pip.get() && !full.get() && attached() }))
+              .on_press(fn() {
+                if !in_pip.get() && !full.get() && attached() && media_full_window_mod_held() {
+                  return_focus.v = expand_button.v
+                  cause(fn() { full.set(true) })
+                }
+              })
+              picture(surface, fn() { !in_pip.get() && !full.get() }, stage_corner)
+            })
             // (in picture in picture: what plays where, and Play here)
             stage.show(fn() { in_pip.get() }, fn(ph : view::View) -> Unit {
               let _ = ph.over(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md))
@@ -1922,8 +2042,29 @@ pub fn media_player_node(
         // (Full window: ChatPanelMediaPreview's default variant over the window)
         let fh = layer.holder(root)
         fh.show(fn() { full.get() }, leave=comma_tokens::ms_state_change, fn(s : view::View) -> Unit {
-          full_window(s, fn() { full.get() }, fn(keys : Bool) { if keys { full.set(false) } else { cause(fn() { full.set(false) }) } }, size, fn(at : view::View) { picture(at, fn() { full.get() }, comma_tokens::radius_xl) }, fn(at : view::View) { video_bar(at, at, true) })
+          full_window(s, fn() { full.get() }, fn(keys : Bool) {
+            full_close_keys.v = keys
+            if keys { full.set(false) } else { cause(fn() { full.set(false) }) }
+          }, size, fn(at : view::View) { picture(at, fn() { full.get() }, comma_tokens::radius_xl) }, fn(at : view::View) { video_bar(at, at, true) })
         })
+        let was_full : signals::Ref[Bool] = signals::ref_new(false)
+        root.reacts(fn() { full.get() }, fn(now : Bool) -> Unit {
+          if was_full.v && !now {
+            let target = return_focus.v
+            let keys = full_close_keys.v
+            return_focus.v = None
+            full_close_keys.v = false
+            if signals::untracked(attached) && !signals::untracked(fn() { in_pip.get() }) {
+              match target {
+                Some(ex) => if ex.alive() && !ex.leaving() {
+                  let _ = ex.ask_focus(visible=keys)
+                }
+                None => ()
+              }
+            }
+          }
+          was_full.v = now
+        }, at_start=false)
       }
     }
   })
@@ -1950,18 +2091,83 @@ fn pip_window(
 ) -> Unit {
   let e = opening(win, open, comma_tokens::ms_picture_in_picture_enter, comma_tokens::ms_picture_in_picture_exit, out_ease=comma_tokens::ease_smooth_out)
   let dims = fn() { let (w, h) = size(); video_pip_size(w, h) }
-  let place = fn() {
-    let (ww, wh) = win.window()
-    let (w, h) = dims()
-    let (right, foot, dx, dy) = pip_put.v
-    pip_place(ww, wh, w, h, right, foot, dx, dy)
-  }
   // (where it is while a hand holds it; none at rest)
   let held : signals::Signal[Option[(Double, Double)]] = signals::signal(None)
+  // Smooth spatial-move transition when keep-clear areas shift or a drop lands on one; normal drag follows pointer with zero lag.
+  let glide : signals::Ref[Eased] = signals::ref_new(Eased::new(1.0))
+  let glide_gen : signals::Signal[Int] = signals::signal(0)
+  let from_pos : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+  let to_pos : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+  let placed_once : signals::Ref[Bool] = signals::ref_new(false)
+  let last_win : signals::Ref[(Double, Double, Double, Double)] = signals::ref_new((0.0, 0.0, 0.0, 0.0))
+  let drop_from : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
+  let glide_at = fn() {
+    let t = glide.v.shown(win)
+    let (fx, fy) = from_pos.v
+    let (tx, ty) = to_pos.v
+    (fx + (tx - fx) * t, fy + (ty - fy) * t)
+  }
+  win.reacts(fn() {
+    let put = put_told.get()
+    let (ww, wh) = win.window()
+    let (w, h) = dims()
+    let keeps = layer.keep_clear_bounds()
+    (ww, wh, w, h, keeps, put)
+  }, fn(st) {
+    let (ww, wh, w, h, keeps, _put) = st
+    let (right, foot, dx, dy) = pip_put.v
+    let next = pip_clear(ww, wh, w, h, pip_place(ww, wh, w, h, right, foot, dx, dy), keeps)
+    let resized = (ww, wh, w, h) != last_win.v
+    last_win.v = (ww, wh, w, h)
+    let dropped = drop_from.v
+    drop_from.v = None
+    if signals::untracked(fn() { held.get() is Some(_) }) {
+      return
+    }
+    if !placed_once.v || (resized && dropped is None) {
+      placed_once.v = true
+      from_pos.v = next
+      to_pos.v = next
+      glide.v = Eased::new(1.0)
+      glide_gen.set(glide_gen.untracked() + 1)
+      return
+    }
+    let start_at = match dropped {
+      Some(p) => p
+      None => {
+        if (next.0 - to_pos.v.0).abs() < 0.01 && (next.1 - to_pos.v.1).abs() < 0.01 {
+          return
+        }
+        glide_at()
+      }
+    }
+    if (next.0 - start_at.0).abs() < 0.01 && (next.1 - start_at.1).abs() < 0.01 {
+      from_pos.v = next
+      to_pos.v = next
+      glide.v = Eased::new(1.0)
+      glide_gen.set(glide_gen.untracked() + 1)
+      return
+    }
+    from_pos.v = start_at
+    to_pos.v = next
+    if ui::reduced_motion() {
+      from_pos.v = next
+      glide.v = Eased::new(1.0)
+      glide_gen.set(glide_gen.untracked() + 1)
+    } else {
+      let e = Eased::new(0.0)
+      glide.v = e
+      glide_gen.set(glide_gen.untracked() + 1)
+      e.go(win, 1.0, comma_tokens::ms_spatial_move, comma_tokens::ease_smooth_out)
+    }
+  })
   let at = fn() {
     match held.get() {
       Some(p) => p
-      None => { let _ = put_told.get(); place() }
+      None => {
+        let _ = glide_gen.get()
+        glide_at()
+      }
     }
   }
   let start : signals::Ref[(Double, Double, Double, Double)] = signals::ref_new((0.0, 0.0, 0.0, 0.0))
@@ -2005,8 +2211,9 @@ fn pip_window(
             let right = x + w / 2.0 >= ww / 2.0
             let foot = y + h / 2.0 >= wh / 2.0
             pip_put.v = (right, foot, if right { ww - x - w } else { x }, if foot { wh - y - h } else { y })
-            put_told.set(put_told.get() + 1)
+            drop_from.v = Some((x, y))
             held.set(None)
+            put_told.set(put_told.get() + 1)
           }
           None => ()
         }
@@ -2230,6 +2437,38 @@ pub fn volume_control_node(parent : view::View, layer : Layer, volume : () -> Do
   media_tip(layer, b, tip, keys=["M"], side~)
   volume_popover(layer, b, open, volume, set_volume, "audio", side~, group~, slider~)
   b
+}
+
+// Match Electron chat-panel-media.css `--chat-panel-media-hover-indicator-width: 1px`.
+let media_hover_indicator_width : Double = 1.0
+
+// Match Electron resolveMediaFullWindowShortcut: Cmd on macOS (platform 0), Ctrl elsewhere.
+fn media_full_window_mod() -> Int {
+  if ui::platform() == 0 { ui::mod_cmd } else { ui::mod_ctrl }
+}
+
+fn media_full_window_mod_held() -> Bool {
+  (ui::mods_held() & media_full_window_mod()) != 0
+}
+
+fn media_hover_fraction(local_x : Double, node_w : Double, thumb_w : Double) -> Option[Double] {
+  let track_w = node_w - thumb_w
+  if track_w <= 0.0 {
+    return None
+  }
+  Some(clamp01((local_x - thumb_w / 2.0) / track_w))
+}
+
+fn media_hover_indicator_left(part : Double, track_w : Double, indicator_w : Double) -> Double {
+  let max_left = if track_w > indicator_w { track_w - indicator_w } else { 0.0 }
+  let raw = clamp01(part) * track_w - indicator_w / 2.0
+  if raw < 0.0 {
+    0.0
+  } else if raw > max_left {
+    max_left
+  } else {
+    raw
+  }
 }
 
 ///|

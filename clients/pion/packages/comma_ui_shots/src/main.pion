@@ -27,6 +27,7 @@ import "view"
 
 fn main() -> Int {
   host::install()
+  comma_ui::set_lines_as_web(true)
   let dir = if ui::env("COMMA_SHOTS") == "" { "shots" } else { ui::env("COMMA_SHOTS") }
   let font = ui::env("COMMA_SHOTS_FONT")
   if font != "" {
@@ -123,11 +124,13 @@ fn main() -> Int {
       }
     }
   }
+  failed += passage_shots(dir, wanted)
   failed += point_ask_morph_shots(dir, wanted)
   failed += home_reel_step_shots(dir, wanted)
   failed += quick_cua_shots(dir, wanted)
   failed += wave_c_shots(dir, wanted)
   failed += reply_thread_shots(dir, wanted)
+  failed += filter_submenus_shots(dir, wanted)
   failed += verification_code_shots(dir, wanted)
   failed += router_threads_shots(dir, wanted)
   failed += inbox_threads_shots(dir, wanted)
@@ -4741,7 +4744,7 @@ fn p75_computer_use_shot_page(root : view::View, w : Double, h : Double) -> Unit
           let _ = page.box(fn(b : view::View) { let _ = b.width(view::Live::Is(Some(84.0))).height(view::Live::Is(Some(22.0))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::Is(comma_tokens::palette_blue_500)) })
         })
       })
-      Some(comma_app::ScreenLook::{ now: fn() { comma_app::ScreenNow::ScreenLive }, ratio: fn() { 16.0 / 10.0 }, control: fn() { false }, choose: fn(_on : Bool) { false }, refused: fn() { "" }, can: fn() { true }, listed: fn() { None }, gone: fn() { false } })
+      Some(comma_app::ScreenLook::{ showing: fn() { None }, now: fn() { comma_app::ScreenNow::ScreenLive }, ratio: fn() { 16.0 / 10.0 }, control: fn() { false }, choose: fn(_on : Bool) { false }, refused: fn() { "" }, can: fn() { true }, listed: fn() { None }, gone: fn() { false } })
     },
   }))
   if comma_ui::is_dark() {
@@ -4756,7 +4759,7 @@ fn p75_computer_use_shot_page(root : view::View, w : Double, h : Double) -> Unit
     call_id: "", is_tool_event: false, tool_name: "", operation: "", action: "", dest_id: "", dest_name: "", metrics: None,
     raw_json: "{\"kind\":\"assistant\",\"content\":{\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"env.computer_use\",\"args\":{\"device_id\":\"dev_mac\",\"action\":\"start\",\"args\":{\"apps\":[\"Safari\"]}}}]}}",
   }
-  m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t-smoke", participant: "p_kai", records: [call, { ..call, id: "call_1:result", kind: "tool", event_kind: "result", tool_calls: [], call_id: "call_1", is_tool_event: true, tool_name: "env.computer_use", raw_json: "{}" }], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
+  m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t-smoke", participant: "p_kai", records: [call, { ..call, id: "call_1:result", kind: "tool", event_kind: "result", tool_calls: [], call_id: "call_1", is_tool_event: true, tool_name: "env.computer_use", raw_json: "{}" }], recent_records: [], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
 }
 
 // (P-33: a computer's device in the sidebar's screen panel over a port scripted here: live, its picture a stand-in drawn

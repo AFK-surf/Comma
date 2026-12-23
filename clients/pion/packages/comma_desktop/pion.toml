@@ -61,6 +61,9 @@ utf16 = { workspace = true }
 # hostapi::preferred_languages); the applications that open a file (native/open_with.c,
 # open_with.pion: Launch Services, GIO loaded at run time, the shell's handlers).
 [link.macos]
+# Keep the linker's signature identifier independent of -o. Small Objective-C stubs
+# share one dispatch stub, so their branch targets do not depend on linker order.
+flags = ["-Wl,-final_output,comma_desktop", "-Wl,-objc_stubs_small"]
 c_sources = ["native/crash_diag.c", "native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_ipc.c", "native/point_mac.m", "native/cua_cursor_mac.m", "native/darwin/bluetooth_mac.m", "native/darwin/cable_scanner_mac.m"]
 frameworks = ["Foundation", "Cocoa", "CoreBluetooth", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit", "AudioToolbox", "CoreAudio", "CoreServices", "ApplicationServices"]
 
@@ -74,4 +77,4 @@ c_sources = ["native/crash_diag.c", "native/audio_linux.c", "native/locale_linux
 rc_sources = ["assets/comma.rc"]
 c_sources = ["native/crash_diag.c", "native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_ipc.c", "native/point_stub.c", "native/cua_cursor_stub.c", "native/bluetooth_stub.c", "native/cable_scanner_stub.c"]
 libs = ["winmm", "advapi32", "ole32", "shell32", "shlwapi", "uuid"]
-flags = ["-mwindows"]
+flags = ["-mwindows", "-Wl,/Brepro"]

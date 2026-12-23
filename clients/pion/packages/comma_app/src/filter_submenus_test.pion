@@ -1,0 +1,82 @@
+// The filters' menus (Tasks, Inbox, Drive) as the pointer goes over their sections, looked at every 8 ms: one section's
+// panel painted at most, one section lit at most, the panel that is open the one of the section under the pointer.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn fs_in(d : view::Drawn, box : (Double, Double, Double, Double)) -> Bool {
+  d.x >= box.0 && d.x + d.w <= box.0 + box.2 && d.y >= box.1 && d.y + d.h <= box.1 + box.3
+}
+
+// (the pointer straight down the middle of `labels`' rows, 3 px every 8 ms, from the first one's open panel)
+fn fs_sweep(t : ui::Tester, menu : String, labels : Array[String], ink : Int64) -> Unit {
+  let root = t.get(view::Role::Menu, label=menu).rect
+  let row = fn(l : String) { t.get(view::Role::MenuItem, label=l).rect }
+  let first = row(labels[0])
+  let last = row(labels[labels.length() - 1])
+  let x = first.0 + first.2 * 0.5
+  let mut y = first.1 + first.3 * 0.5
+  t.move_to(x, y)
+  t.run_for(400.0)
+  while y < last.1 + last.3 * 0.5 {
+    y += 3.0
+    t.move_to(x, y)
+    t.run_for(8.0)
+    let mut panels = 0
+    let mut lit = 0
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().bg_popup_secondary && d.edge.0 > 0.0 && d.w > 150.0 && d.h > 40.0 && d.alpha > 0.004 && !((d.x - root.0).abs() < 2.0 && (d.w - root.2).abs() < 2.0) {
+        panels += 1
+      }
+      if (d.ground >> 8) == (ink >> 8) && (d.ground & 0xffL) > 2L && fs_in(d, root) && d.h > 20.0 && d.h < 40.0 {
+        lit += 1
+      }
+    }
+    debug_assert(panels == 1, "\{menu}: \{panels} panels painted with the pointer at \{y}")
+    debug_assert(lit == 1, "\{menu}: \{lit} sections lit with the pointer at \{y}")
+    for l in labels {
+      let r = row(l)
+      if y > r.1 && y < r.1 + r.3 {
+        debug_assert(t.query(view::Role::Menu, label=l) is Some(_), "\{menu}: over \{l} its panel is open")
+      }
+    }
+  }
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Menu, label=labels[labels.length() - 1]) is None, "\{menu}: Escape closes the panel")
+}
+
+test "filters: one section's panel and one lit section at a time, down each filter's menu" {
+  let (m, _) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_for(300.0)
+  let labels : Array[String] = []
+  for s in task_filter_sections(m) {
+    labels.push(s.label)
+  }
+  labels.push(msg("tasks_filter_dates"))
+  debug_assert(labels.length() >= 6, "the recording's sections: \{joined(labels)}")
+  fs_sweep(t, msg("tasks_filter"), labels, comma_ui::colors().bg_quaternary)
+  t.dispose()
+  let m2 = ib_model([ib_row("a", "Weekly report", comma_app_state::TaskState::NeedsReview, 60000L), ib_row("b", "Nightly run", comma_app_state::TaskState::Done, 120000L)], [])
+  let t2 = page(m2)
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label=msg("inbox_filters_actions"))
+  t2.run_for(300.0)
+  let labels2 : Array[String] = []
+  for s in inbox_filter_sections(m2) {
+    labels2.push(s.label)
+  }
+  fs_sweep(t2, msg("inbox_filters_actions"), labels2, comma_ui::colors().bg_quaternary)
+  t2.dispose()
+  let (_m3, _fx3, t3) = sm_drive()
+  t3.click(view::Role::Button, label=msg("drive_filters"))
+  t3.run_for(300.0)
+  fs_sweep(t3, msg("drive_filters"), [msg("drive_device_filter_label"), msg("drive_version_policy_label")], comma_ui::colors().bg_secondary_hover)
+  t3.dispose()
+}

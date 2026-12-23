@@ -759,7 +759,7 @@ pub fn legacy_settings(text : String) -> LegacySettings {
         _ => ()
       }
       match c.get("quickControlComputerEngine") {
-        Some(json::Json::Str(s)) if s == "live_control" || s == "skydive" => prefs.push(("quickControlComputerEngine", s))
+        Some(json::Json::Str(s)) if s == "skydive" || (s == "live_control" && revision >= 3.0) => prefs.push(("quickControlComputerEngine", s))
         _ => ()
       }
       // (the rail's order (SidebarChrome `sidebarNavOrder`, ids of `defaultHomeView`'s set) as this app keeps it

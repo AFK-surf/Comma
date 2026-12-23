@@ -232,22 +232,43 @@ pub fn screen_send_to_chat(m : comma_app_state::AppModel, png : Bytes, note : St
   }
   staged_serial.v = staged_serial.v + 1
   let key = "screen-" + staged_serial.v.to_string()
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach(thread, [(key, "screen.png", png)], true))))
-  // (a host takes the file as it is asked, and tells it back: not among the thread's files, refused, said by it)
-  if m.more.attachments_bridged {
-    let mut took = false
+  more_do(m, comma_app_state::MoreCmd::Attach(thread, [(key, "screen.png", png)], true))
+  let took = fn(id : String) -> Bool {
+    if !m.more.attachments_bridged { return true }
     for d in signals::untracked(fn() { m.pasted_for(thread).items }) {
-      if d.key == key {
-        took = true
+      if d.key == id { return true }
+    }
+    false
+  }
+  if !took(key) { return false }
+  let (device, screen, name) = about
+  // Keep the staged log until the host accepts its replacement.
+  let mut old = ""
+  for x in m.more.screen_notes.untracked() {
+    if x.thread == thread && x.device == device && x.screen == screen { old = x.log_key }
+  }
+  let mut log_key = old
+  let logs = screen_recent_logs(device, screen)
+  if staged + 1 < comma_app_state::ATTACHMENTS_MAX {
+    if logs != "" {
+      let names : Array[String] = []
+      for file in signals::untracked(fn() { m.pasted_for(thread).items }) { if file.key != old { names.push(file.name) } }
+      let mut filename = "app-logs.txt"
+      let mut n = 1
+      while names.contains(filename) {
+        n += 1
+        filename = "app-logs-" + n.to_string() + ".txt"
+      }
+      let id = key + "-logs"
+      more_do(m, comma_app_state::MoreCmd::Attach(thread, [(id, filename, logs.to_bytes())], true))
+      if took(id) {
+        if old != "" { more_do(m, comma_app_state::MoreCmd::RemoveAttachment(old)) }
+        log_key = id
       }
     }
-    if !took {
-      return false
-    }
   }
-  let (device, screen, name) = about
   let at_ms = signals::untracked(fn() { m.clock.get() })
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ thread, key, note, device, screen, name, at_ms, element: None }))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ log_key, thread, key, note, device, screen, name, at_ms, element: None }))))
   if opens {
     m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   }

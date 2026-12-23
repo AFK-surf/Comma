@@ -516,6 +516,12 @@ defmodule SalixAgent.EventArchive.Emit do
                            credential cookie bearer session_key private_key access_key
                            userinfo)
 
+  # Exact normalized option keys that share a substring with
+  # `@credential_key_parts` (`credential`, `token`) but never hold secrets.
+  # Exempted in `scrub_entry/2` only (headers and URL query params stay strict),
+  # and their values remain recursively scrubbed.
+  @non_credential_keys ~w(credential_scope max_tokens context_tokens)
+
   # `headers` is redacted by VALUE, not wholesale: anthropic-version,
   # anthropic-beta and routing headers are genuinely useful for reconstructing
   # a request, and dropping the container lost them.
@@ -550,6 +556,7 @@ defmodule SalixAgent.EventArchive.Emit do
     name = normalize_key(key)
 
     cond do
+      name in @non_credential_keys -> scrub(value, name)
       String.contains?(name, @credential_key_parts) -> "[redacted]"
       String.contains?(name, @credential_container_parts) -> redact_container(value)
       true -> scrub(value, name)

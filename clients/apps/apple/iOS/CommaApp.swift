@@ -9,33 +9,63 @@ struct CommaApp: App {
     @UIApplicationDelegateAdaptor(PhoneAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
     @State private var incomingLink = IncomingAppLink()
+    @State private var shellEntered = false
+    @State private var launchTimedOut = false
     private var store: CommaStore? { appDelegate.store }
     private var activity: TaskActivityCoordinator { appDelegate.activity }
+
+    private enum RootStage: Equatable { case loading, signedIn, signedOut, failed }
+
+    private var rootStage: RootStage {
+        guard let store else {
+            return appDelegate.configurationError == nil ? .loading : .failed
+        }
+        guard store.initialized else { return .loading }
+        guard store.session != nil else { return .signedOut }
+        return (shellEntered || store.isLaunchChatReady || launchTimedOut) ? .signedIn : .loading
+    }
+
+    private var launchTimeoutKey: String? {
+        guard rootStage == .loading, let store, store.initialized, let session = store.session else { return nil }
+        return "\(store.boundaryToken):\(session.user.id):\(session.id)"
+    }
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if let store {
-                    if !store.initialized {
-                        LaunchLoading()
-                    } else if store.session != nil {
+                switch rootStage {
+                case .loading:
+                    LaunchLoading()
+                case .signedIn:
+                    if let store {
                         // Comma opens on the chat. The shell keeps where the member is from then on, so coming back
                         // from the background finds the same page; only a fresh launch or sign-in starts here again.
                         AppShellView(store: store, activity: activity, navigation: AppNavigation(routerOpen: true))
                             .environment(appDelegate.call)
                             .transition(.opacity)
-                    } else {
+                    }
+                case .signedOut:
+                    if let store {
                         PhoneLoginView(store: store).transition(.opacity)
                     }
-                } else if let configurationError = appDelegate.configurationError {
-                    EmptyState(Text("Unable to start"), icon: "central-exclamation-triangle",
-                               description: Text(configurationError))
-                } else {
-                    LaunchLoading()
+                case .failed:
+                    if let configurationError = appDelegate.configurationError {
+                        EmptyState(Text("Unable to start"), icon: "central-exclamation-triangle",
+                                   description: Text(configurationError))
+                    }
                 }
             }
-            // Signing in or out cross-fades between the login and the app instead of cutting.
-            .animation(CommaMotion.stageExit, value: store?.session == nil)
+            // Launch, sign-in and sign-out cross-fade smoothly instead of cutting.
+            .animation(CommaMotion.stageExit, value: rootStage)
+            .onChange(of: rootStage, initial: true) { _, stage in
+                if stage == .signedIn { shellEntered = true }
+            }
+            .task(id: launchTimeoutKey) {
+                guard launchTimeoutKey != nil else { return }
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled else { return }
+                launchTimedOut = true
+            }
             #if DEBUG
             // A device's live page without a station, to look at in a simulator (`DeviceScreenPreviewPage`).
             .overlay { if let request = DeviceScreenPreviewPage.requested { DeviceScreenPreviewPage(request) } }
@@ -56,9 +86,15 @@ struct CommaApp: App {
             }
             .onChange(of: store?.boundaryToken) { _, _ in
                 if store?.session != nil { incomingLink.clear() }
+                shellEntered = false
+                launchTimedOut = false
             }
             .onChange(of: store?.session?.user.id) { previous, current in
                 incomingLink.identityChanged(from: previous, to: current)
+                if current == nil || previous != current {
+                    shellEntered = false
+                    launchTimedOut = false
+                }
                 Task { await consumeLink() }
             }
             .onChange(of: store?.workspace?.id) { _, _ in Task { await consumeLink() } }

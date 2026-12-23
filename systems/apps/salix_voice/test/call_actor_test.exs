@@ -1413,6 +1413,33 @@ defmodule SalixVoice.CallActorTest do
     assert content =~ "reason caller_hangup"
   end
 
+  test "samples healthy playback logs and still reports new underruns immediately" do
+    {call, info, _model} = live_call()
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        for {delay, count} <- [{0, 0}, {0, 0}, {0, 1}, {29_999, 1}, {1, 1}] do
+          if delay > 0, do: SystemsClock.advance(delay)
+
+          SystemsRuntime.Proc.send(
+            call,
+            {:voice_carrier, :metrics, %{underruns: count, rtt_ms: 42}, :websocket}
+          )
+
+          _ = :sys.get_state(call, :infinity)
+        end
+      end)
+
+    lines =
+      log |> String.split("\n") |> Enum.filter(&String.contains?(&1, "voice client metrics"))
+
+    assert [first, stall, healthy] = lines
+    assert first =~ "rtt_ms=42 underruns=0"
+    assert stall =~ "rtt_ms=42 underruns=1"
+    assert healthy =~ "rtt_ms=42 underruns=0"
+    assert Enum.all?(lines, &String.contains?(&1, "call=#{info.call_id} "))
+  end
+
   test "client underruns count once: the metric gets what is new in each running count" do
     handler = "voice-client-#{SystemsRuntime.Proc.unique_integer([:positive])}"
     parent = SystemsRuntime.Proc.self()

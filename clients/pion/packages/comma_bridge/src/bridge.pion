@@ -183,6 +183,8 @@ pub struct Bridge {
   mut agent_browser_ver : Int
   mut agent_browser_watch : (String, String, String)
   mut home_browser_participant : (String, String, String)
+  mut last_refreshed_browser_req_id : String
+  auto_opened_browsers : Map[String, Bool]
   drive_text : Map[String, String]
   mut preview_seen : Option[String]
   // Plugins: opened this session, the listing last given, the sign-in page last opened.
@@ -344,6 +346,8 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     agent_browser_ver: -1,
     agent_browser_watch: ("", "", ""),
     home_browser_participant: ("", "", ""),
+    last_refreshed_browser_req_id: "",
+    auto_opened_browsers: Map::new(),
     drive_text: Map::new(),
     preview_seen: None,
     asc_seen: ("", "", ""),
@@ -798,6 +802,8 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.agent_browser_ver = -1
   self.agent_browser_watch = ("", "", "")
   self.home_browser_participant = ("", "", "")
+  self.last_refreshed_browser_req_id = ""
+  self.auto_opened_browsers.clear()
   self.drive_text.clear()
   self.preview_seen = None
   self.asc_seen = ("", "", "")
@@ -1108,6 +1114,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.agent_browser_ver = -1
       self.agent_browser_watch = ("", "", "")
       self.home_browser_participant = ("", "", "")
+      self.last_refreshed_browser_req_id = ""
+      self.auto_opened_browsers.clear()
       self.drive_text.clear()
       self.preview_seen = None
       self.asc_seen = ("", "", "")

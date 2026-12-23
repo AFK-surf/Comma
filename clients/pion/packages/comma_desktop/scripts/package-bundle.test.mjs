@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { extractInstalled, tarEntries, zipFiles } from "./delta.mjs";
+import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
@@ -698,6 +700,43 @@ test("check-mesh-probe: passes only for the package's own library, loaded and bo
     const lateRun = run(late);
     assert.notEqual(lateRun.status, 0);
     assert.match(lateRun.stderr, /did not end cleanly/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("archives keep package contents and modes across build paths, times and file order", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma-archives-"));
+  const script = join(scriptsDir, "../../../../../systems/station/scripts/package-archive.py");
+  try {
+    const pack = (run, ext, native = false) => {
+      const app = join(root, String(run), "Comma Staging.app");
+      const out = join(root, String(run) + ext);
+      for (const name of run % 2 ? ["a", "b"] : ["b", "a"]) {
+        const path = join(app, name);
+        writeFile(path, name, { exec: name === "a" });
+        utimesSync(path, run, run * 100000000);
+      }
+      symlinkSync("a", join(app, "link"));
+      writeFile(join(app, "manifest.json"), JSON.stringify(native ? { key: "abc", host: String(run), builtAt: run } : {}));
+      const result = spawnSync("python3", [script, app, out, ...(native ? ["--native"] : [])], { encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return out;
+    };
+    const zip = pack(1, ".zip");
+    assert.deepEqual(readFileSync(zip), readFileSync(pack(2, ".zip")));
+    assert.equal(extractInstalled("mac-arm64", zip).old.toString(), "ab{}");
+    assert.equal(extractInstalled("win-x64", zip).old.toString(), "ab{}");
+    const files = zipFiles(readFileSync(zip));
+    assert.ok(files.find((f) => f.name.endsWith("/a")).mode & 0o111);
+    assert.equal(files.find((f) => f.name.endsWith("/link")).mode & 0o170000, 0o120000);
+    const tar = pack(3, ".tar.gz");
+    assert.deepEqual(readFileSync(tar), readFileSync(pack(4, ".tar.gz")));
+    assert.equal(extractInstalled("linux-x64", tar).old.toString(), "aba{}");
+    const native = pack(5, ".tar.gz", true);
+    assert.deepEqual(readFileSync(native), readFileSync(pack(6, ".tar.gz", true)));
+    const manifest = tarEntries(gunzipSync(readFileSync(native))).find((e) => e.name === "manifest.json");
+    assert.deepEqual(JSON.parse(manifest.data), { key: "abc" });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

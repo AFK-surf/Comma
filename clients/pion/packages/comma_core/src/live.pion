@@ -337,6 +337,7 @@ struct PluginsState {
 // An install or a reconnect that waits for the person in the browser (`Authorization`, plugins.ts:95): its workspace
 // and where it was asked from are its own, whatever page shows.
 struct PluginSignIn {
+  mut interval_ms : Int64
   number : Int
   // Its page is the press's own answer (else one a check found: the next account's).
   first : Bool

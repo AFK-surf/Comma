@@ -258,6 +258,38 @@ describe("TaskDetailsPanel labels", () => {
     expect(onSetStatus).toHaveBeenCalledExactlyOnceWith("completed");
   });
 
+  it("shows the cloud browser row in Environment and opens it on click", async () => {
+    const onOpenBrowser = vi.fn();
+    const { rerender } = render(
+      <TaskDetailsPanel
+        browser={{ control: "handoff_pending", open: false }}
+        conversation={{ ...conversation, status: "active" }}
+        groupId={GROUP}
+        onOpenBrowser={onOpenBrowser}
+        open
+      />
+    );
+    const button = screen.getByTestId("task-panel-browser-button");
+    expect(button).toHaveTextContent("Cloud browser");
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    await user.click(button);
+    expect(onOpenBrowser).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <TaskDetailsPanel
+        browser={{ control: "human", open: true }}
+        conversation={{ ...conversation, status: "active" }}
+        groupId={GROUP}
+        onOpenBrowser={onOpenBrowser}
+        open
+      />
+    );
+    expect(screen.getByTestId("task-panel-browser-button")).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+  });
+
   it("disables status changes while one is pending and reports a failure", async () => {
     const onSetStatus = vi.fn();
     const { rerender } = render(

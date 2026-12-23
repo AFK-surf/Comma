@@ -42,7 +42,7 @@ fn chat_card(parent : view::View, model : comma_app_state::AppModel, card : comm
       }
     _ => ()
   }
-  let _ = comma_app::card_node(parent, model, card)
+  let _ = comma_app::card_node(parent, model, card, allow_pop_out=false)
 }
 
 fn secure_request(parent : view::View, model : comma_app_state::AppModel, card : comma_app_state::Card, id : String, title : String, reason : String, fields : Array[comma_app_state::RequestField]) -> Unit {
@@ -101,7 +101,7 @@ fn secure_request(parent : view::View, model : comma_app_state::AppModel, card :
               .grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           })
         } else {
-          let _ = comma_ui::input_node(row, input, label=spec.label, placeholder=if spec.optional { comma_app::msg("agent_request_optional") } else { "" }, edited=edited, submitted=fn(_s : String) { submit() })
+          let _ = comma_ui::input_node(row, input, label=spec.label, min_height=touch, placeholder=if spec.optional { comma_app::msg("agent_request_optional") } else { "" }, edited=edited, submitted=fn(_s : String) { submit() })
         }
       })
     }

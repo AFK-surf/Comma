@@ -421,6 +421,7 @@ describe("a desktop call to the Router", () => {
 
   it("sends the window's audio measures every 10 s and before a hang-up", async () => {
     const t = await connected();
+    t.socket({ kind: "rtt", ms: 42 });
     const metrics = () =>
       t.ops.filter((op) => op.op === "send" && op.text.includes("client.metrics"));
     const reported = t.client.call("voiceCall.reportAudio", {
@@ -441,6 +442,7 @@ describe("a desktop call to the Router", () => {
           underruns: 2,
           jitter_ms: 18,
           buffer_ms: 120,
+          rtt_ms: 42,
         }),
       },
     ]);

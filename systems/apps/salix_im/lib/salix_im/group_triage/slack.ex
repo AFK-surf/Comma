@@ -545,29 +545,18 @@ defmodule SalixIM.GroupTriage.Slack do
     # A channel page lists the newest first, a thread page the oldest first:
     # oldest first either way, the sort keeps messages of one millisecond in
     # the order Slack gives them.
-    items =
+    messages =
       batch
       |> context_page(connect, earliest, opts)
       |> Enum.filter(&is_map/1)
       |> Enum.reject(&(text(&1["subtype"]) in ["tombstone", "message_deleted"]))
-      |> Enum.map(fn raw ->
-        entry = context_message(raw, connect)
-        {entry, bot_fold_key(raw, entry, thread_key)}
-      end)
-      |> Enum.reject(fn {message, _key} ->
+      |> Enum.map(&context_message(&1, connect))
+      |> Enum.reject(fn message ->
         message["message_id"] == "" or MapSet.member?(batch_ids, message["message_id"]) or
           Store.message_order("slack", message) >= earliest_order
       end)
-      |> Enum.uniq_by(fn {message, _key} -> message["message_id"] end)
-      |> Enum.sort_by(fn {message, _key} -> Store.message_order("slack", message) end)
-
-    messages =
-      items
-      |> then(fn sorted ->
-        if thread_key != "",
-          do: fold_consecutive_bot_noise(sorted),
-          else: Enum.map(sorted, &elem(&1, 0))
-      end)
+      |> Enum.uniq_by(& &1["message_id"])
+      |> Enum.sort_by(&Store.message_order("slack", &1))
       |> Enum.reject(&(&1["text"] == ""))
 
     slice_recent_context(messages, thread_key, @max_context_messages)
@@ -575,42 +564,6 @@ defmodule SalixIM.GroupTriage.Slack do
     _exception -> []
   catch
     _kind, _reason -> []
-  end
-
-  defp bot_fold_key(raw, entry, thread_key) do
-    bot_id = text(raw["bot_id"])
-    raw_blocks = raw["blocks"]
-
-    if thread_key != "" and entry["message_id"] != thread_key and
-         entry["speaker_role"] == "other_bot" and entry["text"] != "" and bot_id != "" and
-         not Map.has_key?(entry, "file_attachments") and List.wrap(raw["files"]) == [] and
-         List.wrap(raw["attachments"]) == [] and (is_nil(raw_blocks) or is_list(raw_blocks)) and
-         Enum.all?(List.wrap(raw_blocks), &match?(%{"type" => "rich_text"}, &1)) do
-      {bot_id, raw["text"], Enum.map(List.wrap(raw_blocks), &Map.delete(&1, "block_id"))}
-    end
-  end
-
-  defp fold_consecutive_bot_noise(items) do
-    items
-    |> Enum.reduce([], fn
-      {entry, nil}, acc -> [{entry, nil, 1} | acc]
-      {entry, key}, [{_prev, key, count} | rest] -> [{entry, key, count + 1} | rest]
-      {entry, key}, acc -> [{entry, key, 1} | acc]
-    end)
-    |> Enum.reverse()
-    |> Enum.map(fn
-      {entry, _key, count} when count >= 2 ->
-        suffix = " [repeated #{count} times]"
-
-        Map.update!(
-          entry,
-          "text",
-          &(bounded(&1, max(@max_context_text_bytes - byte_size(suffix), 0)) <> suffix)
-        )
-
-      {entry, _key, _count} ->
-        entry
-    end)
   end
 
   defp slice_recent_context(messages, "", limit), do: Enum.take(messages, -limit)

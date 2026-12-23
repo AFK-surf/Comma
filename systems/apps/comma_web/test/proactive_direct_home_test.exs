@@ -150,7 +150,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert ProactiveDirectHome.shorten_link_label(nil, nil) == "Source"
     end
 
-    test "builds localized ordinary direct_home with humanized link, no Notebook footer, plain text for sandbox_pr-only interrupt, and compact router_context" do
+    test "builds localized ordinary direct_home with humanized link, no Notebook footer, grounded sandbox_pr card, and compact router_context" do
       item = %{
         "sourceId" => "src_gh",
         "toolkit" => "github",
@@ -193,6 +193,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           "suggested_actions" => [
             %{
               "kind" => "sandbox_pr",
+              "runs_on" => %{"kind" => "sandbox"},
               "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7650}
             }
           ]
@@ -217,7 +218,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert payload["kind"] == "ordinary"
       assert payload["advise_router"] == false
 
-      assert [text_block] = payload["content"]
+      assert [text_block | _] = payload["content"]
       assert text_block["type"] == "text"
       assert text_block["text"] =~ "zanwei 请你评审 PR #7650。"
 
@@ -225,7 +226,29 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                "[Fix @Alice timeout on proactive check](https://github.com/AFK-surf/Cue/pull/7650)"
 
       refute text_block["text"] =~ "Notebook.md"
-      assert is_nil(ConversationQuestion.question_block(payload["content"]))
+
+      question = ConversationQuestion.question_block(payload["content"])
+      assert is_map(question)
+      assert question["independent"] == true
+      assert question["prompt"] == "需要我怎么跟进？"
+
+      assert [
+               %{
+                 "id" => "action_1",
+                 "label" => "在沙箱排查 AFK-surf/Cue #7650",
+                 "description" => "启动沙箱查清 PR 并推进到可拍板",
+                 "recommended" => true
+               },
+               %{
+                 "id" => "dismiss",
+                 "label" => "先不用",
+                 "action" => "close"
+               }
+             ] =
+               Enum.map(
+                 question["choices"],
+                 &Map.take(&1, ["id", "label", "description", "recommended", "action"])
+               )
 
       ctx = payload["router_context"]
       assert ctx["home_conversation_id"] == "cnv1_home"
@@ -317,9 +340,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert is_nil(ConversationQuestion.question_block(alert_payload["content"]))
       assert alert_payload["router_context"]["execution"]["actionable"] == true
 
-      # Coding actions (`sandbox_pr`, `sandbox_repo`, `new_station_task`) and `draft_task`
-      # never auto-pop Direct Home cards; only verified reply drafts (`reply_slack`, `draft_gmail`)
-      # render as action choices without mixing in coding actions.
+      # Grounded coding/station actions (`sandbox_pr`, `sandbox_repo`, `new_station_task`)
+      # render as 1-tap question card options (skipping generic `draft_task`, capped at 2 slots + dismiss).
       coding_only_payload =
         ProactiveDirectHome.build(%{
           home: "cnv1_home",
@@ -332,16 +354,18 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                 %{"kind" => "draft_task"},
                 %{
                   "kind" => "sandbox_pr",
-                  "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7720}
+                  "runs_on" => %{"kind" => "sandbox"},
+                  "repo" => %{"owner" => "acme", "name" => "app", "pull_request" => 7720}
                 },
                 %{
                   "kind" => "sandbox_repo",
-                  "repo" => %{"owner" => "AFK-surf", "name" => "Cue"}
+                  "runs_on" => %{"kind" => "sandbox"},
+                  "repo" => %{"owner" => "acme", "name" => "app"}
                 },
                 %{
                   "kind" => "new_station_task",
                   "station" => "Mac-Mini",
-                  "runs_on" => %{"kind" => "station", "device_id" => "dev-mac-mini"}
+                  "runs_on" => %{"kind" => "station", "device_id" => "dev_station_1"}
                 }
               ]
             }
@@ -353,8 +377,154 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           snapshot_tail_seq: 9
         })
 
-      assert is_nil(ConversationQuestion.question_block(coding_only_payload["content"]))
+      coding_q = ConversationQuestion.question_block(coding_only_payload["content"])
+      assert is_map(coding_q)
+
+      assert [
+               %{
+                 "id" => "action_1",
+                 "label" => "Investigate acme/app #7720 in sandbox",
+                 "description" =>
+                   "Start a sandbox task to investigate and prep a ready-to-approve fix",
+                 "recommended" => true
+               },
+               %{
+                 "id" => "action_2",
+                 "label" => "Investigate acme/app in sandbox",
+                 "description" => "Start a sandbox task to investigate and prepare next steps"
+               },
+               %{"id" => "dismiss", "label" => "Dismiss", "action" => "close"}
+             ] =
+               Enum.map(
+                 coding_q["choices"],
+                 &Map.take(&1, ["id", "label", "description", "recommended", "action"])
+               )
+
       assert coding_only_payload["router_context"]["execution"]["actionable"] == true
+
+      # Dual coding targets (`sandbox_pr` + `new_station_task`) render 2 slots + dismiss.
+      dual_coding_payload =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: alert_item,
+          message: "Please inspect PR #7720.",
+          evidence: %{
+            "execution" => %{
+              "actionable" => true,
+              "suggested_actions" => [
+                %{
+                  "kind" => "sandbox_pr",
+                  "runs_on" => %{"kind" => "sandbox"},
+                  "repo" => %{"owner" => "acme", "name" => "app", "pull_request" => 7720}
+                },
+                %{
+                  "kind" => "new_station_task",
+                  "station" => "Mac-Mini",
+                  "runs_on" => %{"kind" => "station", "device_id" => "dev_station_1"}
+                }
+              ]
+            }
+          },
+          profile: %{locale: "zh-CN", timezone: "Asia/Singapore"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 9
+        })
+
+      dual_q = ConversationQuestion.question_block(dual_coding_payload["content"])
+      assert is_map(dual_q)
+
+      assert [
+               %{
+                 "id" => "action_1",
+                 "label" => "在沙箱排查 acme/app #7720",
+                 "recommended" => true
+               },
+               %{
+                 "id" => "action_2",
+                 "label" => "在 Mac-Mini 上跟进"
+               },
+               %{"id" => "dismiss", "label" => "先不用", "action" => "close"}
+             ] =
+               Enum.map(
+                 dual_q["choices"],
+                 &Map.take(&1, ["id", "label", "recommended", "action"])
+               )
+
+      # Localized zh-CN & en rendering for sandbox_repo and new_station_task individually.
+      for {locale, action, expected_label, expected_desc} <- [
+            {
+              "zh-CN",
+              %{
+                "kind" => "sandbox_repo",
+                "runs_on" => %{"kind" => "sandbox"},
+                "repo" => %{"owner" => "acme", "name" => "app"}
+              },
+              "在沙箱排查 acme/app",
+              "启动沙箱调查并推进到可拍板"
+            },
+            {
+              "en",
+              %{
+                "kind" => "sandbox_repo",
+                "runs_on" => %{"kind" => "sandbox"},
+                "repo" => %{"owner" => "acme", "name" => "app"}
+              },
+              "Investigate acme/app in sandbox",
+              "Start a sandbox task to investigate and prepare next steps"
+            },
+            {
+              "zh-CN",
+              %{
+                "kind" => "new_station_task",
+                "station" => "Mac-Mini",
+                "runs_on" => %{"kind" => "station", "device_id" => "dev_station_1"}
+              },
+              "在 Mac-Mini 上跟进",
+              "在已连接工作站直接拉起任务推进"
+            },
+            {
+              "en",
+              %{
+                "kind" => "new_station_task",
+                "station" => "Mac-Mini",
+                "runs_on" => %{"kind" => "station", "device_id" => "dev_station_1"}
+              },
+              "Follow up on Mac-Mini",
+              "Start a task directly on the connected station"
+            }
+          ] do
+        single_payload =
+          ProactiveDirectHome.build(%{
+            home: "cnv1_home",
+            item: alert_item,
+            message: "Follow up needed.",
+            evidence: %{"execution" => %{"actionable" => true, "suggested_actions" => [action]}},
+            profile: %{locale: locale, timezone: "Asia/Singapore"},
+            read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+            channel: nil,
+            continues: nil,
+            snapshot_tail_seq: 9
+          })
+
+        single_q = ConversationQuestion.question_block(single_payload["content"])
+        assert is_map(single_q)
+
+        assert [
+                 %{
+                   "id" => "action_1",
+                   "label" => ^expected_label,
+                   "description" => ^expected_desc,
+                   "recommended" => true
+                 },
+                 %{"id" => "dismiss", "action" => "close"}
+               ] =
+                 Enum.map(
+                   single_q["choices"],
+                   &Map.take(&1, ["id", "label", "description", "recommended", "action"])
+                 )
+      end
 
       mixed_reply_payload =
         ProactiveDirectHome.build(%{
@@ -373,12 +543,13 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                 },
                 %{
                   "kind" => "sandbox_pr",
-                  "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7720}
+                  "runs_on" => %{"kind" => "sandbox"},
+                  "repo" => %{"owner" => "acme", "name" => "app", "pull_request" => 7720}
                 },
                 %{
                   "kind" => "new_station_task",
                   "station" => "Mac-Mini",
-                  "runs_on" => %{"kind" => "station", "device_id" => "dev-mac-mini"}
+                  "runs_on" => %{"kind" => "station", "device_id" => "dev_station_1"}
                 }
               ]
             }
@@ -398,6 +569,10 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                  "id" => "action_1",
                  "label" => "Save Gmail reply draft",
                  "recommended" => true
+               },
+               %{
+                 "id" => "action_2",
+                 "label" => "Investigate acme/app #7720 in sandbox"
                },
                %{"id" => "dismiss", "action" => "close"}
              ] =
@@ -420,7 +595,37 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                 %{"kind" => "reply_slack", "body" => "ok", "channel_id" => "C1"},
                 %{"kind" => "draft_gmail", "body" => "hi", "to" => "a@b.com"},
                 %{"kind" => "sandbox_pr", "repo" => "not-a-map"},
-                %{"kind" => "new_station_task", "station" => "Mac-Mini"}
+                %{
+                  "kind" => "sandbox_pr",
+                  "repo" => %{"owner" => "acme", "name" => "app", "pull_request" => 7720}
+                },
+                %{
+                  "kind" => "sandbox_pr",
+                  "runs_on" => %{"kind" => "station"},
+                  "repo" => %{"owner" => "acme", "name" => "app", "pull_request" => 7720}
+                },
+                %{
+                  "kind" => "sandbox_pr",
+                  "runs_on" => %{"kind" => "sandbox"},
+                  "repo" => %{"owner" => "acme", "name" => "app", "pull_request" => 0}
+                },
+                %{
+                  "kind" => "sandbox_pr",
+                  "runs_on" => %{"kind" => "sandbox"},
+                  "repo" => %{"owner" => "  ", "name" => "app", "pull_request" => 12}
+                },
+                %{"kind" => "sandbox_repo", "repo" => %{"owner" => "acme", "name" => "app"}},
+                %{
+                  "kind" => "sandbox_repo",
+                  "runs_on" => %{"kind" => "sandbox"},
+                  "repo" => %{"owner" => "acme", "name" => ""}
+                },
+                %{"kind" => "new_station_task", "station" => "Mac-Mini"},
+                %{
+                  "kind" => "new_station_task",
+                  "station" => "Mac-Mini",
+                  "runs_on" => %{"kind" => "station", "device_id" => "   "}
+                }
               ]
             }
           },
@@ -434,7 +639,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert is_nil(ConversationQuestion.question_block(malformed_payload["content"]))
 
       # Plain/signal alerts and restricted items (code, prep, untrusted, mentions_your_work, non-act roles)
-      # remain cardless even when evidence carries a valid grounded reply draft.
+      # remain cardless even when evidence carries valid grounded reply or execution actions.
       grounded_draft_evidence = %{
         "execution" => %{
           "actionable" => true,
@@ -444,6 +649,16 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
               "to" => "alice@acme.com",
               "subject" => "Re: Alert",
               "body" => "Thanks, looking into this now."
+            },
+            %{
+              "kind" => "sandbox_pr",
+              "runs_on" => %{"kind" => "sandbox"},
+              "repo" => %{"owner" => "acme", "name" => "app", "pull_request" => 42}
+            },
+            %{
+              "kind" => "new_station_task",
+              "station" => "Mac-Mini",
+              "runs_on" => %{"kind" => "station", "device_id" => "dev_station_1"}
             }
           ]
         }
@@ -800,7 +1015,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
 
-      # Visible Router reply posted directly with localized ownership confirmation card for `ask`.
+      # Visible Router reply posted directly with combined ask + grounded sandbox_pr card.
       agent_msg =
         Enum.find(messages, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
 
@@ -809,6 +1024,13 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert is_map(question)
       assert question["independent"] == true
       assert question["prompt"] == "这件事归你跟进吗？"
+
+      assert Enum.map(question["choices"], & &1["label"]) == [
+               "是我的，在沙箱排查 AFK-surf/Cue #7680",
+               "不是我的"
+             ]
+
+      refute Enum.any?(question["choices"], &(&1["recommended"] == true))
 
       # Silent no_wake context note carries key/generation/timezone/locale/facts without waking Router.
       ctx_msg =
@@ -838,11 +1060,13 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert diff >= 175 and diff <= 300
 
       # Tapping close choice folds card without waking Router.
+      dismiss_choice = Enum.find(question["choices"], &(&1["id"] == "dismiss"))
+
       assert {:ok, close_res} =
                RouterConversationInput.append_user_message(group, %{
                  "reply_to_message_id" => agent_msg["message_id"],
                  "content" => [
-                   %{"type" => "text", "text" => "不是我的"},
+                   %{"type" => "text", "text" => dismiss_choice["label"]},
                    %{
                      "type" => "question_answer",
                      "question_message_id" => agent_msg["message_id"],
@@ -1233,7 +1457,13 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         )
 
       assert is_map(pr_681_msg)
-      assert is_nil(ConversationQuestion.question_block(pr_681_msg["content"]))
+      pr_681_q = ConversationQuestion.question_block(pr_681_msg["content"])
+      assert is_map(pr_681_q)
+
+      assert Enum.map(pr_681_q["choices"], & &1["label"]) == [
+               "在沙箱排查 AFK-surf/zan #681",
+               "先不用"
+             ]
 
       pr_681_ctx =
         Enum.find(
@@ -2956,6 +3186,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           },
           %{
             "kind" => "sandbox_pr",
+            "runs_on" => %{"kind" => "sandbox"},
             "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7730}
           }
         ]
@@ -2973,6 +3204,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           },
           %{
             "kind" => "sandbox_pr",
+            "runs_on" => %{"kind" => "sandbox"},
             "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7730}
           }
         ]
@@ -2983,6 +3215,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         "suggested_actions" => [
           %{
             "kind" => "sandbox_pr",
+            "runs_on" => %{"kind" => "sandbox"},
             "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7730}
           }
         ]
@@ -3052,8 +3285,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                inspect(item)
       end
 
-      # Any unsolicited model-authored card is ignored in favor of grounded reply drafts
-      # (`draft_gmail` recommended, `reply_slack` never recommended, coding actions excluded).
+      # Any unsolicited model-authored card is ignored in favor of server-grounded actions
+      # (`draft_gmail` / `sandbox_pr` recommended in slot 1, `reply_slack` never recommended).
       grounded_zh =
         build_with.(Map.put(base, "card", unsolicited_card), grounded_reply_exec, "zh-CN")
 
@@ -3062,6 +3295,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       assert Enum.map(q_zh["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
                {"action_1", "存为 Gmail 回复草稿", nil},
+               {"action_2", "在沙箱排查 AFK-surf/Cue #7730", nil},
                {"dismiss", "先不用", "close"}
              ]
 
@@ -3072,6 +3306,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       assert Enum.map(q_slack["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
                {"action_1", "发这版回复到 #release-ops", nil},
+               {"action_2", "在沙箱排查 AFK-surf/Cue #7730", nil},
                {"dismiss", "先不用", "close"}
              ]
 
@@ -3084,26 +3319,93 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       assert Enum.any?(
                q_en["choices"],
+               &(&1["label"] == "Investigate AFK-surf/Cue #7730 in sandbox")
+             )
+
+      assert Enum.any?(
+               q_en["choices"],
                &(&1["id"] == "dismiss" and &1["label"] == "Dismiss" and &1["action"] == "close")
              )
 
-      # Coding-only `interrupt` emits plain text (no card) while keeping execution in router_context.
+      # Coding-only `interrupt` renders a 1-tap grounded card and keeps execution in router_context.
       coding_only = build_with.(Map.put(base, "card", unsolicited_card), coding_only_exec, "en")
-      assert is_nil(ConversationQuestion.question_block(coding_only["content"]))
+      q_coding = ConversationQuestion.question_block(coding_only["content"])
+      assert is_map(q_coding)
+
+      assert Enum.map(q_coding["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
+               {"action_1", "Investigate AFK-surf/Cue #7730 in sandbox", nil},
+               {"dismiss", "Dismiss", "close"}
+             ]
+
+      assert hd(q_coding["choices"])["recommended"] == true
       assert coding_only["router_context"]["execution"] == coding_only_exec
 
-      # `ask` without a reply draft emits a minimal 2-choice ownership confirmation card (neither recommended).
+      # `ask` with grounded actions keeps ownership prompt + combined affirmative labels + "Not mine" close,
+      # with zero `recommended` flags.
       ask_item = Map.put(base, "decision", "ask")
-      ask_zh = build_with.(ask_item, coding_only_exec, "zh-CN")
-      q_ask_zh = ConversationQuestion.question_block(ask_zh["content"])
-      assert q_ask_zh["prompt"] == "这件事归你跟进吗？"
 
-      assert Enum.map(q_ask_zh["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
-               {"action_1", "是我的，帮我跟进", nil},
+      ask_pr_zh = build_with.(ask_item, coding_only_exec, "zh-CN")
+      q_ask_pr_zh = ConversationQuestion.question_block(ask_pr_zh["content"])
+      assert q_ask_pr_zh["prompt"] == "这件事归你跟进吗？"
+
+      assert Enum.map(q_ask_pr_zh["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
+               {"action_1", "是我的，在沙箱排查 AFK-surf/Cue #7730", nil},
                {"dismiss", "不是我的", "close"}
              ]
 
-      refute Enum.any?(q_ask_zh["choices"], &(&1["recommended"] == true))
+      refute Enum.any?(q_ask_pr_zh["choices"], &(&1["recommended"] == true))
+
+      ask_pr_en = build_with.(ask_item, coding_only_exec, "en")
+      q_ask_pr_en = ConversationQuestion.question_block(ask_pr_en["content"])
+      assert q_ask_pr_en["prompt"] == "Is this yours to handle?"
+
+      assert Enum.map(q_ask_pr_en["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
+               {"action_1", "Yes, investigate AFK-surf/Cue #7730 in sandbox", nil},
+               {"dismiss", "Not mine", "close"}
+             ]
+
+      refute Enum.any?(q_ask_pr_en["choices"], &(&1["recommended"] == true))
+
+      ask_gmail_zh = build_with.(ask_item, grounded_reply_exec, "zh-CN")
+      q_ask_gmail_zh = ConversationQuestion.question_block(ask_gmail_zh["content"])
+      assert q_ask_gmail_zh["prompt"] == "这件事归你跟进吗？"
+
+      assert Enum.map(q_ask_gmail_zh["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
+               {"action_1", "是我的，存为 Gmail 回复草稿", nil},
+               {"action_2", "是我的，在沙箱排查 AFK-surf/Cue #7730", nil},
+               {"dismiss", "不是我的", "close"}
+             ]
+
+      refute Enum.any?(q_ask_gmail_zh["choices"], &(&1["recommended"] == true))
+
+      ask_slack_en = build_with.(ask_item, grounded_slack_exec, "en")
+      q_ask_slack_en = ConversationQuestion.question_block(ask_slack_en["content"])
+      assert q_ask_slack_en["prompt"] == "Is this yours to handle?"
+
+      assert Enum.map(q_ask_slack_en["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
+               {"action_1", "Yes, send draft reply to #release-ops", nil},
+               {"action_2", "Yes, investigate AFK-surf/Cue #7730 in sandbox", nil},
+               {"dismiss", "Not mine", "close"}
+             ]
+
+      refute Enum.any?(q_ask_slack_en["choices"], &(&1["recommended"] == true))
+
+      # `ask` without a concrete grounded action (`nil` or `draft_task`-only) emits the 2-choice ownership card.
+      for empty_exec <- [
+            nil,
+            %{"actionable" => true, "suggested_actions" => [%{"kind" => "draft_task"}]}
+          ] do
+        ask_zh = build_with.(ask_item, empty_exec, "zh-CN")
+        q_ask_zh = ConversationQuestion.question_block(ask_zh["content"])
+        assert q_ask_zh["prompt"] == "这件事归你跟进吗？"
+
+        assert Enum.map(q_ask_zh["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
+                 {"action_1", "是我的，帮我跟进", nil},
+                 {"dismiss", "不是我的", "close"}
+               ]
+
+        refute Enum.any?(q_ask_zh["choices"], &(&1["recommended"] == true))
+      end
 
       ask_en = build_with.(ask_item, nil, "en")
       q_ask_en = ConversationQuestion.question_block(ask_en["content"])
@@ -3211,9 +3513,11 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert q["prompt"] == "这件事归你跟进吗？"
 
       assert Enum.map(q["choices"], & &1["label"]) == [
-               "是我的，帮我跟进",
+               "是我的，在沙箱排查 AFK-surf/Cue #7731",
                "不是我的"
              ]
+
+      refute Enum.any?(q["choices"], &(&1["recommended"] == true))
 
       # Telegram fallback forwards clean text only without leaking question card options.
       assert [job] = fallback_jobs()
@@ -3221,14 +3525,16 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert_received {:telegram_sent, %{"text" => tg_text}}
       assert tg_text =~ "994.8"
       refute tg_text =~ "这件事归你跟进吗"
-      refute tg_text =~ "是我的，帮我跟进"
+      refute tg_text =~ "是我的，在沙箱排查 AFK-surf/Cue #7731"
 
       # Tapping dismiss folds silently (empty participant_ids); tapping action_1 on a second card wakes Router.
+      dismiss_choice = Enum.find(q["choices"], &(&1["id"] == "dismiss"))
+
       assert {:ok, close_res} =
                RouterConversationInput.append_user_message(group, %{
                  "reply_to_message_id" => agent_msg["message_id"],
                  "content" => [
-                   %{"type" => "text", "text" => "不是我的"},
+                   %{"type" => "text", "text" => dismiss_choice["label"]},
                    %{
                      "type" => "question_answer",
                      "question_message_id" => agent_msg["message_id"],
@@ -3295,13 +3601,15 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       q2 = ConversationQuestion.question_block(agent_msg_2["content"])
       close_choices = Enum.filter(q2["choices"], &(&1["action"] == "close"))
       assert length(close_choices) == 1
+      action_1_choice = Enum.find(q2["choices"], &(&1["id"] == "action_1"))
+      assert action_1_choice["label"] == "是我的，在沙箱排查 AFK-surf/Cue #7732"
 
       assert {:ok, pick_res} =
                RouterConversationInput.append_user_message(group, %{
                  "user_id" => c.user["id"],
                  "reply_to_message_id" => agent_msg_2["message_id"],
                  "content" => [
-                   %{"type" => "text", "text" => "是我的，帮我跟进"},
+                   %{"type" => "text", "text" => action_1_choice["label"]},
                    %{
                      "type" => "question_answer",
                      "question_message_id" => agent_msg_2["message_id"],

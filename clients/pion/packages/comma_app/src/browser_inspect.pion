@@ -132,7 +132,7 @@ pub fn browser_send_to_chat(m : comma_app_state::AppModel, thread : String, pick
     None => comma_app_state::element_key_prefix + pick_serial.v.to_string()
   }
   let element = comma_app_state::DraftElement::{ inspection_id: pick.inspection_id, title: pick.title, url: pick.url, selector: pick.selector, tag: pick.tag, attributes: pick.attributes, rect: pick.rect, text: pick.text, html: pick.html, pictured: pick.png is Some(_) }
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ thread, key, note: note.trim(" \t\r\n").to_string(), device: "", screen: "", name: "", at_ms: 0L, element: Some(element) }))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ log_key: "", thread, key, note: note.trim(" \t\r\n").to_string(), device: "", screen: "", name: "", at_ms: 0L, element: Some(element) }))))
   true
 }
 

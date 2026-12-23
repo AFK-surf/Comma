@@ -133,10 +133,12 @@ struct MoreWire {
   mut history_seen : Option[comma_app_state::SessionHistoryFeed]
   mut history_rich_seen : Option[comma_app_state::SessionHistoryRichFeed]
   mut cu_history_seen : Option[comma_app_state::SessionHistoryRichFeed]
+  mut preview_history_seen : Option[comma_app_state::SessionHistoryRichFeed]
   mut participant_status_seen : Option[comma_app_state::ParticipantStatusFeed]
   // The shown threads' history boundaries and their sends the core no longer holds, as last told the model.
   mut boundaries : Option[Array[String]]
   mut send_missing : Option[Array[(String, Array[(String, String)])]]
+  mut context_serial : Int
   mut lives_seen : Array[comma_app_state::ChatLive]
   mut task_participants_seen : Array[comma_app_state::TaskParticipantRow]
   mut plugin_detail_for : String
@@ -246,9 +248,11 @@ fn MoreWire::new() -> MoreWire {
     history_seen: None,
     history_rich_seen: None,
     cu_history_seen: None,
+    preview_history_seen: None,
     participant_status_seen: None,
     boundaries: None,
     send_missing: None,
+    context_serial: 0,
     lives_seen: [],
     task_participants_seen: [],
     plugin_detail_for: "",
@@ -348,6 +352,7 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.attachments = comma_app_state::ThreadAttachments::new()
   self.history_seen = None
   self.cu_history_seen = None
+  self.preview_history_seen = None
   self.participant_status_seen = None
   self.boundaries = None
   self.send_missing = None
@@ -645,6 +650,12 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
               }
             }
             None => {
+              let retry = key.starts_with("feedatt:") && match x.media_now(key) {
+                Some(comma_app_state::MediaState::MediaRefused(_)) => true
+                Some(comma_app_state::MediaState::MediaHere(b, _)) => b.length() == 0
+                _ => false
+              }
+              if retry { x.media_said(key, comma_app_state::MediaState::MediaAsked) }
               chat(comma_core::ChatMoreCmd::LoadMedia(src))
               match self.ports.core.media(src) {
                 comma_core::MediaRead::MediaReady(span) => {
@@ -654,7 +665,7 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
                     self.fed(comma_app_state::MoreFeed::Media(key, st))
                   }
                 }
-                _ => x.media_said(key, comma_app_state::MediaState::MediaAsked)
+                _ => if !retry { x.media_said(key, comma_app_state::MediaState::MediaAsked) }
               }
             }
           }
@@ -786,8 +797,16 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     }
     comma_app_state::MoreCmd::MessageContext(thread, message) => {
       let conv = if thread == "home" { self.ports.core.home_chat().conversation_id.unwrap_or("") } else { thread }
+      let key = "reply-context:" + thread
+      // A synchronous refusal can coalesce loading and failure into one update.
+      x.context_serial = x.context_serial + 1
+      let attempt = x.context_serial.to_string() + ":" + message
       if conv != "" {
+        self.fed(comma_app_state::MoreFeed::Change(key, "loading:" + attempt))
         (self.ports.dispatch)(comma_core::CoreCmd::MessageContext(conv, message))
+      }
+      if conv == "" || !self.ports.core.context_loading(conv) {
+        self.fed(comma_app_state::MoreFeed::Change(key, "failed:" + attempt))
       }
     }
     comma_app_state::MoreCmd::RefreshSkills => chat(comma_core::ChatMoreCmd::RefreshSkills)
@@ -959,7 +978,7 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::RetryAttachment(key) => self.retry_attachment(key)
     comma_app_state::MoreCmd::SetDraft(thread, words) => (self.ports.dispatch)(comma_core::CoreCmd::SetComposer(self.draft_key(thread), words))
     // (the model's own: never handed on)
-    comma_app_state::MoreCmd::StageSnippet(_, _, _, _, _) | comma_app_state::MoreCmd::RemoveSnippet(_) | comma_app_state::MoreCmd::StageScreenNote(_) | comma_app_state::MoreCmd::DropScreenNote(_) => ()
+    comma_app_state::MoreCmd::StagePassage(_, _, _) | comma_app_state::MoreCmd::StageSnippet(_, _, _, _, _) | comma_app_state::MoreCmd::RemoveSnippet(_) | comma_app_state::MoreCmd::StageScreenNote(_) | comma_app_state::MoreCmd::DropScreenNote(_) => ()
     comma_app_state::MoreCmd::AttachDriveFile(thread, id, name) => {
       x.drive_attach.push((thread, id, name))
       (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
@@ -1008,6 +1027,18 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
         chat(comma_core::ChatMoreCmd::LoadComputerUseHistory(self.group_of(conv), conv, participant))
       }
     comma_app_state::MoreCmd::StopComputerUseHistory => chat(comma_core::ChatMoreCmd::ClearComputerUseHistory)
+    comma_app_state::MoreCmd::LoadSessionHistoryPreview(conv, participant) => {
+      let p = if participant != "" { participant } else { self.participant_of(conv) }
+      if p == "" {
+        return
+      }
+      let g = if conv == "home" || conv == "" { group } else { self.group_of(conv) }
+      chat(comma_core::ChatMoreCmd::LoadSessionHistoryPreview(g, conv, p))
+    }
+    comma_app_state::MoreCmd::ClearSessionHistoryPreview => {
+      x.preview_history_seen = None
+      chat(comma_core::ChatMoreCmd::ClearSessionHistoryPreview)
+    }
     comma_app_state::MoreCmd::LoadPublicShare(token) => {
       x.public_share_seen = None
       chat(comma_core::ChatMoreCmd::LoadPublicShare(token))
@@ -2935,6 +2966,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       _ => ""
     }
     let mut conv_key = ""
+    let sources : Array[(String, String, String)] = []
     let fs : Array[comma_app_state::ChatFile] = []
     let rs : Array[comma_app_state::ReplyLink] = []
     let ss : Array[comma_app_state::ChatSender] = []
@@ -2944,7 +2976,11 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     for c in shown {
       let (_, cid, v, task) = c
       conv_key = conv_key + cid + "\u{0}"
-      fs.extend(chat_files_of_view(v))
+      let files = chat_files_of_view(v)
+      for f in files {
+        if comma_app_state::doc_named(f.name) { sources.push((f.message, v.group_id, cid)) }
+      }
+      fs.extend(files)
       rs.extend(chat_replies_of_view(v))
       ss.extend(chat_senders_of(v.rows, me, task))
       js.extend(chat_reply_joins_of(v.rows, fn(crid : String) { core.send_reply_to(cid, crid) }))
@@ -2960,12 +2996,14 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     }
     // (and those of the Task beside it: each file goes by its message)
     for f in x.work.side_files {
+      if comma_app_state::doc_named(f.name) { sources.push((f.message, self.group_of(x.work.side), x.work.side)) }
       fs.push(f)
     }
     self.sends_from_core()
     if fs != x.files || x.files_for != conv_key {
       x.files = fs
       x.files_for = conv_key
+      self.fed(comma_app_state::MoreFeed::DocumentSources(sources))
       self.fed(comma_app_state::MoreFeed::ChatFiles(fs))
     }
     if rs != x.replies || x.replies_for != conv_key {
@@ -3014,6 +3052,20 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
   }
   // What Home's and the open Task's threads show past their messages: status, the round's frame, older history.
   let _ = self.ports.signals.chats_version.get()
+  // One context read per thread. A successful page may reach the list index after this sync.
+  let finish_context = fn(thread : String, conv : String) {
+    let key = "reply-context:" + thread
+    let state = self.model.change_of(key)
+    if state.starts_with("loading:") && !core.context_loading(conv) {
+      let target = comma_app::reply_context_target(state, "loading")
+      let attempt = state.slice(8, state.length()).to_string()
+      let result = if core.context_contains(conv, target) { "ready:" } else { "failed:" }
+      self.fed(comma_app_state::MoreFeed::Change(key, result + attempt))
+    }
+  }
+  finish_context("home", core.home_chat().conversation_id.unwrap_or(""))
+  if self.open_conv != "" { finish_context(self.open_conv, self.open_conv) }
+  if x.work.side != "" { finish_context(x.work.side, x.work.side) }
   let lives : Array[comma_app_state::ChatLive] = []
   match core.home_chat().chat {
     Some(v) => lives.push(live_of("home", v))
@@ -3601,6 +3653,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     Some(h) => {
       let rows : Array[comma_app_state::SessionHistoryRecord] = []
       let rich_rows : Array[comma_app_state::SessionHistoryRichRecord] = []
+      let recent_rows : Array[comma_app_state::SessionHistoryRichRecord] = []
       let live_rows : Array[comma_app_state::SessionHistoryRichRecord] = []
       for rec in h.records {
         rows.push(comma_app_state::SessionHistoryRecord::{
@@ -3614,6 +3667,9 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
           live: rec.live,
         })
         rich_rows.push(to_rich(rec))
+      }
+      for rec in h.recent_records {
+        recent_rows.push(to_rich(rec))
       }
       for rec in h.live_records {
         live_rows.push(to_rich(rec))
@@ -3632,6 +3688,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
           conversation: h.conversation,
           participant: h.participant,
           records: rich_rows,
+          recent_records: recent_rows,
           live_records: live_rows,
           clock_offset_ms: h.clock_offset_ms,
           stream_status: h.stream_status,
@@ -3652,24 +3709,36 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     x.history_rich_seen = hist_rich
     self.fed(comma_app_state::MoreFeed::SessionHistoryRich(hist_rich))
   }
-  // (the computer-use card's history, read apart from the panel's)
-  let cu_rich = match core.computer_use_history() {
-    Some(h) => {
-      let rows : Array[comma_app_state::SessionHistoryRichRecord] = []
-      let live_rows : Array[comma_app_state::SessionHistoryRichRecord] = []
-      for rec in h.records {
-        rows.push(to_rich(rec))
+  // (the computer-use card's history and the participant hover preview, read apart from the panel's)
+  let rich_feed_of = fn(src : Option[comma_core::SessionHistoryCoreView]) -> Option[comma_app_state::SessionHistoryRichFeed] {
+    match src {
+      Some(h) => {
+        let rows : Array[comma_app_state::SessionHistoryRichRecord] = []
+        let recent_rows : Array[comma_app_state::SessionHistoryRichRecord] = []
+        let live_rows : Array[comma_app_state::SessionHistoryRichRecord] = []
+        for rec in h.records {
+          rows.push(to_rich(rec))
+        }
+        for rec in h.recent_records {
+          recent_rows.push(to_rich(rec))
+        }
+        for rec in h.live_records {
+          live_rows.push(to_rich(rec))
+        }
+        Some(comma_app_state::SessionHistoryRichFeed::{ conversation: h.conversation, participant: h.participant, records: rows, recent_records: recent_rows, live_records: live_rows, clock_offset_ms: h.clock_offset_ms, stream_status: h.stream_status, loading: h.loading, has_more: h.has_more, next_before: opt_s(h.next_before), error: h.error })
       }
-      for rec in h.live_records {
-        live_rows.push(to_rich(rec))
-      }
-      Some(comma_app_state::SessionHistoryRichFeed::{ conversation: h.conversation, participant: h.participant, records: rows, live_records: live_rows, clock_offset_ms: h.clock_offset_ms, stream_status: h.stream_status, loading: h.loading, has_more: h.has_more, next_before: opt_s(h.next_before), error: h.error })
+      None => None
     }
-    None => None
   }
+  let cu_rich = rich_feed_of(core.computer_use_history())
   if cu_rich != x.cu_history_seen {
     x.cu_history_seen = cu_rich
     self.fed(comma_app_state::MoreFeed::ComputerUseHistory(cu_rich))
+  }
+  let preview_rich = rich_feed_of(core.session_history_preview())
+  if preview_rich != x.preview_history_seen {
+    x.preview_history_seen = preview_rich
+    self.fed(comma_app_state::MoreFeed::SessionHistoryPreview(preview_rich))
   }
   // Real participants reported by `task_participant_statuses` SSE across workspace tasks.
   let tp_rows : Array[comma_app_state::TaskParticipantRow] = []

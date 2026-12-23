@@ -5,6 +5,27 @@ import "comma_core"
 import "comma_protocol"
 import "signals"
 
+fn bridge_browser_site_label(url : String) -> String {
+  let trimmed = url.trim()
+  let rest = if trimmed.starts_with("https://") {
+    trimmed.slice(8, trimmed.length())
+  } else if trimmed.starts_with("http://") {
+    trimmed.slice(7, trimmed.length())
+  } else {
+    return ""
+  }
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+  }
+  let host = rest.slice(0, end)
+  if host == "" || host == "about:blank" { "" } else { host }
+}
+
 fn ab_status_of(s : String) -> comma_app_state::AgentBrowserStatus {
   match s {
     "connecting" => comma_app_state::AgentBrowserStatus::Connecting
@@ -105,7 +126,11 @@ fn Bridge::watch_agent_browser(self : Bridge) -> Unit {
   if target == self.agent_browser_watch {
     return
   }
+  let prev = self.agent_browser_watch
   self.agent_browser_watch = target
+  if prev.1 != "" && prev.1 != target.1 {
+    self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::LeaveConversation))
+  }
   if target.0 != "" {
     send(comma_core::CoreCmd::WatchSessionBrowser(target.0, target.1, target.2))
   } else {
@@ -136,11 +161,21 @@ fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
       if next_binding != cur.header_binding {
         self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetHeaderBinding(next_binding)))
       }
+      // Legacy fallback: if backend entered `handoff_pending` without a pending `browser_control` request card,
+      // auto-open Floating once per browser session.
+      if b.control == "handoff_pending" {
+        let bkey = ws_now + ":" + b.agent_id + ":" + b.session_id
+        let cur_after = signals::untracked(fn() { self.model.agent_browser.get() })
+        if cur_after.place == comma_app_state::AgentBrowserPlace::Closed && cur_after.active_inline is None && !self.auto_opened_browsers.contains(bkey) {
+          self.auto_opened_browsers.set(bkey, true)
+          self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+        }
+      }
     }
     None =>
       if core.session_browser_server_empty() {
         self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseOwnedBrowser(conv_now, part_now)))
-      } else {
+      } else if self.agent_browser_watch.0 == "" {
         self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::LeaveConversation))
       }
   }
@@ -159,6 +194,7 @@ fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
         comma_app_state::AgentBrowserState::{
           header_binding: cur2.header_binding,
           binding: cur2.binding,
+          active_inline: cur2.active_inline,
           docked_bindings: cur2.docked_bindings,
           place: cur2.place,
           spot: cur2.spot,

@@ -1,0 +1,321 @@
+// TaskLabelsSettings.tsx and label-picker.css. Only a mounted Settings page owns its draft.
+fn label_sheet(v : view::View) -> Unit {
+  comma_ui::face(v, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary },
+    edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+    shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+}
+
+// The Settings layer comes after the page. Attach once, on the first request, with the trigger's lifetime.
+fn label_popover(f : Frame, anchor : view::View, open : signals::Signal[Bool], close : (Bool) -> Unit, body : (view::View) -> Unit) -> Unit {
+  let made = signals::ref_new(false)
+  anchor.reacts(fn() { open.get() }, fn(on : Bool) {
+    if !on || made.v { return }
+    made.v = true
+    let h = f.layer.holder(anchor)
+    comma_ui::escape_closes(h, fn() { open.get() }, fn() { close(false) })
+    h.show(fn() { open.get() }, fn(panel : view::View) {
+      comma_ui::closes_outside_through(panel, fn() { close(true) }, fn() { [panel, anchor] })
+      let _ = panel.on_press(fn() { () })
+      label_sheet(panel)
+      body(panel)
+    })
+  })
+}
+
+fn label_field(parent : view::View, field : ui::Field, label : String, placeholder : String, submit : () -> Unit, mono~ : Bool = false) -> view::View {
+  ui::field(parent, field, label~, placeholder~, mono~, max_lines=1, enter_sends=true, trim=false,
+    submitted=fn(_s : String) { submit() }, font_size=comma_tokens::type_small.size, line=comma_tokens::type_small.line,
+    colors_by=fn() {
+      let c = comma_ui::colors()
+      (c.text_primary, c.text_placeholder, c.fg_brand_primary)
+    })
+}
+
+fn label_editor(cell : view::View, f : Frame, item : () -> comma_app_state::LabelRow, name : Bool, open : signals::Signal[Bool], busy : () -> Bool) -> Unit {
+  let value = fn() { if name { item().name } else { item().description } }
+  let title = if name { msg("settings_labels_rename") } else { msg("settings_labels_column_description") }
+  let hint = if name { msg("settings_labels_name_placeholder") } else { msg("settings_labels_description_placeholder") }
+  let field = ui::Field::new()
+  let trigger = plain_button(cell, fn() { title }, fn() { open.set(true) }, fn(b : view::View) {
+    let _ = b.alpha(view::Live::By(fn() { if open.get() { 0.0 } else { 1.0 } })).min_width(0.0)
+    let _ = words_node(b, fn() { if value() == "" { hint } else { value() } }, comma_tokens::type_small,
+      fn() { if value() == "" && !b.pointed_in() && !b.pointed() { comma_ui::colors().text_quaternary } else { comma_ui::colors().text_primary } }, max_lines=1)
+  }, disabled=busy, cursor=fn() { Some(view::Cursor::IBeam) }, hover_ground=false)
+  let finish = fn(save : Bool) {
+    if !open.untracked() { return }
+    open.set(false)
+    let next = field.text().trim()
+    if save && next != value().trim() && (!name || next != "") {
+      let l = item()
+      act_do(f.model, comma_app_state::SettingsCmd::UpdateLabel(l.id, if name { next } else { l.name }, l.color, if name { l.description } else { next }))
+    }
+  }
+  label_popover(f, trigger, open, finish, fn(p : view::View) {
+    let x = comma_tokens::space_sm + comma_tokens::space_md + comma_tokens::border_width_0_5
+    let y = comma_tokens::space_sm + comma_tokens::space_xs + comma_tokens::border_width_0_5
+    let _ = p.says(Some(view::said(view::Role::Dialog, label=title))).beside(cell.id(), side=view::Side::Bottom, along=view::Along::Start, flip=false,
+      offset= -comma_tokens::type_small.line - y, along_offset= -x)
+      .width(view::Live::By(fn() { Some(cell.laid_size_told().unwrap_or((comma_tokens::space_11xl, 0.0)).0 + 2.0 * comma_tokens::space_md) }))
+      .padding((x,y,x,y))
+    field.set(signals::untracked(value))
+    let input = label_field(p, field, title, hint, fn() { finish(true) })
+    let _ = input.ask_focus()
+    input.reacts(fn() { field.focused() }, fn(on : Bool) { if !on { finish(true) } }, at_start=false)
+  })
+}
+
+fn label_row(r : view::View) -> Unit {
+  let _ = r.row(true).lines_up(Some(view::Along::Middle)).gap(2.0 * comma_tokens::space_md)
+    .padding((comma_tokens::space_xs, comma_tokens::space_sm + comma_tokens::border_width_default, comma_tokens::space_md, comma_tokens::space_sm))
+    .ground(view::Live::By(fn() { if ui::pointing() == ui::Pointing::Mouse && (r.pointed() || r.pointed_in()) { comma_ui::colors().bg_secondary } else { 0L } }))
+  let _ = r.box(fn(rule : view::View) -> Unit {
+    let _ = rule.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(comma_tokens::border_width_default).points(false)
+      .ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+  })
+}
+
+fn label_cell(r : view::View, width : () -> Double, right~ : Bool = false) -> view::View {
+  r.box(fn(x : view::View) -> Unit {
+    let _ = x.height(comma_tokens::type_small.line).min_width(0.0)
+    if signals::untracked(width) == 0.0 { let _ = x.grow(1.0).basis(0.0) }
+    else { let _ = x.width(view::Live::By(fn() { Some(width()) })).shrink(if right { 0.0 } else { 1.0 }) }
+    if right { let _ = x.lines_up(Some(view::Along::End)) }
+  })
+}
+
+fn label_can_cancel(name : ui::Field, desc : ui::Field) -> Bool {
+  !name.composing() && !desc.composing()
+}
+
+fn label_draft(r : view::View, f : Frame, active : signals::Signal[Bool], name_width : () -> Double) -> Unit {
+  label_row(r)
+  let m = f.model
+  let name = ui::Field::new()
+  let desc = ui::Field::new()
+  let color = signals::signal("gray")
+  let picking = signals::signal(false)
+  let waiting = signals::signal(false)
+  let busy = fn() { m.settings_busy("label:new") }
+  // Only a completed create can retire the draft. A catalog refresh may change counts or normalize names.
+  let saw_busy = signals::ref_new(false)
+  // After a failure only Enter or a changed draft can retry.
+  let tried : signals::Ref[Option[(String, String, String)]] = signals::ref_new(None)
+  r.reacts(fn() { (busy(), m.settings_failed("label:new")) }, fn(state : (Bool, Bool)) {
+    let (saving, failed) = state
+    if !waiting.get() { return }
+    if saving { saw_busy.v = true }
+    else if failed { waiting.set(false); saw_busy.v = false }
+    else if saw_busy.v { active.set(false) }
+  }, at_start=false)
+  let submit = fn() {
+    if !active.get() || waiting.get() || busy() || picking.get() { return }
+    let n = name.text().trim()
+    if n == "" { active.set(false); return }
+    saw_busy.v = false
+    tried.v = Some((n, color.get(), desc.text()))
+    waiting.set(true)
+    act_do(m, comma_app_state::SettingsCmd::CreateLabel(n, color.get(), desc.text()))
+  }
+  let leave = fn() {
+    if signals::untracked(fn() { tried.v == Some((name.text().trim(), color.get(), desc.text())) }) { return }
+    submit()
+  }
+  label_color_picker(r, f, picking, color, busy, fn(_v : String) { () })
+  let make = fn(width : () -> Double, field : ui::Field, hint : String) {
+    let cell = label_cell(r, width)
+    let _ = cell.box(fn(bg : view::View) -> Unit {
+      let x = comma_tokens::space_sm + comma_tokens::space_md + comma_tokens::border_width_default
+      let y = comma_tokens::space_sm + comma_tokens::space_xs + comma_tokens::border_width_default
+      let _ = bg.over(true, edges=(Some(-x), Some(-y), Some(-x), Some(-y))).points(false)
+      label_sheet(bg)
+    })
+    label_field(cell, field, hint, hint, submit)
+  }
+  let first = make(name_width, name, msg("settings_labels_name_placeholder"))
+  let _ = make(fn() { 0.0 }, desc, msg("settings_labels_description_placeholder"))
+  let _ = first.ask_focus()
+  comma_ui::escape_closes(r, fn() { active.get() && !picking.get() && label_can_cancel(name, desc) }, fn() { active.set(false) })
+  r.reacts(fn() { r.focus_within() || picking.get() }, fn(within : Bool) { if !within { leave() } }, at_start=false)
+  comma_ui::closes_outside_through(r, leave, fn() { [r] })
+}
+
+fn label_actions(r : view::View, f : Frame, id : String, rename : signals::Signal[Bool], busy : () -> Bool) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let more = comma_ui::icon_button_node(r, ic("MoreHorizontalIcon"), fn() { msg("settings_labels_actions") },
+    fn() { comma_ui::cause(fn() { open.toggle() }) }, disabled=busy)
+  let made = signals::ref_new(false)
+  more.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on && !made.v {
+      made.v = true
+      comma_ui::menu_node(f.layer, more, open, fn() {
+        [
+          comma_ui::menu_item(msg("settings_labels_rename"), fn() { rename.set(true) }, icon=ic("EditBigIcon")),
+          comma_ui::menu_item(msg("settings_labels_view_tasks"), fn() {
+            m.act(comma_app_state::AppAction::CloseSettings)
+            open_tasks_filtered(m, comma_app_state::task_by_label, id)
+          }, icon=ic("FlashcardsIcon"), divided=true),
+          comma_ui::menu_item(msg("settings_labels_delete"), fn() { act_do(m, comma_app_state::SettingsCmd::DeleteLabel(id)) },
+            danger=true, icon=ic("TrashCanIcon"), divided=true),
+        ]
+      }, label=msg("settings_labels_actions"), width=comma_ui::tw(48.0), along=view::Along::End)
+    }
+  })
+}
+
+fn labels_table(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let active = signals::signal(false)
+  let filter = ui::Field::new()
+  let start = fn() { comma_ui::cause(fn() { active.set(true) }) }
+  let disabled = fn() {
+    let feed = m.settings_feed.get()
+    if active.get() || feed.labels is None { return true }
+    for key in feed.busy {
+      if key.starts_with("label:") || key.starts_with("proposal:") { return true }
+    }
+    false
+  }
+  let md = comma_tokens::space_md
+  let sm = comma_tokens::space_sm
+  let xs = comma_tokens::space_xs
+  let side = comma_ui::Size::Medium.height()
+  let _ = c.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(true).lines_up(Some(view::Along::Middle)).gap(md)
+    let _ = bar.box(fn(w : view::View) -> Unit {
+      let _ = w.width(comma_ui::tw(96.0)).shrink(1.0).min_width(0.0)
+        .padding((comma_tokens::space_lg, xs + comma_tokens::border_width_default, comma_tokens::space_lg, xs + comma_tokens::border_width_default))
+      let hint = msg("settings_labels_filter_placeholder")
+      let _ = label_field(w, filter, hint, hint, fn() { () })
+      comma_ui::face(w, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary },
+        edge=fn() { (comma_tokens::border_width_default, if filter.focused() { comma_ui::colors().border_brand } else { comma_ui::colors().border_primary }) })
+    })
+    let _ = spring_node(bar)
+    let _ = comma_ui::button_node(bar, fn() { msg("settings_labels_new") }, start, hierarchy=comma_ui::Hierarchy::Primary,
+      size=comma_ui::Size::Medium, compact=(comma_tokens::space_lg, xs), leading=ic("PlusIcon"), disabled~)
+  })
+  c.show(fn() { m.settings_feed.get().label_proposals.length() > 0 }, fn(slot : view::View) { label_proposals(slot, m) })
+  let catalog = fn() { m.settings_feed.get().labels }
+  let none = fn() { catalog() == Some([]) && !active.get() && !m.settings_feed.get().labels_failed }
+  let band = fn(e : view::View, text : String) {
+    let _ = e.min_height(comma_tokens::space_11xl + comma_tokens::space_8xl).gap(md)
+      .lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle)
+    let _ = words_node(e, fn() { text }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
+  }
+  c.show(none, fn(e : view::View) {
+    band(e, msg("settings_labels_none"))
+    let _ = comma_ui::button_node(e, fn() { msg("settings_labels_new") }, start, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled~)
+  })
+  c.show(fn() { !none() }, fn(table : view::View) {
+    let count = fn(l : comma_app_state::LabelRow) { match l.task_count { Some(n) => n.to_string(); None => "—" } }
+    let date = fn(l : comma_app_state::LabelRow) { if l.created_ms <= 0L { "—" } else { task_date(l.created_ms) } }
+    let layout = signals::computed(fn(_last : Option[(Array[comma_app_state::LabelRow], Double, Double, Double)]) {
+      let q = ascii_lower(filter.text().trim())
+      let rows : Array[comma_app_state::LabelRow] = []
+      let measure = fn(t : String) { ui::measure_text_width(t, comma_tokens::type_small.size).ceil() }
+      let mut nm = comma_tokens::space_11xl - md * 2.0
+      let mut tasks = measure(msg("settings_labels_column_tasks"))
+      let mut created = measure(msg("settings_labels_column_created"))
+      for l in catalog().unwrap_or([]) {
+        if q == "" || ascii_lower(l.name).contains(q) {
+          rows.push(l)
+          nm = nm.max(measure(l.name))
+          tasks = tasks.max(measure(count(l)))
+          created = created.max(measure(date(l)))
+        }
+      }
+      (rows, nm, tasks, created)
+    })
+    // The three shared column widths change together. Only their measurements reach every cell.
+    let widths = signals::broadcast_computed(fn(_old : Option[(Double, Double, Double)]) {
+      let data = layout.get()
+      (data.1, data.2, data.3)
+    })
+    let name_width = fn() { widths.get().0 }
+    let numbers = fn(r : view::View, n : () -> String, d : () -> String) {
+      let ink = fn() { comma_ui::colors().text_secondary }
+      let _ = words_node(label_cell(r, fn() { widths.get().1 }, right=true), n, comma_tokens::type_small, ink)
+      let _ = words_node(label_cell(r, fn() { widths.get().2 }, right=true), d, comma_tokens::type_small, ink)
+    }
+    let _ = table.box(fn(h : view::View) -> Unit {
+      let _ = h.row(true).gap(2.0 * md).padding((xs,sm,md,sm))
+      let _ = label_cell(h, fn() { side }, right=true)
+      let ink = fn() { comma_ui::colors().text_tertiary }
+      let _ = words_node(label_cell(h, name_width), fn() { msg("settings_labels_column_name") }, comma_tokens::type_small, ink)
+      let _ = words_node(label_cell(h, fn() { 0.0 }), fn() { msg("settings_labels_column_description") }, comma_tokens::type_small, ink, max_lines=1)
+      numbers(h, fn() { msg("settings_labels_column_tasks") }, fn() { msg("settings_labels_column_created") })
+      let _ = label_cell(h, fn() { side }, right=true)
+    })
+    table.show(fn() { active.get() }, fn(r : view::View) { label_draft(r, f, active, name_width) }, at_once=true)
+    table.show(fn() { m.settings_feed.get().labels_failed }, fn(e : view::View) {
+      band(e, msg("settings_labels_error"))
+      row_button(e, fn() { msg("tasks_archive_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) })
+    })
+    table.show(fn() { m.settings_failed_prefix("label:") && !m.settings_failed("label:policy") }, fn(e : view::View) {
+      let _ = words_node(e, fn() { msg("settings_labels_save_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary })
+    })
+    table.show(fn() { layout.get().0.length() == 0 && !active.get() && !m.settings_feed.get().labels_failed }, fn(e : view::View) {
+      e.switch_by(fn() { catalog() is None }, fn(slot : view::View, loading : Bool) -> Unit {
+        band(slot, if loading { msg("settings_labels_loading") } else { msg("settings_labels_empty") })
+      })
+    })
+    let pending : signals::Keyed[String] = signals::keyed()
+    let failed : signals::Keyed[String] = signals::keyed()
+    table.reacts(fn() { m.settings_feed.get().busy }, fn(keys : Array[String]) { pending.set(keys) })
+    table.reacts(fn() { m.settings_feed.get().failed }, fn(error : Option[(String, String)]) {
+      failed.set(match error { Some((key, _)) => [key]; None => [] })
+    })
+    // The page already scrolls. Keep its full extent and mount only the rows near the viewport
+    // plus the row holding a popover, so scrolling cannot discard an edit.
+    let height = side + 2.0 * sm + comma_tokens::border_width_default
+    let body = table.box(fn(b : view::View) -> Unit {
+      let _ = b.height(view::Live::By(fn() { Some(layout.get().0.length().to_double() * height) }))
+    })
+    let range = signals::signal((0, 0))
+    let pinned = signals::signal("")
+    // Scrolling moves the body even when the clipping rectangle stays unchanged.
+    let update = fn() {
+      guard body.seen_place() is Some(place) else { range.set((0, 0)); return }
+      guard place.seen is Some(rect) else {
+        range.set((0, 0))
+        return
+      }
+      let top = rect.1 - place.box.1
+      range.set(((top / height).floor().to_int() - 1, ((top + rect.3) / height).ceil().to_int() + 1))
+    }
+    let _ = body.on_layout(fn(_x, _y, _w, _h) { update() })
+    let _ = body.on_visibility(fn(_seen, _rect) { update() }, every_rect=true)
+    body.each(fn() {
+      let rows : Array[(Int, comma_app_state::LabelRow)] = []
+      let (first, end) = range.get()
+      let keep = pinned.get()
+      for i, l in layout.get().0 {
+        if (i >= first && i < end) || l.id == keep { rows.push((i, l)) }
+      }
+      rows
+    }, fn(pair : (Int, comma_app_state::LabelRow)) { pair.1.id }, fn(r : view::View, pair : signals::Signal[(Int, comma_app_state::LabelRow)]) -> Unit {
+      let _ = r.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .offset(view::Live::By(fn() { (0.0, pair.get().0.to_double() * height) }))
+      label_row(r)
+      let item = fn() { pair.get().1 }
+      let id = pair.untracked().1.id
+      let busy = fn() { pending.has("label:" + id) }
+      let rename = signals::signal(false)
+      let color = signals::signal(pair.untracked().1.color)
+      r.reacts(fn() { (item().color, failed.has("label:" + id)) }, fn(saved : (String, Bool)) { color.set(saved.0) })
+      let picking = signals::signal(false)
+      let describing = signals::signal(false)
+      r.reacts(fn() { rename.get() || describing.get() || picking.get() || r.focus_within() }, fn(on : Bool) {
+        if on { pinned.set(id) } else if pinned.get() == id { pinned.set("") }
+      }, at_start=false)
+      label_color_picker(r, f, picking, color, busy, fn(v : String) {
+        let l = item()
+        act_do(m, comma_app_state::SettingsCmd::UpdateLabel(id, l.name, v, l.description))
+      })
+      label_editor(label_cell(r, name_width), f, item, true, rename, busy)
+      label_editor(label_cell(r, fn() { 0.0 }), f, item, false, describing, busy)
+      numbers(r, fn() { count(item()) }, fn() { date(item()) })
+      label_actions(r, f, id, rename, busy)
+    })
+  })
+}

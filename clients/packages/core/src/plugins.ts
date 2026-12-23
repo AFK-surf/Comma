@@ -5,8 +5,8 @@
 // (`pluginNotices`, `plugin.notice.claim`).
 //
 // Bounds: one catalog read in flight per workspace; one install, reconnect or uninstall request in flight per plugin;
-// one authorization under way per core, checked every 2 s (and when a window gets the focus back) until it is done or
-// its 2-minute deadline, at most 60 checks; one personal-sources read in flight per plugin page; one tool-group read or
+// one authorization under way per core, checked after 2, 3, 5, then 8 s (also on focus) until it is done or
+// its 2-minute deadline, at most 16 scheduled checks; one personal-sources read in flight per plugin page; one tool-group read or
 // change in flight per plugin page; one still.fail stations read in flight per shown plugin page, checked every 2 s
 // while any listed station waits for its connect line to be pasted (at most 10 minutes per visit/install, and again
 // when a window regains focus or closes the connect-line dialog).
@@ -69,6 +69,13 @@ import {
 const REQUEST_TIMEOUT_MS = 30_000;
 const AUTHORIZATION_MS = 120_000;
 const CHECK_EVERY_MS = 2_000;
+// One active authorization per core. At most 16 scheduled checks in 120 s.
+// A scan respects the provider's minimum and slow_down, for at most one hour.
+function nextCheck(ms: number): number {
+  if (ms < 3_000) return 3_000;
+  if (ms < 5_000) return 5_000;
+  return Math.max(ms, 8_000);
+}
 /** Failed checks in a row that end a scan: its code lasts minutes, too long to wait on a server that keeps failing. */
 const SCAN_FAILED_CHECKS = 3;
 const CATALOG_TIMEOUT_MS = 20_000;
@@ -1011,10 +1018,12 @@ export class Plugins {
                   // A reconnect by a scan is asked again with its connection.
                   ...(connection ? { connection } : {}),
                   state: registration.token,
-                  expiresAt: this.#ctx.now() + (registration.expiresInS ?? 600) * 1_000,
+                  expiresAt:
+                    this.#ctx.now() +
+                    Math.min(registration.expiresInS ?? 600, 3_600) * 1_000,
                   scan: {
                     url: registration.url,
-                    everyMs: (registration.intervalS ?? 5) * 1_000,
+                    everyMs: Math.max(registration.intervalS ?? 5, 2) * 1_000,
                     failedChecks: 0,
                     ...(registration.step ? { step: registration.step } : {}),
                   },
@@ -1259,15 +1268,16 @@ export class Plugins {
     this.#invalidateCatalogs();
     this.#checker = this.#ctx.runner.fork(
       Effect.gen({ self: this }, function* () {
+        let interval = authorization.scan?.everyMs ?? CHECK_EVERY_MS;
         for (;;) {
           const left = authorization.expiresAt - this.#ctx.now();
           if (left <= 0) break;
-          yield* Effect.sleep(
-            Math.min(authorization.scan?.everyMs ?? CHECK_EVERY_MS, left)
-          );
+          yield* Effect.sleep(Math.min(interval, left));
           if (this.#authorization !== authorization) return;
           if (authorization.expiresAt - this.#ctx.now() <= 0) break;
           yield* this.#check(authorization);
+          interval = nextCheck(interval);
+          if (authorization.scan) authorization.scan.everyMs = interval;
           if (this.#authorization !== authorization) return;
         }
         // Ended here: not interrupted by its own stop.
@@ -1331,10 +1341,12 @@ export class Plugins {
                   this.#authorize({
                     ...authorization,
                     state: registration.token,
-                    expiresAt: ctx.now() + (registration.expiresInS ?? 600) * 1_000,
+                    expiresAt:
+                      ctx.now() +
+                      Math.min(registration.expiresInS ?? 600, 3_600) * 1_000,
                     scan: {
                       url: registration.url,
-                      everyMs: (registration.intervalS ?? 5) * 1_000,
+                      everyMs: Math.max(registration.intervalS ?? 5, 2) * 1_000,
                       failedChecks: 0,
                       ...(registration.step ? { step: registration.step } : {}),
                     },
@@ -1349,9 +1361,9 @@ export class Plugins {
                     scan: {
                       ...authorization.scan,
                       failedChecks: 0,
-                      everyMs:
-                        authorization.scan.everyMs +
-                        (registration.slowDown ? 5_000 : 0),
+                      everyMs: registration.slowDown
+                        ? authorization.scan.everyMs + 5_000
+                        : nextCheck(authorization.scan.everyMs),
                     },
                   });
                   return;
@@ -1409,8 +1421,7 @@ export class Plugins {
               }
             })
           ),
-          // A failed check does not cancel the provider's authorization: the same attempt is checked again until its
-          // deadline. A scan stops once the server keeps failing; a lost connection is asked through.
+          // Retry transient failures within the original deadline.
           Effect.catch((error: CoreError) =>
             Effect.sync(() => {
               if (this.#authorization !== authorization) return;
@@ -1424,13 +1435,29 @@ export class Plugins {
                 });
                 return;
               }
-              if (
-                !authorization.scan ||
-                (error.status === undefined && error.code !== "timeout")
-              )
+              const terminal =
+                [400, 401, 403, 404, 409, 410, 422].includes(error.status ?? 0) ||
+                ["failed", "cancelled", "expired"].includes(error.code);
+              if (!authorization.scan) {
+                if (!terminal) return;
+                this.#stopAuthorization();
+                this.#notice(authorization.owner, {
+                  kind:
+                    authorization.operation === "reauthorize"
+                      ? "reauthorize_failed"
+                      : "install_failed",
+                  origin: authorization.origin,
+                  plugin: authorization.plugin,
+                  workspace: authorization.workspace,
+                  reason: failureReason(error),
+                });
                 return;
-              authorization.scan.failedChecks += 1;
-              if (authorization.scan.failedChecks < SCAN_FAILED_CHECKS) return;
+              }
+              if (!terminal) {
+                if (error.status === undefined && error.code !== "timeout") return;
+                authorization.scan.failedChecks += 1;
+                if (authorization.scan.failedChecks < SCAN_FAILED_CHECKS) return;
+              }
               this.#stopAuthorization();
               this.#notice(authorization.owner, {
                 kind: "scan_failed",

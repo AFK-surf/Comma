@@ -582,6 +582,30 @@ defmodule SalixIM.ConversationPrivateStoreTest do
     actor
   end
 
+  test "the archive worker wraps short pages, backs off when idle, and stays active on progress or full pages",
+       context do
+    worker = SalixIM.ConversationArchiveWorker
+    key = ["grp", "cnv"]
+
+    assert {nil, 30_000} = worker.next_tick_decision(nil, [])
+    assert {nil, 30_000} = worker.next_tick_decision(nil, [{"grp", "cnv", {:ok, :empty}}])
+
+    assert {nil, 30_000} =
+             worker.next_tick_decision(nil, [{"grp", "cnv", {:error, :archive_failed}}])
+
+    assert {nil, 1_000} = worker.next_tick_decision(nil, [{"grp", "cnv", {:ok, :archived}}])
+    assert {^key, 1_000} = worker.next_tick_decision(key, [])
+
+    assert {:ok, _} =
+             ConversationServer.append_group_conversation_message(
+               context.group_id,
+               context.conversation_id,
+               %{"client_request_id" => "archive-worker-idle", "content" => "Still fresh"}
+             )
+
+    assert {:ok, nil, []} = worker.sweep()
+  end
+
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 end

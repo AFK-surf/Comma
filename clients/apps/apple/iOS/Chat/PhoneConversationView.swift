@@ -40,7 +40,7 @@ struct PhoneConversationView: View {
                 Spacer()
                 ProgressView().controlSize(.regular)
                 Spacer()
-            } else if pane.conversation == nil, pane.error != nil || pane.state.problem != nil {
+            } else if (pane.isUnavailable || (pane.conversation == nil && (pane.error != nil || pane.state.problem != nil))), rows.isEmpty {
                 failedState
             } else if rows.isEmpty {
                 emptyState
@@ -75,9 +75,16 @@ struct PhoneConversationView: View {
         }
         .animation(CommaMotion.stateChange, value: downloading)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            ConversationComposer(store: store, pane: pane, focus: focus, flight: flight, preparing: preparing,
-                                 button: attachments, taskActions: taskActions)
-                .frame(maxWidth: .infinity)
+            if !pane.isUnavailable {
+                ConversationComposer(store: store, pane: pane, focus: focus, flight: flight, preparing: preparing,
+                                     button: attachments, taskActions: taskActions)
+                    .frame(maxWidth: .infinity)
+            } else if !rows.isEmpty {
+                unavailableBanner
+            }
+        }
+        .onChange(of: pane.isUnavailable) { _, unavailable in
+            if unavailable { focus.wrappedValue = false }
         }
         .coordinateSpace(.chat)
         .task(id: locale.identifier) { pane.setSuggestionLocale(locale.identifier) }
@@ -158,10 +165,39 @@ struct PhoneConversationView: View {
         .accessibilityElement(children: .combine)
     }
 
+    private var unavailableTitle: LocalizedStringKey {
+        switch pane.state.problem {
+        case .forbidden: "You can’t open this conversation."
+        default: pane.isTask ? "This task is no longer available." : "This conversation is no longer available."
+        }
+    }
+
+    /// Shown in place of the composer when an already-loaded conversation (or one with failed rows) becomes unavailable.
+    private var unavailableBanner: some View {
+        HStack(spacing: 6) {
+            CentralIcon("central-exclamation-triangle", size: 14, relativeTo: .footnote)
+            Text(unavailableTitle)
+                .font(.footnote.weight(.medium))
+                .multilineTextAlignment(.center)
+        }
+        .foregroundStyle(CommaTheme.textSecondary)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .background(CommaTheme.bgPrimary)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("conversationUnavailableBanner")
+    }
+
     /// A conversation that could not be read at all: the toast says why, the page what to do.
-    private var failedState: some View {
-        ConversationFailedState(title: Text(pane.isTask ? "Couldn’t load this task" : "Couldn’t load the conversation")) {
-            Task { await pane.retryRead() }
+    @ViewBuilder private var failedState: some View {
+        if pane.isUnavailable {
+            ConversationFailedState(title: Text(unavailableTitle), description: nil)
+        } else {
+            ConversationFailedState(title: Text(pane.isTask ? "Couldn’t load this task" : "Couldn’t load the conversation")) {
+                Task { await pane.retryRead() }
+            }
         }
     }
 
@@ -195,17 +231,30 @@ struct PhoneConversationView: View {
 /// the explanation does not fit (large text, landscape with the keyboard up). The toast says why.
 struct ConversationFailedState: View {
     let title: Text
-    let retry: () -> Void
+    var description: Text? = Text("Check your connection, then try again.")
+    var retry: (() -> Void)? = nil
 
     var body: some View {
         ViewThatFits(in: .vertical) {
-            EmptyState(title, icon: "central-exclamation-triangle",
-                       description: Text("Check your connection, then try again.")) {
-                Button("Try Again", action: retry)
+            if let retry {
+                EmptyState(title, icon: "central-exclamation-triangle", description: description) {
+                    Button("Try Again", action: retry)
+                }
+            } else {
+                EmptyState(title, icon: "central-exclamation-triangle", description: description)
             }
-            Button("Try Again", action: retry)
-                .buttonStyle(CommaButtonStyle(hierarchy: .secondary))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let retry {
+                Button("Try Again", action: retry)
+                    .buttonStyle(CommaButtonStyle(hierarchy: .secondary))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                title
+                    .font(.headline)
+                    .foregroundStyle(CommaTheme.textPrimary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .accessibilityIdentifier("conversationFailed")
     }

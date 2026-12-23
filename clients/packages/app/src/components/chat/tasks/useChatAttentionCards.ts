@@ -22,6 +22,7 @@ export type ChatAttentionCardKind =
   | "phone"
   | "plugin"
   | "task_create"
+  | "browser"
   | "labels";
 
 export type ChatAttentionCard = {
@@ -101,6 +102,12 @@ function classifyRequest(
         actionLabel: messages.chat_dock_action_review(),
         kind: "task_create",
         kindLabel: messages.chat_dock_card_task_create(),
+      };
+    case "browser_control":
+      return {
+        actionLabel: messages.chat_dock_action_open_browser(),
+        kind: "browser",
+        kindLabel: messages.chat_dock_card_browser(),
       };
   }
 }
@@ -222,7 +229,7 @@ export function useChatAttentionCards({
             : (group.messageId ?? request.sourceMessageId ?? latestMessageId);
           collected.push({
             actionLabel: meta.actionLabel,
-            expiresAt: request.expiresAt,
+            expiresAt: request.type === "browser_control" ? null : request.expiresAt,
             id: `request:${request.id}`,
             inFoldedThread,
             kind: meta.kind,

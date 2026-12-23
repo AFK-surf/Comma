@@ -18,6 +18,19 @@ enum InboxDeepLink: Equatable, Sendable {
 final class CommaStore {
     /// The core said what the session is: the shell or the login can show.
     var initialized = false { didSet { signalReadiness() } }
+
+    /// True once cold start has enough to leave `LaunchLoading` without flashing a second chat loader:
+    /// signed out, workspace resolution failed, another destination (Task/Inbox/Mini App) is opening, or the
+    /// Router chat pane has finished its initial load or already has messages to show.
+    var isLaunchChatReady: Bool {
+        guard initialized else { return false }
+        guard session != nil else { return true }
+        if productFailed || task != nil || miniAppPresentation != nil || pendingInboxRoute != nil {
+            return true
+        }
+        guard let pane = router.pane else { return false }
+        return !pane.loading || !pane.messages.isEmpty
+    }
     /// The signed-in session, or the kept account's while the core checks it (shown offline too).
     var session: CommaSession?
     /// The sign-in under way, as the core keeps it (any screen continues it).

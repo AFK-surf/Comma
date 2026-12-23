@@ -100,6 +100,7 @@ defmodule SalixVerifiedKernel do
     :thinking,
     :response_format,
     :prompt_cache_key,
+    :prompt_cache_ttl,
     :default_headers,
     :first_event,
     :streaming,

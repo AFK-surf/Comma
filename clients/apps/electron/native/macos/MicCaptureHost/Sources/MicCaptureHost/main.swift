@@ -1,103 +1,189 @@
-// MicCaptureHost — a tiny Main-owned helper that streams the default
+// MicCaptureHost — a tiny Main-owned, single-shot helper that streams the chosen
 // microphone as raw little-endian Int16 mono PCM on stdout.
 // --list-devices emits bounded JSON without requesting microphone permission.
 // --device <UID|default> selects exactly that input; it never changes the OS default.
+// --no-voice-processing bypasses AVAudioEngine/VPIO and uses input-only AudioQueue directly.
 //
 // Protocol
 //   argv:    --sample-rate <hz>      (default 48000)
+//            --device <uid|default>  (default "default")
+//            --no-voice-processing   (optional)
 //   stdout:  raw Int16 LE mono frames at the requested rate, nothing else
-//   stderr:  one JSON line per event: {"event":"ready"|"warning"|"error",...}
-//   stdin:   EOF (or SIGTERM) means stop; exit 0 after the engine is torn down
-//   exit 2:  audio engine failure
+//   stderr:  one JSON line per event: {"event":"starting"|"ready"|"warning"|"error",...}
+//   stdin:   EOF (or SIGTERM) means stop; exit 0 after the engine/queue is torn down
+//   exit 2:  fatal audio capture failure
 //   exit 3:  microphone access denied by macOS
+//   exit 4:  voice processing produced ~2s of silence after ready (Main respawns direct)
+//   exit 5:  active AudioQueue stopped or failed enqueue after ready (Main may reopen)
 //
-// Voice processing is enabled on the input node so the far end of a call
-// coming out of the speakers is echo-cancelled instead of recorded twice.
+// Voice processing is enabled on speaker output so the far end of a call coming
+// out of speakers is echo-cancelled instead of recorded twice. Whenever voice
+// processing is skipped (Bluetooth/AirPlay/virtual/aggregate output,
+// Bluetooth/virtual input, or --no-voice-processing) or fails before ready,
+// capture uses an input-only CoreAudio AudioQueue directly — never touching
+// AVAudioEngine or the system output device. Mid-recording recovery and track
+// alignment are owned exclusively by Electron Main across process boundaries.
 
 import AppKit
-import AVFoundation
+@preconcurrency import AVFoundation
+import AudioToolbox
 import CoreAudio
+import Darwin
 import Foundation
+import MicCaptureCore
 
-// MARK: - Input device selection
-//
-// `AVAudioEngine.inputNode` follows the system default input. On machines
-// with virtual or aggregate devices (BlackHole, Loopback, screen-recording
-// helpers) that default is often a many-channel device carrying no speech,
-// which downmixes to silence. Prefer a real microphone when the default
-// looks like that.
+private let exitAudioFailure: Int32 = 2
+private let exitMicrophoneDenied: Int32 = 3
+private let exitVoiceProcessingSilent: Int32 = 4
+private let exitAudioQueueStopped: Int32 = 5
 
-struct InputDevice {
-    let id: AudioDeviceID
-    let name: String
-    let uid: String
-    let transport: UInt32
-    let inputChannels: UInt32
+// MARK: - CoreAudio device queries (never create AVAudioEngine or aggregates)
 
-    var isVirtualOrAggregate: Bool {
-        transport == kAudioDeviceTransportTypeAggregate
-            || transport == kAudioDeviceTransportTypeVirtual
-            || transport == kAudioDeviceTransportTypeUnknown
-    }
-    var isBuiltIn: Bool { transport == kAudioDeviceTransportTypeBuiltIn }
-}
-
-func audioProperty<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
-                      _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
-                      _ value: inout T) -> Bool {
-    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
-                                             mElement: kAudioObjectPropertyElementMain)
+private func audioProperty<T>(
+    _ objectID: AudioObjectID,
+    _ selector: AudioObjectPropertySelector,
+    _ scope: AudioObjectPropertyScope,
+    _ value: inout T
+) -> Bool {
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: scope,
+        mElement: kAudioObjectPropertyElementMain
+    )
     var size = UInt32(MemoryLayout<T>.size)
-    return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr
+    return withUnsafeMutableBytes(of: &value) { raw in
+        guard let base = raw.baseAddress else { return false }
+        return AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, base) == noErr
+    }
 }
 
-func inputChannelCount(_ device: AudioDeviceID) -> UInt32 {
-    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
-                                             mScope: kAudioObjectPropertyScopeInput,
-                                             mElement: kAudioObjectPropertyElementMain)
+private func defaultInputDeviceID() -> AudioDeviceID? {
+    var id = AudioDeviceID(kAudioObjectUnknown)
+    guard audioProperty(
+        AudioObjectID(kAudioObjectSystemObject),
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        &id
+    ), id != kAudioObjectUnknown else {
+        return nil
+    }
+    return id
+}
+
+private func defaultOutputDeviceID() -> AudioDeviceID? {
+    var id = AudioDeviceID(kAudioObjectUnknown)
+    guard audioProperty(
+        AudioObjectID(kAudioObjectSystemObject),
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        &id
+    ), id != kAudioObjectUnknown else {
+        return nil
+    }
+    return id
+}
+
+private func defaultOutputTransportType() -> UInt32? {
+    guard let outputID = defaultOutputDeviceID() else { return nil }
+    var transport: UInt32 = 0
+    guard audioProperty(
+        outputID,
+        kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+        &transport
+    ) else {
+        return nil
+    }
+    return transport
+}
+
+private func deviceStringProperty(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var value: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr,
+          let string = value?.takeRetainedValue()
+    else {
+        return ""
+    }
+    return string as String
+}
+
+private func deviceName(_ id: AudioDeviceID) -> String {
+    let name = deviceStringProperty(id, kAudioObjectPropertyName)
+    return name.isEmpty ? "Microphone" : name
+}
+
+private func deviceUID(_ id: AudioDeviceID) -> String {
+    deviceStringProperty(id, kAudioDevicePropertyDeviceUID)
+}
+
+private func deviceNominalSampleRate(_ id: AudioDeviceID) -> Double {
+    var rate: Float64 = 0
+    guard audioProperty(
+        id,
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeInput,
+        &rate
+    ) else {
+        return 0
+    }
+    return rate
+}
+
+private func inputChannelCount(_ id: AudioDeviceID) -> UInt32 {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreamConfiguration,
+        mScope: kAudioDevicePropertyScopeInput,
+        mElement: kAudioObjectPropertyElementMain
+    )
     var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return 0 }
-    let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+    guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else {
+        return 0
+    }
+    let raw = UnsafeMutableRawPointer.allocate(
+        byteCount: Int(size),
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    )
     defer { raw.deallocate() }
-    guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, raw) == noErr else { return 0 }
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, raw) == noErr else { return 0 }
     let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
     return list.reduce(0) { $0 + $1.mNumberChannels }
 }
 
-func deviceName(_ device: AudioDeviceID) -> String {
-    var name: CFString = "" as CFString
-    return audioProperty(device, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, &name) ? (name as String) : "?"
-}
-
-func deviceUID(_ device: AudioDeviceID) -> String {
-    var uid: CFString = "" as CFString
-    return audioProperty(device, kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, &uid) ? (uid as String) : ""
-}
-
-func listInputDevices() -> [InputDevice] {
-    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                             mScope: kAudioObjectPropertyScopeGlobal,
-                                             mElement: kAudioObjectPropertyElementMain)
+private func listInputDevices() -> [AudioDeviceInfo] {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
     var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else { return [] }
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr,
+          size > 0
+    else {
+        return []
+    }
     var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr else { return [] }
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr else {
+        return []
+    }
     return ids.compactMap { id in
         let channels = inputChannelCount(id)
         guard channels > 0 else { return nil }
         var transport: UInt32 = 0
         _ = audioProperty(id, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, &transport)
-        return InputDevice(id: id, name: deviceName(id), uid: deviceUID(id), transport: transport, inputChannels: channels)
+        return AudioDeviceInfo(
+            id: id,
+            name: deviceName(id),
+            uid: deviceUID(id),
+            transport: transport,
+            inputChannels: channels
+        )
     }
-}
-
-/// Honor the explicit input, including virtual devices. Default means macOS default.
-func chooseInputDevice(_ uid: String) -> InputDevice? {
-    let devices = listInputDevices()
-    if uid != "default" { return devices.first { $0.uid == uid } }
-    var defaultID: AudioDeviceID = 0
-    _ = audioProperty(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, &defaultID)
-    return devices.first { $0.id == defaultID }
 }
 
 final class EventLog: @unchecked Sendable {
@@ -108,78 +194,159 @@ final class EventLog: @unchecked Sendable {
         var payload: [String: Any] = ["event": event]
         for (key, value) in fields { payload[key] = value }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let line = String(data: data, encoding: .utf8) else { return }
+              let line = String(data: data, encoding: .utf8)
+        else { return }
         lock.lock()
         defer { lock.unlock() }
-        handle.write(Data((line + "\n").utf8))
+        try? handle.write(contentsOf: Data((line + "\n").utf8))
     }
 }
 
+// MARK: - MicHost (single-shot, crash-only)
+
 final class MicHost: @unchecked Sendable {
-    private var engine = AVAudioEngine()
+    private static let audioQueueBufferCount = 4
+
+    private static let audioQueueInputCallback: AudioQueueInputCallback = {
+        userData, queue, buffer, _, _, _ in
+        guard let userData else { return }
+        let host = Unmanaged<MicHost>.fromOpaque(userData).takeUnretainedValue()
+        host.handleQueueBuffer(queue: queue, buffer: buffer)
+    }
+
+    private static let audioQueueRunningListener: AudioQueuePropertyListenerProc = {
+        userData, _, propertyID in
+        guard propertyID == kAudioQueueProperty_IsRunning, let userData else { return }
+        let host = Unmanaged<MicHost>.fromOpaque(userData).takeUnretainedValue()
+        // Inspect the active queue exclusively on DispatchQueue.main so property
+        // queries never race AudioQueueDispose on a background listener thread.
+        DispatchQueue.main.async {
+            host.handleQueueRunningChangedOnMain()
+        }
+    }
+
+    private let stateLock = NSLock()
     private let writeQueue = DispatchQueue(label: "comma.mic.write")
     private let stdout = FileHandle.standardOutput
     private let log: EventLog
-    private let requestedDevice: String
-    private let targetSampleRate: Double
+    private let options: CaptureOptions
+
+    private var engine: AVAudioEngine?
+    private var audioQueue: AudioQueueRef?
+    private var pendingAudioQueue: AudioQueueRef?
     private var converter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
     private var sourceSampleRate: Double = 0
-    private var sourceChannels: UInt32 = 0
-    private var stopped = false
-    private var voiceProcessing = true
+    private var voiceProcessingActive = false
     private var silentFrames = 0
-    private var restartedWithoutVoiceProcessing = false
-    private var chosenDevice: AudioDeviceID?
+    private var triggeredSilenceExit = false
+    private var observedQueueRunning = false
+    private var readyEmitted = false
+    private var isTransitioning = false
+    private var stopped = false
+    private var writesClosed = false
+    private var pendingReadyInfo: (device: String, sourceSampleRate: Double, sourceChannels: Int)?
 
-    init(targetSampleRate: Double, device: String, log: EventLog) {
-        self.requestedDevice = device
-        self.targetSampleRate = targetSampleRate
+    init(options: CaptureOptions, log: EventLog) {
+        self.options = options
         self.log = log
     }
 
     func start() {
-        let input = engine.inputNode
-        var chosenName = "system default"
-        guard let device = chooseInputDevice(requestedDevice), let unit = input.audioUnit else {
-            log.emit("error", ["message": "selected microphone is unavailable"])
-            exit(2)
+        let devices = listInputDevices()
+        let defaultIn = defaultInputDeviceID()
+        guard let device = selectInputDevice(
+            requestedUID: options.requestedDevice,
+            devices: devices,
+            defaultInputID: defaultIn
+        ) else {
+            failAndExit(exitAudioFailure, message: "selected microphone is unavailable")
         }
-        do {
+
+        let outputTransport = defaultOutputTransportType()
+        let backend = chooseCaptureBackend(
+            input: device,
+            defaultOutputTransport: outputTransport,
+            requestedVoiceProcessing: options.voiceProcessing
+        )
+
+        switch backend {
+        case .voiceProcessing:
+            startVoiceProcessing(device: device, defaultInputID: defaultIn)
+        case .directInputQueue:
+            startDirectInputQueue(device: device, defaultInputID: defaultIn)
+        }
+    }
+
+    // MARK: - VoiceProcessingIO path (speakers without Bluetooth/AirPlay/virtual)
+
+    private func startVoiceProcessing(
+        device: AudioDeviceInfo,
+        defaultInputID: AudioDeviceID?
+    ) {
+        let canBegin: Bool = stateLock.withLock {
+            if stopped { return false }
+            isTransitioning = true
+            return true
+        }
+        if !canBegin { return }
+
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        guard let unit = input.audioUnit else {
+            stateLock.withLock { isTransitioning = false }
+            log.emit("warning", ["message": "voice processing input unit unavailable; falling back to direct input"])
+            startDirectInputQueue(device: device, defaultInputID: defaultInputID)
+            return
+        }
+
+        if shouldSetCurrentDeviceOnEngine(selected: device, defaultInputID: defaultInputID) {
             var deviceID = device.id
             let status = AudioUnitSetProperty(
-                unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size)
+                unit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &deviceID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
             )
-            if status == noErr {
-                chosenName = device.name
-                chosenDevice = device.id
-            } else {
-                log.emit("error", ["message": "could not select input device \(device.name): \(status)"])
-                exit(2)
-            }
-        }
-        if voiceProcessing {
-            do {
-                try input.setVoiceProcessingEnabled(true)
-            } catch {
-                voiceProcessing = false
-                log.emit("warning", ["message": "voice processing unavailable: \(error.localizedDescription)"])
+            if status != noErr {
+                engine.stop()
+                stateLock.withLock { isTransitioning = false }
+                log.emit("warning", ["message": "could not bind input device on voice processing unit (\(status)); falling back to direct input"])
+                startDirectInputQueue(device: device, defaultInputID: defaultInputID)
+                return
             }
         }
 
+        do {
+            try input.setVoiceProcessingEnabled(true)
+            input.voiceProcessingOtherAudioDuckingConfiguration = .init(
+                enableAdvancedDucking: false,
+                duckingLevel: .min
+            )
+        } catch {
+            engine.stop()
+            stateLock.withLock { isTransitioning = false }
+            log.emit("warning", ["message": "voice processing unavailable (\(error.localizedDescription)); falling back to direct input"])
+            startDirectInputQueue(device: device, defaultInputID: defaultInputID)
+            return
+        }
+
         let sourceFormat = input.outputFormat(forBus: 0)
-        sourceChannels = sourceFormat.channelCount
         // The voice-processing IO unit only produces input while the graph
         // renders, so route the input through a muted mixer to the output.
-        if voiceProcessing {
-            engine.connect(input, to: engine.mainMixerNode, format: nil)
-            engine.mainMixerNode.outputVolume = 0
-        }
+        engine.connect(input, to: engine.mainMixerNode, format: nil)
+        engine.mainMixerNode.outputVolume = 0
+
         guard sourceFormat.sampleRate > 0, sourceFormat.channelCount > 0 else {
-            log.emit("error", ["message": "no microphone input format"])
-            exit(2)
+            engine.stop()
+            stateLock.withLock { isTransitioning = false }
+            log.emit("warning", ["message": "voice processing yielded invalid input format; falling back to direct input"])
+            startDirectInputQueue(device: device, defaultInputID: defaultInputID)
+            return
         }
+
         guard let monoSource = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: sourceFormat.sampleRate,
@@ -187,52 +354,332 @@ final class MicHost: @unchecked Sendable {
             interleaved: false
         ), let target = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
-            sampleRate: targetSampleRate,
+            sampleRate: options.targetSampleRate,
             channels: 1,
             interleaved: true
         ), let converter = AVAudioConverter(from: monoSource, to: target) else {
-            log.emit("error", ["message": "cannot build converter"])
-            exit(2)
+            engine.stop()
+            stateLock.withLock { isTransitioning = false }
+            log.emit("warning", ["message": "cannot build voice processing converter; falling back to direct input"])
+            startDirectInputQueue(device: device, defaultInputID: defaultInputID)
+            return
         }
-        self.converter = converter
-        self.targetFormat = target
-        self.sourceSampleRate = sourceFormat.sampleRate
+
+        let installed: Bool = stateLock.withLock {
+            if stopped {
+                isTransitioning = false
+                return false
+            }
+            self.converter = converter
+            self.targetFormat = target
+            self.sourceSampleRate = sourceFormat.sampleRate
+            self.voiceProcessingActive = true
+            self.silentFrames = 0
+            return true
+        }
+        if !installed {
+            engine.stop()
+            return
+        }
 
         input.installTap(onBus: 0, bufferSize: 2048, format: sourceFormat) { [self] buffer, _ in
-            self.handle(buffer)
+            self.handleEngineBuffer(buffer)
         }
 
         do {
             try engine.start()
         } catch {
-            if voiceProcessing {
-                // The voice-processing graph can refuse to initialize on some
-                // devices; a plain microphone is better than no microphone.
-                log.emit("warning", ["message": "voice processing engine failed (\(error.localizedDescription)); retrying without it"])
-                input.removeTap(onBus: 0)
-                engine.stop()
-                // A fresh engine: the failed voice-processing graph leaves the
-                // old input unit in a state that refuses further configuration.
-                engine = AVAudioEngine()
-                voiceProcessing = false
-                restartedWithoutVoiceProcessing = true
-                start()
-                return
+            input.removeTap(onBus: 0)
+            engine.stop()
+            stateLock.withLock {
+                self.converter = nil
+                self.targetFormat = nil
+                self.voiceProcessingActive = false
+                self.isTransitioning = false
             }
-            log.emit("error", ["message": "engine start failed: \(error.localizedDescription)"])
-            exit(2)
+            log.emit("warning", ["message": "voice processing engine failed (\(error.localizedDescription)); falling back to direct input"])
+            startDirectInputQueue(device: device, defaultInputID: defaultInputID)
+            return
         }
-        log.emit("ready", [
-            "device": chosenName,
-            "voiceProcessing": voiceProcessing,
-            "sampleRate": targetSampleRate,
-            "sourceSampleRate": sourceFormat.sampleRate,
-            "sourceChannels": Int(sourceFormat.channelCount),
-        ])
+
+        let published: Bool = stateLock.withLock {
+            isTransitioning = false
+            if stopped { return false }
+            self.engine = engine
+            return true
+        }
+        if !published {
+            input.removeTap(onBus: 0)
+            engine.stop()
+            return
+        }
+
+        emitReadyOnce(
+            device: device.name,
+            voiceProcessing: true,
+            backend: "av_audio_engine",
+            sourceSampleRate: sourceFormat.sampleRate,
+            sourceChannels: Int(sourceFormat.channelCount)
+        )
     }
 
-    private func handle(_ buffer: AVAudioPCMBuffer) {
-        guard let converter, let targetFormat else { return }
+    // MARK: - Direct input-only AudioQueue path
+
+    private func startDirectInputQueue(
+        device: AudioDeviceInfo,
+        defaultInputID: AudioDeviceID?
+    ) {
+        let canBegin: Bool = stateLock.withLock {
+            if stopped { return false }
+            isTransitioning = true
+            observedQueueRunning = false
+            return true
+        }
+        if !canBegin { return }
+
+        log.emit("starting", [
+            "backend": "audio_queue",
+            "voiceProcessing": false,
+        ])
+
+        var format = AudioStreamBasicDescription(
+            mSampleRate: options.targetSampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(MemoryLayout<Int16>.size),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(MemoryLayout<Int16>.size),
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+
+        var createdQueue: AudioQueueRef?
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let createStatus = AudioQueueNewInput(
+            &format,
+            Self.audioQueueInputCallback,
+            selfPtr,
+            nil,
+            nil,
+            0,
+            &createdQueue
+        )
+        guard createStatus == noErr, let queue = createdQueue else {
+            stateLock.withLock { isTransitioning = false }
+            failAndExit(exitAudioFailure, message: "could not create input audio queue: \(createStatus)")
+        }
+
+        if shouldBindInputQueueDevice(
+            requestedUID: options.requestedDevice,
+            selected: device,
+            defaultInputID: defaultInputID
+        ) {
+            guard !device.uid.isEmpty else {
+                AudioQueueDispose(queue, true)
+                stateLock.withLock { isTransitioning = false }
+                failAndExit(exitAudioFailure, message: "selected input device has no UID: \(device.name)")
+            }
+            var uidCF: CFString = device.uid as CFString
+            let bindStatus = withUnsafePointer(to: &uidCF) { ptr in
+                AudioQueueSetProperty(
+                    queue,
+                    kAudioQueueProperty_CurrentDevice,
+                    ptr,
+                    UInt32(MemoryLayout<CFString>.size)
+                )
+            }
+            if bindStatus != noErr {
+                AudioQueueDispose(queue, true)
+                stateLock.withLock { isTransitioning = false }
+                failAndExit(exitAudioFailure, message: "could not select input device \(device.name): \(bindStatus)")
+            }
+        }
+
+        let bufferBytes = computeAudioQueueBufferBytes(sampleRate: options.targetSampleRate)
+        for _ in 0..<Self.audioQueueBufferCount {
+            var buffer: AudioQueueBufferRef?
+            var status = AudioQueueAllocateBuffer(queue, bufferBytes, &buffer)
+            if status == noErr, let buffer {
+                status = AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
+            }
+            if status != noErr {
+                AudioQueueDispose(queue, true)
+                stateLock.withLock { isTransitioning = false }
+                failAndExit(exitAudioFailure, message: "could not allocate input buffers for \(device.name): \(status)")
+            }
+        }
+
+        let hwRate = deviceNominalSampleRate(device.id)
+        let readyInfo = (
+            device: device.name,
+            sourceSampleRate: hwRate > 0 ? hwRate : options.targetSampleRate,
+            sourceChannels: Int(device.inputChannels)
+        )
+
+        let canStart: Bool = stateLock.withLock {
+            if stopped {
+                isTransitioning = false
+                return false
+            }
+            self.pendingAudioQueue = queue
+            self.pendingReadyInfo = readyInfo
+            return true
+        }
+        guard canStart else {
+            AudioQueueDispose(queue, true)
+            return
+        }
+
+        let listenStatus = AudioQueueAddPropertyListener(
+            queue,
+            kAudioQueueProperty_IsRunning,
+            Self.audioQueueRunningListener,
+            selfPtr
+        )
+        if listenStatus != noErr {
+            stateLock.withLock {
+                if self.pendingAudioQueue == queue { self.pendingAudioQueue = nil }
+                self.isTransitioning = false
+            }
+            AudioQueueDispose(queue, true)
+            failAndExit(exitAudioFailure, message: "could not observe input queue state for \(device.name): \(listenStatus)")
+        }
+
+        let startStatus = AudioQueueStart(queue, nil)
+        if startStatus != noErr {
+            stateLock.withLock {
+                if self.pendingAudioQueue == queue { self.pendingAudioQueue = nil }
+                self.isTransitioning = false
+            }
+            AudioQueueRemovePropertyListener(queue, kAudioQueueProperty_IsRunning, Self.audioQueueRunningListener, selfPtr)
+            AudioQueueStop(queue, true)
+            AudioQueueDispose(queue, true)
+            failAndExit(exitAudioFailure, message: "input audio queue start failed for \(device.name): \(startStatus)")
+        }
+
+        // Check IsRunning while isTransitioning is still true so stopAndExit
+        // cannot dispose `queue` concurrently. `ready` is deferred until the
+        // first non-empty PCM buffer arrives so a stalled queue never cancels
+        // Main's ready timeout.
+        var runningNow: UInt32 = 0
+        var runningSize = UInt32(MemoryLayout<UInt32>.size)
+        let alreadyRunning =
+            AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &runningNow, &runningSize) == noErr
+            && runningNow != 0
+
+        let published: Bool = stateLock.withLock {
+            self.pendingAudioQueue = nil
+            if stopped { return false }
+            self.audioQueue = queue
+            self.voiceProcessingActive = false
+            if alreadyRunning {
+                self.observedQueueRunning = true
+            }
+            self.isTransitioning = false
+            return true
+        }
+        if !published {
+            AudioQueueRemovePropertyListener(queue, kAudioQueueProperty_IsRunning, Self.audioQueueRunningListener, selfPtr)
+            AudioQueueStop(queue, true)
+            AudioQueueDispose(queue, true)
+            stateLock.withLock { isTransitioning = false }
+            return
+        }
+    }
+
+    private func handleQueueBuffer(queue: AudioQueueRef, buffer: AudioQueueBufferRef) {
+        let byteCount = Int(buffer.pointee.mAudioDataByteSize)
+
+        let decision: (
+            shouldForward: Bool,
+            readyInfo: (device: String, sourceSampleRate: Double, sourceChannels: Int)?
+        )? = stateLock.withLock {
+            if stopped { return nil }
+            guard audioQueue == queue || pendingAudioQueue == queue else { return nil }
+            if byteCount > 0 {
+                observedQueueRunning = true
+            }
+            let readyInfo = (byteCount > 0 && !readyEmitted) ? pendingReadyInfo : nil
+            return (byteCount > 0, readyInfo)
+        }
+        guard let decision else { return }
+
+        if let info = decision.readyInfo {
+            emitReadyOnce(
+                device: info.device,
+                voiceProcessing: false,
+                backend: "audio_queue",
+                sourceSampleRate: info.sourceSampleRate,
+                sourceChannels: info.sourceChannels
+            )
+        }
+
+        if decision.shouldForward {
+            let data = Data(bytes: buffer.pointee.mAudioData, count: byteCount)
+            enqueueStdoutWrite(data)
+        }
+
+        let stillActive: Bool = stateLock.withLock {
+            !stopped && (audioQueue == queue || pendingAudioQueue == queue)
+        }
+        if stillActive {
+            let enqueueStatus = AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
+            if enqueueStatus != noErr {
+                let code: Int32? = stateLock.withLock {
+                    guard !stopped, audioQueue == queue || pendingAudioQueue == queue else {
+                        return nil
+                    }
+                    return readyEmitted ? exitAudioQueueStopped : exitAudioFailure
+                }
+                if let code {
+                    DispatchQueue.main.async { [self] in
+                        self.failAndExit(code, message: "audio_queue_enqueue_failed: \(enqueueStatus)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleQueueRunningChangedOnMain() {
+        let queue: AudioQueueRef? = stateLock.withLock {
+            guard !stopped, let active = audioQueue else { return nil }
+            isTransitioning = true
+            return active
+        }
+        guard let queue else { return }
+
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let ok = AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &running, &size) == noErr
+
+        let action: QueueStopAction = stateLock.withLock {
+            isTransitioning = false
+            guard !stopped, audioQueue == queue, ok else { return .ignore }
+            if running != 0 {
+                observedQueueRunning = true
+                return .ignore
+            }
+            return classifyAudioQueueStopped(
+                observedRunning: observedQueueRunning,
+                readyEmitted: readyEmitted
+            )
+        }
+
+        if case let .exitFailure(code) = action {
+            failAndExit(code, message: "audio_queue_stopped")
+        }
+    }
+
+    // MARK: - AVAudioEngine buffer processing
+
+    private func handleEngineBuffer(_ buffer: AVAudioPCMBuffer) {
+        let snapshot: (AVAudioConverter, AVAudioFormat, Double)? = stateLock.withLock {
+            guard !stopped, !triggeredSilenceExit, let converter, let targetFormat else { return nil }
+            return (converter, targetFormat, sourceSampleRate)
+        }
+        guard let (converter, targetFormat, sourceRate) = snapshot else { return }
+
         guard let monoFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: buffer.format.sampleRate,
@@ -240,6 +687,7 @@ final class MicHost: @unchecked Sendable {
             interleaved: false
         ), let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength),
         let source = buffer.floatChannelData, let dest = mono.floatChannelData else { return }
+
         let frames = Int(buffer.frameLength)
         mono.frameLength = buffer.frameLength
         let channels = Int(buffer.format.channelCount)
@@ -256,9 +704,11 @@ final class MicHost: @unchecked Sendable {
         }
         var peak: Float = 0
         for i in 0..<frames { peak = max(peak, abs(dest[0][i])) }
-        trackSilence(peak: peak, frames: frames)
+        if trackSilence(peak: peak, frames: frames, sourceRate: sourceRate) {
+            return
+        }
 
-        let ratio = targetFormat.sampleRate / max(sourceSampleRate, 1)
+        let ratio = targetFormat.sampleRate / max(sourceRate, 1)
         let capacity = AVAudioFrameCount(Double(frames) * ratio) + 32
         guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
         var consumed = false
@@ -276,102 +726,175 @@ final class MicHost: @unchecked Sendable {
         let outFrames = Int(output.frameLength)
         guard outFrames > 0, let channel = output.int16ChannelData?[0] else { return }
         let data = Data(bytes: channel, count: outFrames * MemoryLayout<Int16>.size)
-        writeQueue.async { [self] in
-            if self.stopped { return }
-            self.stdout.write(data)
-        }
+        enqueueStdoutWrite(data)
     }
 
     /// Voice processing sometimes yields pure silence; after ~2 s of it,
-    /// rebuild the engine without voice processing rather than record nothing.
-    private func trackSilence(peak: Float, frames: Int) {
-        guard voiceProcessing, !restartedWithoutVoiceProcessing else { return }
-        if peak > 0 {
-            silentFrames = 0
-            return
-        }
-        silentFrames += frames
-        if Double(silentFrames) >= sourceSampleRate * 2 {
-            restartedWithoutVoiceProcessing = true
-            DispatchQueue.main.async { [self] in
-                self.log.emit("warning", ["message": "voice processing produced silence; restarting without it"])
-                self.engine.inputNode.removeTap(onBus: 0)
-                self.engine.stop()
-                self.engine = AVAudioEngine()
-                self.voiceProcessing = false
-                self.silentFrames = 0
-                self.start()
+    /// exit with code 4 so Main cleanly respawns with `--no-voice-processing`
+    /// and aligns tracks across the process boundary.
+    private func trackSilence(peak: Float, frames: Int, sourceRate: Double) -> Bool {
+        let shouldExit: Bool = stateLock.withLock {
+            guard !stopped, voiceProcessingActive, !triggeredSilenceExit else { return false }
+            if peak > 0 {
+                silentFrames = 0
+                return false
             }
+            silentFrames += frames
+            if Double(silentFrames) >= sourceRate * 2 {
+                triggeredSilenceExit = true
+                return true
+            }
+            return false
+        }
+        guard shouldExit else { return false }
+        DispatchQueue.main.async { [self] in
+            self.failAndExit(exitVoiceProcessingSilent, message: "voice_processing_silent")
+        }
+        return true
+    }
+
+    // MARK: - Helpers & teardown
+
+    private func emitReadyOnce(
+        device: String,
+        voiceProcessing: Bool,
+        backend: String,
+        sourceSampleRate: Double,
+        sourceChannels: Int
+    ) {
+        let shouldEmit: Bool = stateLock.withLock {
+            if readyEmitted || stopped { return false }
+            readyEmitted = true
+            return true
+        }
+        guard shouldEmit else { return }
+        log.emit("ready", [
+            "device": device,
+            "voiceProcessing": voiceProcessing,
+            "backend": backend,
+            "sampleRate": options.targetSampleRate,
+            "sourceSampleRate": sourceSampleRate,
+            "sourceChannels": sourceChannels,
+        ])
+    }
+
+    private func enqueueStdoutWrite(_ data: Data) {
+        writeQueue.async { [self] in
+            if self.writesClosed { return }
+            try? self.stdout.write(contentsOf: data)
         }
     }
 
-    func stopAndExit(_ code: Int32) -> Never {
-        writeQueue.sync {
-            if !stopped {
-                stopped = true
-                engine.inputNode.removeTap(onBus: 0)
-                engine.stop()
-            }
-        }
-        exit(code)
+    private func failAndExit(_ code: Int32, message: String) -> Never {
+        stopAndExit(code, errorMessage: message)
     }
-}
 
-func parseSampleRate() -> Double {
-    let args = CommandLine.arguments
-    if let index = args.firstIndex(of: "--sample-rate"), index + 1 < args.count,
-       let value = Double(args[index + 1]), value >= 8_000, value <= 192_000 {
-        return value
+    func stopAndExit(_ code: Int32, errorMessage: String? = nil) -> Never {
+        enum StopAction {
+            case alreadyStopping
+            case exitImmediately
+            case teardown(AVAudioEngine?, AudioQueueRef?)
+        }
+
+        let action: StopAction = stateLock.withLock {
+            if stopped { return .alreadyStopping }
+            stopped = true
+            if isTransitioning {
+                return .exitImmediately
+            }
+            let eng = engine
+            let q = audioQueue
+            engine = nil
+            audioQueue = nil
+            pendingAudioQueue = nil
+            converter = nil
+            targetFormat = nil
+            voiceProcessingActive = false
+            return .teardown(eng, q)
+        }
+
+        switch action {
+        case .alreadyStopping:
+            while true { sleep(1) }
+        case .exitImmediately:
+            if let errorMessage {
+                log.emit("error", ["message": errorMessage])
+            }
+            _exit(code)
+        case let .teardown(eng, q):
+            if let eng {
+                eng.inputNode.removeTap(onBus: 0)
+                eng.stop()
+            }
+            if let q {
+                let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+                AudioQueueRemovePropertyListener(q, kAudioQueueProperty_IsRunning, Self.audioQueueRunningListener, selfPtr)
+                AudioQueueStop(q, true)
+                AudioQueueDispose(q, true)
+            }
+            // Drain all already-queued PCM writes before emitting the terminal
+            // error event and closing the pipes on exit.
+            writeQueue.sync {
+                writesClosed = true
+            }
+            if let errorMessage {
+                log.emit("error", ["message": errorMessage])
+            }
+            exit(code)
+        }
     }
-    return 48_000
 }
 
 let log = EventLog()
 let arguments = CommandLine.arguments
 // Main supplies both private file paths. This mode never starts microphone capture.
 if arguments.contains("--encode-recording") {
-    guard arguments.count == 4, arguments[1] == "--encode-recording" else { exit(2) }
+    guard arguments.count == 4, arguments[1] == "--encode-recording" else { exit(exitAudioFailure) }
     do {
         try autoreleasepool {
-            try encodeRecording(input: URL(fileURLWithPath: arguments[2]),
-                                output: URL(fileURLWithPath: arguments[3]))
+            try encodeRecording(
+                input: URL(fileURLWithPath: arguments[2]),
+                output: URL(fileURLWithPath: arguments[3])
+            )
         }
         exit(0)
     } catch {
         log.emit("error", ["message": "Recording compression failed: \(error.localizedDescription)"])
-        exit(2)
+        exit(exitAudioFailure)
     }
 }
 if let index = arguments.firstIndex(of: "--app-icon"), index + 1 < arguments.count {
-    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: arguments[index + 1]) else { exit(2) }
+    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: arguments[index + 1]) else {
+        exit(exitAudioFailure)
+    }
     let image = NSWorkspace.shared.icon(forFile: url.path)
-    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64,
+    guard let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64,
         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-        let context = NSGraphicsContext(bitmapImageRep: bitmap) else { exit(2) }
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else { exit(exitAudioFailure) }
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = context
     image.draw(in: NSRect(x: 0, y: 0, width: 64, height: 64))
     NSGraphicsContext.restoreGraphicsState()
-    guard let data = bitmap.representation(using: .png, properties: [:]) else { exit(2) }
-    FileHandle.standardOutput.write(data)
+    guard let data = bitmap.representation(using: .png, properties: [:]) else { exit(exitAudioFailure) }
+    try? FileHandle.standardOutput.write(contentsOf: data)
     exit(0)
 }
 if arguments.contains("--list-devices") {
-    var defaultID: AudioDeviceID = 0
-    _ = audioProperty(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, &defaultID)
+    let defaultID = defaultInputDeviceID() ?? 0
     let devices = listInputDevices().filter { !$0.uid.isEmpty }.prefix(128).map { device -> [String: Any] in
         ["id": device.uid, "label": device.name, "isDefault": device.id == defaultID]
     }
     if let data = try? JSONSerialization.data(withJSONObject: ["devices": devices]) {
-        FileHandle.standardOutput.write(data)
+        try? FileHandle.standardOutput.write(contentsOf: data)
         exit(0)
     }
-    exit(2)
+    exit(exitAudioFailure)
 }
-let deviceIndex = arguments.firstIndex(of: "--device")
-let requestedDevice = deviceIndex.flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil } ?? "default"
-let host = MicHost(targetSampleRate: parseSampleRate(), device: requestedDevice, log: log)
+
+let options = CaptureOptions.parse(arguments)
+let host = MicHost(options: options, log: log)
 
 // Stop on stdin EOF: Main closes our stdin to end the capture.
 FileHandle.standardInput.readabilityHandler = { handle in
@@ -381,7 +904,10 @@ FileHandle.standardInput.readabilityHandler = { handle in
 }
 signal(SIGTERM, SIG_IGN)
 signal(SIGPIPE, SIG_IGN)
-let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+let termSource = DispatchSource.makeSignalSource(
+    signal: SIGTERM,
+    queue: DispatchQueue.global(qos: .userInitiated)
+)
 termSource.setEventHandler { host.stopAndExit(0) }
 termSource.resume()
 
@@ -395,13 +921,13 @@ case .notDetermined:
                 host.start()
             } else {
                 log.emit("error", ["message": "microphone_denied"])
-                exit(3)
+                exit(exitMicrophoneDenied)
             }
         }
     }
 default:
     log.emit("error", ["message": "microphone_denied"])
-    exit(3)
+    exit(exitMicrophoneDenied)
 }
 
 dispatchMain()

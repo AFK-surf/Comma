@@ -153,8 +153,26 @@ defmodule SalixAgent.AgentModel do
   without such a map, stay as they are.
   """
   @spec with_handover(term(), map()) :: term()
-  def with_handover(llm, %{"handover" => %{} = settings}) when is_map(llm),
-    do: Map.put(llm, "handover", settings)
+  def with_handover(llm, rec) when is_map(llm) and is_map(rec) do
+    llm =
+      case rec do
+        %{"handover" => %{} = settings} -> Map.put(llm, "handover", settings)
+        _ -> llm
+      end
+
+    if rec["role"] == "worker" and
+         not Map.has_key?(llm, "prompt_cache_ttl") and
+         not Map.has_key?(llm, :prompt_cache_ttl) do
+      key =
+        if map_size(llm) > 0 and Enum.all?(Map.keys(llm), &is_atom/1),
+          do: :prompt_cache_ttl,
+          else: "prompt_cache_ttl"
+
+      Map.put(llm, key, "5m")
+    else
+      llm
+    end
+  end
 
   def with_handover(llm, _rec), do: llm
 

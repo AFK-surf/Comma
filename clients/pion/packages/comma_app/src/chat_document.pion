@@ -301,6 +301,8 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
       let e = doc_editing_open(eid, draft.unwrap_or(text), "", edited=fn(md : String) {
         m.act(comma_app_state::AppAction::DocEdit(if md == file_md { comma_app_state::DocEditAct::DocDiscard(key) } else { comma_app_state::DocEditAct::DocSave(key, md) }))
       })
+      e.passage = Some(PassageTarget::{ m, thread, media: id, file: cf, asking: signals::signal(None), version: -1, offsets: Map::new() })
+      let _ = page.on_leaving(fn() { e.passage = None })
       document_editor_node(page, layer, e)
     })
   }, label=name, by_hand=true)

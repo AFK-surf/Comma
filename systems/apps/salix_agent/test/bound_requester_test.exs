@@ -99,7 +99,13 @@ defmodule SalixAgent.BoundRequesterTest do
     b = put_in(a, ["provider_context", "chat_id"], "group:B")
 
     bind = fn replies ->
-      SalixAgent.SessionToolExecution.bind_requester(%{trusted_origins: replies}, ["src_a"], a)
+      acting = SalixAgent.ToolCallProvenance.act_for(%{}, a, "src_a").acting
+
+      SalixAgent.SessionToolExecution.bind_requester(
+        %{trusted_origins: replies},
+        ["src_a"],
+        acting
+      )
     end
 
     assert %{acting: {_kind, ^a, "src_a"}, reply_origin: ^b} = bind.([b])

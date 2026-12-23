@@ -259,6 +259,7 @@ pub struct ScreenAsks {
 /// whether it may be driven at all, and a device's name as its station listed it for the view (None: not listed, or
 /// not yet). It is driven only as its card asks, and only while the card fills the route.
 pub struct ScreenLook {
+  showing : () -> Option[ScreenTarget]
   now : () -> ScreenNow
   ratio : () -> Double
   control : () -> Bool
@@ -272,11 +273,35 @@ pub struct ScreenLook {
 }
 
 ///|
+/// The last app target the station actually reported (useScreenStreamShows).
+#derive(Eq)
+pub struct ScreenTarget {
+  pub apps : Array[String]
+  pub windows : Int
+}
+
+pub fn ScreenTarget::locked(self : ScreenTarget) -> Bool {
+  self.apps.contains("loginwindow")
+}
+
+pub fn ScreenTarget::allows_control(self : ScreenTarget, takeover : Bool) -> Bool {
+  !self.locked() && (self.windows > 0 || takeover)
+}
+
+fn screen_notice(showing : Option[ScreenTarget], title : () -> String) -> String {
+  match showing {
+    Some(target) if target.locked() => msg("remote_screen_locked")
+    Some(target) if target.windows == 0 => msg("remote_screen_no_window", args=[("app", title())])
+    _ => ""
+  }
+}
+
 /// What a screen's station said of it: whether an agent's lease on it lasts (None: not said, a station from before),
 /// whether it is a person's phone (`ListedScreen.phone`), and whether this view may drive it (a device only as the
 /// instance its station listed).
 #derive(Eq)
 pub struct ScreenFacts {
+  pub showing : Option[ScreenTarget]
   pub agent : Option[Bool]
   pub phone : Bool
   pub choices : Array[comma_app_state::ScreenChoice]
@@ -287,7 +312,7 @@ pub struct ScreenFacts {
 ///|
 /// Nothing said: no lease known, no phone, and it may be driven.
 pub fn screen_facts_none() -> ScreenFacts {
-  ScreenFacts::{ agent: None, phone: false, can_control: true, choices: [], pose: "" }
+  ScreenFacts::{ showing: None, agent: None, phone: false, can_control: true, choices: [], pose: "" }
 }
 
 let screen_port : signals::Ref[Option[ScreenPort]] = signals::ref_new(None)
@@ -539,6 +564,7 @@ fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab, 
           })
           None => ()
         }
+        if s.task == "" { screen_logs(col, f, s, port, free) }
         let pad = fn() { if simulated() { screen_choice_room } else { 0.0 } }
         let hold_png = fn(png : Bytes) {
           match screen_hold_png(png) {
@@ -638,7 +664,22 @@ let screen_bar_button : Double = comma_tokens::space_3xl + comma_tokens::space_x
 fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mounted : Bool, now : () -> ScreenNow, simulated : () -> Bool, facts : () -> ScreenFacts, held : ScreenHolding, out? : (String, () -> String, () -> Unit), windowed~ : Bool = false) -> Unit {
   let port = fn() -> Option[ScreenPort] { if mounted { screen_port.v } else { None } }
   let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+  let title = fn() -> String {
+    if s.screen == "app" {
+      if s.apps.length() == 0 {
+        match facts().showing {
+          Some(target) if !target.locked() && target.apps.length() > 0 => return target.apps.join(", ")
+          _ => ()
+        }
+      }
+      return screen_title(s)
+    }
+    match screen_choice_for(facts(), s.screen) { Some(row) if row.title != "" => screen_choice_name(row); _ => screen_title(s) }
+  }
+  let notice = fn() { screen_notice(facts().showing, title) }
   let line = fn() -> String {
+    let text = notice()
+    if text != "" { return text }
     let refused = match port() { Some(pt) => (pt.refused)(s.device); None => "" }
     if refused != "" {
       return screen_control_refusal(refused)
@@ -651,12 +692,12 @@ fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mou
   }
   let _ = h.box(fn(t : view::View) -> Unit {
     let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-    let _ = words_node(t, fn() { match screen_choice_for(facts(), s.screen) { Some(row) if row.title != "" => screen_choice_name(row); _ => screen_title(s) } }, role_of(comma_tokens::type_small.size, comma_tokens::type_mini.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = words_node(t, title, role_of(comma_tokens::type_small.size, comma_tokens::type_mini.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
     let subtitle = words_node(t, line, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
     comma_ui::tooltip_node(f.layer, subtitle, fn() {
       let text = line()
       match port() {
-        Some(pt) if now() == ScreenNow::ScreenLive && (pt.refused)(s.device) == "" =>
+        Some(pt) if notice() == "" && now() == ScreenNow::ScreenLive && (pt.refused)(s.device) == "" =>
           match (pt.stats)(s.device) {
             Some(st) => { let via = screen_via(st.via); if via == "" { text } else { text + " · " + via } }
             None => text
@@ -677,7 +718,7 @@ fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mou
     _ => ()
   }
   match port() {
-    Some(pt) => screen_tools(h, f, s, pt, fn() { now() == ScreenNow::ScreenLive }, held, out?=out, windowed~)
+    Some(pt) => screen_tools(h, f, s, pt, fn() { now() == ScreenNow::ScreenLive || (now() == ScreenNow::ScreenConnecting && (pt.picture)(s.device).is_some()) }, held, out?=out, windowed~)
     // (no stream here: still Move back, so a window never holds a screen it cannot give back)
     None =>
     match out {

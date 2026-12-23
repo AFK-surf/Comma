@@ -439,4 +439,136 @@ defmodule Comma.ChatSuggestionsTest do
                )
     end
   end
+
+  describe "LLM cache stickiness and prompt_caching" do
+    defmodule RecordingLLM do
+      @moduledoc false
+      def complete(_messages, _tools, opts) do
+        Agent.update(:chat_suggestions_cache_recorder, &[opts | &1])
+
+        {:final,
+         Jason.encode!(%{
+           "suggestions" => [%{"label" => "Check CI", "prompt" => "Check CI"}]
+         })}
+      end
+    end
+
+    defmodule MapMediaResolver do
+      @moduledoc false
+      def resolve(_agent_id) do
+        {:ok,
+         %{
+           "analyze_config" => %{
+             "provider" => "openai",
+             "endpoint" => "https://api.openai.com/v1",
+             "model" => "gpt-5.4",
+             "prompt_caching" => true
+           }
+         }}
+      end
+    end
+
+    defmodule NilMediaResolver do
+      @moduledoc false
+      def resolve(_agent_id), do: {:ok, nil}
+    end
+
+    defmodule KeywordLlmResolver do
+      @moduledoc false
+      def resolve(_agent_id) do
+        {:ok, [provider: "openai", model: "gpt-5.4", prompt_caching: true]}
+      end
+    end
+
+    setup do
+      start_supervised!(%{
+        id: :chat_suggestions_cache_recorder,
+        start: {Agent, :start_link, [fn -> [] end, [name: :chat_suggestions_cache_recorder]]}
+      })
+
+      prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+      prev_media = SystemsRuntime.get_env(:salix_agent, :media_resolver)
+      prev_resolver = SystemsRuntime.get_env(:salix_agent, :llm_resolver)
+
+      SystemsRuntime.put_env(:salix_agent, :llm, RecordingLLM)
+
+      on_exit(fn ->
+        for {key, prev} <- [
+              {:llm, prev_llm},
+              {:media_resolver, prev_media},
+              {:llm_resolver, prev_resolver}
+            ] do
+          if is_nil(prev),
+            do: SystemsRuntime.delete_env(:salix_agent, key),
+            else: SystemsRuntime.put_env(:salix_agent, key, prev)
+        end
+      end)
+
+      :ok
+    end
+
+    test "sets stable prompt_cache_key and disables prompt_caching for map opts while preserving metering" do
+      SystemsRuntime.put_env(:salix_agent, :media_resolver, MapMediaResolver)
+
+      tenant_id = Ids.new_tenant_id()
+      agent_id = tenant_id |> Ids.new_group_id() |> Ids.new_agent_id()
+      billing = %{"surface" => "comma", "billing_account_id" => "acct_cs_1"}
+
+      source = %{
+        agent_id: agent_id,
+        billing_context: billing,
+        messages: [
+          %{"role" => "user", "content" => "How is the PR?"},
+          %{"role" => "assistant", "content" => "CI is running."}
+        ]
+      }
+
+      assert [%{"label" => "Check CI", "prompt" => "Check CI"}] =
+               ChatSuggestions.generate_from_source(source, locale: "en")
+
+      assert [opts] = Agent.get(:chat_suggestions_cache_recorder, &Enum.reverse/1)
+      assert is_map(opts)
+      assert opts["prompt_caching"] == false
+      refute Map.has_key?(opts, :prompt_caching)
+
+      assert opts["prompt_cache_key"] ==
+               SalixAgent.LLM.prompt_cache_key("comma:chat_suggestions:" <> agent_id)
+
+      assert opts["entrypoint"] == "chat_suggestions"
+      assert opts["actor_type"] == "system"
+      assert opts["billing_context"] == billing
+    end
+
+    test "sets stable prompt_cache_key and disables prompt_caching for keyword opts while preserving metering" do
+      SystemsRuntime.put_env(:salix_agent, :media_resolver, NilMediaResolver)
+      SystemsRuntime.put_env(:salix_agent, :llm_resolver, KeywordLlmResolver)
+
+      tenant_id = Ids.new_tenant_id()
+      agent_id = tenant_id |> Ids.new_group_id() |> Ids.new_agent_id()
+      billing = %{"surface" => "comma", "billing_account_id" => "acct_cs_2"}
+
+      source = %{
+        agent_id: agent_id,
+        billing_context: billing,
+        messages: [
+          %{"role" => "user", "content" => "How is the PR?"},
+          %{"role" => "assistant", "content" => "CI is running."}
+        ]
+      }
+
+      assert [%{"label" => "Check CI", "prompt" => "Check CI"}] =
+               ChatSuggestions.generate_from_source(source, locale: "en")
+
+      assert [opts] = Agent.get(:chat_suggestions_cache_recorder, &Enum.reverse/1)
+      assert Keyword.keyword?(opts)
+      assert opts[:prompt_caching] == false
+
+      assert opts[:prompt_cache_key] ==
+               SalixAgent.LLM.prompt_cache_key("comma:chat_suggestions:" <> agent_id)
+
+      assert opts[:entrypoint] == "chat_suggestions"
+      assert opts[:actor_type] == "system"
+      assert opts[:billing_context] == billing
+    end
+  end
 end

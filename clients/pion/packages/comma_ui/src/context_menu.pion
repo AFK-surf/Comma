@@ -84,8 +84,12 @@ pub fn context_menu_on(anchor : view::View, cm : ContextMenu) -> view::View {
 }
 
 // (a row of a context menu, as the menu's: its gutter `px-sm`, the row's look)
-fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : Array[ContextEntry], close : () -> Unit, row_height~ : Double = tw(7.0), first~ : signals::Ref[Option[view::View]] = signals::ref_new(None), subs~ : Array[signals::Signal[Bool]] = [], words~ : () -> Double = fn() { 1.0 }) -> Unit {
-  let siblings : Array[signals::Signal[Bool]] = []
+fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : Array[ContextEntry], close : () -> Unit, row_height~ : Double = tw(7.0), first~ : signals::Ref[Option[view::View]] = signals::ref_new(None), subs~ : Array[SubmenuGroup] = [], words~ : () -> Double = fn() { 1.0 }, parent? : SubmenuEntry) -> Unit {
+  let mut opens = false
+  for e in entries {
+    if e is ContextEntry::Sub(_, _, _, _) { opens = true }
+  }
+  let level = if opens { Some(SubmenuGroup::new(m, subs, parent?=parent)) } else { None }
   for e in entries {
     match e {
       ContextEntry::Row(item) => {
@@ -99,7 +103,7 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
               (item.press)()
               close()
             }
-          }, fn(r : view::View, it : headless::MenuItem) -> Unit { menu_row_look(r, it, item, row_height~) }, disabled=fn() { item.disabled })
+          }, fn(r : view::View, it : headless::MenuItem) -> Unit { menu_row_look(r, it, item, row_height~, group?=level) }, disabled=fn() { item.disabled })
           if first.v is None && !item.disabled {
             first.v = Some(row)
           }
@@ -109,28 +113,24 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
         if divided {
           let _ = divider_node(m, inset=comma_tokens::space_xs)
         }
-        let sub_open : signals::Signal[Bool] = signals::signal(false)
-        subs.push(sub_open)
-        siblings.push(sub_open)
-        let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { set_submenu_open(siblings, sub_open, v) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+        guard level is Some(lv) else { continue }
+        let entry = lv.entry()
         let _ = m.box(fn(g : view::View) -> Unit {
           let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
-          let trigger = menu.sub_trigger(g, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "", note: "", section: "", children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key: "", heading: false, section_dot: false, toggles: None }, chevron=true, open=fn() { sub_open.get() })
+          let trigger = menu.sub_trigger(g, entry.sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
+            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "", note: "", section: "", children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key: "", heading: false, section_dot: false, toggles: None }, chevron=true, group=lv, entry=entry)
           })
-          let h = layer.holder(trigger)
-          show_submenu(h, siblings, sub_open, fn(p : view::View) -> Unit {
-            let e = opening(p, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+          entry.panel(layer, trigger, fn(p : view::View, e : Eased) -> Unit {
             // (a submenu's panel beside its row, its first row level with it: the panel's `py-sm` above it)
             let _ = p.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_sm, along_offset=-comma_tokens::space_xs)
             let _ = p.min_width(view::Live::Is(Some(tw(44.0)))).padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
-            panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { sub_open.get() })
-            let _ = sub.menu(p, fn(sv : view::View, sm : headless::Menu) -> Unit {
+            panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { entry.open() })
+            let _ = entry.sub.menu(p, fn(sv : view::View, sm : headless::Menu) -> Unit {
               let sub_rows : Array[ContextEntry] = []
               for r in rows {
                 sub_rows.push(ContextEntry::Row(r))
               }
-              context_rows(sv, sm, layer, sub_rows, close, subs~)
+              context_rows(sv, sm, layer, sub_rows, close, subs~, parent=entry)
             }, label=fn() { label })
           })
         })
@@ -159,12 +159,10 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
     signals::untracked(fn() {
       let h = layer.holder(anchor)
       // (its submenus close with it, however it closes)
-      let subs : Array[signals::Signal[Bool]] = []
+      let subs : Array[SubmenuGroup] = []
       h.reacts(fn() { cm.open.get() }, fn(o : Bool) {
         if !o {
-          for sb in subs {
-            sb.set(false)
-          }
+          close_submenus(subs)
         }
       }, at_start=false)
       escape_closes(h, fn() { cm.open.get() }, close)

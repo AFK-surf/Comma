@@ -26,6 +26,26 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
     end
   end
 
+  defmodule OwnerGroups do
+    @moduledoc false
+    def list(_tenant_id), do: []
+
+    def get(group_id, _tenant_id) do
+      case SystemsRuntime.get_env(:salix_agent, :triage_eval_test_owner) do
+        nil ->
+          {:error, :not_found}
+
+        account ->
+          {:ok, %{"group_id" => group_id, "billing_owner" => %{"billing_account_id" => account}}}
+      end
+    end
+  end
+
+  defmodule TenantBudgetLLM do
+    @moduledoc false
+    def resolve(_agent_id), do: {:ok, %{"credential_scope" => "tenant"}}
+  end
+
   defmodule Model do
     @moduledoc false
     def complete(messages, _tools) do
@@ -42,11 +62,14 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
 
   setup do
     previous =
-      for key <- [:event_archive_mod, :llm], do: {key, SystemsRuntime.get_env(:salix_agent, key)}
+      for key <- [:event_archive_mod, :llm, :group_context_mod, :triage_eval_test_owner],
+          do: {key, SystemsRuntime.get_env(:salix_agent, key)}
 
     SystemsRuntime.put_env(:salix_agent, :event_archive_mod, Recorder)
     SystemsRuntime.put_env(:salix_agent, :archive_test_pid, SystemsRuntime.Proc.self())
     SystemsRuntime.put_env(:salix_agent, :llm, Model)
+    SystemsRuntime.put_env(:salix_agent, :group_context_mod, OwnerGroups)
+    SystemsRuntime.put_env(:salix_agent, :triage_eval_test_owner, "ba-triage")
     SalixAgent.EventArchive.Accumulator.create_table()
 
     on_exit(fn ->
@@ -268,5 +291,39 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
     # Group triage's own call still takes the object out of surrounding text.
     assert answer.({:final, ~s(decision: {"kind":"silence"})}, %{"messages" => []}) ==
              {:ok, %{"kind" => "silence"}}
+  end
+
+  test "attributes platform calls to the group billing_owner, fails closed when missing, and allows tenant-funded routes" do
+    SystemsRuntime.put_env(:salix_agent, :llm, WakeModel)
+
+    identity =
+      SalixIM.GroupTriage.identity(%{
+        id: "ltb_billing",
+        tenant_id: SalixStore.Ids.tenant_id_from_agent!(@agent),
+        group_id: "grp",
+        connect_id: "con_lark",
+        router_agent_id: @agent
+      })
+
+    request = %{"mode" => "operator_wake", "messages" => [%{"text" => "谁能看下部署？"}]}
+
+    assert {:ok, %{"kind" => "wake"}} =
+             GroupTriageEvaluator.evaluate(request, identity, analyze_llm: DefaultBudgetLLM)
+
+    assert_received {:wake_call, _messages,
+                     %{"billing_context" => %{"billing_account_id" => "ba-triage"}}}
+
+    SystemsRuntime.delete_env(:salix_agent, :triage_eval_test_owner)
+
+    assert {:error, :billing_owner_missing} =
+             GroupTriageEvaluator.evaluate(request, identity, analyze_llm: DefaultBudgetLLM)
+
+    refute_received {:wake_call, _, _}
+
+    assert {:ok, %{"kind" => "wake"}} =
+             GroupTriageEvaluator.evaluate(request, identity, analyze_llm: TenantBudgetLLM)
+
+    assert_received {:wake_call, _messages, %{"billing_context" => billing_context}}
+    refute Map.has_key?(billing_context, "billing_account_id")
   end
 end

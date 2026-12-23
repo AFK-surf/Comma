@@ -1182,3 +1182,116 @@ test "Home marks an away draft on return and keeps New on its committed message"
   debug_assert(!shows(t, fresh), "reader answered")
   t.dispose()
 }
+
+fn check_reply_retry(synchronous : Bool) -> Unit {
+  let id = "t-replies"
+  let messages = cas_messages(70)
+  let m = ctc_task(id, messages)
+  rtg_older(m, id, false)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link("a-69", "u-old", "u-old")]))
+  let cmd = comma_app_state::MoreCmd::MessageContext(id, "u-old")
+  let fx : Array[comma_app_state::Effect] = []
+  let loading = fn() { ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:" + id, "loading:" + rtg_asked(fx, cmd).to_string() + ":u-old")) }
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    fx.push(e)
+    if synchronous && e == comma_app_state::Effect::More(cmd) { loading() }
+  })
+  let t = page(m)
+  t.run_for(600.0)
+  let label = fn(s : String) { msg("chat_reply_view", args=[("message", s)]) }
+  t.click(view::Role::Button, label=label(msg("chat_reply_load_earlier")))
+  if !synchronous { loading() }
+  t.run_for(100.0)
+  debug_assert(rtg_asked(fx, cmd) == 1 && t.query(view::Role::Button, label=label(msg("common_loading"))) is Some(_), "one read in flight")
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:" + id, "failed:1:u-old"))
+  t.run_for(100.0)
+  let failure = match m.ui.notice.get() { Some(n) if n.said == "chat_reply_load_failed" => n.serial; _ => -1 }
+  debug_assert(failure >= 0, "the failed read shows a notice")
+  t.click(view::Role::Button, label=label(msg("chat_reply_load_failed")))
+  debug_assert((match m.ui.notice.get() { Some(n) => n.serial == failure; None => false }), "retry does not repeat the previous failure")
+  debug_assert(rtg_asked(fx, cmd) == 2, "retry")
+  if !synchronous { loading() }
+  t.run_for(100.0)
+  let all = [ctc_said("u-old", -120L, "Earlier question")]
+  all.extend(messages)
+  m.act(comma_app_state::AppAction::ChatLoaded(id, all))
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:" + id, "ready:2:u-old"))
+  t.run_for(900.0)
+  debug_assert(tar_in_view(t, "Earlier question"), "target visible above 70 messages")
+  t.dispose()
+}
+
+test "missing reply loads once, accepts retry and reveals the returned message" {
+  check_reply_retry(false)
+  check_reply_retry(true)
+}
+
+test "reply context: station tasks cannot request missing messages" {
+  let id = "station:s:t"
+  let m = ctc_task(id, cas_messages(4))
+  rtg_older(m, id, false)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link("a-3", "old", "old")]))
+  let fx = cas_effects(m)
+  let t = page(m)
+  t.run_for(600.0)
+  let label = msg("chat_reply_view", args=[("message", msg("chat_reply_unavailable"))])
+  let button = t.get(view::Role::Button, label~)
+  debug_assert(button.disabled, "station history cannot be fetched")
+  t.tap(button.rect.0 + button.rect.2 * 0.5, button.rect.1 + button.rect.3 * 0.5)
+  debug_assert(rtg_asked(fx, comma_app_state::MoreCmd::MessageContext(id, "old")) == 0, "no server read")
+  t.dispose()
+}
+
+test "reply context: synchronous failures notify once per attempt and cancel scrolling" {
+  let id = "t-replies"
+  let messages = cas_messages(70)
+  let m = ctc_task(id, messages)
+  rtg_older(m, id, false)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link("a-69", "u-old", "u-old")]))
+  let fx : Array[comma_app_state::Effect] = []
+  let cmd = comma_app_state::MoreCmd::MessageContext(id, "u-old")
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    if e == comma_app_state::Effect::More(cmd) {
+      fx.push(e)
+      let suffix = fx.length().to_string() + ":u-old"
+      for kind in ["loading:", "failed:"] {
+        ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:" + id, kind + suffix))
+      }
+    }
+  })
+  let t = page(m)
+  t.run_for(600.0)
+  let mut last = -1
+  for text in [msg("chat_reply_load_earlier"), msg("chat_reply_load_failed")] {
+    t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", text)]))
+    t.run_for(100.0)
+    let serial = match m.ui.notice.get() { Some(n) if n.said == "chat_reply_load_failed" => n.serial; _ => -1 }
+    debug_assert(serial > last, "each synchronous failure has a fresh notice")
+    last = serial
+  }
+  let all = [ctc_said("u-old", -120L, "Earlier question")]
+  all.extend(messages)
+  m.act(comma_app_state::AppAction::ChatLoaded(id, all))
+  t.run_for(900.0)
+  debug_assert(!tar_in_view(t, "Earlier question") && tar_in_view(t, "Answer 69: the build passed."), "no stale scroll on later history")
+  t.dispose()
+}
+
+test "reply context: Home replaces the pending caption with the loaded excerpt" {
+  let m = comma_app_state::AppModel::new()
+  rtg_older(m, "home", false)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link("a-3", "old", "old")]))
+  let rows = signals::signal(cas_messages(4))
+  let t = ui::Tester::tree(fn(root) {
+    let _ = live_thread_node(root, fn() { rows.get() }, [], model=m, thread="home", follows=true)
+  }, w=640.0, h=850.0, theme=comma_ui::ui_theme)
+  t.run_for(400.0)
+  let preview = fn(text : String) { t.query(view::Role::Button, label=msg("chat_reply_view", args=[("message", text)])) is Some(_) }
+  debug_assert(preview(msg("chat_reply_load_earlier")), "load action")
+  let all = [ctc_said("old", -120L, "Earlier question")]
+  all.extend(rows.get())
+  rows.set(all)
+  t.run_for(600.0)
+  debug_assert(preview("Earlier question") && !preview(msg("chat_reply_load_earlier")), "Home preview now quotes the target")
+  t.dispose()
+}

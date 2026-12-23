@@ -702,7 +702,21 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     assert snapshot["pending_reason"] == "pool_window_grant_pending"
     assert DateTime.diff(pending_expires_at, m3_start, :day) >= 180
 
-    # Activate Month-3 allocation and issue its grant, then replay via PricingBackfill.run/1.
+    # Replaying while the Month-3 grant is still pending must not classify it as unpriced.
+    assert %{
+             charged_count: 0,
+             pending_count: 1,
+             backed_off_count: 1,
+             failed_count: 0,
+             unpriced: %{},
+             max_unpriced_attempts: 0
+           } =
+             BillingCore.Metering.PricingBackfill.run(%{
+               repo: BillingCore.Repo,
+               now: DateTime.add(m3_start, 20, :second)
+             })
+
+    # Activate Month-3 allocation and issue its grant, then replay past the 60s backoff.
     w3_grant = insert_pool_grant!(pool_ba, 8_000_000_000, m3_start, m3_end, "grant_ch_m3")
 
     Ecto.Adapters.SQL.query!(
@@ -714,7 +728,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     assert %{charged_count: 1, pending_count: 0, failed_count: 0} =
              BillingCore.Metering.PricingBackfill.run(%{
                repo: BillingCore.Repo,
-               now: DateTime.add(m3_start, 20, :second)
+               now: DateTime.add(m3_start, 120, :second)
              })
 
     assert [[50]] =

@@ -666,18 +666,31 @@ final class ChatViewReader: @unchecked Sendable {
 }
 
 struct PhoneDynamicUI: Identifiable, Equatable, Sendable {
+    /// Matches `dynamicUiLevel` in `clients/packages/chat-contract/src/dynamic-ui/level.ts`.
+    static let supportedRuntimeLevel = 4
+
     let id: String
     let conversation: String
     let message: String
     let index: Int
+    let version: Int?
     let title: String?
     let summary: String
+
+    /// Matches `showsDynamicUiVersion` in `dynamic-ui/level.ts` (`1...supportedRuntimeLevel`).
+    /// Legacy dicts/fixtures that omit `version` stay openable; Core always emits `version`
+    /// (falling back to `0` when absent), which stays summary-only like Web.
+    var isSupported: Bool {
+        guard let version else { return true }
+        return (1...Self.supportedRuntimeLevel).contains(version)
+    }
 
     init(
         id: String,
         conversation: String,
         message: String,
         index: Int,
+        version: Int? = nil,
         title: String? = nil,
         summary: String
     ) {
@@ -685,6 +698,7 @@ struct PhoneDynamicUI: Identifiable, Equatable, Sendable {
         self.conversation = conversation
         self.message = message
         self.index = index
+        self.version = version
         let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.title = (trimmed?.isEmpty == false) ? trimmed : nil
         self.summary = summary
@@ -693,11 +707,13 @@ struct PhoneDynamicUI: Identifiable, Equatable, Sendable {
     init?(_ json: NSDictionary) {
         guard let id = json.string("contentId"), let conversation = json.string("conversationId"),
               let message = json.string("messageId"), let index = json.int("attachmentIndex"), index >= 0 else { return nil }
+        let version = json["version"] == nil ? nil : (json.int("version") ?? 0)
         self.init(
             id: id,
             conversation: conversation,
             message: message,
             index: index,
+            version: version,
             title: json.string("title"),
             summary: json.string("summary") ?? String(localized: "Interactive content")
         )

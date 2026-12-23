@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { settle } from "@comma/core-kernel/testing";
+import { defaultCommaClientSettings } from "@comma/native-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import type { QuickCuaCommand } from "../../quick-chat-host/messages";
@@ -1124,6 +1125,22 @@ describe("SkydiveClient and QuickCuaRouter", () => {
     expect(commands.at(-1)).toMatchObject({ epoch: 2, speech: "restarted" });
     client.shutDown();
     host.close();
+  });
+
+  it("defaults to Skydive and uses Live Control when the helper is absent", () => {
+    const liveListen = vi.fn();
+    const skyListen = vi.fn();
+    const engines = {
+      liveControl: makeCua({ listen: liveListen }),
+      engine: () => defaultCommaClientSettings.quickControlComputerEngine,
+    };
+    new QuickCuaRouter({
+      ...engines,
+      skydive: makeCua({ listen: skyListen }),
+    }).listen(1, "wsp");
+    expect(skyListen).toHaveBeenCalledWith(1, "wsp");
+    new QuickCuaRouter({ ...engines, skydive: undefined }).listen(2, "wsp");
+    expect(liveListen).toHaveBeenCalledWith(2, "wsp");
   });
 
   it("routes listen calls to selected engine and keeps engine stable per listening", () => {

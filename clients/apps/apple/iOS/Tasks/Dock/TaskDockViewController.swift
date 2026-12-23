@@ -41,6 +41,11 @@ final class TaskDockViewController: UIViewController, UIGestureRecognizerDelegat
     private var displayCorners = DisplayCornerRadii()
     private var presented = false
     let state: TaskDockState
+    private(set) weak var panGesture: UIPanGestureRecognizer?
+    weak var panStartTouch: UITouch?
+    var panStartLocation: CGPoint?
+    private var browserResizePending = false
+    var browserResizeDeferred = false
     private(set) weak var outsideTap: UITapGestureRecognizer?
     var onExpand: () -> Void
     var onSettled: () -> Void = {}
@@ -142,6 +147,7 @@ final class TaskDockViewController: UIViewController, UIGestureRecognizerDelegat
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.delegate = self
         panel.addGestureRecognizer(pan)
+        panGesture = pan
 
         // The strip above the sheet is outside the details too; a tap there closes them.
         let outside = UITapGestureRecognizer(target: self, action: #selector(handleOutsideTap(_:)))
@@ -236,6 +242,7 @@ final class TaskDockViewController: UIViewController, UIGestureRecognizerDelegat
                 if state.covered || resumeTarget == 0 { state.browser = nil }
             }
             laidOutSize = .zero
+            browserResizeDeferred = false
             view.setNeedsLayout()
             if let resumeTarget {
                 DispatchQueue.main.async {
@@ -248,10 +255,13 @@ final class TaskDockViewController: UIViewController, UIGestureRecognizerDelegat
         if next !== pane {
             // A reused dock serves a new Task: it starts over, never in the old one's closing state.
             pane = next
-            state.browser = nil
-            state.detailsOpen = false
             dismissing = false
             settled = false
+            let hadDeferredResize = browserResizeDeferred
+            browserResizeDeferred = false
+            state.browser = nil
+            state.detailsOpen = false
+            if hadDeferredResize { resizeForBrowser() }
             crossfadeHeader(installContent)
         }
         if request != revealRequest {
@@ -262,7 +272,7 @@ final class TaskDockViewController: UIViewController, UIGestureRecognizerDelegat
 
     // MARK: Geometry
 
-    private var safeInsets: UIEdgeInsets { view.window?.safeAreaInsets ?? view.safeAreaInsets }
+    var safeInsets: UIEdgeInsets { view.window?.safeAreaInsets ?? view.safeAreaInsets }
     private var safeTop: CGFloat { safeInsets.top }
     var safeBottom: CGFloat { safeInsets.bottom }
     var usesVerticalBar: Bool {
@@ -271,9 +281,34 @@ final class TaskDockViewController: UIViewController, UIGestureRecognizerDelegat
         #endif
         return false
     }
-    var safeSides: CGFloat {
-        // Duo's status column is an overlay, not a sensor inset to mirror around the transcript.
-        usesVerticalBar ? 0 : placement.isLeading ? safeInsets.left : max(safeInsets.left, safeInsets.right)
+    static func resolveSideInsets(safeInsets: UIEdgeInsets, usesVerticalBar: Bool,
+                                  placement: TaskDockPlacement,
+                                  layoutDirection: UIUserInterfaceLayoutDirection = .leftToRight) -> (leading: CGFloat, trailing: CGFloat) {
+        let physicalLeft: CGFloat
+        let physicalRight: CGFloat
+        if placement.isLeading {
+            // The wide conversation column is fixed at physical x = 0, so only the physical left edge touches the display edge.
+            physicalLeft = safeInsets.left
+            physicalRight = 0
+        } else if usesVerticalBar {
+            physicalLeft = safeInsets.left
+            physicalRight = safeInsets.right
+        } else {
+            let symmetric = max(safeInsets.left, safeInsets.right)
+            physicalLeft = symmetric
+            physicalRight = symmetric
+        }
+        return layoutDirection == .rightToLeft ? (physicalRight, physicalLeft) : (physicalLeft, physicalRight)
+    }
+
+    static func resolveBrowserSideInsets(safeInsets: UIEdgeInsets,
+                                         layoutDirection: UIUserInterfaceLayoutDirection = .leftToRight) -> (leading: CGFloat, trailing: CGFloat) {
+        layoutDirection == .rightToLeft ? (safeInsets.right, 0) : (0, safeInsets.right)
+    }
+
+    var safeSideInsets: (leading: CGFloat, trailing: CGFloat) {
+        Self.resolveSideInsets(safeInsets: safeInsets, usesVerticalBar: usesVerticalBar,
+                               placement: placement, layoutDirection: view.effectiveUserInterfaceLayoutDirection)
     }
     private var sheetHeight: CGFloat {
         placement.isLeading ? view.bounds.height : max(Self.barHeight, view.bounds.height - safeTop - Self.sheetTopGap)
@@ -334,8 +369,29 @@ final class TaskDockViewController: UIViewController, UIGestureRecognizerDelegat
         if progress < 1 { onExpand(); animate(to: 1, velocity: 0) }
     }
 
-    private func resizeForBrowser() {
-        guard isViewLoaded else { return }
+    func resizeForBrowser() {
+        guard isViewLoaded, placement.isLeading else { return }
+        if dismissing {
+            browserResizeDeferred = true
+            return
+        }
+        guard !browserResizePending else { return }
+        browserResizeDeferred = false
+        browserResizePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.browserResizePending = false
+            self.performBrowserResize()
+        }
+    }
+
+    private func performBrowserResize() {
+        guard isViewLoaded, placement.isLeading else { return }
+        if dismissing {
+            browserResizeDeferred = true
+            return
+        }
+        browserResizeDeferred = false
         let resumeTarget = animator != nil && !dismissing ? targetProgress : nil
         stopAtPresentation()
         let transition = placement.isLeading && progress >= 1 && resumeTarget == nil && view.window != nil

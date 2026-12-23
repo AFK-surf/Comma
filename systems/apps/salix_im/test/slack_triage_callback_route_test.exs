@@ -106,18 +106,24 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
               {:bots_info, bot_id}
             )
 
-            cond do
-              SystemsRuntime.get_env(:salix_im, :triage_route_bots_info_down) ->
+            case SystemsRuntime.get_env(:salix_im, :triage_route_bots_info_down) do
+              true ->
                 :server_error
 
-              bot_id == "B_HANDOFF_APP" ->
-                %{"ok" => true, "bot" => %{"user_id" => "U_HANDOFF_APP"}}
+              error when is_binary(error) ->
+                %{"ok" => false, "error" => error}
 
-              bot_id == "B_OTHER_BOT" ->
-                %{"ok" => true, "bot" => %{"user_id" => "U_RELAY_BOT"}}
+              _ ->
+                case bot_id do
+                  "B_HANDOFF_APP" ->
+                    %{"ok" => true, "bot" => %{"user_id" => "U_HANDOFF_APP"}}
 
-              true ->
-                %{"ok" => false, "error" => "bot_not_found"}
+                  "B_OTHER_BOT" ->
+                    %{"ok" => true, "bot" => %{"user_id" => "U_RELAY_BOT"}}
+
+                  _ ->
+                    %{"ok" => false, "error" => "bot_not_found"}
+                end
             end
 
           # Ingress marks every delivered @-mention with :eyes:; an answered
@@ -248,38 +254,378 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     {:ok, connect: connect}
   end
 
-  # Neither an ambient root nor an agent's explicit mention may create Triage
-  # authority or a receipt from the callback; both are mirrored for the CH patrol.
-  for {name, envelope, ts} <- [
-        {"an ambient callback is mirrored but cannot create Triage authority or a receipt",
-         :ambient_root, "1787019000.000001"},
-        {"an explicit agent mention is mirrored but waits for the CH patrol", :agent_mention,
-         "1787019020.000001"}
-      ] do
-    @envelope envelope
-    @ts ts
-    test name, %{connect: connect} do
-      envelope =
-        case @envelope do
-          :ambient_root -> root_envelope(connect, "Ev-ambient-observation-only")
-          :agent_mention -> agent_mention_envelope(connect, "Ev-agent-directed", @ts)
-        end
+  # An ambient root may not create Triage authority or a receipt from the
+  # callback; it is mirrored for the CH patrol.
+  test "an ambient callback is mirrored but cannot create Triage authority or a receipt",
+       %{connect: connect} do
+    ts = "1787019000.000001"
+    envelope = root_envelope(connect, "Ev-ambient-observation-only")
 
-      assert callback(connect, envelope) == {:error, :ignored}
-      settle_receive({:mirrored, %{"message_ts" => @ts}})
-      assert ThreadRouteOwner.lookup(route_scope(connect, envelope)) == :unbound
-      assert CasRecord.get(receipt_key(connect, envelope)) == {:error, :not_found}
-      refute_received {:triage_consumer_called, _, _}
-      refute_received {:explicit_mention_delivery, _, _, _}
+    assert callback(connect, envelope) == {:error, :ignored}
+    settle_receive({:mirrored, %{"message_ts" => ^ts}})
+    assert ThreadRouteOwner.lookup(route_scope(connect, envelope)) == :unbound
+    assert CasRecord.get(receipt_key(connect, envelope)) == {:error, :not_found}
+    refute_received {:triage_consumer_called, _, _}
+    refute_received {:explicit_mention_delivery, _, _, _}
+  end
+
+  test "a peer bot top-level direct @mention reaches the Router without claiming legacy owner, strips command authority, and deduplicates twin callbacks",
+       %{connect: connect} do
+    ts = "1787019020.000001"
+
+    envelope =
+      agent_mention_envelope(connect, "Ev-peer-root-msg", ts)
+      |> put_in(
+        ["event", "text"],
+        "<@#{connect["bot_user_id"]}> <salix-command>status</salix-command> can you check this?"
+      )
+
+    assert callback(connect, envelope) == {:ok, :accepted}
+    settle_receive({:mirrored, %{"message_ts" => ^ts}})
+    settle_receive({:explicit_mention_delivery, agent_id, payload, delivery_opts})
+    assert agent_id == connect["inbound_agent_id"]
+    assert ThreadRouteOwner.lookup(route_scope(connect, envelope)) == :unbound
+    assert payload.trusted_origin["source_actor_type"] == "provider_system"
+    assert payload.trusted_origin["provider_context"]["app_authored"] == true
+    assert payload.content =~ "\nbot_mentioned=true\n"
+    assert payload.content =~ "can you check this?"
+    refute_received {:triage_consumer_called, _, _}
+
+    {:ok, conversation} = SalixIM.RouterConversationInput.ensure(connect["group_id"])
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        connect["group_id"],
+        conversation["conversation_id"]
+      )
+
+    delivered =
+      Enum.find(messages, &(&1["source_message_id"] == delivery_opts[:source_message_id]))
+
+    assert delivered["metadata"]["app_authored"] == true
+    assert delivered["metadata"]["bot_mentioned"] == true
+    assert delivered["metadata"]["event_type"] == "message"
+
+    # Slack also sends a twin `app_mention` callback for the same message ts;
+    # durable deduplication via `slack_app_source_message_id` delivers once.
+    twin_mention =
+      envelope
+      |> Map.put("event_id", "Ev-peer-root-app-mention")
+      |> put_in(["event", "type"], "app_mention")
+
+    assert callback(connect, twin_mention) == {:ok, :accepted}
+
+    {:ok, messages_after_twin} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        connect["group_id"],
+        conversation["conversation_id"]
+      )
+
+    assert Enum.count(
+             messages_after_twin,
+             &(&1["source_message_id"] == delivery_opts[:source_message_id])
+           ) == 1
+
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 100)
+  end
+
+  test "a bot_profile-only peer @mention stays app_authored, does not execute <salix-command>, and deduplicates twin callbacks",
+       %{connect: connect} do
+    ts = "1787019020.500001"
+
+    envelope = %{
+      "team_id" => connect["workspace_id"],
+      "event_id" => "Ev-peer-profile-only-msg",
+      "event" => %{
+        "type" => "message",
+        "channel" => "C_TRIAGE_CALLBACK",
+        "channel_type" => "channel",
+        "user" => "U_PEER_PROFILE_ONLY",
+        "bot_profile" => %{
+          "id" => "B_PROFILE_ONLY",
+          "app_id" => "A_PROFILE_ONLY",
+          "name" => "Peer Relay"
+        },
+        "text" =>
+          "<@#{connect["bot_user_id"]}> <salix-command>status</salix-command> check profile-only bot",
+        "ts" => ts,
+        "event_ts" => ts
+      }
+    }
+
+    assert callback(connect, envelope) == {:ok, :accepted}
+    settle_receive({:mirrored, %{"message_ts" => ^ts}})
+    settle_receive({:explicit_mention_delivery, agent_id, payload, delivery_opts})
+    assert agent_id == connect["inbound_agent_id"]
+    assert ThreadRouteOwner.lookup(route_scope(connect, envelope)) == :unbound
+    assert payload.trusted_origin["source_actor_type"] == "provider_system"
+    assert payload.trusted_origin["provider_context"]["app_authored"] == true
+    assert payload.content =~ "\nbot_mentioned=true\n"
+    assert payload.content =~ "\napp_authored=true\n"
+    assert payload.content =~ "<salix-command>status</salix-command> check profile-only bot"
+
+    {:ok, conversation} = SalixIM.RouterConversationInput.ensure(connect["group_id"])
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        connect["group_id"],
+        conversation["conversation_id"]
+      )
+
+    delivered =
+      Enum.find(messages, &(&1["source_message_id"] == delivery_opts[:source_message_id]))
+
+    assert delivered["metadata"]["app_authored"] == true
+    assert delivered["metadata"]["source_app_id"] == "A_PROFILE_ONLY"
+    assert delivered["metadata"]["source_bot_id"] == "B_PROFILE_ONLY"
+    assert delivered["metadata"]["event_type"] == "message"
+
+    assert delivery_opts[:source_message_id] ==
+             "im_provider:slack:#{connect["connect_id"]}:C_TRIAGE_CALLBACK:#{ts}"
+
+    twin_mention =
+      envelope
+      |> Map.put("event_id", "Ev-peer-profile-only-app-mention")
+      |> put_in(["event", "type"], "app_mention")
+
+    assert callback(connect, twin_mention) == {:ok, :accepted}
+
+    {:ok, messages_after_twin} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        connect["group_id"],
+        conversation["conversation_id"]
+      )
+
+    assert Enum.count(
+             messages_after_twin,
+             &(&1["source_message_id"] == delivery_opts[:source_message_id])
+           ) == 1
+
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 100)
+  end
+
+  test "a peer bot direct @mention in an unjoined thread reaches the Router while preserving owner, respecting :left/:yielded, and failing closed on store errors",
+       %{connect: connect} do
+    # 1. Unjoined thread with :unbound owner reaches the Router without claiming :legacy.
+    unbound_root_ts = "1787019021.000001"
+    unbound_reply_ts = "1787019021.000002"
+
+    unjoined_reply =
+      bot_reply_envelope(connect, "Ev-peer-unjoined-msg", unbound_reply_ts, unbound_root_ts)
+      |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> can you verify this deploy?")
+
+    assert callback(connect, unjoined_reply) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, agent_id, payload, delivery_opts})
+    assert agent_id == connect["inbound_agent_id"]
+    assert ThreadRouteOwner.lookup(route_scope(connect, unjoined_reply)) == :unbound
+    assert payload.trusted_origin["source_actor_type"] == "provider_system"
+    assert payload.trusted_origin["provider_context"]["app_authored"] == true
+    assert payload.content =~ "\nbot_mentioned=true\n"
+
+    twin_unjoined =
+      unjoined_reply
+      |> Map.put("event_id", "Ev-peer-unjoined-app-mention")
+      |> put_in(["event", "type"], "app_mention")
+
+    assert callback(connect, twin_unjoined) == {:ok, :accepted}
+    {:ok, conversation} = SalixIM.RouterConversationInput.ensure(connect["group_id"])
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        connect["group_id"],
+        conversation["conversation_id"]
+      )
+
+    assert Enum.count(messages, &(&1["source_message_id"] == delivery_opts[:source_message_id])) ==
+             1
+
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 100)
+
+    # 2. Unjoined thread owned by :triage reaches the Router and preserves :triage owner.
+    {triage_root, triage_scope, triage_identity} = projected_triage_thread!(connect)
+
+    triage_peer_mention =
+      bot_reply_envelope(
+        connect,
+        "Ev-peer-triage-thread-mention",
+        "1787019022.000002",
+        triage_root["event"]["ts"]
+      )
+      |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> check this triage thread")
+
+    assert callback(connect, triage_peer_mention) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, triage_payload, _})
+    assert triage_payload.content =~ "\nbot_mentioned=true\n"
+    assert ThreadRouteOwner.verify_claim(triage_scope, :triage, triage_identity) == {:ok, :triage}
+
+    # 3. :left thread ignores peer-bot direct @mention (both message and app_mention).
+    left_root_ts = "1787019023.000001"
+
+    left_identity = [
+      connect["group_id"],
+      connect["connect_id"],
+      connect["workspace_id"],
+      connect["bot_user_id"],
+      connect["approved_channel_id"],
+      left_root_ts
+    ]
+
+    assert :ok = apply(SalixStore.SlackRouterThreadParticipations, :mark_left, left_identity)
+
+    for {event_id, type, ts} <- [
+          {"Ev-peer-left-msg", "message", "1787019023.000002"},
+          {"Ev-peer-left-mention", "app_mention", "1787019023.000003"}
+        ] do
+      left_peer =
+        bot_reply_envelope(connect, event_id, ts, left_root_ts)
+        |> put_in(["event", "type"], type)
+        |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> please rejoin")
+
+      assert callback(connect, left_peer) == {:error, :ignored}
     end
+
+    assert apply(SalixStore.SlackRouterThreadParticipations, :status, left_identity) == :left
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+
+    # 4. :yielded thread admits peer-bot direct @mention without restoring :yielded.
+    yielded_root_ts = "1787019024.000001"
+
+    yielded_identity = [
+      connect["group_id"],
+      connect["connect_id"],
+      connect["workspace_id"],
+      connect["bot_user_id"],
+      connect["approved_channel_id"],
+      yielded_root_ts
+    ]
+
+    assert :ok =
+             apply(
+               SalixStore.SlackRouterThreadParticipations,
+               :mark_participating,
+               yielded_identity
+             )
+
+    assert :ok =
+             SalixStore.SlackRouterThreadParticipations.record_pending_handoff(
+               yielded_identity,
+               "U_HANDOFF_APP",
+               1_787_019_024_000_002
+             )
+
+    assert {:ok, :yielded} =
+             SalixStore.SlackRouterThreadParticipations.confirm_yield(
+               yielded_identity,
+               "U_HANDOFF_APP",
+               1_787_019_024_000_003
+             )
+
+    yielded_peer_mention =
+      bot_reply_envelope(connect, "Ev-peer-yielded-mention", "1787019024.000004", yielded_root_ts)
+      |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> confirm status")
+
+    assert callback(connect, yielded_peer_mention) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, yielded_payload, _})
+    assert yielded_payload.content =~ "\nbot_mentioned=true\n"
+    assert participation(yielded_identity, :status) == :yielded
+
+    # 5. Store failure on participation lookup fails closed (:slack_route_unavailable).
+    locked_top = agent_mention_envelope(connect, "Ev-peer-locked-top", "1787019025.000001")
+
+    locked_reply =
+      bot_reply_envelope(
+        connect,
+        "Ev-peer-locked-reply",
+        "1787019025.000002",
+        "1787019025.000000"
+      )
+      |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> locked check")
+
+    locked_results =
+      while_participations_locked(fn ->
+        [callback(connect, locked_top), callback(connect, locked_reply)]
+      end)
+
+    assert locked_results == [
+             {:error, :slack_route_unavailable},
+             {:error, :slack_route_unavailable}
+           ]
+
+    refute_received {:explicit_mention_delivery, _, _, _}
+
+    # 6. Store failure on ThreadRouteOwner.lookup fails closed (:slack_route_unavailable).
+    bad_gen_connect = update_connect!(connect, %{"connect_generation" => ""})
+
+    bad_gen_top =
+      agent_mention_envelope(bad_gen_connect, "Ev-peer-bad-gen-top", "1787019026.000001")
+
+    bad_gen_reply =
+      bot_reply_envelope(
+        bad_gen_connect,
+        "Ev-peer-bad-gen-reply",
+        "1787019026.000002",
+        "1787019026.000000"
+      )
+      |> put_in(["event", "text"], "<@#{bad_gen_connect["bot_user_id"]}> bad gen check")
+
+    assert callback(bad_gen_connect, bad_gen_top) == {:error, :slack_route_unavailable}
+    assert callback(bad_gen_connect, bad_gen_reply) == {:error, :slack_route_unavailable}
+    refute_received {:explicit_mention_delivery, _, _, _}
+  end
+
+  test "own bot echoes, peer bot DMs, and unmentioned peer bot roots or unjoined replies remain ignored",
+       %{connect: connect} do
+    # 1. Own bot echo mentioning self is ignored.
+    own_mention =
+      agent_mention_envelope(connect, "Ev-own-bot-mention", "1787019027.000001")
+      |> put_in(["event", "user"], connect["bot_user_id"])
+      |> put_in(["event", "bot_id"], connect["bot_id"])
+      |> put_in(["event", "app_id"], connect["app_id"])
+
+    assert callback(connect, own_mention) == {:error, :ignored}
+
+    # 2. Same-app other bot mentioning self is ignored (from_own_triage_connect?).
+    same_app_mention =
+      agent_mention_envelope(connect, "Ev-same-app-mention", "1787019027.000002")
+      |> put_in(["event", "app_id"], connect["app_id"])
+
+    assert callback(connect, same_app_mention) == {:error, :ignored}
+
+    # 3. Peer bot DM mentioning self is ignored.
+    peer_dm =
+      agent_mention_envelope(connect, "Ev-peer-dm-mention", "1787019027.000003")
+      |> put_in(["event", "channel"], "D_PEER_DM")
+      |> put_in(["event", "channel_type"], "im")
+
+    assert callback(connect, peer_dm) == {:error, :ignored}
+
+    # 4. Unmentioned peer bot top-level message is ignored (not delivered directly).
+    unmentioned_top =
+      agent_mention_envelope(connect, "Ev-peer-top-no-mention", "1787019027.000004")
+      |> put_in(["event", "text"], "routine deploy finished")
+
+    assert callback(connect, unmentioned_top) == {:error, :ignored}
+
+    # 5. Unmentioned peer bot reply in an unjoined thread is ignored.
+    unmentioned_unjoined =
+      bot_reply_envelope(
+        connect,
+        "Ev-peer-unjoined-no-mention",
+        "1787019027.000006",
+        "1787019027.000005"
+      )
+
+    assert callback(connect, unmentioned_unjoined) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
   end
 
   test "a human app mention remains an explicit command callback", %{connect: connect} do
     envelope = human_mention_envelope(connect, "Ev-human-command", "1787019010.000001")
 
     assert callback(connect, envelope) == {:ok, :accepted}
-    settle_receive({:explicit_mention_delivery, agent_id, _payload, _opts})
+    settle_receive({:explicit_mention_delivery, agent_id, payload, _opts})
     assert agent_id == connect["inbound_agent_id"]
+    assert payload.content =~ "\nbot_mentioned=true\n"
     assert ThreadRouteOwner.lookup(route_scope(connect, envelope)) == {:ok, :legacy}
     refute_received {:triage_consumer_called, _, _}
   end
@@ -1127,7 +1473,8 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
 
     assert callback(connect, reply) == {:ok, :accepted}
     settle_receive({:mirrored, %{"message_ts" => "1787019031.000001"}})
-    settle_receive({:explicit_mention_delivery, _, _payload, _opts})
+    settle_receive({:explicit_mention_delivery, _, payload, _opts})
+    assert payload.content =~ "\nbot_mentioned=false\n"
     assert ThreadRouteOwner.lookup(route_scope(connect, root)) == {:ok, :legacy}
     refute_received {:triage_consumer_called, _, _}
   end
@@ -1994,6 +2341,46 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     assert callback(connect, reply) == {:error, :ignored}
     assert participation(identity, :status) == :yielded
     assert bots_info_reads() == List.duplicate({:bots_info, "B_HANDOFF_APP"}, 2)
+  end
+
+  for error <- ["internal_error", "ratelimited"] do
+    test "a `bots.info` HTTP 200 #{error} leaves the reply for the retry", %{connect: connect} do
+      {connect, root_ts, identity} = handoff_thread!(connect, :participating_unbound)
+      ts = fn offset -> "1787026#{String.pad_leading(to_string(offset), 3, "0")}.000001" end
+
+      address =
+        thread_reply(
+          connect,
+          "Ev-2xx-#{unquote(error)}-address",
+          ts.(1),
+          root_ts,
+          "<@U_HANDOFF_APP> 你接手"
+        )
+
+      assert callback(connect, address) == {:error, :ignored}
+
+      reply =
+        handoff_app_reply(
+          connect,
+          "Ev-2xx-#{unquote(error)}-reply",
+          ts.(2),
+          root_ts,
+          :bot_id
+        )
+
+      on_exit(fn -> restore_env(:salix_im, :triage_route_bots_info_down, nil) end)
+      SystemsRuntime.put_env(:salix_im, :triage_route_bots_info_down, unquote(error))
+
+      # Transient 2xx Slack API errors must be retried, not swallowed as bot_not_found.
+      assert callback(connect, reply) == {:error, :slack_route_unavailable}
+      refute_received {:explicit_mention_delivery, _, _, _}
+      assert participation(identity, :status) == :participating
+
+      SystemsRuntime.put_env(:salix_im, :triage_route_bots_info_down, false)
+      assert callback(connect, reply) == {:error, :ignored}
+      assert participation(identity, :status) == :yielded
+      assert bots_info_reads() == List.duplicate({:bots_info, "B_HANDOFF_APP"}, 2)
+    end
   end
 
   test "an unreadable legacy owner fails the address so Slack retries it", %{connect: connect} do

@@ -132,10 +132,10 @@ test "plugins P1-246: the page opens once, the sign-in is checked within 2 s, an
   debug_assert(r.asks("POST", PCB_AT + "/github/install") == 2, "checked")
   r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"st_1\"}}")
   debug_assert(r.opened.length() == 1 && r.status("github") == Some(comma_app_state::PluginStatus::NeedsSetup), "still waited on, the page not opened again")
-  // Left for Home: still checked every 2 s (plugins.test.ts:1337: the core's, whatever page shows).
+  // Checks continue on Home with the same backoff (2, 3, 5, then 8 s).
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   (r.settle)()
-  r.wait(2000L)
+  r.wait(3000L)
   debug_assert(r.asks("POST", PCB_AT + "/github/install") == 3, "checked from Home")
   r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", true) + ",\"authorization\":null}")
   debug_assert(r.status("github") == Some(comma_app_state::PluginStatus::Connected) && r.h.core.plugins().authorization.is_none(), "connected")

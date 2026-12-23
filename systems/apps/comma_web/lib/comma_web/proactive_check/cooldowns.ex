@@ -10,7 +10,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
 
   alias Comma.{MemberSourceItems, Repo}
   alias Comma.Data.RecommendationProfile
-  alias CommaWeb.{ProactiveSourceError, RecommendationRuntime}
+  alias CommaWeb.{ProactiveSourceError, RecommendationRenderer, RecommendationRuntime}
   alias SalixAgent.AccountPool
 
   # Worker name stored in `oban_jobs.worker`. Always refers to the Oban worker
@@ -185,17 +185,67 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
   defp billing_cooldown_duration_s(_streak), do: @billing_cooldown_short_s
 
   @doc false
-  def billing_recovered?(workspace) when is_map(workspace),
-    do: tenant_funded_router?(workspace) or platform_billing_recovered?(workspace)
+  def billing_recovered?(workspace) when is_map(workspace) do
+    llm_result = resolve_router_llm(workspace)
+
+    case llm_result do
+      {:ok, llm_opts} ->
+        if SalixAgent.LLMMetering.tenant_funded_route?(llm_opts) do
+          true
+        else
+          platform_billing_recovered?(workspace, llm_result)
+        end
+
+      _ ->
+        platform_billing_recovered?(workspace, llm_result)
+    end
+  rescue
+    _ -> false
+  end
 
   def billing_recovered?(_workspace), do: false
 
-  defp tenant_funded_router?(workspace) do
+  defp resolve_router_llm(workspace) do
     with agent_id when is_binary(agent_id) and agent_id != "" <- workspace["router_agent_id"],
          tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
-         {:ok, model} <- RecommendationRuntime.model(agent_id),
-         {:ok, llm_opts} <- SalixAgent.ModelChoice.resolve_llm(model, tenant_id) do
-      SalixAgent.LLMMetering.tenant_funded_route?(llm_opts)
+         {:ok, model} <- RecommendationRuntime.model(agent_id) do
+      SalixAgent.ModelChoice.resolve_llm(model, tenant_id)
+    else
+      _ -> :error
+    end
+  end
+
+  defp platform_billing_recovered?(workspace, llm_result) do
+    with group_id when is_binary(group_id) and group_id != "" <- workspace["default_group_id"],
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
+         {:ok, group} <- SalixAgent.GroupContext.get(group_id, tenant_id),
+         %{} = raw_billing <- group["billing_owner"],
+         billing = RecommendationRenderer.ensure_billing_tenant_id(raw_billing, tenant_id),
+         account_id when is_binary(account_id) and account_id != "" <-
+           billing["billing_account_id"] || billing[:billing_account_id] do
+      base_fact = %{
+        request_id: "req-" <> Base.encode16(SystemsRuntime.Proc.random_bytes(16), case: :lower),
+        billing_account_id: account_id,
+        billing_context: billing,
+        entrypoint: "proactive_billing_recheck",
+        actor_type: "system",
+        estimated_credits: 1,
+        salix_agent_id: workspace["router_agent_id"],
+        session_id: workspace["id"]
+      }
+
+      case llm_result do
+        {:ok, llm_opts} when is_map(llm_opts) ->
+          if AccountPool.platform_route?(llm_opts) and
+               not AccountPool.platform_only_route?(llm_opts) do
+            platform_router_billing_recovered?(tenant_id, llm_opts, base_fact)
+          else
+            standard_platform_billing_recovered?(llm_opts, base_fact)
+          end
+
+        _ ->
+          probe_billing_recovered?(base_fact)
+      end
     else
       _ -> false
     end
@@ -203,34 +253,111 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     _ -> false
   end
 
-  defp platform_billing_recovered?(workspace) do
-    with group_id when is_binary(group_id) and group_id != "" <- workspace["default_group_id"],
-         tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
-         {:ok, group} <- SalixAgent.GroupContext.get(group_id, tenant_id),
-         %{} = billing <- group["billing_owner"],
-         account_id when is_binary(account_id) and account_id != "" <-
-           billing["billing_account_id"] || billing[:billing_account_id] do
-      match?(
-        {:ok, %{allowed?: true}},
-        SalixAgent.LLMMetering.before_llm_call(%{
-          billing_account_id: account_id,
-          billing_context: billing,
-          entrypoint: "proactive_billing_recheck",
-          actor_type: "system",
+  defp platform_router_billing_recovered?(tenant_id, llm_opts, base_fact) do
+    case extract_catalog_model(llm_opts) do
+      {:ok, catalog_model} ->
+        serving_model = platform_serving_model(llm_opts, catalog_model)
+
+        case SalixAgent.PlatformRouter.serving(tenant_id, serving_model) do
+          %{"billing" => billing_mode} = serving when billing_mode in ["record", "deduct"] ->
+            fact =
+              Map.merge(base_fact, %{
+                model_purpose: :proactive,
+                provider: SalixAgent.LLMProvider.provider(llm_opts),
+                sku: catalog_model,
+                model: catalog_model
+              })
+
+            admitted? =
+              fact
+              |> SalixAgent.LLMMetering.platform_admit_fun()
+              |> then(& &1.(billing_mode))
+              |> platform_admitted?()
+
+            admitted? or
+              AccountPool.dispatchable_catalog?(
+                tenant_id,
+                catalog_model,
+                serving["allow_paid"] == true
+              )
+
+          _ ->
+            AccountPool.choice_dispatchable?(tenant_id, %{
+              "kind" => "catalog",
+              "model" => catalog_model,
+              "allow_paid" => (llm_opts["allow_paid"] || llm_opts[:allow_paid]) == true,
+              "profile_id" => llm_opts["profile_id"] || llm_opts[:profile_id]
+            })
+        end
+
+      :error ->
+        probe_billing_recovered?(base_fact)
+    end
+  end
+
+  defp extract_catalog_model(llm_opts) do
+    model =
+      llm_opts["catalog_model"] || llm_opts[:catalog_model] || llm_opts["model"] ||
+        llm_opts[:model]
+
+    if is_binary(model) and String.trim(model) != "", do: {:ok, model}, else: :error
+  end
+
+  defp standard_platform_billing_recovered?(llm_opts, base_fact) do
+    case extract_provider_sku(llm_opts) do
+      {:ok, provider, sku} ->
+        match?(
+          {:ok, %{allowed?: true}},
+          SalixAgent.LLMMetering.before_llm_call(
+            Map.merge(base_fact, %{
+              model_purpose: :proactive,
+              provider: provider,
+              sku: sku
+            })
+          )
+        )
+
+      :error ->
+        probe_billing_recovered?(base_fact)
+    end
+  end
+
+  defp probe_billing_recovered?(base_fact) do
+    match?(
+      {:ok, %{allowed?: true}},
+      SalixAgent.LLMMetering.before_llm_call(
+        Map.merge(base_fact, %{
           model_purpose: :billing_probe,
           provider: "runtime",
-          sku: "llm",
-          estimated_credits: 1,
-          salix_agent_id: workspace["router_agent_id"],
-          session_id: workspace["id"]
+          sku: "llm"
         })
       )
-    else
-      _ -> false
-    end
-  rescue
-    _ -> false
+    )
   end
+
+  defp extract_provider_sku(llm_opts) do
+    with provider when is_binary(provider) and provider != "" <-
+           SalixAgent.LLMProvider.provider(llm_opts),
+         sku when is_binary(sku) <- llm_opts["model"] || llm_opts[:model],
+         true <- String.trim(sku) != "" do
+      {:ok, provider, sku}
+    else
+      _ -> :error
+    end
+  end
+
+  defp platform_serving_model(llm_opts, sku) do
+    model = llm_opts["catalog_model"] || llm_opts[:catalog_model] || sku
+    override_from = llm_opts["platform_override_from"] || llm_opts[:platform_override_from]
+
+    if model == SalixAgent.VoiceCuaModel.model_id() and is_binary(override_from),
+      do: override_from,
+      else: model
+  end
+
+  defp platform_admitted?(:ok), do: true
+  defp platform_admitted?({:ok, %{allowed?: true}}), do: true
+  defp platform_admitted?(_), do: false
 
   @doc false
   def provider_cooldown_active?(profile_id, now \\ SystemsClock.utc_now())

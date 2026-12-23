@@ -24,6 +24,89 @@ defmodule SalixAgent.HandoverConfigTest do
 
     assert Handover.cache_ttl_ms(%{"model" => "gpt-5", "base_url" => "catalog://"}) == 300_000
     assert Handover.cache_ttl_ms(%{"model" => "claude-opus-5", "protocol" => "openai"}) == 300_000
+
+    assert Handover.cache_ttl_ms(%{
+             "model" => "claude-opus-5",
+             "base_url" => "catalog://",
+             "prompt_cache_ttl" => "5m"
+           }) == 300_000
+
+    assert Handover.cache_ttl_ms(%{
+             "model" => "claude-opus-5",
+             "protocol" => "anthropic",
+             "prompt_cache_ttl" => "5m"
+           }) == 300_000
+
+    assert Handover.cache_ttl_ms(%{
+             "model" => "claude-opus-5",
+             "protocol" => "anthropic",
+             "prompt_cache_ttl" => "1h"
+           }) == 3_600_000
+  end
+
+  test "AgentModel.with_handover defaults workers to 5m cache TTL without overriding Routers or explicit TTL" do
+    worker =
+      SalixAgent.AgentModel.with_handover(%{"model" => "claude-opus-5"}, %{"role" => "worker"})
+
+    assert worker["prompt_cache_ttl"] == "5m"
+
+    atom_worker =
+      SalixAgent.AgentModel.with_handover(%{model: "claude-opus-5"}, %{"role" => "worker"})
+
+    assert atom_worker[:prompt_cache_ttl] == "5m"
+    refute Map.has_key?(atom_worker, "prompt_cache_ttl")
+
+    explicit =
+      SalixAgent.AgentModel.with_handover(
+        %{"model" => "claude-opus-5", "prompt_cache_ttl" => "1h"},
+        %{"role" => "worker"}
+      )
+
+    assert explicit["prompt_cache_ttl"] == "1h"
+
+    router =
+      SalixAgent.AgentModel.with_handover(%{"model" => "claude-opus-5"}, %{"role" => "router"})
+
+    refute Map.has_key?(router, "prompt_cache_ttl")
+  end
+
+  test "Handover.facts uses 5m cold write cost when prompt_cache_ttl is 5m" do
+    session =
+      InternalSession.open(%State{
+        agent_id: "agt1_ttl5m",
+        session_id: "ses1_0000000000000000954",
+        system_prompt: String.duplicate("a", 80_000),
+        messages: [
+          %{
+            id: 1,
+            seq: 1,
+            role: "assistant",
+            content: "ok",
+            model: "claude-fable-latest",
+            profile_id: "prf_a",
+            protocol: "anthropic",
+            input_tokens: 75_000,
+            request_summary_sequence: 0,
+            request_compacted_through: 0,
+            created_at: 1_000
+          }
+        ]
+      })
+
+    base = %{
+      "model" => "claude-fable-latest",
+      "protocol" => "anthropic",
+      "handover" => %{"cold_marginal_mode" => true}
+    }
+
+    facts_1h = Handover.facts(session, base)
+    facts_5m = Handover.facts(session, Map.put(base, "prompt_cache_ttl", "5m"))
+
+    assert facts_1h["cache_ttl_ms"] == 3_600_000
+    assert facts_5m["cache_ttl_ms"] == 300_000
+    assert is_integer(facts_1h["keep_cost_micros"])
+    assert is_integer(facts_5m["keep_cost_micros"])
+    assert facts_5m["keep_cost_micros"] < facts_1h["keep_cost_micros"]
   end
 
   describe "an Agent record's own handover defaults" do

@@ -285,6 +285,9 @@ struct ChatTranscriptView: View {
                     scroll.held = nil
                     scroll.mark = nil
                     scroll.revealing = nil
+                    // A sent bubble still in flight is drawn over the composer and follows its row: under the
+                    // reader's finger it would cover Send. The row takes over, clipped by the scroll view.
+                    flight?.cancel()
                 }
                 // Pull down past the top and let go: earlier messages load on the release, not the pull.
                 if old == .interacting, phase != .interacting, scroll.pullArmed, hasEarlier, !loadingMore {

@@ -2412,6 +2412,202 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
            } = run
   end
 
+  test "GitHub failed runs filter merge-queue and other people's feature branches while keeping primary, custom default_branch, fail-open fallback, and owner-triggered failures",
+       ctx do
+    now = DateTime.to_iso8601(SystemsClock.utc_now())
+    repo_meta_hits = :atomics.new(3, signed: false)
+
+    source =
+      Map.put(github_source(ctx), "memberTargets", %{
+        "repos" => ["acme/board", "acme/ops", "acme/fallback"]
+      })
+
+    # Real GitHub /actions/runs payloads return MinimalRepository without default_branch.
+    mk_run = fn repo, id, branch, extra ->
+      Map.merge(
+        %{
+          "id" => id,
+          "name" => "CI",
+          "head_branch" => branch,
+          "run_attempt" => 1,
+          "conclusion" => "failure",
+          "html_url" => "https://github.com/#{repo}/actions/runs/#{id}",
+          "updated_at" => now,
+          "repository" => %{"full_name" => repo}
+        },
+        extra
+      )
+    end
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      params = Plug.Conn.fetch_query_params(conn).query_params
+
+      case conn.request_path do
+        "/user" ->
+          Req.Test.json(conn, %{"id" => 42, "login" => "member"})
+
+        "/repos/acme/board/actions/runs" ->
+          assert params["status"] == "failure"
+          assert params["per_page"] == "10"
+
+          Req.Test.json(conn, %{
+            "workflow_runs" => [
+              mk_run.("acme/board", 101, "garden-mq/attempt-42", %{
+                "actor" => %{"login" => "member"}
+              }),
+              mk_run.("acme/board", 102, "gh-readonly-queue/main/pr-88-abc", %{
+                "actor" => %{"login" => "github-merge-queue[bot]"}
+              }),
+              mk_run.("acme/board", 103, "feat/other-dev-branch", %{
+                "actor" => %{"login" => "alice"},
+                "triggering_actor" => %{"login" => "alice"}
+              }),
+              mk_run.("acme/board", 104, "product-search", %{"actor" => %{"login" => "alice"}}),
+              mk_run.("acme/board", 105, "productionize-foo", %{"actor" => %{"login" => "alice"}}),
+              mk_run.("acme/board", 106, "stagingfix", %{"actor" => %{"login" => "alice"}}),
+              mk_run.("acme/board", 107, "trunk", %{"actor" => %{"login" => "bob"}}),
+              mk_run.("acme/board", 108, "fix/my-feature", %{"actor" => %{"login" => "Member"}}),
+              mk_run.("acme/board", 109, "main", %{"actor" => %{"login" => "alice"}}),
+              mk_run.("acme/board", 110, "release/1.2", %{"actor" => %{"login" => "bob"}})
+            ]
+          })
+
+        "/repos/acme/board" ->
+          :atomics.add(repo_meta_hits, 1, 1)
+          Req.Test.json(conn, %{"full_name" => "acme/board", "default_branch" => "trunk"})
+
+        "/repos/acme/ops/actions/runs" ->
+          assert params["per_page"] == "10"
+
+          Req.Test.json(conn, %{
+            "workflow_runs" => [
+              mk_run.("acme/ops", 201, "release/2.0", %{"actor" => %{"login" => "bob"}}),
+              mk_run.("acme/ops", 202, "staging-eu", %{"actor" => %{"login" => "bob"}}),
+              mk_run.("acme/ops", 203, "feat/no-actor", %{}),
+              mk_run.("acme/ops", 204, "fix/owner-rerun", %{
+                "actor" => %{"login" => "bob"},
+                "triggering_actor" => %{"login" => "MEMBER"}
+              })
+            ]
+          })
+
+        "/repos/acme/ops" ->
+          :atomics.add(repo_meta_hits, 2, 1)
+          Req.Test.json(conn, %{"full_name" => "acme/ops", "default_branch" => "main"})
+
+        "/repos/acme/fallback/actions/runs" ->
+          Req.Test.json(conn, %{
+            "workflow_runs" => [
+              mk_run.("acme/fallback", 301, "garden-mq/attempt-9", %{
+                "actor" => %{"login" => "member"}
+              }),
+              mk_run.("acme/fallback", 302, "custom-trunk", %{"actor" => %{"login" => "alice"}})
+            ]
+          })
+
+        "/repos/acme/fallback" ->
+          :atomics.add(repo_meta_hits, 3, 1)
+          conn |> Plug.Conn.put_status(500) |> Req.Test.json(%{"message" => "boom"})
+
+        "/search/issues" ->
+          Req.Test.json(conn, %{"items" => [], "incomplete_results" => false})
+
+        "/graphql" ->
+          Req.Test.json(conn, %{"data" => %{"search" => %{"nodes" => []}}})
+
+        _ ->
+          Req.Test.json(conn, [])
+      end
+    end)
+
+    assert {:ok, %{"issues" => runs}, _identity} =
+             RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
+
+    urls = Enum.map(runs, & &1["html_url"])
+
+    # acme/board: keeps trunk (default_branch), owner feature branch, main; caps at 3;
+    # drops garden-mq, gh-readonly-queue, feat/other, product-search, productionize-foo, stagingfix.
+    # acme/ops: keeps release/2.0, staging-eu, owner rerun; drops feat/no-actor.
+    # acme/fallback: drops garden-mq, fail-open keeps custom-trunk when /repos metadata fails.
+    assert urls == [
+             "https://github.com/acme/board/actions/runs/107",
+             "https://github.com/acme/board/actions/runs/108",
+             "https://github.com/acme/board/actions/runs/109",
+             "https://github.com/acme/ops/actions/runs/201",
+             "https://github.com/acme/ops/actions/runs/202",
+             "https://github.com/acme/ops/actions/runs/204",
+             "https://github.com/acme/fallback/actions/runs/302"
+           ]
+
+    # Each repo with ambiguous branches fetches /repos/<repo> at most once per logical lookup
+    # (acme/fallback returns 500, which the member HTTP helper retries once before failing open).
+    assert :atomics.get(repo_meta_hits, 1) == 1
+    assert :atomics.get(repo_meta_hits, 2) == 1
+    assert :atomics.get(repo_meta_hits, 3) in 1..2
+  end
+
+  test "GitHub failed runs skip /repos metadata fetch when first 3 runs already match primary/release branches",
+       ctx do
+    now = DateTime.to_iso8601(SystemsClock.utc_now())
+    repo_meta_hits = :atomics.new(1, signed: false)
+    source = Map.put(github_source(ctx), "memberTargets", %{"repos" => ["acme/full"]})
+
+    mk_run = fn id, branch ->
+      %{
+        "id" => id,
+        "name" => "CI",
+        "head_branch" => branch,
+        "run_attempt" => 1,
+        "conclusion" => "failure",
+        "html_url" => "https://github.com/acme/full/actions/runs/#{id}",
+        "updated_at" => now,
+        "actor" => %{"login" => "alice"},
+        "repository" => %{"full_name" => "acme/full"}
+      }
+    end
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case conn.request_path do
+        "/user" ->
+          Req.Test.json(conn, %{"id" => 42, "login" => "member"})
+
+        "/repos/acme/full/actions/runs" ->
+          Req.Test.json(conn, %{
+            "workflow_runs" => [
+              mk_run.(401, "main"),
+              mk_run.(402, "release/1.2"),
+              mk_run.(403, "staging"),
+              mk_run.(404, "feat/other")
+            ]
+          })
+
+        "/repos/acme/full" ->
+          :atomics.add(repo_meta_hits, 1, 1)
+          Req.Test.json(conn, %{"full_name" => "acme/full", "default_branch" => "main"})
+
+        "/search/issues" ->
+          Req.Test.json(conn, %{"items" => [], "incomplete_results" => false})
+
+        "/graphql" ->
+          Req.Test.json(conn, %{"data" => %{"search" => %{"nodes" => []}}})
+
+        _ ->
+          Req.Test.json(conn, [])
+      end
+    end)
+
+    assert {:ok, %{"issues" => runs}, _identity} =
+             RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
+
+    assert Enum.map(runs, & &1["html_url"]) == [
+             "https://github.com/acme/full/actions/runs/401",
+             "https://github.com/acme/full/actions/runs/402",
+             "https://github.com/acme/full/actions/runs/403"
+           ]
+
+    assert :atomics.get(repo_meta_hits, 1) == 0
+  end
+
   test "GitHub watched repos emit bounded recent non-draft PRs by others and deduplicate behind direct relations",
        ctx do
     now = SystemsClock.utc_now()

@@ -556,7 +556,14 @@ describe("client CI CLI", () => {
     const jobs = {
       changes: {
         result: "success",
-        outputs: { client: "true", workflows: "true", android: "true" },
+        outputs: {
+          client: "true",
+          workflows: "true",
+          apple: "true",
+          android: "true",
+          computer_use: "true",
+          website: "true",
+        },
       },
       "queue-reuse": { result: "success" },
       "workflow-checks": { result: "skipped" },
@@ -565,6 +572,10 @@ describe("client CI CLI", () => {
       "unit-node-linux": { result: "skipped" },
       "unit-jsdom": { result: "skipped" },
       "browser-component-test": { result: "skipped" },
+      "apple-ios-build": { result: "skipped" },
+      "android-unit-test": { result: "skipped" },
+      "computer-use": { result: "skipped" },
+      "website-smoke": { result: "skipped" },
       "android-checks": { result: "success" },
       "e2e-browser": { result: "success" },
     };
@@ -575,9 +586,13 @@ describe("client CI CLI", () => {
       "unit-node-linux",
       "unit-jsdom",
       "browser-component-test",
+      "apple-ios-build",
+      "android-unit-test",
+      "computer-use",
+      "website-smoke",
     ];
     expect(validateClientGate(jobs, { reusedJobs: reused })).toEqual([]);
-    // Release, mobile, and E2E jobs may never be skipped through reusedJobs.
+    // Release/variants matrix job and E2E jobs may never be skipped through reusedJobs.
     expect(
       validateClientGate(
         {
@@ -605,16 +620,21 @@ describe("client CI CLI", () => {
       "Client job unit-node-linux was skipped; expected success.",
       "Client job unit-jsdom was skipped; expected success.",
       "Client job browser-component-test was skipped; expected success.",
+      "Client job apple-ios-build was skipped; expected success.",
+      "Client job android-unit-test was skipped; expected success.",
+      "Client job computer-use was skipped; expected success.",
+      "Client job website-smoke was skipped; expected success.",
     ]);
-    // A partial browser-component-test matrix run must still succeed.
+    // Partial matrix runs (browser-component-test / android-checks) must still succeed.
     expect(
       validateClientGate(
         {
-          changes: { result: "success", outputs: { client: "true" } },
+          changes: { result: "success", outputs: { client: "true", android: "true" } },
           "queue-reuse": { result: "success" },
           "browser-component-test": { result: "success" },
+          "android-checks": { result: "success" },
         },
-        { reusedJobs: ["unit-test"] }
+        { reusedJobs: ["unit-test", "android-unit-test"] }
       )
     ).toEqual([]);
   });

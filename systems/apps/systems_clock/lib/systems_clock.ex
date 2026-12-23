@@ -707,18 +707,60 @@ defmodule SystemsClock do
           do: exit({:calling_self, {GenServer, :call, [server, request, ms]}})
 
         request_id = :gen_server.send_request(server, request)
+        tag = make_ref()
+        timer = arm_expiry(tag, ms)
 
-        vreceive do
-          {[:alias | ^request_id], reply} ->
-            Process.demonitor(request_id, [:flush])
-            reply
+        await = fn ->
+          receive do
+            {[:alias | ^request_id], reply} ->
+              cancel_timer(timer)
+              Process.demonitor(request_id, [:flush])
+              {:done, reply}
 
-          {:DOWN, ^request_id, _, _, reason} ->
-            exit({reason, {GenServer, :call, [server, request, ms]}})
-        after
-          ms ->
-            Process.demonitor(request_id, [:flush])
-            exit({:timeout, {GenServer, :call, [server, request, ms]}})
+            {:DOWN, ^request_id, _, _, reason} ->
+              cancel_timer(timer)
+              {:exit, {reason, {GenServer, :call, [server, request, ms]}}}
+
+            {__MODULE__, :expired, ^tag} ->
+              Process.demonitor(request_id, [:flush])
+              {:exit, {:timeout, {GenServer, :call, [server, request, ms]}}}
+          after
+            0 -> nil
+          end
+        end
+
+        result =
+          if drives?() and ms != 0 do
+            # Give an idle in-VM server a turn to answer before `settle/1`
+            # scans the VM; `eager: true` checks the reply before `quiet_state`.
+            unless simulated?(), do: :erlang.yield()
+            settle(until: await, within: settle_span(ms), eager: true)
+          else
+            if drives?() and ms == 0, do: run_for(0)
+
+            receive do
+              {[:alias | ^request_id], reply} ->
+                cancel_timer(timer)
+                Process.demonitor(request_id, [:flush])
+                {:done, reply}
+
+              {:DOWN, ^request_id, _, _, reason} ->
+                cancel_timer(timer)
+                {:exit, {reason, {GenServer, :call, [server, request, ms]}}}
+
+              {__MODULE__, :expired, ^tag} ->
+                Process.demonitor(request_id, [:flush])
+                {:exit, {:timeout, {GenServer, :call, [server, request, ms]}}}
+            after
+              SystemsClock.timeout(ms) ->
+                Process.demonitor(request_id, [:flush])
+                {:exit, {:timeout, {GenServer, :call, [server, request, ms]}}}
+            end
+          end
+
+        case result do
+          {:done, reply} -> reply
+          {:exit, reason} -> exit(reason)
         end
 
       _ ->

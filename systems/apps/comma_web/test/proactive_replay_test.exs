@@ -896,7 +896,7 @@ defmodule CommaWeb.ProactiveReplayTest do
     assert prep_input["notebook"] =~ "负责浏览器运行时"
 
     assert prep_input["conversation"] == [
-             %{"from" => "member", "text" => "准备开站会了", "minutesAgo" => 18}
+             %{"from" => "member", "text" => "准备开站会了", "sentAt" => "2026-12-07T02:20:00Z"}
            ]
 
     related = prep_input["relatedContext"] || []
@@ -1000,8 +1000,11 @@ defmodule CommaWeb.ProactiveReplayTest do
     do: Map.update!(kase, "scenarios", fn all -> Enum.filter(all, &(&1["name"] in names)) end)
 
   defp user_input(messages) do
-    [content] = for %{role: "user", content: content} <- messages, do: content
-    Jason.decode!(content)
+    messages
+    |> Enum.filter(&(&1.role == "user"))
+    |> Enum.reduce(%{}, fn %{content: content}, acc ->
+      Map.merge(acc, Jason.decode!(content))
+    end)
   end
 
   # One screened matter: the given decision with a message, or briefing.

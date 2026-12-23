@@ -132,12 +132,18 @@ defmodule Comma.SignupCreditsTest do
     Comma.TestSupport.MxRecords.put(%{
       "catchall.test" => ["route1.mx.cloudflare.net"],
       "burner.test" => ["mx.smtp.is"],
+      "self-mx-burner.test" => ["mail.self-mx-burner.test"],
       "gmail.com" => ["route2.mx.cloudflare.net"]
+    })
+
+    Comma.TestSupport.MxRecords.put_a(%{
+      "mail.self-mx-burner.test" => [{138, 197, 231, 202}]
     })
 
     for email <- [
           "routed#{unique}@catchall.test",
           "burner#{unique}@burner.test",
+          "selfmx#{unique}@self-mx-burner.test",
           "routed#{unique}@gmail.com"
         ] do
       {:ok, user} =
@@ -157,6 +163,7 @@ defmodule Comma.SignupCreditsTest do
 
     assert Comma.Auth.EmailRestriction.listed?("later#{unique}@catchall.test")
     assert Comma.Auth.EmailRestriction.listed?("later#{unique}@burner.test")
+    assert Comma.Auth.EmailRestriction.listed?("later#{unique}@self-mx-burner.test")
 
     {:ok, reused_user} =
       Comma.Accounts.get_or_create_user_by_email("reused#{unique}@burner.test", %{}, %{

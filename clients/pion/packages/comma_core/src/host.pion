@@ -256,6 +256,7 @@ pub enum Input {
   GoogleGranted(Int, Result[comma_protocol::GoogleGrant, String])
   // Desktop voice call WebSocket events (voice_call.pion).
   VoiceCallOpened(Int)
+  VoiceCallRtt(Int, Int)
   VoiceCallMessage(Int, String)
   VoiceCallClosed(Int, Int, String)
   LiveControlOpened(Int); LiveControlFrame(Int, String); LiveControlClosed(Int, Int, String)

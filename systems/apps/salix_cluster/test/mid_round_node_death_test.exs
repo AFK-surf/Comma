@@ -85,8 +85,7 @@ defmodule SalixCluster.MidRoundNodeDeathTest do
   # The lease gets the name of a node that is not this one: the next node has
   # another name. The cell is the memory of a node: the next node has none.
   defp node_dies!(%{agent: agent}) do
-    :ok = Fleet.stop_session_actors(agent)
-    :ok = Fleet.stop(agent)
+    :ok = Fleet.stop_existing(agent)
     :ok = OwnershipCell.clear(agent)
     refute Fleet.running?(agent)
 

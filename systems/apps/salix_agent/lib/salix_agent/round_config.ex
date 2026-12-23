@@ -332,7 +332,14 @@ defmodule SalixAgent.RoundConfig do
                  })
                )
              end,
-             fn -> group_search_fingerprint(runtime, inputs.role, agent_id) end,
+             fn ->
+               current_group_search_fingerprint(
+                 runtime,
+                 inputs.role,
+                 agent_id,
+                 inputs.group_search_fingerprint
+               )
+             end,
              fn -> current_sandbox_runtimes(runtime, inputs.sandbox) end
            ]),
          {:ok, skills} <- skills_res do
@@ -345,7 +352,8 @@ defmodule SalixAgent.RoundConfig do
 
     Map.get(inputs, :im_status, :ok) != :ok or
       List.wrap(Map.get(inputs, :im_unknown_providers, [])) != [] or
-      Map.get(inputs, :mcp_status, :ok) != :ok
+      Map.get(inputs, :mcp_status, :ok) != :ok or
+      match?({_, _, :unavailable}, snapshot[:group_search_fingerprint])
   end
 
   defp im_entries_digest(entries) when is_list(entries) do
@@ -398,6 +406,21 @@ defmodule SalixAgent.RoundConfig do
          runtime[:group_id],
          agent_id
        )}
+
+  # Unread workspace knowledge scope during refresh: keep a cached definite
+  # fingerprint rather than rebuilding or freezing `:unavailable` into a warm
+  # snapshot. If the cached snapshot itself was built degraded (`:unavailable`),
+  # `snapshot_capability_degraded?/1` ensures refresh keeps re-checking.
+  defp current_group_search_fingerprint(runtime, role, agent_id, cached) do
+    case {group_search_fingerprint(runtime, role, agent_id), cached} do
+      {{gs, cxo, :unavailable}, {_cached_gs, _cached_cxo, cached_wk}}
+      when cached_wk != :unavailable ->
+        {gs, cxo, cached_wk}
+
+      {fresh, _cached} ->
+        fresh
+    end
+  end
 
   @doc false
   def materialize_round_snapshot(agent_id, snapshot, session_context) do

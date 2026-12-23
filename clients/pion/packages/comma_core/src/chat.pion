@@ -63,6 +63,7 @@ fn new_chat(group : String, conv : String) -> ChatState {
     connection: "idle",
     sync_warning: "",
     shown: task_shown_none,
+    received_statuses: false,
     instance: 0,
     release_timer: -1,
     review_version: 0L,
@@ -921,7 +922,13 @@ fn Core::open_chat_now(self : Core, group : String, conv : String) -> Unit {
   }
   if !held {
     c.instance = c.instance + 1
-    self.set_shown(c, TaskShown::{ ..task_shown_none, run: self.remembered_run(c) })
+    c.received_statuses = false
+    let run = match self.remembered_run(c) {
+      Some(r) => Some(r)
+      None if self.task_edits.run_groups.get(conv) == Some(group) => self.task_edits.by.get(conv).unwrap_or(task_edit_none).run
+      None => None
+    }
+    self.set_shown(c, TaskShown::{ ..task_shown_none, run })
   }
   c.open = true
   c.stopped = false
@@ -1317,6 +1324,27 @@ fn with_activity_history(c : ChatState) -> Array[comma_protocol::SalixMessage] {
   all
 }
 
+/// Whether a read still owns the context slot. Closing the chat, errors and empty pages all release it.
+pub fn Core::context_loading(self : Core, conv : String) -> Bool {
+  match self.chats.get(conv) {
+    Some(c) => c.context_req >= 0
+    None => false
+  }
+}
+
+/// A completed page may omit a deleted target. The view can index a successful page a frame later.
+pub fn Core::context_contains(self : Core, conv : String, message : String) -> Bool {
+  match self.chats.get(conv) {
+    Some(c) => {
+      for item in c.context {
+        if item.message_id == message { return !comma_protocol::hidden_runtime_message(item) }
+      }
+      false
+    }
+    None => false
+  }
+}
+
 // Reads the messages around `message`, one the transcript does not hold, so the thread shows it in place
 // (useReplyHistory.ts `loadReplyTarget`, chat/message-context.ts `readMessageContext`): a new read stands for the one
 // under way; an answer without the message changes nothing. Only an open thread reads (`live`). (A Task its station
@@ -1330,7 +1358,7 @@ fn Core::read_message_context(self : Core, conv : String, message : String) -> U
   let gen = self.lease_gen()
   match self.api_request("GET", comma_protocol::message_context_path(c.group_id, conv, message), None, Pending::MessageContext(gen, conv, message)) {
     Some(id) => c.context_req = id
-    None => ()
+    None => c.context_req = -1
   }
 }
 

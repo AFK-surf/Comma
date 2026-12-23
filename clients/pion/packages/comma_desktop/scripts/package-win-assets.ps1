@@ -23,7 +23,7 @@ function Write-PackageFonts([string]$Clients, [string]$Fonts, [string]$FontDir) 
     } elseif (-not (Test-Path -LiteralPath $ttf)) {
       $py = Find-Tool "python" @()
       if (-not $py) { $py = Find-Tool "python3" @() }
-      Invoke-Checked $py @("-c", "import sys; from fontTools.ttLib import TTFont; f=TTFont(sys.argv[1]); f.flavor=None; f.save(sys.argv[2])",
+      Invoke-Checked $py @("-c", "import sys; from fontTools.ttLib import TTFont; f=TTFont(sys.argv[1], recalcTimestamp=False); f.flavor=None; f.save(sys.argv[2])",
         (Join-Path $Clients "packages/ui/src/fonts/$n.woff2"), $ttf)
     }
   }

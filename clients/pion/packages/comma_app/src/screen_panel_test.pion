@@ -585,7 +585,7 @@ test "screen shot: Ask Comma on its notice holds it to mark: put away, nothing s
 
 // (a screen's selection of the computer dev_1's display, "Desktop", at the fixture's clock)
 fn sp_note(key : String, note : String) -> comma_app_state::DraftScreenNote {
-  comma_app_state::DraftScreenNote::{ thread: "c-1", key, note, device: "dev_1", screen: "display", name: "Desktop", at_ms: comma_app_state::fixture_now_ms, element: None }
+  comma_app_state::DraftScreenNote::{ log_key: "", thread: "c-1", key, note, device: "dev_1", screen: "display", name: "Desktop", at_ms: comma_app_state::fixture_now_ms, element: None }
 }
 
 test "screen link: what screen_link_of writes parse_screen_link reads back as it was" {
@@ -1070,4 +1070,47 @@ test "screen probe I the mute tip follows the language; unbound with its slot" {
   t.dispose()
   set_screen_view(None)
   debug_assert(screen_sounds.length() == 0, "left \{screen_sounds.length()}")
+}
+
+test "screen panel: app notices precede Live and Control stays disabled until recovery" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, "", screen="app", w=820.0)
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), showing: Some(ScreenTarget::{ apps: [], windows: 0 }), can_control: false })
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_no_window", args=[("app", msg("remote_screen_app"))])).is_some(), "empty names fall back to App")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), showing: Some(ScreenTarget::{ apps: ["Notes"], windows: 0 }), can_control: false })
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_no_window", args=[("app", "Notes")])).is_some(), t.semantics_dump())
+  t.tap_text(msg("remote_screen_control"))
+  debug_assert(sc.chosen.length() == 0, "disabled")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), showing: Some(ScreenTarget::{ apps: ["loginwindow"], windows: 0 }), can_control: false })
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_locked")).is_some() && t.find("loginwindow").is_none(), "lock comes first")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), showing: Some(ScreenTarget::{ apps: ["Notes"], windows: 1 }) })
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_live")).is_some() && t.find(msg("remote_screen_locked")).is_none(), "notice cleared")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen panel: hovering the encoder value reveals its original name" {
+  for hw in [true, false] {
+    let sc = scripted_screen()
+    sc.now.set(ScreenNow::ScreenLive)
+    sc.stats.set(Some(ScreenStats::{ ..sp_stats(), hardware: Some(hw), encoder: "VideoToolbox" }))
+    let t = screen_rig(sc, "", w=720.0, h=660.0)
+    t.tap_by_name(msg("remote_screen_stats"))
+    t.run_for(400.0)
+    debug_assert(t.find("VideoToolbox").is_none(), "hidden at rest")
+    let (x, y) = match t.find(msg(if hw { "remote_screen_stat_hardware" } else { "remote_screen_stat_software" })) { Some(at) => at; None => abort("encoder") }
+    t.move_to(x, y)
+    t.run_for(1200.0)
+    debug_assert(t.find("VideoToolbox").is_some(), t.semantics_dump())
+    sc.stats.set(Some(ScreenStats::{ ..sp_stats(), hardware: Some(hw), encoder: "VideoToolbox", frames: 120, bytes: 250000L, rtt: Some(47.0) }))
+    t.run_for(450.0)
+    debug_assert(t.find("47 ms").is_some() && t.find("VideoToolbox").is_some(), "reading refreshed without losing hover")
+    t.dispose()
+    set_screen_view(None)
+  }
 }

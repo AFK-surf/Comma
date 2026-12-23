@@ -1,6 +1,30 @@
 import SwiftUI
 import QuickLook
 
+/// What stands in for the file list at the Drive root. The page shows at most one of these.
+enum PhoneDrivePlaceholder: Equatable {
+    case loading
+    case noFiles
+    case noSearchResults
+    case folderEmpty
+    /// An empty list while the Drive node is off, shown in the page with the note that explains it.
+    case folderEmptyOffline
+
+    /// `entryCount` and `matchCount` are nil when no space is selected.
+    static func resolve(loaded: Bool, failed: Bool, nodeOff: Bool, searching: Bool,
+                        entryCount: Int?, matchCount: Int?) -> PhoneDrivePlaceholder? {
+        guard loaded || entryCount != nil else { return .loading }
+        guard !failed else { return nil }
+        if searching {
+            guard let matchCount else { return .noFiles }
+            return matchCount == 0 ? .noSearchResults : nil
+        }
+        guard loaded, (entryCount ?? 0) == 0 else { return nil }
+        if nodeOff { return .folderEmptyOffline }
+        return entryCount == nil ? .noFiles : .folderEmpty
+    }
+}
+
 struct PhoneDriveView: View {
     @State var model: PhoneDriveModel
     var pane: ConversationPane? = nil
@@ -19,22 +43,16 @@ struct PhoneDriveView: View {
     private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var background: Color { inSheet ? GroupedSurface.sheet : GroupedSurface.page }
 
-    private var showOfflineNodeNote: Bool {
-        model.feed.loaded
-            && (model.selectedSpace.map { model.entryCount(in: $0.id, path: []) } ?? 0) == 0
-            && !searching
-            && model.scope.error == nil
-            && model.feed.value.object?.object("node")?.string("status") == "off"
-    }
-
-    private var searchEmpty: Bool {
-        guard searching, let space = model.selectedSpace, model.scope.error == nil else { return false }
-        return model.searchFiles(in: space.id, under: [], query: query, page: page).results.isEmpty
-    }
-
-    private var folderEmpty: Bool {
-        guard !searching, model.feed.loaded, let space = model.selectedSpace, model.scope.error == nil else { return false }
-        return model.entryCount(in: space.id, path: []) == 0
+    private var placeholder: PhoneDrivePlaceholder? {
+        let space = model.selectedSpace
+        return .resolve(
+            loaded: model.feed.loaded,
+            failed: model.scope.error != nil,
+            nodeOff: model.feed.value.object?.object("node")?.string("status") == "off",
+            searching: searching,
+            entryCount: space.map { model.entryCount(in: $0.id, path: []) },
+            matchCount: searching ? space.map { model.searchFiles(in: $0.id, under: [], query: query, page: page).total } : nil
+        )
     }
 
     private var childFolderBinding: Binding<String?> {
@@ -51,6 +69,7 @@ struct PhoneDriveView: View {
     }
 
     var body: some View {
+        let placeholder = placeholder
         VStack(spacing: 0) {
             if !model.spaces.isEmpty {
                 VStack(alignment: .leading, spacing: GroupedSurface.margin) {
@@ -75,7 +94,7 @@ struct PhoneDriveView: View {
                         sectionTitle: model.spaces.count == 1 ? space.name : nil
                     )
                 }
-                if showOfflineNodeNote {
+                if placeholder == .folderEmptyOffline {
                     EmptyState(Text("Folder is empty"), icon: "central-folder-1")
                     SettingsSection {
                         SettingsNote(icon: "icon-info") {
@@ -87,14 +106,17 @@ struct PhoneDriveView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
-                if !model.feed.loaded, model.spaces.isEmpty {
+                switch placeholder {
+                case .loading:
                     ProgressView().allowsHitTesting(false)
-                } else if model.feed.loaded, model.spaces.isEmpty, model.scope.error == nil {
+                case .noFiles:
                     EmptyState(Text("No files found"), icon: "central-folder-1").allowsHitTesting(false)
-                } else if searchEmpty {
+                case .noSearchResults:
                     EmptyState(Text("No files found"), icon: "icon-search").allowsHitTesting(false)
-                } else if folderEmpty, !showOfflineNodeNote {
+                case .folderEmpty:
                     EmptyState(Text("Folder is empty"), icon: "central-folder-1").allowsHitTesting(false)
+                case .folderEmptyOffline, nil:
+                    EmptyView()
                 }
             }
         }

@@ -651,3 +651,76 @@ test "more wire: cold start opening a historical task names a departed member fr
   debug_assert(host.has_request("GET", "/v1/comma/task-request-targets/gr_left/avatar/av_left?workspace_id=ws_1"), "cold-start departed member avatar fetched on wire by real chat UI:" + waiting_paths(host))
   t.dispose()
 }
+
+test "more wire: preview history clears Core stream, dedup cache, and backoff timer across thread switches, and SSE 403 enters error state" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  debug_assert(home_history(host, "g_1", "r_1", "{\"data\":[]}"), "home messages")
+  settle()
+  let tasks = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_a\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"A\",\"updated_at\":1720000000},{\"group_id\":\"g_1\",\"id\":\"t_b\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"B\",\"updated_at\":1720000001}]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, tasks), "tasks list")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_a"))))
+  settle()
+  // 1) Hover Kai on t_a -> load preview + SSE frame.
+  let a_stream = "/v1/comma/groups/g_1/conversations/t_a/participants/w_1/history/events"
+  let b_stream = "/v1/comma/groups/g_1/conversations/t_b/participants/w_1/history/events"
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistoryPreview("t_a", "w_1"))))
+  settle()
+  debug_assert(host.stream_open(a_stream), "t_a preview stream open")
+  debug_assert(host.stream_accept(a_stream, 200, ""), "t_a preview stream accepted")
+  let frame_a = "{\"conversation_id\":\"t_a\",\"participant_id\":\"w_1\",\"records\":[{\"id\":\"1\",\"kind\":\"user\",\"input_text\":\"alpha\",\"timestamp_ms\":1720000005000,\"content\":\"alpha\"}],\"live_records\":[],\"server_time_ms\":1720000006000,\"phase\":\"update\",\"checkpoint\":null}"
+  debug_assert(host.stream_push(a_stream, "event: history\ndata: " + frame_a + "\n\n"), "t_a frame")
+  settle()
+  debug_assert(b.model.more.session_history_preview.get() is Some(_), "t_a preview synced")
+  // 2) Switch thread t_a -> t_b without unmounting any UI: Core stream closed, dedup cleared.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_b"))))
+  settle()
+  debug_assert(!host.stream_open(a_stream), "t_a stream closed on thread switch")
+  debug_assert(b.model.more.session_history_preview.get() is None, "model preview cleared on thread switch")
+  // Late frame for t_a ignored after switch.
+  let _ = host.stream_push(a_stream, "event: history\ndata: " + frame_a + "\n\n")
+  settle()
+  debug_assert(b.model.more.session_history_preview.get() is None, "late t_a frame ignored")
+  // 3) Re-hover same participant (w_1) on t_a with identical payload: must NOT be swallowed by preview_history_seen.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_a"))))
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistoryPreview("t_a", "w_1"))))
+  settle()
+  debug_assert(host.stream_accept(a_stream, 200, ""), "reopened t_a stream accepted")
+  debug_assert(host.stream_push(a_stream, "event: history\ndata: " + frame_a + "\n\n"), "identical frame pushed")
+  settle()
+  match b.model.more.session_history_preview.get() {
+    Some(h) => debug_assert(h.conversation == "t_a" && h.participant == "w_1" && h.records.length() == 1, "identical re-hover not swallowed")
+    None => debug_assert(false, "re-hover preview swallowed by preview_history_seen")
+  }
+  // 4) Switch to t_b, enter 503 reconnect backoff, then leave back to t_a -> backoff timer cancelled.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_b"))))
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistoryPreview("t_b", "w_1"))))
+  settle()
+  debug_assert(host.stream_accept(b_stream, 503, "{}"), "t_b enters backoff")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_a"))))
+  settle()
+  host.advance(30000L)
+  settle()
+  debug_assert(!host.stream_open(b_stream), "t_b backoff timer cancelled on thread switch")
+  // 5) SSE 403 first with empty records: Core clears loading and preview UI enters error state, not loading.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistoryPreview("t_a", "w_2"))))
+  settle()
+  let a2_stream = "/v1/comma/groups/g_1/conversations/t_a/participants/w_2/history/events"
+  debug_assert(host.stream_accept(a2_stream, 403, "{}"), "SSE 403")
+  settle()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(comma_tokens::width_xs + comma_tokens::space_xl)))
+    comma_app::session_history_preview_node(root, b.model, "t_a", "w_2", "Kai", now_ms=fn() { 1720000300000L })
+  }, w=440.0, h=360.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(80.0)
+  let mut saw_err = false
+  let mut saw_load = false
+  for d in t.drawn() {
+    if d.words.contains(comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("session_history_failed"))) { saw_err = true }
+    if d.words.contains(comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("session_history_loading"))) { saw_load = true }
+  }
+  debug_assert(saw_err && !saw_load, "SSE 403 preview shows error not loading: err=\{saw_err} load=\{saw_load}")
+  t.dispose()
+}

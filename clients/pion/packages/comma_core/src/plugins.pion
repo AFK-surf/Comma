@@ -5,11 +5,11 @@
 //
 // Bounds: one catalog read in flight (given up after 20 s); one install, reconnect or uninstall in flight per workspace
 // and plugin (each given up after 30 s). One sign-in is waited on at a time, the session's whatever page or workspace
-// shows: one check in flight, every 2 s, for 120 s (a new attempt the server starts, the next account of a plugin with
+// shows: one check in flight, after 2, 3, 5, then 8 s, for 120 s (a new attempt the server starts, the next account of a plugin with
 // several, has 120 s of its own), checked at once when a window comes to the front; it goes with its Cancel, an
 // uninstall of its plugin, another install or reconnect, or the session. An install by a scan (Lark, Feishu) is that
-// one sign-in: asked at its platform's interval (5 s unless it says, slower once it says so), until its code's end
-// (10 minutes unless it says) or 3 checks failed in a row, and a code of its own for each step after (the member's
+// one sign-in: backing off from its platform's interval (5 s by default), until its code's end
+// (10 minutes by default, at most one hour) or 3 checks failed in a row, and a code of its own for each step after (the member's
 // sign-in).
 // The catalog lists no Mac apps (`UNLISTED`, plugins.ts:87: `mac_apps_row` gives the row to the Mac's own page), and a Team Workspace's neither still.fail nor Blender
 // (`TEAM_UNLISTED`): they work through a station on the person's own computer.
@@ -772,7 +772,7 @@ pub fn Core::plugin_attempt(self : Core) -> Option[PluginAttempt] {
   }
 }
 
-// One sign-in at a time, checked every 2 s until its end, 120 s on (`AUTHORIZATION_MS`, plugins.ts:1080).
+// One sign-in at a time, checked up to 16 times on a timer until its end, 120 s on (`AUTHORIZATION_MS`, plugins.ts:1080).
 fn Core::wait_sign_in(self : Core, at : PluginAttempt, a : comma_protocol::PluginAuthorization) -> Unit {
   self.stop_sign_in()
   self.live.plugins.sign_in = Some(PluginSignIn::{
@@ -786,6 +786,7 @@ fn Core::wait_sign_in(self : Core, at : PluginAttempt, a : comma_protocol::Plugi
     page: a.authorization_url.unwrap_or(""),
     first: at.first,
     expires_at: self.now + comma_protocol::PLUGIN_AUTHORIZATION_MS,
+    interval_ms: comma_protocol::PLUGIN_CHECK_EVERY_MS,
     checking: false,
     timer: None,
     scan: None,
@@ -809,10 +810,11 @@ fn Core::wait_scan(self : Core, at : PluginAttempt, r : comma_protocol::PluginRe
     state: r.token,
     page: "",
     first: at.first,
-    expires_at: self.now + lasts,
+    expires_at: self.now + (if lasts > 3600000L { 3600000L } else { lasts }),
+    interval_ms: if every < 2000L { 2000L } else { every },
     checking: false,
     timer: None,
-    scan: Some(PluginScan::{ url: r.url, every_ms: every, failed: 0, step: r.step }),
+    scan: Some(PluginScan::{ url: r.url, failed: 0, step: r.step }),
   })
   self.follow_sign_in()
 }
@@ -821,7 +823,6 @@ fn Core::wait_scan(self : Core, at : PluginAttempt, r : comma_protocol::PluginRe
 // sign-in with the app it made); how often it is asked.
 struct PluginScan {
   url : String
-  mut every_ms : Int64
   // Checks failed in a row.
   mut failed : Int
   step : String
@@ -905,10 +906,7 @@ fn Core::follow_sign_in(self : Core) -> Unit {
         self.bump_plugins()
         return
       }
-      let every = match a.scan {
-        Some(s) => s.every_ms
-        None => comma_protocol::PLUGIN_CHECK_EVERY_MS
-      }
+      let every = a.interval_ms
       let wait = if left < every { left } else { every }
       a.timer = Some(self.set_timer(Timer::Live(LiveTimer::PluginCheck(a.number)), wait))
     }
@@ -1029,14 +1027,26 @@ fn Core::on_sign_in_checked(self : Core, number : Int, r : Result[comma_protocol
     _ => return
   }
   a.checking = false
+  let previous = a.interval_ms
+  a.interval_ms = if previous < 3000L { 3000L } else if previous < 5000L { 5000L } else if previous < 8000L { 8000L } else { previous }
   let at = PluginAttempt::{ number: a.number, workspace: a.workspace, plugin: a.plugin, origin: a.origin, install: a.install, connection: a.connection, state: a.state, page: a.page, first: false }
   match r {
-    // (a failed check does not end the provider's sign-in: the same one is checked again until its end. A scan ends
+    // (transient failures are retried within the deadline. A scan ends
     // once the server failed 3 checks in a row; a lost connection is asked through: plugins.ts:1405-1440)
     Err(e) => {
       if e.code == "member_account_not_personal" {
         self.stop_sign_in()
         self.plugin_notice("not_personal", a.plugin, workspace=a.workspace, origin=a.origin)
+        return self.bump_plugins()
+      }
+      let status = e.status.unwrap_or(0)
+      if status == 400 || status == 401 || status == 403 || status == 404 || status == 409 || status == 410 || status == 422 || e.code == "failed" || e.code == "cancelled" || e.code == "expired" {
+        self.stop_sign_in()
+        let reason = comma_protocol::plugin_failure_reason(e)
+        match a.scan {
+          Some(s) => self.scan_notice(at, "failed", s.step, reason~)
+          None => self.plugin_notice(if a.install { "install_failed" } else { "reauthorize_failed" }, a.plugin, workspace=a.workspace, origin=a.origin, reason~)
+        }
         return self.bump_plugins()
       }
       match a.scan {
@@ -1067,7 +1077,7 @@ fn Core::on_sign_in_checked(self : Core, number : Int, r : Result[comma_protocol
             a.state = reg.token
             s.failed = 0
             if reg.slow_down {
-              s.every_ms = s.every_ms + comma_protocol::PLUGIN_SCAN_SLOW_DOWN_MS
+              a.interval_ms = previous + comma_protocol::PLUGIN_SCAN_SLOW_DOWN_MS
             }
             self.follow_sign_in()
             return self.bump_plugins()

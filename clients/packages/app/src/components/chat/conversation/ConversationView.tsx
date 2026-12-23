@@ -9,6 +9,9 @@ import { AgentBrowserPanel, AgentBrowserTrigger } from "./browser/AgentBrowserPa
 import {
   agentBrowserId,
   agentBrowserPlace,
+  hasAgentBrowserAutoOpened,
+  markAgentBrowserAutoOpened,
+  recordAgentBrowserOrigin,
   setAgentBrowserPlace,
   useAgentBrowserPlace,
 } from "./browser/agentBrowserPlace";
@@ -248,6 +251,10 @@ import {
   AgentRequestCardsContext,
   useAgentRequests,
 } from "../requests/useAgentRequests";
+import {
+  AgentBrowserRequestContext,
+  type AgentBrowserRequestContextValue,
+} from "../requests/AgentRequestCard";
 import { useChatSuggestions } from "../suggestions/useChatSuggestions";
 import { workerStarting } from "../thread/activity/workerStarting";
 import { useMarkLoadedTaskReviewSeen } from "../tasks/useMarkLoadedTaskReviewSeen";
@@ -2674,6 +2681,121 @@ export const ConversationView = memo(function ConversationView({
         working: taskAgentWorking,
       });
   }, [sandboxPlaceState, taskAgentWorking, taskConversationId]);
+  const browserParticipantId = isTask
+    ? state.boundWorker?.participantId
+    : state.participantStatus?.conversationId === conversationId
+      ? state.participantStatus?.participantId
+      : undefined;
+  // The browser a Task's Worker runs is its host's: a member is not shown it, so does not ask for it.
+  const { browser, refresh: refreshBrowser } = useSessionBrowser(
+    surfaceActive && live && !membership,
+    workspaceId,
+    conversationId,
+    browserParticipantId
+  );
+  // The browser floats over the chat or is docked as a Chat Sidebar tab; the place is the browser's, so the trigger,
+  // the floating panel and the tab follow one another.
+  const browserKey =
+    browser && workspaceId ? agentBrowserId(workspaceId, browser) : undefined;
+  const browserPlace = useAgentBrowserPlace(browserKey);
+  // A browser that closed, or another one in its place, starts hidden the next time; leaving the chat hides a
+  // floating one, while a docked tab stays in the sidebar.
+  const shownBrowserKey = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const previous = shownBrowserKey.current;
+    shownBrowserKey.current = browserKey;
+    if (previous && previous !== browserKey) setAgentBrowserPlace(previous, "closed");
+  }, [browserKey]);
+  useEffect(
+    () => () => {
+      const key = shownBrowserKey.current;
+      if (key && agentBrowserPlace(key) === "floating")
+        setAgentBrowserPlace(key, "closed");
+    },
+    []
+  );
+  const dockedBrowser = useRef<{ host: ChatSidebarHost; id: string } | undefined>(
+    undefined
+  );
+  useEffect(() => {
+    const docked = dockedBrowser.current;
+    const host =
+      sidebar && workspaceId && taskConversationId
+        ? (sidebar.getActiveHost() ?? {
+            workspaceId,
+            groupId: threadGroupId,
+            conversationId: taskConversationId,
+          })
+        : undefined;
+    if (
+      browserPlace === "docked" &&
+      browser &&
+      browserKey &&
+      workspaceId &&
+      conversationId &&
+      host
+    ) {
+      // Docked once: a later read of the same browser leaves the tab, and the tab the reader shows, as they are.
+      if (docked?.id === browserKey) return;
+      if (docked) sidebar?.closeAgentBrowser(docked.host, docked.id);
+      dockedBrowser.current = { host, id: browserKey };
+      sidebar?.openAgentBrowser(host, {
+        id: browserKey,
+        workspaceId,
+        binding: browser,
+        conversationId,
+        participantId: browserParticipantId,
+      });
+      return;
+    }
+    if (docked) {
+      dockedBrowser.current = undefined;
+      sidebar?.closeAgentBrowser(docked.host, docked.id);
+    }
+  }, [
+    browser,
+    browserKey,
+    browserParticipantId,
+    browserPlace,
+    conversationId,
+    sidebar,
+    taskConversationId,
+    threadGroupId,
+    workspaceId,
+  ]);
+  const openAgentBrowser = useCallback(
+    (target?: { agentId: string; sessionId: string }) => {
+      const key =
+        browserKey ??
+        (target && workspaceId
+          ? agentBrowserId(workspaceId, {
+              agent_id: target.agentId,
+              session_id: target.sessionId,
+            })
+          : undefined);
+      if (!key) {
+        refreshBrowser();
+        return;
+      }
+      const currentPlace = agentBrowserPlace(key);
+      if (!target && currentPlace !== "closed") {
+        // Clicking the TaskDetailsPanel toggle while already open closes it
+        // so `aria-pressed` behaves as a true toggle.
+        setAgentBrowserPlace(key, "closed");
+      } else if (
+        currentPlace === "docked" &&
+        dockedBrowser.current?.id === key &&
+        sidebar
+      ) {
+        sidebar.selectAgentBrowser(dockedBrowser.current.host, key);
+      } else {
+        setAgentBrowserPlace(key, "floating");
+      }
+      if (!browser) refreshBrowser();
+    },
+    [browser, browserKey, refreshBrowser, sidebar, workspaceId]
+  );
+
   // The moment to propose the branch: the coding Task in review or done, its sandbox running or not (Comma opens the
   // pushed branch on GitHub once it is gone). Through a Worker's turn the prompt stays and waits.
   const pullRequestDue =
@@ -2684,6 +2806,10 @@ export const ConversationView = memo(function ConversationView({
       ? {
           activity: taskActivity,
           activityWorking: taskAgentWorking,
+          browser:
+            browser && browserKey
+              ? { control: browser.control, open: browserPlace !== "closed" }
+              : undefined,
           conversation: {
             ...presentation,
             status: shownTaskStatus ?? presentation.status,
@@ -2701,6 +2827,7 @@ export const ConversationView = memo(function ConversationView({
           onOpenTasksFilter,
           onReadEarlierActivity: readEarlierActivity,
           onRevealActivityStep: revealActivityStep,
+          onOpenBrowser: browser && browserKey ? () => openAgentBrowser() : undefined,
           onOpenCodingChanges: openCodingChanges,
           onOpenCodingTerminal: openCodingTerminal,
           // A Task together the account joined: its host's files, labels and status are not the member's; a done one
@@ -2914,8 +3041,6 @@ export const ConversationView = memo(function ConversationView({
     threadGroupId,
     threadWorkspaceId,
   ]);
-  // An Agent's requests (connect an account): a card in the reply that owns it, or on the newest turn. A retained
-  // surface the reader does not see follows none, as for the rest of the live data.
   const {
     allRequests: allLiveAgentRequests,
     cards: requestCards,
@@ -2928,6 +3053,119 @@ export const ConversationView = memo(function ConversationView({
     messages: state.messages,
     threadsFolded: threadHost?.folded === true,
   });
+  const pendingBrowserRequest = useMemo(() => {
+    let latest: (typeof allLiveAgentRequests)[number] | undefined;
+    for (const request of allLiveAgentRequests) {
+      if (request.type === "browser_control" && request.status === "pending") {
+        latest = request;
+      }
+    }
+    return latest;
+  }, [allLiveAgentRequests]);
+  // Track which browser_control request ids arrived live after the conversation
+  // first settled its initial snapshot, so only ontological arrivals animate.
+  const seenBrowserRequestScope = useRef<string | undefined>(undefined);
+  const seenBrowserRequestIds = useRef<Set<string>>(new Set());
+  const [liveBrowserRequestIds, setLiveBrowserRequestIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  useEffect(() => {
+    const scope = conversationId ?? "";
+    const pendingIds = allLiveAgentRequests
+      .filter((r) => r.type === "browser_control" && r.status === "pending")
+      .map((r) => r.id);
+    if (seenBrowserRequestScope.current !== scope) {
+      seenBrowserRequestScope.current = scope;
+      seenBrowserRequestIds.current = new Set(pendingIds);
+      setLiveBrowserRequestIds(new Set());
+      return;
+    }
+    const newlyArrived: string[] = [];
+    for (const id of pendingIds) {
+      if (!seenBrowserRequestIds.current.has(id)) {
+        seenBrowserRequestIds.current.add(id);
+        newlyArrived.push(id);
+      }
+    }
+    if (newlyArrived.length > 0) {
+      setLiveBrowserRequestIds((prev) => {
+        const next = new Set(prev);
+        for (const id of newlyArrived) next.add(id);
+        return next;
+      });
+    }
+  }, [allLiveAgentRequests, conversationId]);
+  const browserRequestContext = useMemo<AgentBrowserRequestContextValue>(
+    () => ({
+      onOpenBrowser: workspaceId ? openAgentBrowser : undefined,
+      browserOpen: browserPlace !== "closed",
+      inlineBrowser:
+        browser && browserKey && live && workspaceId
+          ? {
+              workspaceId,
+              binding: browser,
+              place: browserPlace,
+              canDock: Boolean(sidebar && taskConversationId),
+              activeRequestId: pendingBrowserRequest?.id,
+              animateEntranceIds: liveBrowserRequestIds,
+              onRefresh: refreshBrowser,
+              onPlace: (place: "closed" | "floating" | "docked") =>
+                setAgentBrowserPlace(browserKey, place),
+            }
+          : undefined,
+    }),
+    [
+      browser,
+      browserKey,
+      browserPlace,
+      live,
+      liveBrowserRequestIds,
+      openAgentBrowser,
+      pendingBrowserRequest?.id,
+      refreshBrowser,
+      sidebar,
+      taskConversationId,
+      workspaceId,
+    ]
+  );
+  // A pending browser_control request arrives over SSE immediately: refresh the
+  // 10s-polled sessionBrowser binding once so the live browser mounts inline right away.
+  const refreshedForBrowserRequest = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!pendingBrowserRequest) {
+      refreshedForBrowserRequest.current = undefined;
+      return;
+    }
+    if (
+      refreshedForBrowserRequest.current !== pendingBrowserRequest.id &&
+      (!browser || browser.control !== "handoff_pending")
+    ) {
+      refreshedForBrowserRequest.current = pendingBrowserRequest.id;
+      refreshBrowser();
+    }
+  }, [browser, pendingBrowserRequest, refreshBrowser]);
+  // Fallback auto-open only when a legacy session enters `handoff_pending`
+  // without a `browser_control` inline card; tracked at module level so
+  // switching away and returning to the same conversation never re-pops it.
+  const browserHandoffKey =
+    !pendingBrowserRequest && browser?.control === "handoff_pending" && browserKey
+      ? `binding:${browserKey}`
+      : undefined;
+  useEffect(() => {
+    if (
+      !browserHandoffKey ||
+      !surfaceActive ||
+      !live ||
+      !browserKey ||
+      hasAgentBrowserAutoOpened(browserHandoffKey)
+    ) {
+      return;
+    }
+    markAgentBrowserAutoOpened(browserHandoffKey);
+    if (agentBrowserPlace(browserKey) === "closed") {
+      setAgentBrowserPlace(browserKey, "floating");
+    }
+  }, [browserHandoffKey, browserKey, live, surfaceActive]);
   const anchoredTails = useMemo(
     () =>
       requestTails.length === 0
@@ -3135,84 +3373,97 @@ export const ConversationView = memo(function ConversationView({
                                         <AgentRequestCardsContext.Provider
                                           value={requestCards}
                                         >
-                                          <MiniAppTaskContext.Provider
-                                            value={miniAppTask}
+                                          <AgentBrowserRequestContext.Provider
+                                            value={browserRequestContext}
                                           >
-                                            <MiniAppDraftContext.Provider
-                                              value={draftFromMiniApp}
+                                            <MiniAppTaskContext.Provider
+                                              value={miniAppTask}
                                             >
-                                              <RouterThreadBarContext.Provider
-                                                value={threadBar}
+                                              <MiniAppDraftContext.Provider
+                                                value={draftFromMiniApp}
                                               >
-                                                <ConversationThread
-                                                  live={live}
-                                                  routerOnboarding={
-                                                    routerOnboardingConfig
-                                                  }
-                                                  assistantDraft={visibleAssistantDraft}
-                                                  assistantResponseSlotId={
-                                                    state.conversation?.id ??
-                                                    "conversation"
-                                                  }
-                                                  conversationId={
-                                                    state.conversation?.id
-                                                  }
-                                                  conversationKind={
-                                                    isTask ? "agent_task" : "user_chat"
-                                                  }
-                                                  defaultAssistantActorRole={
-                                                    isTask ? undefined : "router"
-                                                  }
-                                                  groupId={threadGroupId}
-                                                  afterMessages={transcriptTail}
-                                                  anchoredTails={anchoredTails}
-                                                  responseFeedback={
-                                                    isTask
-                                                      ? undefined
-                                                      : responseFeedback
-                                                  }
-                                                  messages={state.messages}
-                                                  originConversationId={
-                                                    state.originConversationId
-                                                  }
-                                                  originMessages={state.originMessages}
-                                                  hasEarlier={
-                                                    state.history?.hasOlder === true
-                                                  }
-                                                  loadingEarlier={
-                                                    state.history?.loadingOlder === true
-                                                  }
-                                                  onLoadEarlier={actions.older}
-                                                  onOpenConversationRef={
-                                                    onOpenConversationRef
-                                                  }
-                                                  onOutgoingAnimationComplete={
-                                                    finishOutgoingLaunch
-                                                  }
-                                                  onPreviewLocalFile={
-                                                    actions.previewLocalFile
-                                                  }
-                                                  onDiscard={actionsMemo.discard}
-                                                  onExitReplyThread={closeReplyThread}
-                                                  onRetry={actionsMemo.retry}
-                                                  outgoingLaunches={outgoingLaunches}
-                                                  replyThread={replyThread}
-                                                  revealMessageHandle={
-                                                    revealMessageHandleRef
-                                                  }
-                                                  revealTurnHandle={revealTurnHandleRef}
-                                                  workspaceId={threadWorkspaceId}
-                                                />
-                                              </RouterThreadBarContext.Provider>
-                                              {threadHost?.kind === "home" ? (
-                                                <HomeRouterThreadSidebar
-                                                  onRevealRoot={revealThreadRoot}
-                                                  rowProps={threadRowProps}
-                                                  surfaceActive={surfaceActive}
-                                                />
-                                              ) : null}
-                                            </MiniAppDraftContext.Provider>
-                                          </MiniAppTaskContext.Provider>
+                                                <RouterThreadBarContext.Provider
+                                                  value={threadBar}
+                                                >
+                                                  <ConversationThread
+                                                    live={live}
+                                                    routerOnboarding={
+                                                      routerOnboardingConfig
+                                                    }
+                                                    assistantDraft={
+                                                      visibleAssistantDraft
+                                                    }
+                                                    assistantResponseSlotId={
+                                                      state.conversation?.id ??
+                                                      "conversation"
+                                                    }
+                                                    conversationId={
+                                                      state.conversation?.id
+                                                    }
+                                                    conversationKind={
+                                                      isTask
+                                                        ? "agent_task"
+                                                        : "user_chat"
+                                                    }
+                                                    defaultAssistantActorRole={
+                                                      isTask ? undefined : "router"
+                                                    }
+                                                    groupId={threadGroupId}
+                                                    afterMessages={transcriptTail}
+                                                    anchoredTails={anchoredTails}
+                                                    responseFeedback={
+                                                      isTask
+                                                        ? undefined
+                                                        : responseFeedback
+                                                    }
+                                                    messages={state.messages}
+                                                    originConversationId={
+                                                      state.originConversationId
+                                                    }
+                                                    originMessages={
+                                                      state.originMessages
+                                                    }
+                                                    hasEarlier={
+                                                      state.history?.hasOlder === true
+                                                    }
+                                                    loadingEarlier={
+                                                      state.history?.loadingOlder ===
+                                                      true
+                                                    }
+                                                    onLoadEarlier={actions.older}
+                                                    onOpenConversationRef={
+                                                      onOpenConversationRef
+                                                    }
+                                                    onOutgoingAnimationComplete={
+                                                      finishOutgoingLaunch
+                                                    }
+                                                    onPreviewLocalFile={
+                                                      actions.previewLocalFile
+                                                    }
+                                                    onDiscard={actionsMemo.discard}
+                                                    onExitReplyThread={closeReplyThread}
+                                                    onRetry={actionsMemo.retry}
+                                                    outgoingLaunches={outgoingLaunches}
+                                                    replyThread={replyThread}
+                                                    revealMessageHandle={
+                                                      revealMessageHandleRef
+                                                    }
+                                                    revealTurnHandle={
+                                                      revealTurnHandleRef
+                                                    }
+                                                    workspaceId={threadWorkspaceId}
+                                                  />
+                                                </RouterThreadBarContext.Provider>
+                                                {threadHost?.kind === "home" ? (
+                                                  <HomeRouterThreadSidebar
+                                                    onRevealRoot={revealThreadRoot}
+                                                    rowProps={threadRowProps}
+                                                    surfaceActive={surfaceActive}
+                                                  />
+                                                ) : null}
+                                              </MiniAppDraftContext.Provider>
+                                            </MiniAppTaskContext.Provider>
+                                          </AgentBrowserRequestContext.Provider>
                                         </AgentRequestCardsContext.Provider>
                                       </TaskTurnFailureContext.Provider>
                                     </TaskRunSwitchContext.Provider>
@@ -3368,89 +3619,6 @@ export const ConversationView = memo(function ConversationView({
       </div>
     );
 
-  const browserParticipantId = isTask
-    ? state.boundWorker?.participantId
-    : state.participantStatus?.conversationId === conversationId
-      ? state.participantStatus?.participantId
-      : undefined;
-  // The browser a Task's Worker runs is its host's: a member is not shown it, so does not ask for it.
-  const { browser, refresh: refreshBrowser } = useSessionBrowser(
-    surfaceActive && live && !membership,
-    workspaceId,
-    conversationId,
-    browserParticipantId
-  );
-  // The browser floats over the chat or is docked as a Chat Sidebar tab; the place is the browser's, so the trigger,
-  // the floating panel and the tab follow one another.
-  const browserKey =
-    browser && workspaceId ? agentBrowserId(workspaceId, browser) : undefined;
-  const browserPlace = useAgentBrowserPlace(browserKey);
-  // A browser that closed, or another one in its place, starts hidden the next time; leaving the chat hides a
-  // floating one, while a docked tab stays in the sidebar.
-  const shownBrowserKey = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    const previous = shownBrowserKey.current;
-    shownBrowserKey.current = browserKey;
-    if (previous && previous !== browserKey) setAgentBrowserPlace(previous, "closed");
-  }, [browserKey]);
-  useEffect(
-    () => () => {
-      const key = shownBrowserKey.current;
-      if (key && agentBrowserPlace(key) === "floating")
-        setAgentBrowserPlace(key, "closed");
-    },
-    []
-  );
-  const dockedBrowser = useRef<{ host: ChatSidebarHost; id: string } | undefined>(
-    undefined
-  );
-  useEffect(() => {
-    const docked = dockedBrowser.current;
-    const host =
-      sidebar && workspaceId && taskConversationId
-        ? (sidebar.getActiveHost() ?? {
-            workspaceId,
-            groupId: threadGroupId,
-            conversationId: taskConversationId,
-          })
-        : undefined;
-    if (
-      browserPlace === "docked" &&
-      browser &&
-      browserKey &&
-      workspaceId &&
-      conversationId &&
-      host
-    ) {
-      // Docked once: a later read of the same browser leaves the tab, and the tab the reader shows, as they are.
-      if (docked?.id === browserKey) return;
-      if (docked) sidebar?.closeAgentBrowser(docked.host, docked.id);
-      dockedBrowser.current = { host, id: browserKey };
-      sidebar?.openAgentBrowser(host, {
-        id: browserKey,
-        workspaceId,
-        binding: browser,
-        conversationId,
-        participantId: browserParticipantId,
-      });
-      return;
-    }
-    if (docked) {
-      dockedBrowser.current = undefined;
-      sidebar?.closeAgentBrowser(docked.host, docked.id);
-    }
-  }, [
-    browser,
-    browserKey,
-    browserParticipantId,
-    browserPlace,
-    conversationId,
-    sidebar,
-    taskConversationId,
-    threadGroupId,
-    workspaceId,
-  ]);
-
   const browserTrigger =
     browser && browserKey ? (
       <AgentBrowserTrigger
@@ -3459,14 +3627,18 @@ export const ConversationView = memo(function ConversationView({
         onToggle={() =>
           setAgentBrowserPlace(
             browserKey,
-            browserPlace === "closed" ? "floating" : "closed"
+            browserPlace === "closed"
+              ? sidebar && taskConversationId
+                ? "docked"
+                : "floating"
+              : "closed"
           )
         }
       />
     ) : null;
   const browserPanel =
     browserPlace === "floating" && browser && browserKey && live && workspaceId ? (
-      <FloatingAgentBrowser area={routeRef}>
+      <FloatingAgentBrowser area={routeRef} browserKey={browserKey}>
         <AgentBrowserPanel
           key={browserKey}
           binding={browser}
@@ -3475,7 +3647,20 @@ export const ConversationView = memo(function ConversationView({
           workspaceId={workspaceId}
           place="floating"
           canDock={Boolean(sidebar && taskConversationId)}
-          onPlace={(place) => setAgentBrowserPlace(browserKey, place)}
+          onPlace={(place) => {
+            if (place === "closed" && pendingBrowserRequest) {
+              const floatingEl = routeRef.current?.querySelector<HTMLElement>(
+                "[data-agent-browser-floating]"
+              );
+              if (floatingEl) {
+                recordAgentBrowserOrigin(
+                  browserKey,
+                  floatingEl.getBoundingClientRect()
+                );
+              }
+            }
+            setAgentBrowserPlace(browserKey, place);
+          }}
         />
       </FloatingAgentBrowser>
     ) : null;
@@ -3563,7 +3748,7 @@ export const ConversationView = memo(function ConversationView({
                 ) : null}
               </div>
               {headerTrailing}
-              {browserTrigger}
+              {!taskPanelProps ? browserTrigger : null}
               {variant !== "rail" && taskPanelProps ? (
                 <TaskPanelToggle
                   fold={taskPanelFold}

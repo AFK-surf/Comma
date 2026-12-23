@@ -1,6 +1,6 @@
 // Dialog system regressions (Wave P-UI-SYS):
 // - A local model server's page: Remove asked again in its own dialog, localized models label, no Codex flash on close
-// - Close-fade latching (40ms mid-exit) on Devices, Compute Workloads, Compute Confirm, VoiceNewKey, EditLabel
+// - Close-fade latching (40ms mid-exit) on Devices, Compute Workloads, Compute Confirm, VoiceNewKey
 // - Shortcut hygiene: VoiceSetPin has Cancel + no ESC on Clear PIN; login local compute has a single ESC
 // - CreateTeamWorkspace submits on Enter
 // - LeaveTeam resets blocked/error state when reopened via Escape
@@ -212,37 +212,6 @@ test "VoiceSetPin has Cancel and single ESC; VoiceNewKey Done fades without flas
   t.click(view::Role::Button, label=msg("settings_voice_new_key"))
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_new_key")) is Some(_) && !shows(t, "cvk_live_secret_99"), "reopening VoiceNewKey clears old snapshot")
-  t.dispose()
-  comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
-}
-
-test "EditLabel dialog: closing fades as Rename label, never flashes New label" {
-  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
-  let lbl = comma_app_state::LabelRow::{
-    id: "lbl-1",
-    name: "Urgent",
-    color: "#EF4444",
-    description: "Needs attention",
-    created_ms: 0L,
-    task_count: Some(1),
-  }
-  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([lbl]) }
-  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::EditLabel("lbl-1"))))
-  t.run_for(250.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("settings_labels_rename")) is Some(_), "Rename label dialog open")
-  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
-  t.run_for(40.0)
-  debug_assert(shows(t, msg("settings_labels_rename")), "mid-exit fade keeps Rename label title")
-  // The page itself has 1 New label button; dialog title must not add a second New label
-  let mut new_lbl_count = 0
-  for w in drawn_words(t) {
-    if w == msg("settings_labels_new") {
-      new_lbl_count = new_lbl_count + 1
-    }
-  }
-  debug_assert(new_lbl_count <= 1, "mid-exit fade does not flash New label title: \{new_lbl_count}")
-  t.run_for(400.0)
   t.dispose()
   comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
 }

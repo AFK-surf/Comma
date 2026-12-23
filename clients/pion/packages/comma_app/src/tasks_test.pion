@@ -1,4 +1,102 @@
+import "comma_app_state"
+import "ui"
+import "view"
+
 test "tasks: unknown pull state matches the open icon" {
   debug_assert(pull_state_label("future_state_xyz") == msg("recommendations_pr_state_open"), "open")
   debug_assert(pull_state_label("merged") == msg("recommendations_pr_state_merged"), "known state")
+}
+
+test "tasks R3: multi-image Lightbox close-then-open-other and same-name different-src swap" {
+  let multi = [
+    comma_app_state::FeedMedia::{ attachment_id: "m-sw:0", mime_type: "image/png", width: 800, height: 600, filename: "first.png" },
+    comma_app_state::FeedMedia::{ attachment_id: "m-sw:1", mime_type: "image/png", width: 800, height: 600, filename: "second.png" },
+  ]
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("lb1", comma_app_state::TaskState::Done, 1L, media=multi)])
+  let k0 = feed_media_source_key("g-1", "lb1", "m-sw", 0)
+  let k1 = feed_media_source_key("g-1", "lb1", "m-sw", 1)
+  fmh_feed_media(m, k0, comma_app_state::MediaState::MediaHere(fmh_png_bytes(), "image/png"))
+  fmh_feed_media(m, k1, comma_app_state::MediaState::MediaHere(fmh_png_bytes(), "image/png"))
+  t.run_for(200.0)
+  let find_thumb = fn(key : String) {
+    let mut r = (0.0, 0.0, 0.0, 0.0)
+    for d in t.drawn() {
+      if d.image is Some((src, _, _)) && src.contains(key) && d.w < 250.0 {
+        r = (d.x, d.y, d.w, d.h)
+      }
+    }
+    r
+  }
+  let active_big = fn(key : String, label : String) {
+    let img = t.get(view::Role::Image, label=label).rect
+    let mut found = false
+    for d in t.drawn() {
+      if d.image is Some((src, _, _)) && src.contains(key) && d.w > 250.0 {
+        if (d.x - img.0).abs() < 1.0 && (d.y - img.1).abs() < 1.0 && (d.w - img.2).abs() < 1.0 && (d.h - img.3).abs() < 1.0 {
+          found = true
+        }
+      }
+    }
+    found
+  }
+  let r0 = find_thumb(k0)
+  let r1 = find_thumb(k1)
+  debug_assert(r0.2 > 100.0 && r1.2 > 100.0, "both multi thumbnails drawn")
+  t.tap(r0.0 + r0.2 * 0.5, r0.1 + r0.3 * 0.5)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label="first.png") is Some(_) && t.query(view::Role::Status, label="Image 1 of 2: first.png") is Some(_) && active_big(k0, "first.png") && !active_big(k1, "first.png"), "first image opens in Lightbox")
+  t.key(ui::key_escape)
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Dialog, label="first.png") is None, "first Lightbox closes on Escape")
+  t.tap(r1.0 + r1.2 * 0.5, r1.1 + r1.3 * 0.5)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label="second.png") is Some(_) && t.query(view::Role::Status, label="Image 2 of 2: second.png") is Some(_) && active_big(k1, "second.png") && !active_big(k0, "second.png"), "second image opens in Lightbox after closing first")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  t.dispose()
+
+  // Same filename, different source keys.
+  let same = [
+    comma_app_state::FeedMedia::{ attachment_id: "m-sn:0", mime_type: "image/png", width: 800, height: 600, filename: "dup.png" },
+    comma_app_state::FeedMedia::{ attachment_id: "m-sn:1", mime_type: "image/png", width: 800, height: 600, filename: "dup.png" },
+  ]
+  let (m2, _fx2, t2) = tlf_feed_page([tlf_entry("lb2", comma_app_state::TaskState::Done, 1L, media=same)])
+  let sk0 = feed_media_source_key("g-1", "lb2", "m-sn", 0)
+  let sk1 = feed_media_source_key("g-1", "lb2", "m-sn", 1)
+  fmh_feed_media(m2, sk0, comma_app_state::MediaState::MediaHere(fmh_png_bytes(), "image/png"))
+  fmh_feed_media(m2, sk1, comma_app_state::MediaState::MediaHere(fmh_png_bytes(), "image/png"))
+  t2.run_for(200.0)
+  let find_thumb2 = fn(key : String) {
+    let mut r = (0.0, 0.0, 0.0, 0.0)
+    for d in t2.drawn() {
+      if d.image is Some((src, _, _)) && src.contains(key) && d.w < 250.0 {
+        r = (d.x, d.y, d.w, d.h)
+      }
+    }
+    r
+  }
+  let active_big2 = fn(key : String) {
+    let img = t2.get(view::Role::Image, label="dup.png").rect
+    let mut found = false
+    for d in t2.drawn() {
+      if d.image is Some((src, _, _)) && src.contains(key) && d.w > 250.0 {
+        if (d.x - img.0).abs() < 1.0 && (d.y - img.1).abs() < 1.0 && (d.w - img.2).abs() < 1.0 && (d.h - img.3).abs() < 1.0 {
+          found = true
+        }
+      }
+    }
+    found
+  }
+  let sr0 = find_thumb2(sk0)
+  let sr1 = find_thumb2(sk1)
+  debug_assert(sr0.2 > 100.0 && sr1.2 > 100.0, "both same-name thumbnails drawn")
+  t2.tap(sr0.0 + sr0.2 * 0.5, sr0.1 + sr0.3 * 0.5)
+  t2.run_for(300.0)
+  debug_assert(t2.query(view::Role::Status, label="Image 1 of 2: dup.png") is Some(_) && active_big2(sk0) && !active_big2(sk1), "same-name slot 0 displays sk0")
+  t2.key(ui::key_escape)
+  t2.run_for(250.0)
+  t2.tap(sr1.0 + sr1.2 * 0.5, sr1.1 + sr1.3 * 0.5)
+  t2.run_for(300.0)
+  debug_assert(t2.query(view::Role::Status, label="Image 2 of 2: dup.png") is Some(_) && active_big2(sk1) && !active_big2(sk0), "same-name slot 1 swaps to sk1")
+  t2.dispose()
 }

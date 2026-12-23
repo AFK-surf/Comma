@@ -1,5 +1,5 @@
 defmodule CommaWeb.RecommendationCardAuthorTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Comma.{RecommendationContract, RecommendationDraft}
   alias CommaWeb.{ProactiveRoutine, RecommendationCardAuthor}
@@ -452,6 +452,220 @@ defmodule CommaWeb.RecommendationCardAuthorTest do
       assert thread["truncated"] == true
       assert thread["channel"] == "#app"
       assert channel_after["truncated"] == true
+    end
+  end
+
+  describe "messages/3" do
+    test "keeps system and pre-currentTime user prefix byte-identical across timestamps and items" do
+      t0 = ~U[2026-12-22 08:00:00Z]
+      t1 = DateTime.add(t0, 185, :second)
+
+      [sys1, user1] =
+        RecommendationCardAuthor.messages(
+          [%{"id" => "s1r1", "excerpt" => "Ship v0.4 today?"}],
+          "en",
+          t0
+        )
+
+      [sys2, user2] =
+        RecommendationCardAuthor.messages(
+          [%{"id" => "s2r1", "excerpt" => "Confirm Friday agenda?"}],
+          "en",
+          t1
+        )
+
+      assert sys1.content == sys2.content
+
+      [prefix1, tail1] = String.split(user1.content, ~s("currentTime":), parts: 2)
+      [prefix2, tail2] = String.split(user2.content, ~s("currentTime":), parts: 2)
+
+      assert prefix1 == prefix2
+      assert prefix1 =~ ~s("outputLanguage":)
+      assert prefix1 =~ ~s("contentSchema":)
+      assert tail1 != tail2
+
+      decoded = Jason.decode!(user1.content)
+      assert decoded["outputLanguage"] == "en"
+      assert is_map(decoded["contentSchema"])
+      assert decoded["currentTime"] == "2026-12-22T08:00:00Z"
+      assert decoded["items"] == [%{"id" => "s1r1", "excerpt" => "Ship v0.4 today?"}]
+    end
+  end
+
+  describe "author/9 cache stickiness and prompt_caching" do
+    defmodule RecordingLLM do
+      @moduledoc false
+      def complete_stream(_messages, _tools, _on_delta, opts) do
+        Agent.update(:card_author_cache_recorder, &[opts | &1])
+
+        {:final,
+         Jason.encode!(%{
+           "briefs" => [
+             %{
+               "id" => "s1r1",
+               "decisionNeeded" => true,
+               "understanding" => "Decide whether to ship today.",
+               "options" => [
+                 %{"label" => "Ship today", "effect" => "reply", "draft" => "Ship today."}
+               ]
+             }
+           ]
+         }), %{"usage" => %{"prompt_tokens" => 120, "completion_tokens" => 30}}}
+      end
+    end
+
+    defmodule StubGroupContext do
+      @moduledoc false
+      def get(group_id, _tenant_id) do
+        {:ok,
+         %{
+           "id" => group_id,
+           "billing_owner" => %{
+             "billing_account_id" => "acct_card_author_1",
+             "surface" => "comma"
+           }
+         }}
+      end
+    end
+
+    test "injects workspace-isolated prompt_cache_key and disables Anthropic prompt_caching" do
+      sandbox_owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
+      on_exit(fn -> CommaWeb.TestRepoSandbox.stop_owner(sandbox_owner) end)
+
+      start_supervised!(%{
+        id: :card_author_cache_recorder,
+        start: {Agent, :start_link, [fn -> [] end, [name: :card_author_cache_recorder]]}
+      })
+
+      prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+      prev_gc = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+      tenant_id = SalixStore.Ids.new_tenant_id()
+
+      SystemsRuntime.put_env(:salix_agent, :llm, RecordingLLM)
+      SystemsRuntime.put_env(:salix_agent, :group_context_mod, StubGroupContext)
+
+      on_exit(fn ->
+        if is_nil(prev_llm),
+          do: SystemsRuntime.delete_env(:salix_agent, :llm),
+          else: SystemsRuntime.put_env(:salix_agent, :llm, prev_llm)
+
+        if is_nil(prev_gc),
+          do: SystemsRuntime.delete_env(:salix_agent, :group_context_mod),
+          else: SystemsRuntime.put_env(:salix_agent, :group_context_mod, prev_gc)
+
+        SalixStore.Repo.query!("DELETE FROM subscription_accounts WHERE tenant_id = $1", [
+          tenant_id
+        ])
+      end)
+
+      {:ok, _account} =
+        SalixAgent.AccountPool.create(tenant_id, %{
+          "credential_kind" => "provider_api_key",
+          "source" => "openai",
+          "api_key" => "sk-test-card-author-cache"
+        })
+
+      slack_url = "https://acme.slack.com/archives/C1/p1796376540000100"
+
+      facts = [
+        %{
+          "sourceId" => "slack-1",
+          "toolkit" => "slack",
+          "appName" => "Slack",
+          "data" => %{
+            "messages" => %{
+              "matches" => [
+                %{
+                  "text" => "Ship today or wait?",
+                  "permalink" => slack_url,
+                  "channelName" => "app",
+                  "ts" => "1796376540.000100"
+                }
+              ]
+            }
+          }
+        }
+      ]
+
+      evidence = %{"slack-1" => [slack_url]}
+      context = RecommendationDraft.prepare(facts, evidence, "member")
+      draft = %{"selected" => [%{"id" => "s1r1", "recommendation" => "Decide release timing"}]}
+      delivery_modes = %{"slack-1" => "send"}
+      profile = %{user_id: "usr_card_author_1", sources: []}
+      run = %{id: "run_card_author_1", member_subjects: %{}}
+      model = %{"kind" => "catalog", "model" => "gpt-5.4", "allow_paid" => true}
+
+      ws1 = %{
+        "id" => "ws_card_author_1",
+        "router_agent_id" => "agt_card_author_1",
+        "default_group_id" => "grp_card_author_1",
+        "salix_tenant_id" => tenant_id
+      }
+
+      ws2 = %{
+        "id" => "ws_card_author_2",
+        "router_agent_id" => "agt_card_author_2",
+        "default_group_id" => "grp_card_author_2",
+        "salix_tenant_id" => tenant_id
+      }
+
+      assert {:ok, %{briefs: %{"s1r1" => _}}, _meta} =
+               RecommendationCardAuthor.author(
+                 ws1,
+                 model,
+                 profile,
+                 run,
+                 context,
+                 draft,
+                 delivery_modes,
+                 evidence,
+                 15_000
+               )
+
+      assert {:ok, %{briefs: %{"s1r1" => _}}, _meta} =
+               RecommendationCardAuthor.author(
+                 ws1,
+                 model,
+                 profile,
+                 run,
+                 context,
+                 draft,
+                 delivery_modes,
+                 evidence,
+                 15_000
+               )
+
+      assert {:ok, %{briefs: %{"s1r1" => _}}, _meta} =
+               RecommendationCardAuthor.author(
+                 ws2,
+                 model,
+                 profile,
+                 run,
+                 context,
+                 draft,
+                 delivery_modes,
+                 evidence,
+                 15_000
+               )
+
+      recorded = Agent.get(:card_author_cache_recorder, &Enum.reverse/1)
+      assert [opts1, opts2, opts3] = recorded
+
+      assert opts1["prompt_caching"] == false
+      assert opts2["prompt_caching"] == false
+      assert opts3["prompt_caching"] == false
+
+      expected_ws1 = SalixAgent.LLM.prompt_cache_key("proactive:card_author:ws_card_author_1")
+      expected_ws2 = SalixAgent.LLM.prompt_cache_key("proactive:card_author:ws_card_author_2")
+
+      assert opts1["prompt_cache_key"] == expected_ws1
+      assert opts2["prompt_cache_key"] == expected_ws1
+      assert opts3["prompt_cache_key"] == expected_ws2
+      assert expected_ws1 != expected_ws2
+
+      assert opts1["billing_context"]["billing_account_id"] == "acct_card_author_1"
+      assert opts1["entrypoint"] == "comma_recommendation_briefs"
+      assert opts1["actor_type"] == "system"
     end
   end
 end

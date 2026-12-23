@@ -99,6 +99,7 @@ defmodule Comma.Billing.HostedModelsTest do
     for extra <- [
           [model_purpose: :proactive_image],
           [model_purpose: :proactive_image, settlement: "deduct"],
+          [model_purpose: :proactive],
           [model_purpose: :image_generation],
           [model_purpose: :agent_main]
         ] do

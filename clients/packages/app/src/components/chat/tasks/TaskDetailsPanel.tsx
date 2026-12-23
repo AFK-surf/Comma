@@ -86,6 +86,15 @@ export interface TaskDetailsPanelProps {
   onOpenCodingChanges?: ((file?: string) => void) | undefined;
   /** Shows a coding Task's terminal inside the app (a browser tab of the sidebar); absent where none can. */
   onOpenCodingTerminal?: ((url: string) => void) | undefined;
+  /** Ready cloud browser of this Task, if any, shown as an interactive row in Environment. */
+  browser?:
+    | {
+        control: "agent" | "handoff_pending" | "human" | "disconnected";
+        open: boolean;
+      }
+    | undefined;
+  /** Opens or focuses the Task's cloud browser (docked in the sidebar when available). */
+  onOpenBrowser?: (() => void) | undefined;
   /** Opens the picker that runs the Task on another model; absent when the viewer cannot switch it. */
   onSwitchRun?: (() => void) | undefined;
   /** Opens the Tasks page narrowed to the clicked property. */
@@ -177,6 +186,8 @@ export function TaskDetailsPanel({
   coding,
   onOpenCodingChanges,
   onOpenCodingTerminal,
+  browser,
+  onOpenBrowser,
   onSwitchRun,
   onOpenTasksFilter,
   onOpenFile,
@@ -564,7 +575,7 @@ export function TaskDetailsPanel({
           sessions={workerSessions}
         />
 
-        {run ? (
+        {run || (browser && onOpenBrowser) ? (
           <section
             className="comma-task-panel-section"
             data-testid="task-panel-environment"
@@ -572,66 +583,93 @@ export function TaskDetailsPanel({
             <h2 className="comma-task-panel-heading">
               {messages.task_panel_environment()}
             </h2>
-            {run.place.kind === "sandbox" ? (
-              // A coding Task's place is its sandbox: the row says where it stands.
-              <CodingSandboxRow place={run.place} />
-            ) : (
-              <div className="comma-task-panel-row" data-testid="task-panel-run-place">
-                <span className="comma-task-panel-pill min-w-0">
-                  {run.place.kind === "station" ? (
-                    conversation.runs_on?.kind === "stillfail" ? (
-                      <TaskOriginIcon className="size-4 shrink-0" origin="monoid" />
-                    ) : (
-                      <MacbookIcon className="size-4 shrink-0 text-quaternary" />
-                    )
-                  ) : (
-                    <CloudIcon className="size-4 shrink-0 text-quaternary" />
-                  )}
-                  <span className="truncate">{taskRunPlace(messages, run.place)}</span>
-                </span>
-              </div>
-            )}
-            {(workerSessions?.length ?? 0) <= 1 && (runModel || onSwitchRun) ? (
-              <div className="comma-task-panel-row" data-testid="task-panel-run-model">
-                {onSwitchRun ? (
-                  // The model opens the picker that runs the Task on another one.
-                  <button
-                    aria-label={`${shownRunModel} · ${messages.task_run_switch()}`}
-                    className="comma-task-panel-pill min-w-0"
-                    data-interactive="true"
-                    data-testid="task-panel-run-switch"
-                    onClick={onSwitchRun}
-                    title={messages.task_run_switch()}
-                    type="button"
-                  >
-                    <span className="flex size-4 shrink-0 items-center justify-center">
-                      <WorkerModelMark className="size-4" vendor={run.vendor} />
-                    </span>
-                    <span className="truncate">{shownRunModel}</span>
-                  </button>
+            {run ? (
+              <>
+                {run.place.kind === "sandbox" ? (
+                  // A coding Task's place is its sandbox: the row says where it stands.
+                  <CodingSandboxRow place={run.place} />
                 ) : (
-                  <span className="comma-task-panel-pill min-w-0">
-                    {/* The mark sits in the glyphs' 16px slot at their 16px optical
-                        size, so it and its text line up with the row above. */}
-                    <span className="flex size-4 shrink-0 items-center justify-center">
-                      <WorkerModelMark className="size-4" vendor={run.vendor} />
+                  <div
+                    className="comma-task-panel-row"
+                    data-testid="task-panel-run-place"
+                  >
+                    <span className="comma-task-panel-pill min-w-0">
+                      {run.place.kind === "station" ? (
+                        conversation.runs_on?.kind === "stillfail" ? (
+                          <TaskOriginIcon className="size-4 shrink-0" origin="monoid" />
+                        ) : (
+                          <MacbookIcon className="size-4 shrink-0 text-quaternary" />
+                        )
+                      ) : (
+                        <CloudIcon className="size-4 shrink-0 text-quaternary" />
+                      )}
+                      <span className="truncate">
+                        {taskRunPlace(messages, run.place)}
+                      </span>
                     </span>
-                    <span className="truncate">{runModel}</span>
-                  </span>
+                  </div>
                 )}
+                {(workerSessions?.length ?? 0) <= 1 && (runModel || onSwitchRun) ? (
+                  <div
+                    className="comma-task-panel-row"
+                    data-testid="task-panel-run-model"
+                  >
+                    {onSwitchRun ? (
+                      // The model opens the picker that runs the Task on another one.
+                      <button
+                        aria-label={`${shownRunModel} · ${messages.task_run_switch()}`}
+                        className="comma-task-panel-pill min-w-0"
+                        data-interactive="true"
+                        data-testid="task-panel-run-switch"
+                        onClick={onSwitchRun}
+                        title={messages.task_run_switch()}
+                        type="button"
+                      >
+                        <span className="flex size-4 shrink-0 items-center justify-center">
+                          <WorkerModelMark className="size-4" vendor={run.vendor} />
+                        </span>
+                        <span className="truncate">{shownRunModel}</span>
+                      </button>
+                    ) : (
+                      <span className="comma-task-panel-pill min-w-0">
+                        {/* The mark sits in the glyphs' 16px slot at their 16px optical
+                            size, so it and its text line up with the row above. */}
+                        <span className="flex size-4 shrink-0 items-center justify-center">
+                          <WorkerModelMark className="size-4" vendor={run.vendor} />
+                        </span>
+                        <span className="truncate">{runModel}</span>
+                      </span>
+                    )}
+                  </div>
+                ) : null}
+                {run.place.kind === "station" ? (
+                  <TaskScreenRows device={run.place.deviceId} />
+                ) : null}
+                {run.place.kind === "sandbox" ? (
+                  <CodingSandboxRows
+                    coding={coding}
+                    onOpenTerminal={onOpenCodingTerminal}
+                    place={run.place}
+                    shown={shown}
+                    working={activityWorking}
+                  />
+                ) : null}
+              </>
+            ) : null}
+            {browser && onOpenBrowser ? (
+              <div className="comma-task-panel-row" data-testid="task-panel-browser">
+                <button
+                  aria-pressed={browser.open}
+                  className="comma-task-panel-pill min-w-0"
+                  data-interactive="true"
+                  data-testid="task-panel-browser-button"
+                  onClick={onOpenBrowser}
+                  type="button"
+                >
+                  <GlobeIcon className="size-4 shrink-0 text-quaternary" />
+                  <span className="truncate">{messages.chat_browser_open()}</span>
+                </button>
               </div>
-            ) : null}
-            {run.place.kind === "station" ? (
-              <TaskScreenRows device={run.place.deviceId} />
-            ) : null}
-            {run.place.kind === "sandbox" ? (
-              <CodingSandboxRows
-                coding={coding}
-                onOpenTerminal={onOpenCodingTerminal}
-                place={run.place}
-                shown={shown}
-                working={activityWorking}
-              />
             ) : null}
           </section>
         ) : null}

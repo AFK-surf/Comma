@@ -1,3 +1,4 @@
+import "comma_core"
 // A computer's screen end to end over a way scripted here (`remote_screen.pion`): the station's frames decoded by the
 // Tester's host and acknowledged, live once one shows; Control said on the open view and then the pointer and the
 // keyboard sent as fractions of the picture, nothing while it watches; a view that went opens again by itself, one
@@ -30,17 +31,20 @@ struct RsWay {
   mut dmoved : (Int64) -> Unit
   finishes : Array[Int]
   acks : Array[(Int, Int)]
+  // Active account/workspace scope (None when signed out).
+  workspace : signals::Signal[Option[String]]
   // Asks of the station about its devices ("<device> <method> <path> <body>") and where each is told.
   station_asks : Array[(String, (Result[json::Json, (String, String)]) -> Unit)]
 }
 
 fn rs_way() -> RsWay {
-  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null, debugs: [], dbytes: fn(_b : Bytes) { () }, dended: fn(_c : String, _w : String) { () }, dmoved: fn(_n : Int64) { () }, finishes: [], acks: [], station_asks: [] }
+  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null, debugs: [], dbytes: fn(_b : Bytes) { () }, dended: fn(_c : String, _w : String) { () }, dmoved: fn(_n : Int64) { () }, finishes: [], acks: [], workspace: signals::signal(Some("ws_1")), station_asks: [] }
 }
 
 fn RsWay::way(self : RsWay) -> ScreenWay {
   ScreenWay::{
     audio_source: fn(d) { Some(d) },
+    workspace: fn() { self.workspace.get() },
     open: fn(_device : String, _task : String, _screen : String, ask : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit) {
       self.asks.push(ask)
       self.bytes = bytes
@@ -171,8 +175,8 @@ fn rs_start(w : RsWay, shown : signals::Signal[Bool], local~ : Bool = false, qua
 }
 
 // The station says it switches, sends its picture's config and a key frame; the Tester's host decodes it.
-fn rs_live(w : RsWay, t : ui::Tester, port : comma_app::ScreenPort) -> Int {
-  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true}"))
+fn rs_live(w : RsWay, t : ui::Tester, port : comma_app::ScreenPort, state_first~ : Bool = true) -> Int {
+  if state_first { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true}")) }
   (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"" + comma_protocol::base64_encode("avcc".to_bytes()) + "\"}").concat(rs_video(true, 1000L)))
   t.draw()
   let id = t.stream_ids()[0]
@@ -741,10 +745,17 @@ test "remote screen: its figures come from its config, its frames and the statio
     Some(s) => {
       debug_assert(s.codec == "h264" && s.width == 1600 && s.height == 1000, "its config")
       debug_assert(s.frames == 2 && s.bytes == 8L, "two frames of 4 bytes: \{s.frames} \{s.bytes}")
-      debug_assert(s.rtt == Some(420.0) && s.loss == Some(2.5) && s.latency == Some((31.0, 12.0)) && s.capture == "ScreenCaptureKit" && s.hardware == Some(true), "what the station said")
+      debug_assert(s.rtt == Some(420.0) && s.loss == Some(2.5) && s.latency == Some((31.0, 12.0)) && s.capture == "ScreenCaptureKit" && s.hardware == Some(true) && s.encoder == "vt", "what the station said")
       debug_assert(comma_app::screen_link_tone(s) == 1, "a weak link")
     }
     None => abort("live: its figures")
+  }
+  for partial in ["{\"video\":{\"hardware\":true}}", "{\"video\":{\"encoder\":\"01234567890123456789012345678901234567890123456789012345678901234\"}}"] {
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, partial))
+    match (port.stats)("dev_1") {
+      Some(s) => debug_assert(s.encoder == "vt", "partial or oversized name ignored")
+      None => abort("stats")
+    }
   }
   rs_wait(t, 1000.0)
   match (port.stats)("dev_1") {
@@ -1083,9 +1094,9 @@ test "remote screen: a card's look opens an app's view of its own with its apps,
 }
 
 // A card's look of `screen` on `w` in a 400 × 300 stage, and the station's first word, config and key frame shown.
-fn rs_look(w : RsWay, screen : String) -> (comma_app::ScreenLook, ui::Tester) {
+fn rs_look(w : RsWay, screen : String, quality~ : Option[comma_app::ScreenQuality] = None) -> (comma_app::ScreenLook, ui::Tester) {
   comma_app::set_locale(comma_i18n::Locale::En)
-  let port = remote_screen_port(w.way(), codecs=fn() { ["h264"] })
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality }, codecs=fn() { ["h264"] })
   let looked : signals::Ref[Option[comma_app::ScreenLook]] = signals::ref_new(None)
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.box(fn(stage : view::View) {
@@ -1940,4 +1951,598 @@ test "screen audio: worker shutdown clears and closes the remaining speaker" (w 
   worker.close()
   screen_files_run(w, ctx, speaker=Some(out))
   debug_assert(events == ["clear 7", "close 7"], events.join(","))
+}
+fn rs_audio_core(run : (comma_core::FakeHost, Array[() -> Unit], ScreenWay, Array[String]) -> Unit) -> Unit {
+  let (h, _sigs, _b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_1", "Lin", "standard"), bh_ws("ws_2", "Two", "standard")])), "workspaces")
+  let hooks : Array[() -> Unit] = []
+  let opens : Array[String] = []
+  let way = core_screen_way(h.core, fn(c : comma_core::CoreCmd) {
+    match c { comma_core::CoreCmd::OpenScreenView(_, _, d, _, hs) => opens.push(d + " " + hs[0].1); _ => () }
+    h.cmd(c)
+  }, each_frame=fn(f : () -> Unit) { hooks.push(f); 7 }, stop_frames=fn(_i : Int) { hooks.clear() })
+  run(h, hooks, way, opens)
+}
+
+fn rs_audio_local(h : comma_core::FakeHost, id : String, resolving : Bool) -> Unit {
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(comma_core::DevicesCmd::SetLocal(id, resolving))))
+}
+
+fn rs_audio_pump(hooks : Array[() -> Unit], t : ui::Tester) -> Unit {
+  for f in hooks.copy() { signals::batch(fn() { signals::untracked(f) }) }
+  t.draw()
+}
+
+test "remote screen over the core: resolved with no screen frame opens once with sound, flicker never reopens" {
+  rs_audio_core(fn(h, hooks, way, opens) {
+    let ev : Array[String] = []
+    rs_audio_local(h, "", true)
+    let port = remote_screen_port(way, codecs=fn() { ["h264"] }, files=Some(rs_probe_files(ev)))
+    let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill(); let _ = (port.mount)(root, "dev_1", "", "display", []) }, w=400.0, h=300.0, h264=true)
+    t.draw()
+    rs_audio_pump(hooks, t)
+    debug_assert(opens.length() == 1 && !opens[0].contains("audio"), "first " + opens.join("|"))
+    rs_audio_local(h, "here", false)
+    for _i in 0..<5 { rs_audio_pump(hooks, t) }
+    debug_assert(opens.length() == 2 && opens[1].contains("pcm_s16le"), "upgrade " + opens.join("|"))
+    for _i in 0..<4 { rs_audio_local(h, "here", true); rs_audio_pump(hooks, t); rs_audio_local(h, "here", false); rs_audio_pump(hooks, t) }
+    t.run_for(20000.0)
+    debug_assert(opens.length() == 2, "flicker " + opens.join("|"))
+    rs_audio_local(h, "dev_1", false)
+    for _i in 0..<5 { rs_audio_pump(hooks, t) }
+    debug_assert(opens.length() == 2 && !port.has_audio("dev_1"), "own " + opens.join("|"))
+    t.dispose()
+    debug_assert(hooks.length() == 0, "hook left")
+  })
+}
+
+test "remote screen over the core: mute follows the source across closing and switching computers" {
+  rs_audio_core(fn(h, hooks, way, opens) {
+    rs_audio_local(h, "here", false)
+    let ev : Array[String] = []
+    let port = remote_screen_port(way, codecs=fn() { ["h264"] }, files=Some(rs_probe_files(ev)))
+    let device = signals::signal("")
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      root.show(fn() { device.get() != "" }, fn(v : view::View) {
+        let _ = v.fill()
+        let _ = (port.mount)(v, device.get(), "", "display", [])
+      })
+    }, w=400.0, h=300.0, h264=true)
+    t.draw()
+    for i, d in ["dev_1", "dev_1", "dev_2", "dev_1"] {
+      let muted = i == 1 || i == 3
+      let before = h.mesh_writes.length()
+      device.set(d)
+      t.draw()
+      rs_audio_pump(hooks, t)
+      debug_assert(opens.length() == i + 1 && opens[i].contains("pcm_s16le"), "one audio request per mount")
+      rs_core_view(h, d)
+      let sid = h.mesh_duplexes[i].0
+      h.mesh_head(sid, 200, [])
+      h.mesh_chunk(sid, rs_probe_cfg("48000", "2").to_string())
+      rs_audio_pump(hooks, t)
+      debug_assert(port.has_audio(d) && port.muted(d) == muted, "this source's preference")
+      if i == 0 { port.toggle_mute(d) }
+      if muted || i == 0 {
+        debug_assert(h.mesh_writes.length() == before + 1 && h.mesh_writes[before] == (sid, comma_mesh::screen_sound(false)), "mute only this stream")
+      } else {
+        debug_assert(h.mesh_writes.length() == before, "another source plays")
+      }
+      device.set("")
+      t.draw()
+      debug_assert(hooks.length() == 0 && h.mesh_cancels.contains(sid), "released the previous stream")
+    }
+    t.dispose()
+  })
+}
+test "remote logs: listed instance, state frames, cancellation, late data and unsupported" {
+  let rw = rs_way()
+  rw.listed = match json::parse("{\"id\":\"simulator:A1\",\"instance\":\"i-1\",\"capabilities\":{\"logs\":true}}") {
+    Ok(v) => v
+    Err(_) => abort("listed")
+  }
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let port = remote_screen_port(rw.way(), codecs=fn() { ["h264"] })
+  comma_app::set_screen_view(Some(port))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    comma_app::follow_device_prefs(root, m)
+    let layer = comma_app::own_layer(root, None)
+    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A1", apps: [] })
+  }, w=560.0, h=720.0, h264=true)
+  // A decoded frame can arrive before the first state frame.
+  let _ = rs_live(rw, t, port, state_first=false)
+  t.draw()
+  debug_assert(rw.debugs == [("logs", [("instance", "i-1"), ("mode", "app")])], "opened logs once")
+  let send = rw.dbytes
+  let header = rs_json(comma_mesh::SCREEN_STATE, "{\"logs\":{\"mode\":\"app\"}}")
+  let batch = rs_json(comma_mesh::SCREEN_STATE, "{\"lines\":[{\"seq\":1,\"at\":\"10:00:01\",\"level\":\"Error\",\"app\":\"Orders\",\"pid\":9,\"text\":\"failed\",\"crash\":true}],\"dropped\":2}")
+  send(header.concat(batch))
+  t.run_for(150.0)
+  t.tap_by_name(comma_app::msg("remote_screen_logs_copy"))
+  debug_assert(t.clipboard_writes() == 1, "received lines")
+  t.tap_text(comma_app::msg("remote_screen_logs_all"))
+  t.draw()
+  debug_assert(rw.closes.contains(2) && rw.debugs.length() == 2 && rw.debugs[1].1[1].1 == "all", "changed stream")
+  send(header)
+  t.run_for(150.0)
+  t.tap_by_name(comma_app::msg("remote_screen_logs_copy"))
+  debug_assert(t.clipboard_writes() == 2 && t.clipboard().contains("failed"), "old rows stay, late header discarded")
+  t.tap_text(comma_app::msg("remote_screen_logs"))
+  t.draw()
+  debug_assert(rw.closes.contains(3), "collapsed")
+  t.tap_text(comma_app::msg("remote_screen_logs"))
+  t.draw()
+  (rw.dended)("http_404", "no such screen")
+  t.run_for(1200.0)
+  debug_assert(rw.debugs.length() == 3 && t.find(comma_app::msg("remote_screen_logs_unavailable")).is_some() && t.drawn_by_name(comma_app::msg("remote_screen_logs_copy")) is None, "unavailable without retry")
+  t.dispose()
+  comma_app::set_screen_view(None)
+}
+
+test "remote logs: false is an ordinary line, a normal EOF has no error" {
+  let j = match json::parse("{\"seq\":0,\"at\":\"10:00:01\",\"level\":\"Info\",\"app\":\"Orders\",\"text\":\"started\",\"crash\":false}") {
+    Ok(v) => v
+    Err(_) => abort("log line")
+  }
+  match screen_log_line(j) {
+    Some(line) => debug_assert(!line.crash && line.text == "started", "ordinary line")
+    None => abort("line discarded")
+  }
+  debug_assert(log_end_reason("", "", "") == "" && log_end_reason("", "ignored", "finished") == "", "clean end")
+  debug_assert(log_end_reason("timeout", "", "finished") == "timeout" && log_end_reason("", "", "replaced") == "replaced", "failed end")
+}
+
+fn rvd(rw : RsWay, f : (ui::Tester, comma_app::ScreenPort) -> Unit) -> Unit {
+  rw.listed = match json::parse("{\"id\":\"simulator:A1\",\"instance\":\"i-1\",\"capabilities\":{\"logs\":true}}") { Ok(v) => v; Err(_) => abort("listed") }
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let port = remote_screen_port(rw.way(), codecs=fn() { ["h264"] })
+  comma_app::set_screen_view(Some(port))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    comma_app::follow_device_prefs(root, m)
+    let layer = comma_app::own_layer(root, None)
+    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A1", apps: [] })
+  }, w=560.0, h=720.0, h264=true)
+  let _ = rs_live(rw, t, port)
+  t.draw()
+  f(t, port)
+  t.dispose()
+  comma_app::set_screen_view(None)
+}
+
+test "remote logs the picture quiet for 6 s: the logs already read stay in sight and their stream open" {
+  let rw = rs_way()
+  rvd(rw, fn(t, port) {
+    let send = rw.dbytes
+    send(rs_json(comma_mesh::SCREEN_STATE, "{\"logs\":{\"mode\":\"app\"}}"))
+    send(rs_json(comma_mesh::SCREEN_STATE, "{\"lines\":[{\"seq\":1,\"at\":\"10:00:01\",\"level\":\"Error\",\"app\":\"Orders\",\"text\":\"crash-cause\",\"crash\":true}]}"))
+    t.run_for(200.0)
+    debug_assert(t.find(comma_app::msg("remote_screen_logs")).is_some(), "shown first")
+    t.run_for(7000.0)
+    debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenConnecting, "quiet")
+    t.tap_by_name(comma_app::msg("remote_screen_logs_copy"))
+    debug_assert(t.clipboard().contains("crash-cause"), "retained through video silence")
+    t.tap_by_name(comma_app::msg("remote_screen_ask_comma"))
+    t.run_for(100.0)
+    debug_assert(t.find(comma_app::msg("remote_screen_inspect_hint")).is_some(), "annotating the held picture")
+    debug_assert(t.find(comma_app::msg("remote_screen_logs")).is_some() && !rw.closes.contains(2), "pane=\{t.find(comma_app::msg("remote_screen_logs")).is_some()} log stream closed=\{rw.closes.contains(2)}")
+  })
+}
+
+test "remote logs a frame split at every byte, junk and duplicate seq" {
+  let rw = rs_way()
+  rvd(rw, fn(t, _port) {
+    let send = rw.dbytes
+    let all = rs_json(comma_mesh::SCREEN_STATE, "{\"logs\":{\"mode\":\"app\"}}").concat(rs_json(comma_mesh::SCREEN_STATE, "{\"lines\":[{\"seq\":1,\"at\":\"\",\"level\":\"\",\"app\":\"A\",\"text\":\"订单\"},{\"seq\":1,\"at\":\"\",\"level\":\"\",\"app\":\"A\",\"text\":\"dup\"},{\"seq\":-1,\"at\":\"\",\"level\":\"\",\"app\":\"A\",\"text\":\"neg\"},7]}"))
+    for i in 0..<all.length() { send(all.slice(i, i + 1)) }
+    t.run_for(200.0)
+    t.tap_by_name(comma_app::msg("remote_screen_logs_copy"))
+    debug_assert(t.clipboard() == "A: 订单", "clip [\{t.clipboard()}]")
+    send(rs_json(comma_mesh::SCREEN_STATE, "{not json").concat(all))
+    t.run_for(200.0)
+    debug_assert(t.find(comma_app::msg("remote_screen_logs_stopped", args=[("why", "bad_response")])).is_some() && rw.closes.contains(2), "stopped and closed")
+    t.run_for(1000.0)
+    debug_assert(rw.debugs.length() == 2, "again")
+  })
+}
+
+test "remote logs over the core: the logs path, its writing side kept open, its lines and its close" {
+  rs_audio_core(fn(h, hooks, way, _opens) {
+    let port = remote_screen_port(way, codecs=fn() { ["h264"] })
+    comma_app::set_locale(comma_i18n::Locale::En)
+    comma_app::set_screen_view(Some(port))
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      comma_app::follow_device_prefs(root, m)
+      let layer = comma_app::own_layer(root, None)
+      comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A", apps: [] })
+    }, w=560.0, h=720.0, h264=true)
+    t.draw()
+    rs_audio_pump(hooks, t)
+    debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"id\":\"dev_1\",\"station_id\":\"mac-1\"}"), "device")
+    debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[],\"route_policy\":\"\"}"), "me")
+    h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+    debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "credential")
+    let (list, _req) = h.mesh_asks[h.mesh_asks.length() - 1]
+    h.mesh_done(list, comma_core::MeshResult::MeshAnswered(200, [], "{\"screens\":[{\"id\":\"simulator:A\",\"instance\":\"one\",\"capabilities\":{\"logs\":true}}]}".to_bytes()))
+    let sid = h.mesh_duplexes[0].0
+    h.mesh_head(sid, 200, [])
+    let chunk = fn(b : Bytes) { h.mesh_chunk(sid, b.to_string()); rs_audio_pump(hooks, t) }
+    chunk(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true}"))
+    chunk(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"YXZjYw==\"}"))
+    chunk(rs_video(true, 100L))
+    let id = t.stream_ids()[0]
+    t.stream_shows(id, 100.0, 1600, 1000)
+    t.draw()
+    rs_audio_pump(hooks, t)
+    debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"id\":\"dev_1\",\"station_id\":\"mac-1\"}"), "device for logs")
+    debug_assert(h.mesh_duplexes.length() == 2, "one log stream \{h.mesh_duplexes.length()}")
+    let (lid, lreq) = (h.mesh_duplexes[1].0, h.mesh_duplexes[1].1)
+    debug_assert(lreq.path == "/screens/simulator%3AA/logs?mode=app&instance=one", lreq.path)
+    h.mesh_head(lid, 200, [])
+    h.mesh_chunk(lid, rs_json(comma_mesh::SCREEN_STATE, "{\"logs\":{\"mode\":\"app\"}}").concat(rs_json(comma_mesh::SCREEN_STATE, "{\"lines\":[{\"seq\":0,\"at\":\"\",\"level\":\"\",\"app\":\"A\",\"text\":\"over-core\"}]}")).to_string())
+    rs_audio_pump(hooks, t)
+    t.run_for(200.0)
+    t.tap_by_name(comma_app::msg("remote_screen_logs_copy"))
+    debug_assert(!h.mesh_write_closes.contains(lid), "keep the log request open")
+    debug_assert(t.clipboard() == "A: over-core", "clip [\{t.clipboard()}]")
+    t.dispose()
+    debug_assert(h.mesh_cancels.contains(lid) && h.mesh_cancels.contains(sid) && hooks.length() == 0, "all let go")
+    comma_app::set_screen_view(None)
+  })
+}
+
+test "remote logs end reasons and capability withdrawal" {
+  for code in ["http_405", "forbidden", ""] {
+    let rw = rs_way()
+    rvd(rw, fn(t, _port) {
+      (rw.dbytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"ended\":\"lost\"}"))
+      (rw.dended)(code, "not served")
+      t.run_for(150.0)
+      if code == "" {
+        debug_assert(t.find(comma_app::msg("remote_screen_logs_stopped", args=[("why", "lost")])).is_some(), "ended reason")
+      } else {
+        debug_assert(t.find(comma_app::msg("remote_screen_logs_unavailable")).is_some(), "unsupported " + code)
+      }
+      rw.listed = json::Json::obj([("instance", json::Json::Str("i-1")), ("capabilities", json::Json::obj([("logs", json::Json::Bool(false))]))])
+      (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true}"))
+      t.run_for(300.0)
+      debug_assert(t.find(comma_app::msg("remote_screen_logs")).is_none(), "no longer advertised")
+    })
+  }
+}
+
+test "remote logs a different instance without capabilities retires the previous log stream" {
+  let rw = rs_way()
+  rvd(rw, fn(t, _port) {
+    debug_assert(rw.debugs.length() == 1, "first instance")
+    rw.listed = json::Json::obj([("instance", json::Json::Str("i-2"))])
+    (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true}"))
+    t.run_for(300.0)
+    debug_assert(rw.closes.contains(2) && t.find(comma_app::msg("remote_screen_logs")).is_none(), "old stream and drawer retired")
+  })
+}
+
+test "remote screen: losing the app drops Control until explicitly chosen again" {
+  for target in ["{\"apps\":[\"Notes\"],\"windows\":0}", "{\"apps\":[\"Notes\",\"loginwindow\"],\"windows\":1}"] {
+    let w = rs_way()
+    let (port, t) = rs_start(w, signals::signal(true), screen="app")
+    let _ = rs_live(w, t, port)
+    let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+    let showing = "{\"apps\":[\"Notes\"],\"windows\":1}"
+    state(showing)
+    (port.choose)("dev_1", true)
+    state("{\"control\":true}")
+    debug_assert((port.control)("dev_1"), "driving Notes")
+    let n = w.writes.length()
+    state(target)
+    state("{\"alive\":true}")
+    debug_assert(!(port.control)("dev_1") && !(port.facts)("dev_1").can_control, "must watch")
+    debug_assert(w.said(n).contains((comma_mesh::SCREEN_CONTROL, "{\"control\":false}")), "Watch sent")
+    let after = w.writes.length()
+    (port.choose)("dev_1", true)
+    t.tap(200.0, 150.0)
+    t.key(ui::key_escape)
+    rs_wait(t, 20.0)
+    for f in w.said(after) {
+      debug_assert(f.0 != comma_mesh::SCREEN_CONTROL && f.0 != comma_mesh::SCREEN_INPUT, "no input or Control")
+    }
+    state("{\"control\":false}")
+    state(showing)
+    state("{\"control\":true}")
+    debug_assert(!(port.control)("dev_1") && (port.facts)("dev_1").can_control, "recovery needs consent")
+    (port.choose)("dev_1", true)
+    state("{\"control\":true}")
+    debug_assert((port.control)("dev_1"), "chosen again")
+    t.dispose()
+  }
+}
+
+test "remote screen: takeover survives a closed app window but not a lock, other targets ignore app state" {
+  for screen in ["app", "display", "android:emu-5554"] {
+    let w = rs_way()
+    let (port, t) = rs_start(w, signals::signal(true), screen~)
+    let _ = rs_live(w, t, port)
+    let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+    if screen == "app" { debug_assert(!(port.facts)("dev_1").can_control, "unknown app") }
+    state("{\"apps\":[\"Notes\"],\"windows\":1,\"agent\":true}")
+    (port.choose)("dev_1", true)
+    state("{\"control\":true}")
+    state("{\"agent\":false}")
+    state("{\"apps\":[\"Notes\"],\"windows\":0}")
+    debug_assert((port.control)("dev_1"), "takeover lasts beyond the lease")
+    state("{\"apps\":[\"loginwindow\"],\"windows\":0}")
+    debug_assert((port.control)("dev_1") == (screen != "app"), "only an app locks")
+    t.dispose()
+  }
+}
+
+test "remote screen: an app locks while Control is in flight" {
+  let w = rs_way()
+  let (port, t) = rs_start(w, signals::signal(true), screen="app")
+  let _ = rs_live(w, t, port)
+  let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+  state("{\"apps\":[\"Notes\"]}")
+  state("{\"windows\":0}")
+  debug_assert((port.facts)("dev_1").can_control, "a count alone is not a target")
+  (port.choose)("dev_1", true)
+  let n = w.writes.length()
+  state("{\"apps\":[\"loginwindow\"]}")
+  debug_assert(w.said(n).contains((comma_mesh::SCREEN_CONTROL, "{\"control\":false}")), "cancel immediately")
+  state("{\"apps\":[\"Notes\"]}")
+  state("{\"control\":true}")
+  debug_assert(!(port.control)("dev_1"), "late yes ignored after unlock")
+  t.dispose()
+}
+
+test "remote screen: only a takeover keeps the request on retry after an app went away" {
+  for agent in [false, true] {
+    let w = rs_way()
+    let (port, t) = rs_start(w, signals::signal(true), screen="app")
+    let _ = rs_live(w, t, port)
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"apps\":[\"Notes\"],\"windows\":1}"))
+    if agent { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true}")) }
+    (port.choose)("dev_1", true)
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+    (w.ended)("", "App was not found: Notes")
+    debug_assert(!(port.control)("dev_1") && (port.facts)("dev_1").can_control == agent, "app gone")
+    (port.retry)("dev_1")
+    debug_assert(w.asks[w.asks.length() - 1].contains("\"control\":true") == agent, "keep only a takeover")
+    t.dispose()
+  }
+}
+
+test "remote screen: a card never takes over, even when an agent holds a lease" {
+  let w = rs_way()
+  let (q, quality) = rs_quality()
+  let (look, t) = rs_look(w, "app", quality=Some(quality))
+  rs_look_live(w, t, "{\"apps\":[\"Notes\"],\"agent\":true,\"switches\":true,\"control\":false}")
+  let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+  debug_assert((look.choose)(true), "asked")
+  state("{\"control\":true}")
+  debug_assert((look.control)(), "driving")
+  state("{\"apps\":[\"Notes\"],\"windows\":0}")
+  debug_assert(!(look.control)() && !(look.can)(), "window closed")
+  state("{\"control\":false,\"apps\":[\"Notes\"],\"windows\":1}")
+  debug_assert((look.choose)(true), "asked again")
+  state("{\"control\":true}")
+  (w.ended)("", "App was not found: Notes")
+  debug_assert((look.showing)() is None, "failure clears the target")
+  q.set("hd")
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains("\"control\":false"), "quality change reopens watching")
+  t.dispose()
+}
+
+test "remote screen: a locked app reopens watching every five seconds until unlocked" {
+  let w = rs_way()
+  let (port, t) = rs_start(w, signals::signal(true), screen="app")
+  let _ = rs_live(w, t, port)
+  let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+  let lock = "{\"apps\":[\"loginwindow\"],\"windows\":1}"
+  state(lock)
+  debug_assert((port.picture)("dev_1") is None, "locked picture hidden")
+  rs_wait(t, 3000.0)
+  state(lock)
+  rs_wait(t, 1999.0)
+  debug_assert(w.asks.length() == 1, "not early")
+  rs_wait(t, 21.0)
+  debug_assert(w.asks.length() == 2 && !w.asks[1].contains("loginwindow"), "a lock screen never becomes the pinned app")
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains("\"control\":false"), "one probe in the first frame after five seconds, asks=\{w.asks.length()}")
+  state(lock)
+  rs_wait(t, 5020.0)
+  debug_assert(w.asks.length() == 3 && w.closes.length() == 2, "one more probe")
+  state("{\"apps\":[\"Notes\"],\"windows\":1,\"control\":false,\"switches\":true}")
+  rs_wait(t, 5100.0)
+  debug_assert(w.asks.length() == 3 && (port.facts)("dev_1").can_control && !(port.control)("dev_1"), "unlocked, still watching")
+  state(lock)
+  (port.retry)("dev_1")
+  rs_wait(t, 5100.0)
+  debug_assert(w.asks.length() == 4 && (port.facts)("dev_1").showing is None, "manual retry cancels the probe")
+  t.dispose()
+}
+
+test "remote screen: an agent takeover starts on request before acknowledgement" {
+  let w = rs_way()
+  let (port, t) = rs_start(w, signals::signal(true), screen="app")
+  let _ = rs_live(w, t, port)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"apps\":[\"Notes\"],\"agent\":true}"))
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"apps\":[\"Notes\"],\"windows\":0}"))
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+  debug_assert((port.control)("dev_1"), "closing during takeover keeps the request")
+  t.dispose()
+}
+
+fn rs_unlock_between_apps(w : RsWay, t : ui::Tester, showing : () -> Option[comma_app::ScreenTarget], now : () -> comma_app::ScreenNow) -> Unit {
+  let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+  state("{\"apps\":[\"loginwindow\"],\"windows\":0}")
+  rs_wait(t, 5020.0)
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains("\"control\":false"), "first probe")
+  rs_wait(t, 6100.0)
+  debug_assert(w.asks.length() == 2, "a slow probe is not interrupted")
+  state("{\"ended\":\"App was not found: \"}")
+  (w.ended)("", "")
+  let locked = match showing() { Some(target) => target.locked(); None => false }
+  debug_assert(locked && !(now() is comma_app::ScreenNow::ScreenFailed(_)), "still locked between apps")
+  rs_wait(t, 4900.0)
+  debug_assert(w.asks.length() == 2, "wait from the empty result")
+  rs_wait(t, 120.0)
+  debug_assert(w.asks.length() == 3 && w.asks[2].contains("\"control\":false"), "second probe")
+  rs_look_live(w, t, "{\"apps\":[\"Notes\"],\"windows\":1,\"switches\":true,\"control\":false}")
+  debug_assert(now() == comma_app::ScreenNow::ScreenLive && showing() == Some(comma_app::ScreenTarget::{ apps: ["Notes"], windows: 1 }), "Notes recovered")
+  rs_wait(t, 5100.0)
+  debug_assert(w.asks.length() == 3, "unlocked, no more probes")
+}
+
+test "remote screen: sidebar stays locked across an empty app while unlocking" {
+  let w = rs_way()
+  let (port, t) = rs_start(w, signals::signal(true), screen="app")
+  let _ = rs_live(w, t, port)
+  rs_unlock_between_apps(w, t, fn() { (port.facts)("dev_1").showing }, fn() { (port.now)("dev_1") })
+  debug_assert(!(port.control)("dev_1") && (port.facts)("dev_1").can_control, "watching")
+  t.dispose()
+}
+
+test "remote screen: card stays locked across an empty app while unlocking" {
+  let w = rs_way()
+  let (look, t) = rs_look(w, "app")
+  rs_look_live(w, t, "{\"switches\":true,\"control\":false}")
+  rs_unlock_between_apps(w, t, look.showing, look.now)
+  debug_assert(!(look.control)() && (look.can)(), "watching")
+  t.dispose()
+}
+
+test "remote screen: changing quality while driving the frontmost app on a card reopens watching" {
+  let w = rs_way()
+  let (q, quality) = rs_quality()
+  let (look, t) = rs_look(w, "app", quality=Some(quality))
+  rs_look_live(w, t, "{\"apps\":[\"Notes\"],\"windows\":1,\"switches\":true,\"control\":false}")
+  debug_assert((look.choose)(true), "asked")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+  debug_assert((look.control)(), "driving")
+  q.set("hd")
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains("\"control\":false") && !(look.control)() && !(look.can)(), "unknown app, watching")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"apps\":[\"Notes\"],\"windows\":1,\"switches\":true,\"control\":true}"))
+  debug_assert(!(look.control)() && (look.can)(), "no consent on the new view")
+  t.dispose()
+}
+
+test "P-397 sidebar keeps the reported app across quality changes, lock and retry" {
+  let w = rs_way()
+  let (q, quality) = rs_quality()
+  let (port, t) = rs_start(w, signals::signal(true), screen="app", quality=Some(quality))
+  let _ = rs_live(w, t, port)
+  let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+  let safari = "\"apps\":[\"Safari\"]"
+  debug_assert(!w.asks[0].contains("\"apps\""), "initially frontmost")
+  state("{\"apps\":[\"Safari\"],\"windows\":1}")
+  q.set("smooth")
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains(safari), "quality keeps Safari")
+  let _ = rs_live(w, t, port)
+  state("{\"apps\":[\"loginwindow\"]}")
+  (port.retry)("dev_1")
+  debug_assert(w.asks.length() == 3 && w.asks[2].contains(safari), "lock does not replace Safari")
+  t.dispose()
+}
+
+test "P-403 unnamed app sidebar keeps pinned apps across unmount/remount by (workspace, device, task), keeps on android, clears on display and sign-out" {
+  let w = rs_way()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let port = remote_screen_port(w.way(), codecs=fn() { ["h264"] })
+  let mode = signals::signal(1) // 0=unmounted, 1=app(dev_1,t1), 2=app(dev_1,t2), 3=display(dev_1,t1), 4=explicit app(dev_1,t1,["Notes"]), 5=android:a1(dev_1,t1)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(stage : view::View) {
+      let _ = stage.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0)))
+      stage.switch_by(fn() { mode.get() }, fn(v : view::View, m : Int) {
+        let _ = v.fill()
+        if m == 1 {
+          let _ = (port.mount)(v, "dev_1", "task_1", "app", [])
+        } else if m == 2 {
+          let _ = (port.mount)(v, "dev_1", "task_2", "app", [])
+        } else if m == 3 {
+          let _ = (port.mount)(v, "dev_1", "task_1", "display", [])
+        } else if m == 4 {
+          let _ = (port.mount)(v, "dev_1", "task_1", "app", ["Notes"])
+        } else if m == 5 {
+          let _ = (port.mount)(v, "dev_1", "task_1", "android:a1", [])
+        }
+      })
+    })
+  }, w=400.0, h=300.0, h264=true)
+  let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+  let safari = "\"apps\":[\"Safari\"]"
+  let notes = "\"apps\":[\"Notes\"]"
+  // 1. Unnamed "app" mount sends no apps yet, then station reports Safari -> pinned for (ws_1, dev_1, task_1).
+  debug_assert(w.asks.length() == 1 && !w.asks[0].contains("\"apps\""), "initial unnamed mount has no apps")
+  state("{\"apps\":[\"Safari\"],\"windows\":1}")
+  // Lock screen report must not overwrite the pinned app.
+  state("{\"apps\":[\"loginwindow\"],\"windows\":1}")
+  // 2. Unmount (switch sidebar tab) then remount same (ws_1, dev_1, task_1) unnamed "app" -> carries pinned Safari.
+  mode.set(0)
+  t.draw()
+  mode.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.asks[1].contains(safari), "remount carries pinned Safari: " + w.asks[1])
+  // 3. Different task (dev_1, task_2) does not inherit task_1's pin.
+  mode.set(2)
+  t.draw()
+  debug_assert(w.asks.length() == 3 && !w.asks[2].contains("\"apps\""), "separate task has no inherited pin: " + w.asks[2])
+  // 4. Explicit apps mount for (dev_1, task_1) uses Notes without overwriting unnamed pin Safari.
+  mode.set(4)
+  t.draw()
+  debug_assert(w.asks.length() == 4 && w.asks[3].contains(notes), "explicit apps sends Notes: " + w.asks[3])
+  mode.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == 5 && w.asks[4].contains(safari), "explicit apps did not overwrite Safari pin: " + w.asks[4])
+  // 5. P2-1: Switching to android:a1 on the same device keeps the unnamed "app" pin.
+  mode.set(5)
+  t.draw()
+  debug_assert(w.asks.length() == 6, "android mount opened")
+  mode.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == 7 && w.asks[6].contains(safari), "android tab did not clear Safari pin: " + w.asks[6])
+  // 6. P2-2: Different workspace does not inherit ws_1's pin; returning to ws_1 retains Safari.
+  mode.set(0)
+  t.draw()
+  w.workspace.set(Some("ws_2"))
+  mode.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == 8 && !w.asks[7].contains("\"apps\""), "ws_2 does not inherit ws_1 pin: " + w.asks[7])
+  mode.set(0)
+  t.draw()
+  w.workspace.set(Some("ws_1"))
+  mode.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == 9 && w.asks[8].contains(safari), "returning to ws_1 retains Safari pin: " + w.asks[8])
+  // 7. Switch to "display" then back to unnamed "app" -> pin cleared.
+  mode.set(3)
+  t.draw()
+  debug_assert(w.asks.length() == 10 && !w.asks[9].contains("\"apps\""), "display mount has no apps")
+  mode.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == 11 && !w.asks[10].contains("\"apps\""), "pin cleared after display: " + w.asks[10])
+  // 8. P2-2: Sign-out (workspace -> None) clears pinned apps even across re-login to same workspace.
+  state("{\"apps\":[\"Safari\"],\"windows\":1}")
+  w.workspace.set(None)
+  t.draw()
+  // Late report while signed out must not re-populate the cache.
+  state("{\"apps\":[\"Safari\"],\"windows\":1}")
+  mode.set(0)
+  t.draw()
+  w.workspace.set(Some("ws_1"))
+  mode.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == 12 && !w.asks[11].contains("\"apps\""), "sign-out cleared Safari pin: " + w.asks[11])
+  t.dispose()
 }

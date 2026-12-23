@@ -15,7 +15,7 @@ defmodule CommaWeb.PluginConnectionsTest do
       case SystemsRuntime.get_env(:comma_web, :plugin_connection_results, []) do
         [result | rest] ->
           SystemsRuntime.put_env(:comma_web, :plugin_connection_results, rest)
-          result
+          if is_function(result, 0), do: result.(), else: result
 
         [] ->
           {:ok, Enum.filter(accounts, &(&1["user_id"] == group_id))}
@@ -330,6 +330,95 @@ defmodule CommaWeb.PluginConnectionsTest do
 
       SystemsRuntime.put_env(:comma_web, :plugin_connection_accounts, [])
     end
+  end
+
+  test "pending verification reads only the authorized workspace without locking the attempt" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "pending-#{SystemsRuntime.Proc.uuid()}@example.com"
+      })
+
+    workspace = create_composio_workspace!(user)
+    id = workspace["id"]
+    plugin = composio_plugin_id()
+    assert {:ok, install} = PluginConnections.install(user, %{}, id, plugin)
+    state = install["authorization"]["state"]
+    opts = %{"verify_only" => true, "authorization_state" => state}
+    stranger = Map.put(user, "id", SystemsRuntime.Proc.uuid())
+    assert {:error, :forbidden} = PluginConnections.install(stranger, %{}, id, plugin, opts)
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_accounts, [
+      %{
+        "id" => "ca_slack",
+        "user_id" => workspace["default_group_id"],
+        "toolkit" => %{"slug" => "slack"},
+        "status" => "INITIATED"
+      }
+    ])
+
+    test = SystemsRuntime.Proc.self()
+
+    handler = fn _, _, meta, _ ->
+      if SystemsRuntime.Proc.self() == test and
+           String.contains?(meta.query, "plugin_install_attempts") do
+        SystemsRuntime.Proc.send(test, {:attempt_query, meta.query})
+      end
+    end
+
+    key = {__MODULE__, test}
+    :ok = :telemetry.attach(key, [:comma, :repo, :query], handler, nil)
+
+    try do
+      assert {:ok, %{"authorization" => %{"state" => ^state}}} =
+               PluginConnections.install(user, %{}, id, plugin, opts)
+
+      assert_received {:attempt_query, "SELECT " <> sql}
+      refute sql =~ "FOR UPDATE"
+      refute_received {:attempt_query, _}
+    after
+      :telemetry.detach(key)
+    end
+  end
+
+  test "a provider reply after cancellation cannot install or record consent" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{"email" => "race-#{SystemsRuntime.Proc.uuid()}@example.com"})
+
+    workspace = create_composio_workspace!(user)
+    id = workspace["id"]
+    plugin = composio_plugin_id()
+    assert {:ok, install} = PluginConnections.install(user, %{}, id, plugin)
+    state = install["authorization"]["state"]
+
+    # Cancel between the snapshot and the provider response.
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_results, [
+      fn ->
+        {:ok, _} =
+          Comma.PluginInstallAttempts.with_lock(
+            id,
+            plugin,
+            &Comma.PluginInstallAttempts.invalidate_locked/1
+          )
+
+        {:ok,
+         [
+           %{
+             "id" => "ca_slack",
+             "user_id" => workspace["default_group_id"],
+             "toolkit" => %{"slug" => "slack"},
+             "status" => "ACTIVE"
+           }
+         ]}
+      end
+    ])
+
+    assert {:ok, %{"authorization" => nil, "plugin" => %{"installed" => false}}} =
+             PluginConnections.install(user, %{}, id, plugin, %{
+               "verify_only" => true,
+               "authorization_state" => state
+             })
+
+    assert consented_id(id, user["id"], "slack") == nil
   end
 
   test "Composio installation stays disabled until its group-scoped authorization completes" do

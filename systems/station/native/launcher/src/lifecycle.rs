@@ -106,6 +106,9 @@ pub trait Os {
     fn spawn(&mut self) -> Result<Self::Node>;
     /// Ends a Node whose end has not been seen yet.
     fn kill(&mut self, node: &mut Self::Node);
+    fn is_pion(&self, _pid: u32) -> bool { false }
+    /// True only on the exit that opens the circuit breaker.
+    fn record_exit(&mut self, _pid: u32, _unexpected: bool, _how: &str) -> bool { false }
     /// --with-parent: whether the launcher's parent is gone.
     fn parent_gone(&mut self) -> bool;
     /// What `spawn` starts, for what is said when it does not.
@@ -162,6 +165,7 @@ pub struct Lifecycle<O: Os> {
     failures: u32,
     backoff_step: u32,
     drained_at: Option<Instant>,
+    last_started_ms: u64,
     /// No Node started before then (Times::rollback).
     restart_floor: Option<Instant>,
     /// --with-parent: when the parent is looked for next.
@@ -185,6 +189,7 @@ impl<O: Os> Lifecycle<O> {
             failures: 0,
             backoff_step: 0,
             drained_at: None,
+            last_started_ms: 0,
             restart_floor: None,
             parent_at,
             exit: 0,
@@ -249,7 +254,12 @@ impl<O: Os> Lifecycle<O> {
         match self.os.spawn() {
             Ok(process) => {
                 log::info(&format!("Node started (pid {})", process.pid()));
-                self.current = Some(Self::node(process));
+                let mut node = Self::node(process);
+                if self.os.is_pion(node.process.pid()) {
+                    // Ready replaces this deadline with the takeover deadline.
+                    node.take_by = Some(self.os.now() + self.times.ready);
+                }
+                self.current = Some(node);
             }
             Err(error) => {
                 log::error(&format!("{} did not start: {error}", self.os.program()));
@@ -283,7 +293,8 @@ impl<O: Os> Lifecycle<O> {
     /// station.json says this Node's start: the installer takes a new startedAt with the same pid for "handed over".
     fn say_started(&mut self) {
         let Some(node) = &self.current else { return };
-        let text = data::station_json(std::process::id(), now_ms(), &node.version);
+        self.last_started_ms = now_ms().max(self.last_started_ms.saturating_add(1));
+        let text = data::station_json(std::process::id(), self.last_started_ms, &node.version);
         if let Err(error) = write_whole(&self.run.join("station.json"), &text) {
             log::warn(&format!("station.json not written: {error}"));
         }
@@ -342,7 +353,7 @@ impl<O: Os> Lifecycle<O> {
             let now = self.os.now();
             let take = self.times.take;
             let Some(node) = self.node_mut(slot) else { return };
-            if node.ready.is_some() {
+            if node.ready.is_some() || node.given_up {
                 return;
             }
             node.ready = Some(now);
@@ -451,14 +462,27 @@ impl<O: Os> Lifecycle<O> {
 
     /// Node `pid` ended (`how`: "exited with 1", "was ended by signal 9").
     pub fn ended(&mut self, pid: u32, how: &str) {
-        match self.slot_of(pid) {
+        let slot = self.slot_of(pid);
+        // A clean exit without a request still leaves the station unavailable.
+        let unexpected = self.stopping.is_none() && matches!(slot, Some(Slot::Current | Slot::Next));
+        let tripped = self.os.record_exit(pid, unexpected, how);
+        if tripped {
+            self.failures = 0;
+            self.backoff_step = 0;
+            self.restart_floor = None;
+        }
+        match slot {
             Some(Slot::Current) => {
                 let node = self.current.take().unwrap();
                 // None serves now: connections wait for the next one (a restart, the one starting beside).
                 self.reroute(&node.served);
                 log::info(&format!("Node {pid} {how}"));
                 if self.stopping.is_none() {
-                    self.crashed(node);
+                    if tripped && self.next.is_none() {
+                        self.restart_at = Some(self.os.now());
+                    } else {
+                        self.crashed(node);
+                    }
                 }
             }
             Some(Slot::Next) => {
@@ -469,7 +493,11 @@ impl<O: Os> Lifecycle<O> {
                 }
                 drop(node);
                 if self.current.is_none() && self.stopping.is_none() && self.restart_at.is_none() {
-                    self.schedule_restart();
+                    if tripped {
+                        self.restart_at = Some(self.os.now());
+                    } else {
+                        self.schedule_restart();
+                    }
                 }
             }
             Some(Slot::Retiring) => {
@@ -518,7 +546,11 @@ impl<O: Os> Lifecycle<O> {
             && let Some(by) = self.current.as_ref().and_then(|n| n.take_by)
             && now >= by
         {
-            self.take_failed(&format!("not within {} s", self.times.take.as_secs_f32()));
+            if self.current.as_ref().is_some_and(|node| node.ready.is_none()) {
+                self.take_failed(&format!("not ready within {} s", self.times.ready.as_secs_f32()));
+            } else {
+                self.take_failed(&format!("not within {} s", self.times.take.as_secs_f32()));
+            }
         }
         if let Some((node, by)) = &mut self.retiring
             && now >= *by

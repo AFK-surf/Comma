@@ -53,14 +53,21 @@ extension ChatTranscriptView {
                 }
                 if case .pending(let pending) = row.content {
                     if pending.failed {
-                        Button { retry(pending.clientRequestID) } label: {
-                            Label { Text("Not delivered · Retry") } icon: { CentralIcon("central-exclamation-triangle", size: 14, relativeTo: .footnote) }
+                        if pane.isUnavailable {
+                            Label { Text("Not delivered") } icon: { CentralIcon("central-exclamation-triangle", size: 14, relativeTo: .footnote) }
                                 .font(.footnote.weight(.medium)).foregroundStyle(CommaTheme.errorPrimary)
                                 .frame(minHeight: 32)
-                                .contentShape(Rectangle())
+                                .transition(.opacity)
+                        } else {
+                            Button { retry(pending.clientRequestID) } label: {
+                                Label { Text("Not delivered · Retry") } icon: { CentralIcon("central-exclamation-triangle", size: 14, relativeTo: .footnote) }
+                                    .font(.footnote.weight(.medium)).foregroundStyle(CommaTheme.errorPrimary)
+                                    .frame(minHeight: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(TactileButtonStyle())
+                            .transition(.opacity)
                         }
-                        .buttonStyle(TactileButtonStyle())
-                        .transition(.opacity)
                     }
                 }
             }
@@ -305,7 +312,7 @@ extension ChatTranscriptView {
                 ? review?.reviewVersion.map { MiniAppPublication(appID: app.appID, version: app.version,
                                                                  conversationID: app.conversationID, reviewVersion: $0) } : nil
             store.miniAppTarget = MiniAppTarget(workspaceID: pane.workspace.id, appID: app.appID, version: app.version, publication: publication)
-        }, openDynamicUI: { dynamicUI = $0 }, openAttachment: { openAttachment(message, $0) },
+        }, openDynamicUI: { if $0.isSupported { dynamicUI = $0 } }, openAttachment: { openAttachment(message, $0) },
                       availableWidth: availableWidth, includeAttachments: includeAttachments)
     }
 

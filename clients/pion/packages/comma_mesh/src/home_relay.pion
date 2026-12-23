@@ -1,0 +1,275 @@
+// One iroh relay the endpoint is on: a connection kept to it, dialled again when it goes, that carries datagrams both
+// ways. Its protocol is pion-packages' `iroh_relay` over a link (`relay_link.pion`). The relays the endpoint was bound with
+// are always kept; another, a station's own, for as long as something goes by it.
+
+import "iroh_relay"
+import "websocket"
+
+/// Datagrams waiting for the relay before more are let go, as a full socket lets them go: QUIC sends them again.
+let relay_queue_most : Int = 1024
+/// Those kept while the relay is not there: the newest, a handshake's or a probe's, not a backlog.
+let relay_queue_away : Int = 32
+/// Bytes handed to the system before more datagrams are taken from the queue.
+let relay_unsent_most : Int = 131072
+let relay_ready_us : Int64 = 10000000L
+let relay_backoff_first_us : Int64 = 250000L
+let relay_backoff_most_us : Int64 = 16000000L
+/// After the network changed, the relay is heard from within this long, or its connection is taken for lost.
+let relay_answer_us : Int64 = 1000000L
+/// A relay that is not the endpoint's own is let go once nothing went by it for this long.
+let relay_unused_us : Int64 = 60000000L
+
+struct RelayPacket {
+  dst : iroh_relay::EndpointId
+  ecn : Int
+  data : Bytes
+}
+
+struct Relay {
+  io : Int64
+  roots : Roots
+  /// As the engine names it.
+  url : String
+  target : LinkTarget
+  seed : Bytes
+  /// One the endpoint was bound with.
+  own : Bool
+  mut link : Option[RelayLink]
+  mut client : Option[iroh_relay::RelayClient]
+  mut up : Bool
+  mut began : Int64
+  mut backoff : Int64
+  mut dial_at : Int64
+  mut must_hear : Int64
+  mut nudged : Bool
+  mut used : Int64
+  queue : Array[RelayPacket]
+}
+
+/// A relay's address as this side names it: two ways to write one are one relay.
+fn relay_name(address : String) -> Result[(String, LinkTarget), String] {
+  let (t, u) = LinkTarget::parse(address, "http", "https")?
+  Ok((u.as_str(), t))
+}
+
+fn Relay::new(io : Int64, roots : Roots, url : String, target : LinkTarget, seed : Bytes, own : Bool, now : Int64) -> Relay {
+  Relay::{
+    io, roots, url, target, seed, own, link: None, client: None, up: false, began: 0L, backoff: 0L, dial_at: now, must_hear: -1L,
+    nudged: false, used: now, queue: [],
+  }
+}
+
+fn Relay::put(self : Relay, p : RelayPacket, now : Int64) -> Unit {
+  self.used = now
+  if !self.up {
+    self.queue.push(p)
+    drop_first(self.queue, self.queue.length() - relay_queue_away)
+  } else if self.queue.length() < relay_queue_most {
+    self.queue.push(p)
+  }
+}
+
+/// The network changed: a dial waiting its turn goes at once, a connection is asked whether it stands.
+fn Relay::nudge(self : Relay, now : Int64) -> Unit {
+  self.nudged = true
+  self.backoff = 0L
+  if self.link is None {
+    self.dial_at = now
+  }
+}
+
+fn Relay::down(self : Relay, now : Int64) -> Unit {
+  match self.link {
+    Some(l) => l.hang_up()
+    None => ()
+  }
+  // One that stood is dialled again at once; one that goes as soon as it comes waits its turn.
+  self.backoff = if self.up && now - self.began >= 1000000L { 0L } else if self.backoff == 0L { relay_backoff_first_us } else { self.backoff * 2L }
+  if self.backoff > relay_backoff_most_us {
+    self.backoff = relay_backoff_most_us
+  }
+  self.dial_at = now + self.backoff
+  self.link = None
+  self.client = None
+  self.up = false
+  self.must_hear = -1L
+  drop_first(self.queue, self.queue.length() - relay_queue_away)
+}
+
+fn Relay::hang_up(self : Relay) -> Unit {
+  match self.link {
+    Some(l) => l.hang_up()
+    None => ()
+  }
+  self.link = None
+}
+
+fn Relay::unused(self : Relay, now : Int64) -> Bool {
+  !self.own && now - self.used > relay_unused_us
+}
+
+/// What the relay brought, to `into`.
+fn Relay::step(self : Relay, now : Int64, into : Array[iroh_relay::ClientEvent]) -> Unit {
+  if self.link is None {
+    if now < self.dial_at {
+      return
+    }
+    self.began = now
+    match RelayLink::dial(self.io, self.target, self.roots) {
+      Ok(l) => self.link = Some(l)
+      Err(_) => {
+        self.down(now)
+        return
+      }
+    }
+  }
+  match self.link {
+    Some(l) => match self.turn(l, now, into) {
+      Ok(_) => ()
+      Err(_) => self.down(now)
+    }
+    None => ()
+  }
+}
+
+fn Relay::turn(self : Relay, l : RelayLink, now : Int64, into : Array[iroh_relay::ClientEvent]) -> Result[Unit, LinkEnd] {
+  let came : Array[websocket::Message] = []
+  l.step(came)?
+  if came.length() > 0 {
+    self.must_hear = -1L
+  }
+  if l.upgraded && self.client is None {
+    match l.version {
+      Some(v) => match iroh_relay::RelayClient::new(self.seed, v, iroh_relay::ClientConfig::default(), now / 1000L, random_bytes(8).read_u64_be(0)) {
+        Ok(c) => self.client = Some(c)
+        Err(e) => return broke(e.to_string())
+      }
+      None => return broke("the relay's version is not known")
+    }
+  }
+  match self.client {
+    Some(c) => {
+      for m in came {
+        match m {
+          websocket::Message::Binary(b) => match c.handle_message(now / 1000L, b.take_imm()) {
+            Ok(_) => ()
+            Err(e) => return broke(e.to_string())
+          }
+          _ => ()
+        }
+      }
+      c.handle_timeout(now / 1000L)
+      if self.nudged {
+        self.nudged = false
+        if c_homeless(self.io, l.slot) != 0 {
+          return broke("the relay's connection lost its address")
+        }
+        if self.up {
+          let _ = c.send_ping(now / 1000L)
+          self.must_hear = now + relay_answer_us
+        }
+      }
+      while true {
+        match c.poll_event() {
+          Some(iroh_relay::ClientEvent::Connected) => self.up = true
+          // (a ping it did not answer ends the client while the connection still looks open)
+          Some(iroh_relay::ClientEvent::Closed(e)) => return broke(e.to_string())
+          Some(e) => into.push(e)
+          None => break
+        }
+      }
+    }
+    None => ()
+  }
+  if !self.up && now >= self.began + relay_ready_us {
+    return broke("the relay did not finish its handshake in time")
+  }
+  if self.must_hear >= 0L && now >= self.must_hear {
+    return broke("the relay is not heard since the network changed")
+  }
+  Ok(())
+}
+
+/// Hands the system what waits for the relay: when there is something to do again, or -1.
+fn Relay::flush(self : Relay, now : Int64) -> Int64 {
+  match (self.link, self.client) {
+    (Some(l), Some(c)) => {
+      match self.send_queue(l, c, now) {
+        Ok(_) => ()
+        Err(_) => {
+          self.down(now)
+          return self.dial_at
+        }
+      }
+      let mut at = if self.up { self.must_hear } else { self.began + relay_ready_us }
+      match c.poll_timeout() {
+        Some(t) => at = sooner(at, t * 1000L)
+        None => ()
+      }
+      if self.own { at } else { sooner(at, self.used + relay_unused_us + 1L) }
+    }
+    (Some(l), None) => match l.flush() {
+      Ok(_) => self.began + relay_ready_us
+      Err(_) => {
+        self.down(now)
+        self.dial_at
+      }
+    }
+    _ => self.dial_at
+  }
+}
+
+/// The queue, while what the system has not taken is little: the rest wait, and past the queue's length are let go, so
+/// a slow relay is seen by QUIC as a slow network and never as memory. Datagrams of one length to one peer go in one frame.
+fn Relay::send_queue(self : Relay, l : RelayLink, c : iroh_relay::RelayClient, now : Int64) -> Result[Unit, LinkEnd] {
+  let mut n = 0
+  while self.up && n < self.queue.length() {
+    if l.unsent_bytes >= relay_unsent_most {
+      l.flush()?
+      if l.unsent_bytes >= relay_unsent_most {
+        break
+      }
+    }
+    let first = self.queue[n]
+    let run : Array[Bytes] = [first.data]
+    let mut len = first.data.length()
+    n = n + 1
+    while n < self.queue.length() {
+      let q = self.queue[n]
+      let more = q.data.length()
+      if q.dst != first.dst || q.ecn != first.ecn || more > first.data.length() || run[run.length() - 1].length() != first.data.length() || len + more > 60000 {
+        break
+      }
+      run.push(q.data)
+      len = len + more
+      n = n + 1
+    }
+    let all = Bytes::new(len)
+    let mut at = 0
+    for b in run {
+      b.blit_to(all, 0, at, b.length())
+      at = at + b.length()
+    }
+    let d = iroh_relay::Datagrams::new(iroh_relay::ecn_from_bits(first.ecn), first.data.length(), all.take_imm().view(0, len))
+    match c.send_datagrams(now / 1000L, first.dst, d) {
+      // (over what a relay carries, or more than it takes now: let go as a network lets it go)
+      Ok(_) | Err(iroh_relay::RelayError::FrameTooLarge(_)) | Err(iroh_relay::RelayError::QueueFull) => ()
+      // The queue stays for the next connection.
+      Err(e) => return broke(e.to_string())
+    }
+    self.frames_out(l, c)?
+  }
+  drop_first(self.queue, n)
+  self.frames_out(l, c)?
+  l.flush()
+}
+
+fn Relay::frames_out(self : Relay, l : RelayLink, c : iroh_relay::RelayClient) -> Result[Unit, LinkEnd] {
+  while true {
+    match c.poll_transmit() {
+      Some(frame) => l.send(websocket::Message::Binary(frame.to_bytes()))?
+      None => return Ok(())
+    }
+  }
+  Ok(())
+}

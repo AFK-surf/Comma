@@ -260,12 +260,13 @@ defmodule SalixAgent.PlatformModels do
   end
 
   @doc """
-  The model record of a model the platform route table returned for the
-  `worker` tier: the catalog model (or a platform Custom endpoint's) at the
-  first enabled platform API key in serving order that serves it, with that
-  key. Like
-  `record/1`, it has no `tenant_id`, so its calls are platform-funded and
-  members see only the platform model's name.
+  The model record of a platform-served catalog model (either chosen for a
+  Team Workspace or returned by the platform route table for the `worker`
+  tier). It resolves to a `platform_only` catalog route dispatched through
+  `SalixAgent.AccountPool.dispatch_catalog/4` so credentials are unsealed only
+  at dispatch time, multiple platform keys fail over before output, and the
+  `platform_admit` gate runs with no tenant fallback. Like `record/1`, it has
+  no `tenant_id`, so members see only the platform model's name.
   """
   @spec routed_record(String.t(), String.t() | nil, String.t()) ::
           {:ok, map()} | {:error, term()}
@@ -279,9 +280,7 @@ defmodule SalixAgent.PlatformModels do
          true <-
            (is_nil(effort) or effort in (info["efforts"] || [])) ||
              {:error, :invalid_model_configuration},
-         {:ok, key, request, protocol} <- AccountPool.platform_key(model),
-         url when is_binary(url) and url != "" <- get_in(key, ["endpoints", protocol]),
-         {:ok, credentials} <- Store.open(platform, key["id"], key["credentials"]) do
+         {:ok, key, request, _protocol} <- AccountPool.platform_key(model) do
       {:ok,
        %{
          "name" => name(),
@@ -290,11 +289,13 @@ defmodule SalixAgent.PlatformModels do
          "platform_model" => model,
          "provider" => if(key["source"] != "custom", do: key["source"]),
          "provider_config" =>
-           %{"base_url" => url, "protocol" => protocol, "reasoning_effort" => effort}
-           |> Map.reject(fn {_, value} -> is_nil(value) end)
-           |> Map.merge(auth(key, protocol, credentials["api_key"]))
-           |> Models.put_anthropic_stream_efforts(model, key)
-           |> put_headers(SalixAgent.ProviderAdapters.headers(key["source"])),
+           %{
+             "catalog_model" => model,
+             "platform" => true,
+             "platform_only" => true,
+             "reasoning_effort" => effort
+           }
+           |> Map.reject(fn {_, value} -> is_nil(value) end),
          "max_tokens" => min(info["max_tokens"] || 32_000, 128_000),
          "context_tokens" => info["context_tokens"] || 0,
          "supports_images" => info["images"] == true

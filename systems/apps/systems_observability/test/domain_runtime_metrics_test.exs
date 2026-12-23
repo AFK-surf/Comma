@@ -501,6 +501,7 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
     })
 
     BillingTelemetry.emit_operation(:charge, "bridge", "ok", duration)
+    BillingTelemetry.emit_missing_pricing("bridge", :ingest)
 
     scrape = TelemetryMetricsPrometheus.Core.scrape(@reporter)
 
@@ -630,6 +631,7 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
 
     assert scrape =~ ~s(surface="bft")
     assert scrape =~ ~s(operation="charge")
+    assert scrape =~ ~s(billing_pricing_missing_total{phase="ingest",surface="bft"} 1)
   end
 
   test "hostile IDs, URLs, tool/model names, and error text converge to finite other tuples" do

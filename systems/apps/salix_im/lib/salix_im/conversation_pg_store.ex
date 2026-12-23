@@ -688,19 +688,21 @@ defmodule SalixIM.ConversationPGStore do
         WHERE previous.n < $3
       )
       SELECT c.group_id,c.conversation_id,
-             c.revision > 0 AND c.deleted_at IS NULL AND
-               (h.records >= $4 OR h.bytes >= 1000000 OR h.last_activity <= $5)
+             CASE
+               WHEN c.revision > 0 AND c.deleted_at IS NULL THEN
+                 COALESCE((
+                   SELECT count(*) >= $4 OR max(body_updated_at) <= $5
+                   FROM (
+                     SELECT body_updated_at FROM salix_conversation_messages
+                     WHERE group_id=c.group_id AND conversation_id=c.conversation_id
+                       AND seq IS NOT NULL AND NOT tombstone AND payload IS NOT NULL AND archive_first_seq IS NULL
+                     ORDER BY seq LIMIT $4
+                   ) hot
+                 ), false)
+               ELSE false
+             END
       FROM candidates candidate
       JOIN salix_conversations c USING (group_id,conversation_id)
-      CROSS JOIN LATERAL (
-        SELECT count(*) AS records, sum(body_bytes) AS bytes, max(body_updated_at) AS last_activity
-        FROM (
-          SELECT body_updated_at, octet_length(payload) AS body_bytes FROM salix_conversation_messages
-          WHERE group_id=c.group_id AND conversation_id=c.conversation_id
-            AND seq IS NOT NULL AND NOT tombstone AND payload IS NOT NULL AND archive_first_seq IS NULL
-          ORDER BY seq LIMIT $4
-        ) hot
-      ) h
       ORDER BY c.group_id,c.conversation_id
       """,
       (after_key || ["", ""]) ++ [limit, batch_size, datetime(idle_before)]

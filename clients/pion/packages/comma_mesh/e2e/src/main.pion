@@ -147,10 +147,6 @@ fn salix_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, failures :
   let only = comma_mesh::MeshAddr::{ id: carried, relays: [], ips: [], salix: true }
   match comma_mesh::mesh_dial(c, ep, only, fn() { "good" }, timeout_ms=20000) {
     Ok(st) => {
-      match st.next_via(c, "") {
-        Ok(via) => check(world, via == "salix", "with no other path the connection runs through Salix: " + via, failures)
-        Err(e) => check(world, false, "nextVia through Salix: " + e.message, failures)
-      }
       match st.request(c, "GET", "/echo", timeout_ms=20000) {
         Ok(r) => check(world, r.status == 200 && text(field(r.body, "path")) == "/echo", "a request through Salix is answered", failures)
         Err(e) => check(world, false, "a request through Salix: " + e.code + " " + e.message, failures)
@@ -159,6 +155,8 @@ fn salix_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, failures :
     }
     Err(e) => check(world, false, "dial through Salix alone: " + e.code + " " + e.message, failures)
   }
+  let via = first_via(c, key, carried, url)
+  check(world, via == "salix", "with no other path the connection runs through Salix: " + via, failures)
   // (the hub's dial goes through Salix as well: from an endpoint of its own, which knows no other path to the station)
   let k4 = Bytes::new(32)
   for i in 0..<32 {
@@ -313,6 +311,177 @@ fn salix_only_ms(c : comma_mesh::MeshCaller, key : Bytes, carried : String, url 
   hub.reset()
   ep.close(c)
   ms
+}
+
+// How a connection with no way but Salix runs as it opens: asked before `hello`, on a socket 40 ms slower each way. The
+// two tell each other their addresses then, and may be on a direct path a round trip later, or as `hello` is answered.
+fn first_via(c : comma_mesh::MeshCaller, key : Bytes, carried : String, url : String) -> String {
+  let ep = match comma_mesh::mesh_bind(c, key_of(key, 206), salix_relay=true) {
+    Ok(e) => e
+    Err(e) => return "bind: " + e.message
+  }
+  let hub = comma_mesh::MeshHub::new(c, ep)
+  hub.carry(698, url, "d40-first.via")
+  let mut said = carry_said(hub, 698, 15000)
+  if said == "carried" {
+    said = opened_via(c, ep, carried, [], true)
+  }
+  hub.uncarry(698)
+  hub.reset()
+  ep.close(c)
+  said
+}
+
+// `key` with its first byte `n`: another endpoint's.
+fn key_of(key : Bytes, n : Int) -> Bytes {
+  let k = Bytes::new(32)
+  for j in 0..<32 {
+    k[j] = (if j == 0 { n } else { key[j].to_int() }).to_byte()
+  }
+  k
+}
+
+// Connects to a station with no `ip:port` given, says how the connection runs at once, and closes it.
+fn opened_via(c : comma_mesh::MeshCaller, ep : comma_mesh::MeshEndpoint, id : String, relays : Array[String], salix : Bool) -> String {
+  let urls : Array[json::Json] = []
+  for u in relays {
+    urls.push(json::Json::Str(u))
+  }
+  let addr = json::Json::obj([("id", json::Json::Str(id)), ("relays", json::Json::Array(urls)), ("ips", json::Json::Array([])), ("salix", json::Json::Bool(salix))])
+  let on = fn(id : json::Json, more : Array[(String, json::Json)]) {
+    let fields : Array[(String, json::Json)] = [("id", id)]
+    fields.extend(more)
+    json::Json::obj(fields)
+  }
+  match c.call("mesh.connect", on(json::Json::Int(ep.handle), [("addr", addr)]), bytes=Some(comma_mesh::MESH_ALPN.to_bytes()), timeout_ms=20000) {
+    Err(e) => "connect: " + e.message
+    Ok(a) => {
+      let conn = a.json.get("id").unwrap_or(json::Json::Null)
+      let via = match c.call("mesh.nextVia", on(conn, [("last", json::Json::Null)]), timeout_ms=10000) {
+        Ok(v) => text(v.json.get("via").unwrap_or(json::Json::Null))
+        Err(e) => "nextVia: " + e.message
+      }
+      let _ = c.call("mesh.close", on(conn, [("code", json::Json::Int(0L)), ("reason", json::Json::Str("done"))]))
+      via
+    }
+  }
+}
+
+// A station that has no network of its own, reached at its home relay (a real iroh-relay on loopback) and through Salix
+// (COMMA_HOME_ID, COMMA_HOME_RELAY; run.sh says when it has them): through the relay alone; its probe of whether this
+// end answers, a datagram, answered with nothing said of it; and with both ways, each `route_policy`'s own, then the
+// other once that one is gone.
+fn home_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, failures : Array[String]) -> Unit {
+  let id = env(world, "COMMA_HOME_ID")
+  let relay = env(world, "COMMA_HOME_RELAY")
+  let url = env(world, "COMMA_SALIX_URL")
+  if id == "" {
+    io_println("  --   not run: a station at a home relay (COMMA_HOME_STATION and COMMA_IROH_RELAY are not given)")
+    return
+  }
+  match comma_mesh::mesh_bind(c, key_of(key, 220), relays=[relay]) {
+    Err(e) => check(world, false, "bind with a relay: " + e.message, failures)
+    Ok(ep) => {
+      let via = opened_via(c, ep, id, [relay], false)
+      check(world, via == "relay", "a station at its home relay alone is reached through it: " + via, failures)
+      let at = comma_mesh::MeshAddr::{ id, relays: [relay], ips: [], salix: false }
+      match comma_mesh::mesh_dial(c, ep, at, fn() { "good" }, timeout_ms=20000) {
+        Err(e) => check(world, false, "dial at the home relay: " + e.code + " " + e.message, failures)
+        Ok(st) => {
+          match st.request(c, "GET", "/probe", timeout_ms=20000) {
+            Ok(r) => {
+              let asked = match field(r.body, "asked") {
+                json::Json::Int(n) => n
+                _ => 0L
+              }
+              check(world, r.status == 200 && field(r.body, "answers") is json::Json::Bool(true) && asked >= 3L, "the station's probe, a one-byte datagram, is answered (" + asked.to_string() + " asked)", failures)
+            }
+            Err(e) => check(world, false, "the station's probe: " + e.code + " " + e.message, failures)
+          }
+          match st.request(c, "POST", "/echo", body=Bytes::new(300000), timeout_ms=20000) {
+            Ok(r) => check(world, r.status == 200 && r.body.length() > 300000, "and the connection goes on: 300000 bytes there and back through the relay (" + r.body.length().to_string() + ")", failures)
+            Err(e) => check(world, false, "after the probe: " + e.code + " " + e.message, failures)
+          }
+          st.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+        }
+      }
+      ep.close(c)
+    }
+  }
+  // (stations that put the other first)
+  policy_part(world, c, key, env(world, "COMMA_HOME_SALIX_ID"), relay, url, "relay-first", 221, failures)
+  policy_part(world, c, key, id, relay, url, "salix-first", 222, failures)
+  policy_part(world, c, key, id, relay, url, "", 223, failures)
+}
+
+fn policy_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, id : String, relay : String, url : String, given : String, n : Int, failures : Array[String]) -> Unit {
+  let policy = if given == "" { "no policy" } else { given }
+  let ep = match comma_mesh::mesh_bind(c, key_of(key, n), relays=[relay], salix_relay=true, route_policy=given) {
+    Ok(e) => e
+    Err(e) => {
+      check(world, false, policy + ": bind: " + e.message, failures)
+      return
+    }
+  }
+  let hub = comma_mesh::MeshHub::new(c, ep)
+  hub.carry(n, url, "p" + n.to_string() + ".both")
+  let carried = carry_said(hub, n, 15000)
+  let first = if policy == "relay-first" { "relay" } else { "salix" }
+  match comma_mesh::mesh_dial(c, ep, comma_mesh::MeshAddr::{ id, relays: [relay], ips: [], salix: true }, fn() { "good" }, timeout_ms=20000) {
+    Err(e) => check(world, false, policy + ": dial (" + carried + "): " + e.code + " " + e.message, failures)
+    Ok(st) => {
+      let seen = settled_via(c, st, first, 10000, 3000)
+      check(world, seen.0, policy + ": with the relay and Salix both, the connection settles on " + first + " and stays 3 s (" + seen.1 + ")", failures)
+      if first == "salix" {
+        // (its socket gone, what is silent for 3 s is left for the other)
+        hub.uncarry(n)
+        let after = settled_via(c, st, "relay", 15000, 1000)
+        check(world, after.0, policy + ": Salix gone, the connection goes on by the relay (" + after.1 + ")", failures)
+      }
+      match st.request(c, "GET", "/echo", timeout_ms=10000) {
+        Ok(r) => check(world, r.status == 200, policy + ": and answers there", failures)
+        Err(e) => check(world, false, policy + ": a request after: " + e.code + " " + e.message, failures)
+      }
+      st.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+    }
+  }
+  hub.reset()
+  ep.close(c)
+}
+
+// Whether the connection runs by `want` within `within_ms`, and still does `stay_ms` later; and what was seen. Only a wait
+// nothing answered in all of `stay_ms` says it stayed: any answer, an error too, does not.
+fn settled_via(c : comma_mesh::MeshCaller, st : comma_mesh::MeshStation, want : String, within_ms : Int, stay_ms : Int) -> (Bool, String) {
+  let seen : Array[String] = []
+  let mut last = ""
+  let t0 = clock_monotonic_us()
+  while true {
+    let ms = ((clock_monotonic_us() - t0) / 1000L).to_int()
+    let left = if last == want { stay_ms } else { within_ms - ms }
+    if left <= 0 {
+      return (false, seen.join(" → "))
+    }
+    let id = c.start("mesh.nextVia", json::Json::obj([("id", json::Json::Int(st.conn)), ("last", if last == "" { json::Json::Null } else { json::Json::Str(last) })]), None)
+    match c.next_for(fn(k : Int64) { k == id }, left) {
+      Some(a) => {
+        let at = ((clock_monotonic_us() - t0) / 1000L).to_string() + " ms "
+        if a.error != "" {
+          seen.push(at + "failed: " + a.error)
+          return (false, seen.join(" → "))
+        }
+        last = match a.json.get("via") {
+          Some(json::Json::Str(v)) => v
+          _ => ""
+        }
+        seen.push(at + (if last == "" { "none" } else { last }))
+      }
+      None => {
+        c.cancel(id)
+        return (last == want, seen.join(" → "))
+      }
+    }
+  }
+  (false, "")
 }
 
 // One fresh endpoint bound with Salix and carried on a ticket `ms` slower each way, which dials the carried station at
@@ -475,13 +644,35 @@ fn via_probe(world : World, c : comma_mesh::MeshCaller, key : Bytes, policy : St
   }
 }
 
+// Which mesh this process's own environment has `mesh_load` start (`run.sh` runs one for each it may say): `want` is
+// `pion`, which needs no library, or `native`, which without one is none, whatever name is asked for in its place.
+fn backend_part(world : World, lib : String, want : String, failures : Array[String]) -> Unit {
+  for path in ["", "builtin", "pion", "/nonexistent/" + comma_mesh::mesh_library_name("linux")] {
+    let runs = comma_mesh::mesh_load(path)
+    if runs { comma_mesh::mesh_close() }
+    check(world, runs == (want == "pion"), "the mesh is the " + want + " one: asked for '" + path + "', it " + (if runs { "starts" } else { "does not start" }), failures)
+  }
+  let runs = comma_mesh::mesh_load(lib)
+  if runs { comma_mesh::mesh_close() }
+  check(world, runs, "and with the library there it starts", failures)
+}
+
 pub fn main(world : World) -> Int {
   let failures : Array[String] = []
   let lib = env(world, "COMMA_MESH_LIB")
+  let want = env(world, "COMMA_BACKEND_WANT")
+  if want != "" {
+    backend_part(world, lib, want, failures)
+    return if failures.length() == 0 { 0 } else { 1 }
+  }
   let station_id = env(world, "COMMA_MESH_STATION_ID")
   let station_addr = env(world, "COMMA_MESH_STATION_ADDR")
   io_println("library " + lib + ", station " + station_id + " at " + station_addr)
-  check(world, !comma_mesh::mesh_load("/nonexistent/" + comma_mesh::mesh_library_name("linux")), "a missing library loads no mesh", failures)
+  let in_pion = env(world, "COMMA_MESH_BACKEND") == "pion"
+  io_println("backend " + (if in_pion { "pion" } else { "native" }))
+  if !in_pion {
+    check(world, !comma_mesh::mesh_load("/nonexistent/" + comma_mesh::mesh_library_name("linux")), "a missing library loads no mesh", failures)
+  }
   if !comma_mesh::mesh_load(lib) {
     io_println("  FAIL the library at COMMA_MESH_LIB loads")
     return 1
@@ -905,6 +1096,7 @@ pub fn main(world : World) -> Int {
     None => {
       salix_part(world, c, key, failures)
       mdns_part(world, c, key, failures)
+      home_part(world, c, key, failures)
     }
   }
 

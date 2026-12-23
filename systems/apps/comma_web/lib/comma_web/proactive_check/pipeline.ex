@@ -33,7 +33,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
   @evidence_limit 12
   @max_warmup_matters 4
-  @warmup_wait_ms 6_000
+  @warmup_wait_ms 15_000
   @otp_deadline_ms 1_500
   @pregate_deadline_ms 3_000
   # A matter or a model call with less time than this does not start.
@@ -497,7 +497,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
              batch_aborted?(state.abort_ref) do
           {false, 0, nil}
         else
-          {true, next_left, state.warmup_deadline_ms}
+          {true, next_left, nil}
         end
       else
         {false, state.warmup_left, state.warmup_deadline_ms}
@@ -892,7 +892,8 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
         known,
         notebook,
         identity,
-        context[:standing_memory] || []
+        context[:standing_memory] || [],
+        context[:desktop_focus] || []
       )
 
     allow_investigate? = Map.get(context, :allow_investigate, true)
@@ -936,7 +937,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       ports,
       allow_investigate?,
       1,
-      ProactiveResearch.max_rounds(),
+      investigation_max_rounds(matter),
       deadline_ms,
       MapSet.new(),
       [],
@@ -945,6 +946,27 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       standing_memory != []
     )
   end
+
+  @passive_repo_relationships ~w(failed_in_your_repo open_in_your_repo)
+
+  defp investigation_max_rounds(matter) when is_map(matter) do
+    if passive_repo_only_matter?(matter), do: 1, else: ProactiveResearch.max_rounds()
+  end
+
+  defp investigation_max_rounds(_matter), do: ProactiveResearch.max_rounds()
+
+  defp passive_repo_only_matter?(%{"members" => [_ | _] = members} = matter) do
+    passive_repo_relationship?(matter["relationship"]) and
+      Enum.all?(members, fn
+        %{"relationship" => rel} -> passive_repo_relationship?(rel)
+        _ -> false
+      end)
+  end
+
+  defp passive_repo_only_matter?(matter),
+    do: passive_repo_relationship?(matter["relationship"])
+
+  defp passive_repo_relationship?(rel), do: rel in @passive_repo_relationships
 
   # Each call ends with its own limit (`:call_timeout_ms` or the matter's time
   # budget) or with the batch, whichever is first, and does not start without

@@ -1,3 +1,4 @@
+import "comma_tokens"
 import "player"
 import "signals"
 import "ui"
@@ -89,4 +90,142 @@ test "P-380 replacement calls the outgoing pause callback once" {
   debug_assert(pauses.v == 1 && !first.get() && last.get(), "paused once")
   t.dispose()
   debug_assert(active_pip.v is None, "no stale callback")
+}
+
+test "P-393 shortest legal translation, edge and no space" {
+  let gap = comma_tokens::space_md
+  let keep = [(200.0, 200.0, 100.0, 100.0)]
+  debug_assert(pip_clear(600.0, 500.0, 100.0, 80.0, (290.0, 210.0), keep) == (300.0 + gap, 210.0), "right is nearest")
+  debug_assert(pip_clear(400.0, 500.0, 100.0, 80.0, (280.0, 210.0), keep) == (280.0, 120.0 - gap), "right blocked, up wins tie")
+  debug_assert(pip_clear(400.0, 400.0, 300.0, 300.0, (50.0, 50.0), keep) == (50.0, 50.0), "no legal move")
+}
+
+test "P-402 pip_clear avoids multiple keep-clear areas (recorder and remote screen)" {
+  let gap = comma_tokens::space_md
+  let recorder = (200.0, 200.0, 100.0, 100.0)
+  // Second keep-clear occupies the space to the right where the first step would land.
+  let remote_screen = (300.0 + gap, 200.0, 120.0, 100.0)
+  let out = pip_clear(800.0, 600.0, 100.0, 80.0, (290.0, 210.0), [recorder, remote_screen])
+  let clear_of = fn(r : (Double, Double, Double, Double)) {
+    out.0 >= r.0 + r.2 + gap || out.0 + 100.0 <= r.0 - gap || out.1 >= r.1 + r.3 + gap || out.1 + 80.0 <= r.1 - gap
+  }
+  debug_assert(clear_of(recorder) && clear_of(remote_screen), "clear of both keep-clear rects: \{out.0}, \{out.1}")
+}
+
+test "P-402 floating video avoids multiple keep-clear views and glides smoothly on spatial-move" {
+  let m = player::Media::new(key="pip-multi-smooth")
+  let pip = signals::signal(false)
+  let rec_on = signals::signal(false)
+  let screen_on = signals::signal(false)
+  let rec_pos = signals::signal((0.0, 0.0))
+  let screen_pos = signals::signal((0.0, 0.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = media_player_node(p, layer, m, pip~)
+    layer.node().show(fn() { rec_on.get() }, fn(slot : view::View) {
+      let _ = slot.over(view::Live::Is(true)).width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(48.0))).offset(view::Live::By(fn() { rec_pos.get() }))
+      layer.watch_recorder(slot)
+    })
+    layer.node().show(fn() { screen_on.get() }, fn(slot : view::View) {
+      let _ = slot.over(view::Live::Is(true)).width(view::Live::Is(Some(180.0))).height(view::Live::Is(Some(110.0))).offset(view::Live::By(fn() { screen_pos.get() }))
+      layer.watch_keep_clear(slot)
+    })
+  })
+  let _ = opened_video(t, m, 640.0, 360.0)
+  pip.set(true)
+  t.run_shown(500.0)
+  let original = rect_of(t, view::Role::Region, "Picture in picture")
+  let gap = comma_tokens::space_md
+  // Place recorder directly over PiP dock -> expect smooth spatial-move transition (not instant jump).
+  rec_pos.set((original.0, original.1))
+  rec_on.set(true)
+  t.draw()
+  let start = rect_of(t, view::Role::Region, "Picture in picture")
+  t.advance(80.0)
+  t.draw()
+  let mid = rect_of(t, view::Role::Region, "Picture in picture")
+  t.run_shown(400.0)
+  let after_rec = rect_of(t, view::Role::Region, "Picture in picture")
+  let dist = fn(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) {
+    (a.0 - b.0).abs() + (a.1 - b.1).abs()
+  }
+  debug_assert(dist(after_rec, original) > 1.0, "moved clear of recorder")
+  debug_assert(dist(mid, start) > 0.1 && dist(mid, after_rec) > 0.1, "smoothly mid-flight at 80ms: start=(\{start.0},\{start.1}) mid=(\{mid.0},\{mid.1}) end=(\{after_rec.0},\{after_rec.1})")
+  // Add a second keep-clear window (remote screen) over where PiP moved -> clears both simultaneously.
+  screen_pos.set((after_rec.0, after_rec.1))
+  screen_on.set(true)
+  t.run_shown(400.0)
+  let after_both = rect_of(t, view::Role::Region, "Picture in picture")
+  let clear_of = fn(p : (Double, Double, Double, Double), r : (Double, Double, Double, Double)) {
+    p.0 >= r.0 + r.2 + gap - 0.5 || p.0 + p.2 <= r.0 - gap + 0.5 || p.1 >= r.1 + r.3 + gap - 0.5 || p.1 + p.3 <= r.1 - gap + 0.5
+  }
+  let rec_r = (original.0, original.1, 120.0, 48.0)
+  let scr_r = (after_rec.0, after_rec.1, 180.0, 110.0)
+  debug_assert(clear_of(after_both, rec_r) && clear_of(after_both, scr_r), "clears both recorder and remote screen: pip=(\{after_both.0},\{after_both.1},\{after_both.2},\{after_both.3})")
+  // Release both -> smoothly returns to original dock.
+  rec_on.set(false)
+  screen_on.set(false)
+  t.run_shown(400.0)
+  let returned = rect_of(t, view::Role::Region, "Picture in picture")
+  debug_assert(dist(returned, original) < 0.5, "returns to dock when both clear: (\{returned.0},\{returned.1}) vs (\{original.0},\{original.1})")
+  t.dispose()
+}
+
+test "P-402 keep-clear resized while inactive under reduced motion publishes latest rect on activate" {
+  ui::set_reduced_motion(Some(true))
+  let active = signals::signal(false)
+  let card_h = signals::signal(100.0)
+  let kept = signals::ref_new(Layer::new())
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    kept.v = layer
+    let _ = layer.node().box(fn(slot : view::View) {
+      let _ = slot
+        .over(view::Live::Is(true), edges=(None, Some(16.0), Some(16.0), None))
+        .width(view::Live::Is(Some(160.0)))
+        .height(view::Live::By(fn() { Some(card_h.get()) }))
+      layer.watch_keep_clear(slot, active=fn() { active.get() })
+    })
+  })
+  t.draw()
+  debug_assert(kept.v.keep_clear_bounds().length() == 0, "inactive card not registered")
+  // Resize while still inactive (e.g. video config changes aspect ratio during connecting).
+  card_h.set(220.0)
+  t.draw()
+  debug_assert(kept.v.keep_clear_bounds().length() == 0, "still inactive after resize")
+  // Activate under reduced motion (scale stays 1, so layout does not re-fire).
+  active.set(true)
+  t.draw()
+  let bounds = kept.v.keep_clear_bounds()
+  debug_assert(bounds.length() == 1 && (bounds[0].3 - 220.0).abs() < 0.5, "latest rect published on activate: \{bounds.length()} h=\{if bounds.length() > 0 { bounds[0].3 } else { -1.0 }}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "P-393 the floating video follows recorder layout and returns to its dock" {
+  let m = player::Media::new(key="pip-recorder")
+  let pip = signals::signal(false)
+  let visible = signals::signal(false)
+  let pos = signals::signal((0.0, 0.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = media_player_node(p, layer, m, pip~)
+    layer.node().show(fn() { visible.get() }, fn(slot : view::View) {
+      let _ = slot.over(view::Live::Is(true)).width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(48.0))).offset(view::Live::By(fn() { pos.get() }))
+      layer.watch_recorder(slot)
+    })
+  })
+  let _ = opened_video(t, m, 640.0, 360.0)
+  let rect = fn() { t.run_shown(500.0); rect_of(t, view::Role::Region, "Picture in picture") }
+  pip.set(true)
+  let original = rect()
+  pos.set((original.0, original.1))
+  visible.set(true)
+  debug_assert(rect() != original, "appeared")
+  pos.set((0.0, 600.0))
+  debug_assert(rect() == original, "moved away")
+  pos.set((original.0 - 100.0, original.1))
+  t.resize(800.0, 700.0)
+  let moved = rect()
+  visible.set(false)
+  let dock = rect()
+  debug_assert(moved != dock && dock.0 == original.0 - 100.0 && dock.1 == original.1, "resize rechecks the recorder, disposal restores the dock")
+  t.dispose()
 }

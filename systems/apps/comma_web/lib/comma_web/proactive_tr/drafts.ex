@@ -783,7 +783,8 @@ defmodule CommaWeb.ProactiveTr.Drafts do
             "intent_epoch" => view["intent_epoch"],
             "draft_id" => handle.draft_id,
             "draft_rev" => handle.draft_rev,
-            "evidence_rev" => read["evidence_rev"]
+            "evidence_rev" => read["evidence_rev"],
+            "source_refs" => source_refs_from_contributing(attrs.contributing_sources)
           }
           |> then(fn map ->
             if artifact_kind == "prd" and format in ~w(comparison summary reply_draft),
@@ -1966,6 +1967,22 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     _ -> :ok
   end
 
+  defp source_refs_from_contributing(sources) do
+    sources
+    |> List.wrap()
+    |> Enum.flat_map(fn
+      %{"source_id" => id, "toolkit" => tk, "account_subject" => subj}
+      when is_binary(id) and is_binary(tk) and is_binary(subj) ->
+        [%{"id" => id, "toolkit" => tk, "subject" => subj}]
+
+      %{"source_id" => "desktop_note"} ->
+        [%{"id" => "desktop_note", "toolkit" => "desktop_note", "subject" => "desktop_note"}]
+
+      _ ->
+        []
+    end)
+  end
+
   defp contributing_sources(scope, root, read) do
     local? = root.anchor_type == "desktop_note" or read["local_writing"] == true
 
@@ -2547,7 +2564,8 @@ defmodule CommaWeb.ProactiveTr.Drafts do
           "draft_id" => handle.draft_id,
           "draft_rev" => handle.draft_rev,
           "evidence_rev" => row.evidence_rev,
-          "steer" => true
+          "steer" => true,
+          "source_refs" => source_refs_from_contributing(attrs.contributing_sources)
         }
         |> then(fn map ->
           if prev_format in ~w(comparison summary reply_draft),

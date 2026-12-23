@@ -1,0 +1,7 @@
+[workspace]
+members = ["host_runtime", "host_main"]
+default-members = ["host_runtime", "host_main"]
+
+[workspace.dependencies]
+net = { std = true }
+http = { std = true }

@@ -20,6 +20,7 @@ defmodule SalixAgent.PlatformModelsMigrationTest do
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
       Store.query("DELETE FROM subscription_accounts WHERE tenant_id=$1", [platform])
+      if SystemsRuntime.Proc.whereis(S3.Fake), do: S3.Fake.reset()
     end)
 
     :ok

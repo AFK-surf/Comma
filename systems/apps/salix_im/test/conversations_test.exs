@@ -6492,6 +6492,32 @@ defmodule SalixIM.ConversationsTest do
     assert {:ok, %{"data" => []}} = Conversations.list_conversation_pins(group_id, tenant_id)
   end
 
+  test "ignores late egress archive reservation replies without crashing owner", %{
+    group_id: group_id
+  } do
+    attrs = %{
+      "title" => "Late egress reply",
+      "client_request_id" => "late-egress-reply",
+      "participants" => [user_participant(SystemsClock.system_time(:millisecond))]
+    }
+
+    assert {:ok, %{"conversation_id" => conversation_id}} =
+             SalixIM.ConversationInput.create_group_conversation(group_id, attrs)
+
+    assert {:ok, owner} = ConversationPlacement.ensure_started(group_id, conversation_id)
+    token = SystemsRuntime.Proc.make_ref()
+    request_ref = SystemsRuntime.Proc.make_ref()
+
+    SystemsRuntime.Proc.send(
+      owner,
+      {:salix_egress_archive_reserved, token, request_ref, nil}
+    )
+
+    assert {:ok, _watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+    assert Process.alive?(owner)
+    assert {:ok, ^owner} = ConversationPlacement.ensure_started(group_id, conversation_id)
+  end
+
   test "concurrent creates share one client request identity across owner restart", %{
     group_id: group_id
   } do

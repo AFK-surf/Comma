@@ -1,0 +1,43 @@
+// The sidebar editor and its target composer, driven by the offscreen Tester.
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "comma_tokens"
+import "comma_i18n"
+import "film"
+import "ui"
+import "view"
+
+fn passage_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  for dark in [false, true] {
+    for step in ["selection", "asking", "typed", "staged", "narrow"] {
+      let name = "passage-" + step + (if dark { "-dark" } else { "-light" })
+      if !wanted(name) { continue }
+      comma_app::set_locale(comma_i18n::Locale::En)
+      comma_ui::set_dark(Some(dark))
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
+      let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+      let file = comma_app_state::ChatFile::{ message: "example", index: 0, kind: "file", name: "Field notes.md", mime: "text/markdown", size: 128L, local: false, path: "", hosted: false }
+      let w = if step == "narrow" { 340.0 } else { 600.0 }
+      let pick = "wait 400\ndrag 53 88 140 0 280\nwait 450"
+      let ask = pick + "\ntap Ask Comma\nwait 400"
+      let typed = ask + "\npaste Make this more concise.\nwait 350"
+      let script = if step == "selection" { pick } else if step == "asking" { ask } else if step == "staged" { typed + "\nkey enter\nwait 500" } else { typed }
+      let ok = film::picture(fn(root : view::View) {
+        let layer = comma_ui::Layer::new()
+        comma_ui::layer_node(root, layer)
+        let _ = root.box(fn(v : view::View) -> Unit {
+          let _ = v.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+          let _ = v.box(fn(page : view::View) -> Unit {
+            let _ = page.fill()
+            comma_app::chat_document_view(page, layer, m, comma_app_state::chat_file_key(file), file, "# Field notes\n\nThe morning survey took longer than expected.\n\nWe found three new nests near the footbridge.\n")
+          })
+          let _ = comma_app::compact_composer(v, ui::Field::new(), fn(_) { () }, model=m, thread="home")
+        })
+      }, path=dir + "/" + name + ".png", w~, h=480.0, scale=2.0, dark~, script~, at=3200.0, theme=comma_ui::ui_theme)
+      if !ok { failed += 1 }
+    }
+  }
+  failed
+}

@@ -18,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, inflateRawSync } from "node:zlib";
 
-export const SKYDIVE_RELEASE_TAG = "v0.1.0";
+export const SKYDIVE_RELEASE_TAG = "v0.2.1";
 export const SKYDIVE_RELEASE_BASE_URL = `https://monoid.garden/s3/afk-ai/skydive-releases/${SKYDIVE_RELEASE_TAG}`;
 
 const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
@@ -26,22 +26,22 @@ const MAX_EXTRACTED_BYTES = 256 * 1024 * 1024;
 
 export const SKYDIVE_RELEASE_ARCHIVES = Object.freeze({
   "darwin/arm64": Object.freeze({
-    archive: "skydive-v0.1.0-darwin-arm64.tar.gz",
-    sha256: "21a0e1a2b1037159ef4cd2db3c6d7fd4b49ead8d9be5919602fd25c97fca4ce8",
+    archive: "skydive-v0.2.1-darwin-arm64.tar.gz",
+    sha256: "3f61e64242e235d9e35820e2b23ff0a7e8f8ee2afde251e8cecf597fa3d6746b",
     host: "SkydiveHost",
     rtc: "libskydive_rtc.dylib",
     format: "tar.gz",
   }),
   "win32/x64": Object.freeze({
-    archive: "skydive-v0.1.0-windows-x64.zip",
-    sha256: "4f7de6839f8a603b8cfb8bf333ec5ce89412073592eddea387c05596d740d508",
+    archive: "skydive-v0.2.1-windows-x64.zip",
+    sha256: "3f6baa1fcd4256a6cb38b864f8da7a2ec73f6b922b4dad0b7f5fb4c23d675654",
     host: "SkydiveHost.exe",
     rtc: "skydive_rtc.dll",
     format: "zip",
   }),
   "linux/x64": Object.freeze({
-    archive: "skydive-v0.1.0-linux-x64.tar.gz",
-    sha256: "4889a9740c2cb7615c7c0be040311f108ec1ea87a46949f5a11b2df2d601a486",
+    archive: "skydive-v0.2.1-linux-x64.tar.gz",
+    sha256: "d4991a0f58068ed002dcf235b9fae013422631bc27a82d11f285dac2a34fb45f",
     host: "SkydiveHost",
     rtc: "libskydive_rtc.so",
     format: "tar.gz",

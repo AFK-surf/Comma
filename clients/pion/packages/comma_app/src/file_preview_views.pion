@@ -346,7 +346,7 @@ fn archive_row_node(parent : view::View, r : ArchiveRow, closed : Bool, d : Data
       if n.folder {
         w.show(fn() { wide() >= archive_count_room }, at_once=true, fn(s : view::View) -> Unit {
           let _ = s.shrink(view::Live::Is(0.0))
-          let _ = words_node(s, fn() { msg("file_preview_archive_files", args=[("count", "\{n.file_count}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+          let _ = words_node(s, fn() { msg("file_preview_archive_files", args=[("count", "\{n.file_count}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, tabular=true)
         })
       }
     })
@@ -355,11 +355,11 @@ fn archive_row_node(parent : view::View, r : ArchiveRow, closed : Bool, d : Data
       cols.show(fn() { wide() >= archive_date_room }, at_once=true, fn(s : view::View) -> Unit {
         let _ = s.width(view::Live::Is(Some(comma_ui::tw(36.0)))).lines_up(view::Live::Is(Some(view::Along::End)))
         let when = archive_stamp(n.modified, zip, zh_now())
-        let _ = words_node(s, fn() { when }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+        let _ = words_node(s, fn() { when }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1, tabular=true)
       })
       let _ = cols.box(fn(s : view::View) -> Unit {
         let _ = s.width(view::Live::Is(Some(comma_ui::tw(16.0)))).lines_up(view::Live::Is(Some(view::Along::End)))
-        let _ = words_node(s, fn() { comma_app_state::size_label(n.size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        let _ = words_node(s, fn() { comma_app_state::size_label(n.size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1, tabular=true)
       })
     })
   }
@@ -448,7 +448,7 @@ fn table_row_node(parent : view::View, m : comma_app_state::AppModel, t : Parsed
     let hov = if head { fn() { false } } else { row_hovered(row) }
     // (the row number, or `#` over them)
     table_cell(row, number_w, false, true, head, hov, fn(c : view::View) {
-      let _ = words_node(c, fn() { if head { "#" } else { "\{r + 1}" } }, comma_tokens::type_mini, fn() { if hov() { comma_ui::colors().text_secondary } else { comma_ui::colors().text_quaternary } }, max_lines=1)
+      let _ = words_node(c, fn() { if head { "#" } else { "\{r + 1}" } }, comma_tokens::type_mini, fn() { if hov() { comma_ui::colors().text_secondary } else { comma_ui::colors().text_quaternary } }, max_lines=1, tabular=true)
     }, end=true, rule=comma_ui::colors().border_primary, ground_of=fn() { if hov() { comma_ui::colors().bg_tertiary } else { comma_ui::colors().bg_secondary } })
     for c in 0..<t.column_count {
       let v = if head { t.headers[c] } else { t.rows[r][c] }
@@ -464,7 +464,7 @@ fn table_row_node(parent : view::View, m : comma_app_state::AppModel, t : Parsed
             let _ = words_node(b, fn() { shown }, comma_tokens::type_mini, ink, max_lines=1)
           })
         } else {
-          let _ = words_node(cell, fn() { shown }, comma_tokens::type_mini, ink, weight=if head { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
+          let _ = words_node(cell, fn() { shown }, comma_tokens::type_mini, ink, weight=if head { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1, tabular=numeric)
         }
       }, end=c == t.column_count - 1, rule=if head { comma_ui::colors().border_primary } else { comma_ui::colors().border_secondary }, ground_of=fn() { if head { comma_ui::colors().bg_secondary } else if hov() { comma_ui::colors().bg_secondary_hover } else { comma_ui::colors().bg_primary } })
     }

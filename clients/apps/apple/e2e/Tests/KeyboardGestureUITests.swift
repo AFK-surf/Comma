@@ -104,6 +104,34 @@ import UIKit
         XCTAssertEqual(homeDraft.value as? String, "Home draft")
     }
 
+    func testDraggingTheComposerDownPutsTheKeyboardAwayAndKeepsTheDraft() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication.fixture()
+        let composer = app.openRouterChat()
+        let keyboard = app.keyboards.firstMatch
+        let draft = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == %@ AND value == %@", "chatComposer", "Home draft")).firstMatch
+        func drag(_ element: XCUIElement, by offset: CGVector) {
+            let start = element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(offset))
+        }
+        composer.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        composer.typeText("Home draft")
+        XCTAssertTrue(draft.waitForExistence(timeout: 5))
+        drag(draft, by: CGVector(dx: 90, dy: 0))
+        XCTAssertTrue(keyboard.exists, "A sideways drag on the input must keep the keyboard")
+        drag(draft, by: CGVector(dx: 0, dy: 90))
+        XCTAssertTrue(keyboard.waitUntilGone(), "A downward drag on the input must put the keyboard away")
+        XCTAssertEqual(draft.value as? String, "Home draft")
+
+        draft.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        drag(app.buttons["sendMessage"], by: CGVector(dx: 0, dy: 90))
+        XCTAssertTrue(keyboard.waitUntilGone(), "A downward drag from Send must put the keyboard away")
+        XCTAssertEqual(draft.value as? String, "Home draft", "The drag must not send the draft")
+    }
+
     func testTaskComposerRespectsBottomSafeAreaAndKeyboard() throws {
         continueAfterFailure = false
         let app = XCUIApplication.fixture()

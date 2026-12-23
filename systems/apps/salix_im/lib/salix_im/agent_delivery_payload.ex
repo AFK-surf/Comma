@@ -486,9 +486,12 @@ defmodule SalixIM.AgentDeliveryPayload do
         "sender_union_id",
         "sender_user_id",
         "sender_type",
-        # Whether a Feishu or Lark message mentions the Router itself; its
-        # text names every mention, the Router's own one too.
+        # Whether a Feishu, Lark, iMessage, or Slack message mentions the Router
+        # itself; its text names every mention, the Router's own one too.
         "bot_mentioned",
+        # Present only when the sender is another app/bot (`app_authored=true`);
+        # human messages omit this key so they emit no extra line.
+        "app_authored",
         "api_key_name",
         "sender_name",
         "sender_id"

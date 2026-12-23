@@ -14,7 +14,9 @@ defmodule Comma.TeamModelPolicy do
     * An empty or missing `allowed_models` allows every model.
     * An allowed choice without `reasoning_effort` allows its model at any
       effort. An allowed choice with an effort allows only that effort.
-      `allow_paid` must match. A missing `allow_paid` is `false`.
+      `allow_paid` must match (for Team catalog choices it is retained as a
+      policy-matching field even though execution runs on org-credit-funded
+      platform keys). A missing `allow_paid` is `false`.
     * The platform model (`kind: "platform"`, Comma's built-in model) and a
       station's runtime model (`kind: "runtime"`) need no allowance.
     * A choice with the platform Router mark is never allowed.
@@ -103,30 +105,39 @@ defmodule Comma.TeamModelPolicy do
   @doc "Resolve a cloud Task's catalog id and optional effort to a choice the org allows."
   def task_choice(policy, %{"model" => model_id} = choice) do
     requested_effort = choice["reasoning_effort"]
+    has_allow_paid? = Map.has_key?(choice, "allow_paid")
+    requested_allow_paid = choice["allow_paid"]
 
-    with {:ok, model} <- SalixAgent.Models.get(model_id) do
-      choices = List.wrap(default_for(policy, "worker")) ++ allowed_choices(policy)
-
-      allowed =
-        Enum.find_value(choices, fn allowed ->
-          effort = requested_effort || allowed["reasoning_effort"]
-
-          if allowed["model"] == model_id and
-               (is_nil(effort) or effort in model["efforts"]) do
-            candidate =
-              if effort, do: Map.put(allowed, "reasoning_effort", effort), else: allowed
-
-            if allows_choice?(allowed, candidate), do: candidate
-          end
-        end)
-
-      cond do
-        allowed -> {:ok, allowed}
-        restricted?(policy) -> {:error, :model_not_allowed_by_org}
-        true -> {:ok, choice}
-      end
+    if has_allow_paid? and not is_boolean(requested_allow_paid) do
+      {:error, :invalid_model_configuration}
     else
-      :error -> {:error, :invalid_model_configuration}
+      with {:ok, model} <- SalixAgent.Models.get(model_id) do
+        choices = List.wrap(default_for(policy, "worker")) ++ allowed_choices(policy)
+
+        allowed =
+          Enum.find_value(choices, fn allowed ->
+            effort = requested_effort || allowed["reasoning_effort"]
+
+            if allowed["kind"] == "catalog" and
+                 allowed["model"] == model_id and
+                 (is_nil(effort) or effort in model["efforts"]) and
+                 (not has_allow_paid? or
+                    Map.get(allowed, "allow_paid", false) == requested_allow_paid) do
+              candidate =
+                if effort, do: Map.put(allowed, "reasoning_effort", effort), else: allowed
+
+              if allows_choice?(allowed, candidate), do: candidate
+            end
+          end)
+
+        cond do
+          allowed -> {:ok, allowed}
+          restricted?(policy) -> {:error, :model_not_allowed_by_org}
+          true -> {:ok, choice}
+        end
+      else
+        :error -> {:error, :invalid_model_configuration}
+      end
     end
   end
 

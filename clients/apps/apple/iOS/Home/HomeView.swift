@@ -82,6 +82,11 @@ struct HomeView: View {
             if let pending = pager.pending, pending != query.selectedBucket { query.select(pending) }
             pager.rest()
         }
+        #if GESTURE_FIXTURE
+        .onReceive(NotificationCenter.default.publisher(for: HomePagerProbe.turnHomeToDoneNotification)) { _ in
+            chooseStatus(.done)
+        }
+        #endif
     }
 
     private func taskColumn(wide: Bool) -> some View {
@@ -138,7 +143,21 @@ struct HomeView: View {
                 .progressiveTopEdge()
                 // A status chosen on the switcher turns the pager's strip instead; the list swaps unseen beneath it.
                 .animation(pager.moving ? nil : CommaMotion.stateChange, value: query.filter)
-                .overlay { HomeTaskPages(store: store, query: query, pager: pager, emptyHeight: emptyHeight) }
+                .overlay {
+                    HomeTaskPages(store: store, query: query, pager: pager, emptyHeight: emptyHeight) { bucket, task in
+                        #if GESTURE_FIXTURE
+                        HomePagerProbe.shared.recordOpen(
+                            source: "overlay",
+                            taskID: task.id,
+                            moving: pager.moving,
+                            arrivals: pager.arrivals
+                        )
+                        #endif
+                        if bucket != query.selectedBucket { query.select(bucket) }
+                        pager.commit()
+                        Task { await store.openTask(id: task.id, group: task.groupID) }
+                    }
+                }
                 .refreshable { await refresh() }
                 .contentMargins(.bottom, footer)
                 // The content margin kept for the switcher is not among the scroll view's insets.

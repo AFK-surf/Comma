@@ -19,6 +19,7 @@ import "comma_tokens"
 import "comma_ui"
 import "headless"
 import "paint"
+import "player"
 import "signals"
 import "text"
 import "ui"
@@ -1082,7 +1083,7 @@ fn task_filter_option_look(r : view::View, it : headless::MenuItem, o : TaskFilt
     })
   })
   let _ = r.box(fn(n : view::View) -> Unit {
-    let _ = n.shrink(view::Live::Is(0.0)).words(view::Live::Is(option_count_words(o.count, single)), look=comma_ui::words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+    let _ = n.shrink(view::Live::Is(0.0)).words(view::Live::Is(option_count_words(o.count, single)), look=comma_ui::words_in(comma_tokens::type_mini, tabular=true)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
   })
   if single {
     r.show(fn() { it.checked() }, fn(tick : view::View) -> Unit {
@@ -1166,24 +1167,20 @@ fn task_filter_panel(sp : view::View, sub : headless::Submenu, read : () -> Task
 // (a row of the filter that opens a submenu (filterSubmenuItem: `h-8`, its glyph, a chevron at its end), its panel at
 // its end level with its top (`offset={0} placement="left top"` flipped where there is no room), after the submenu's
 // wait; `panel` fills it)
-fn task_filter_row(p : view::View, f : Frame, menu : headless::Menu, subs : Array[signals::Signal[Bool]], kept : Array[view::View], label : String, icon : String, width : Double, panel : (view::View, headless::Submenu, () -> Double) -> Unit, words~ : () -> Double = fn() { 1.0 }) -> Unit {
-  let sub_open : signals::Signal[Bool] = signals::signal(false)
-  subs.push(sub_open)
-  let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::set_submenu_open(subs, sub_open, v) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+fn task_filter_row(p : view::View, f : Frame, menu : headless::Menu, level : comma_ui::SubmenuGroup, kept : Array[view::View], label : String, icon : String, width : Double, panel : (view::View, headless::Submenu, () -> Double) -> Unit, words~ : () -> Double = fn() { 1.0 }) -> Unit {
+  let entry = level.entry()
   let _ = p.box(fn(g : view::View) -> Unit {
     let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
-    let trigger = menu.sub_trigger(g, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-      comma_ui::menu_row_look(r, it, comma_ui::menu_item(label, fn() { () }, icon=ic(icon)), chevron=true)
+    let trigger = menu.sub_trigger(g, entry.sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
+      comma_ui::menu_row_look(r, it, comma_ui::menu_item(label, fn() { () }, icon=ic(icon)), chevron=true, group=level, entry=entry)
     })
-    let sh = f.layer.holder(trigger)
-    comma_ui::show_submenu(sh, subs, sub_open, fn(sp : view::View) -> Unit {
+    entry.panel(f.layer, trigger, fn(sp : view::View, se : comma_ui::Eased) -> Unit {
       kept.push(sp)
-      let se = comma_ui::opening(sp, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
       let _ = sp.beside(trigger.id(), side=view::Side::Left, along=view::Along::Start, offset=0.0)
       let _ = sp.width(view::Live::Is(Some(width)))
       filter_surface(sp, se)
       let _ = sp.alpha(view::Live::By(fn() { comma_ui::ground_share(se.shown(sp)) }))
-      panel(sp, sub, fn() { comma_ui::words_share(se.shown(sp)) })
+      panel(sp, entry.sub, fn() { comma_ui::words_share(se.shown(sp)) })
     })
   })
 }
@@ -1221,12 +1218,10 @@ fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered :
   }, hover_ground=false)
   let h = f.layer.holder(fb)
   // (its panels close with it, however it closes)
-  let subs : Array[signals::Signal[Bool]] = []
+  let subs : Array[comma_ui::SubmenuGroup] = []
   h.reacts(fn() { open.get() }, fn(o : Bool) {
     if !o {
-      for sb in subs {
-        sb.set(false)
-      }
+      comma_ui::close_submenus(subs)
     }
   }, at_start=false)
   comma_ui::escape_closes(h, fn() { open.get() }, close)
@@ -1246,6 +1241,7 @@ fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered :
     let words = fn() { comma_ui::words_share(e.shown(p)) }
     subs.clear()
     let _ = headless::menu(p, in_node=true, label=fn() { msg("tasks_filter") }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+      let level = comma_ui::SubmenuGroup::new(p, subs)
       for x in signals::untracked(fn() { task_filter_sections(m) }) {
         let id = x.id
         let sec = fn() -> TaskFilterSection {
@@ -1256,10 +1252,10 @@ fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered :
           }
           x
         }
-        task_filter_row(p, f, menu, subs, kept, x.label, x.icon, if id == comma_app_state::task_by_status { comma_ui::tw(56.0) } else { comma_ui::tw(64.0) }, fn(sp : view::View, sub : headless::Submenu, pw : () -> Double) { task_filter_panel(sp, sub, sec, pw) }, words~)
+        task_filter_row(p, f, menu, level, kept, x.label, x.icon, if id == comma_app_state::task_by_status { comma_ui::tw(56.0) } else { comma_ui::tw(64.0) }, fn(sp : view::View, sub : headless::Submenu, pw : () -> Double) { task_filter_panel(sp, sub, sec, pw) }, words~)
       }
       // (Dates: its two dates' windows beside it, under their headings)
-      task_filter_row(p, f, menu, subs, kept, msg("tasks_filter_dates"), "CalendarIcon", comma_ui::tw(64.0), fn(sp : view::View, sub : headless::Submenu, pw : () -> Double) { task_filter_panel(sp, sub, fn() { task_dates_section(m, now()) }, pw) }, words~)
+      task_filter_row(p, f, menu, level, kept, msg("tasks_filter_dates"), "CalendarIcon", comma_ui::tw(64.0), fn(sp : view::View, sub : headless::Submenu, pw : () -> Double) { task_filter_panel(sp, sub, fn() { task_dates_section(m, now()) }, pw) }, words~)
     })
   })
 }
@@ -2518,7 +2514,6 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
         })
       })
       task_find_node(head, m, id)
-      agent_browser_trigger_node(head, m)
       // ("3 / 16" and its arrows: ConversationRoute.tsx's header, after the find)
       task_sequence_node(head, f, id, sequence=sequence, on_select=on_select_seq)
       task_details_toggle_in(head, f, id, wide, sw)
@@ -2887,48 +2882,76 @@ fn label_picker(anchor : view::View, f : Frame, id : String, picking : signals::
 // model by its maker's mark (WorkerModelMark: Comma's own while no maker is said), which opens the switch to another
 // (TaskRunDialog) where the Task can be switched (ConversationView.tsx `canSwitchRun`: not a coding Task's sandbox,
 // not several sessions), else its model alone where one is named)
-fn environment_section(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool], sidebar : Bool) -> Unit {
+fn environment_section(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool], sidebar : Bool, gives_way~ : () -> Unit = fn() { () }) -> Unit {
   let m = f.model
   let box_of = fn() { match m.coding_task(id) { Some(c) => c.sandbox; None => None } }
   let sessions = fn() { match detail_of(m, id) { Some(d) => d.workers.length(); None => 0 } }
   let stillfail = fn() { match meta_of(m, id) { Some(x) => x.runs_on is Some(_); None => false } }
+  let has_browser = fn() {
+    match m.agent_browser.get().header_binding {
+      Some(b) => b.conversation_id == "" || b.conversation_id == id
+      None => false
+    }
+  }
   let ask = task_keepalive_dialog(p, f, id)
-  p.switch_by(fn() { (match detail_of(m, id) { Some(d) => d.run; None => None }, box_of(), sessions(), stillfail(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::TaskRunView], Option[comma_app_state::SandboxView], Int, Bool, comma_i18n::Locale)) -> Unit {
-    let r = match k.0 { Some(r) => r; None => return }
-    let (_, sandbox, workers, on_stillfail, _) = k
+  p.switch_by(fn() { (match detail_of(m, id) { Some(d) => d.run; None => None }, box_of(), sessions(), stillfail(), has_browser(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::TaskRunView], Option[comma_app_state::SandboxView], Int, Bool, Bool, comma_i18n::Locale)) -> Unit {
+    let (run_opt, sandbox, workers, on_stillfail, browser_on, _) = k
+    if run_opt is None && !browser_on {
+      return
+    }
     panel_section(v, fn() { msg("task_panel_environment") }, fn(sec : view::View) {
-      match sandbox {
-        Some(s) => sandbox_row(sec, s)
-        None => {
-          let lead = fn(g : view::View) {
-            if r.place == "station" && on_stillfail {
-              origin_mark(g, "monoid")
-            } else {
-              pill_glyph(g, match r.place { "station" => "MacbookIcon"; "sandbox" => "CodeIcon"; _ => "CloudIcon" })
+      match run_opt {
+        Some(r) => {
+          match sandbox {
+            Some(s) => sandbox_row(sec, s)
+            None => {
+              let lead = fn(g : view::View) {
+                if r.place == "station" && on_stillfail {
+                  origin_mark(g, "monoid")
+                } else {
+                  pill_glyph(g, match r.place { "station" => "MacbookIcon"; "sandbox" => "CodeIcon"; _ => "CloudIcon" })
+                }
+              }
+              let _ = panel_pill(sec, lead, fn() { run_place_words(r) })
             }
           }
-          let _ = panel_pill(sec, lead, fn() { run_place_words(r) })
+          let model = run_model_words(r)
+          let shown = if model != "" { model } else { msg("task_run_default_model") }
+          let can_switch = !(r.place == "sandbox" && r.repo != "") && workers <= 1
+          if workers <= 1 {
+            if can_switch {
+              let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { shown }, press=fn() {
+                m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
+                comma_ui::cause(fn() { switching.set(true) })
+              }, label=shown + " · " + msg("task_run_switch"))
+            } else if model != "" {
+              let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { model })
+            }
+          }
+          if sidebar && r.place == "station" && r.device_id != "" {
+            task_screen_rows(sec, f, id, r.device_id)
+          }
+          match sandbox {
+            Some(s) => sandbox_rows(sec, f, id, s, ask)
+            None => ()
+          }
         }
-      }
-      let model = run_model_words(r)
-      let shown = if model != "" { model } else { msg("task_run_default_model") }
-      let can_switch = !(r.place == "sandbox" && r.repo != "") && workers <= 1
-      if workers <= 1 {
-        if can_switch {
-          let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { shown }, press=fn() {
-            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
-            comma_ui::cause(fn() { switching.set(true) })
-          }, label=shown + " · " + msg("task_run_switch"))
-        } else if model != "" {
-          let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { model })
-        }
-      }
-      if sidebar && r.place == "station" && r.device_id != "" {
-        task_screen_rows(sec, f, id, r.device_id)
-      }
-      match sandbox {
-        Some(s) => sandbox_rows(sec, f, id, s, ask)
         None => ()
+      }
+      if browser_on {
+        let _ = panel_pill(
+          sec,
+          fn(g : view::View) { pill_glyph(g, "GlobeIcon") },
+          fn() { msg("chat_browser_open") },
+          press=fn() {
+            gives_way()
+            m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+          },
+          on=fn() {
+            let st = m.agent_browser.get()
+            st.place != comma_app_state::AgentBrowserPlace::Closed && st.binding == st.header_binding
+          },
+        )
       }
     })
   })
@@ -3250,7 +3273,7 @@ pub fn task_details_sections(p : view::View, f : Frame, id : String, switching :
   p.show(fn() { part() == "" && !m.is_together(id) }, at_once=true, fn(v : view::View) -> Unit { labels_section(v, f, id) })
   task_files_section(p, f, id)
   workers_section(p, f, id, ground)
-  environment_section(p, f, id, switching, sidebar)
+  environment_section(p, f, id, switching, sidebar, gives_way~)
   loop_section(p, m, id)
   // (a coding Task's record stands in for its Activity: its steps come from the sandbox, not from milestones)
   coding_record_sections(p, f, id, fn(v : view::View) { activity_section(v, m, id, gives_way~) })
@@ -5199,10 +5222,10 @@ fn task_sequence_node(head : view::View, f : Frame, id : String, sequence~ : Opt
         let _ = pos.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
         .says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("task_sequence_position", args=[("index", "\{at + 1}"), ("total", "\{total}")])))))
         let _ = pos.box(fn(n : view::View) -> Unit {
-          let _ = n.words(view::Live::Is("\{at + 1}"), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+          let _ = n.words(view::Live::Is("\{at + 1}"), look=comma_ui::words_in(comma_tokens::type_small, tabular=true)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
         })
         let _ = pos.box(fn(n : view::View) -> Unit {
-          let _ = n.words(view::Live::Is(" / \{total}"), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+          let _ = n.words(view::Live::Is(" / \{total}"), look=comma_ui::words_in(comma_tokens::type_small, tabular=true)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
         })
       })
       let go = fn(step : Int) {
@@ -5427,6 +5450,8 @@ struct FeedDeck {
   away : signals::Ref[Bool]
   // (each column's scroll, by its status)
   scrolls : Map[String, view::Scroll]
+  // (refcounted span readers shared by Feed video cells reading the same source key)
+  span_hubs : Map[String, FeedSpanHub]
 }
 
 fn FeedDeck::drill_of(self : FeedDeck, s : comma_app_state::TaskState) -> Option[(String, String)] {
@@ -5516,7 +5541,17 @@ pub fn tasks_feed(v : view::View, f : Frame) -> Unit {
     pending: signals::signal(0),
     away: signals::ref_new(false),
     scrolls: Map::new(),
+    span_hubs: Map::new(),
   }
+  let _ = v.owns(fn() {
+    for k in deck.span_hubs.keys() {
+      match deck.span_hubs.get(k) {
+        Some(hub) => (hub.stop_obs)()
+        None => ()
+      }
+    }
+    deck.span_hubs.clear()
+  })
   let _ = v.at_moment(0.0, fn() { feed_act(m, comma_app_state::MoreCmd::FeedShow(false)) })
   let _ = v.on_leaving(fn() { feed_act(m, comma_app_state::MoreCmd::FeedHide) })
   let sorted = signals::computed(fn(_last : Option[Array[comma_app_state::FeedEntry]]) { feed_sorted(shown.get()) })
@@ -5844,7 +5879,7 @@ fn feed_column(cv : view::View, f : Frame, deck : FeedDeck, s : comma_app_state:
           let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           let _ = words_node(t, fn() { feed_column_label(s) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
           let _ = t.box(fn(n : view::View) -> Unit {
-            let _ = n.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { "\{items().length()}" }), look=comma_ui::words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+            let _ = n.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { "\{items().length()}" }), look=comma_ui::words_in(comma_tokens::type_mini, tabular=true)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
           })
         })
         let _ = spring_node(hv)
@@ -6203,7 +6238,7 @@ fn feed_entry_node(parent : view::View, f : Frame, deck : FeedDeck, s : comma_ap
         })
       }
       if e.media.length() > 0 {
-        feed_media_strip(c, e)
+        feed_media_strip(c, f, deck, e)
       }
       if e.pull is Some(_) || e.files.length() > 0 {
         feed_attachments(c, f, e, fn(reveal : String) { select(reveal) })
@@ -6275,31 +6310,575 @@ pub fn feed_title_runs(title : String, when : String) -> Array[text::Run] {
   ]
 }
 
+fn parse_uint_slice(s : String, from : Int, to : Int) -> Option[Int] {
+  if from >= to {
+    return None
+  }
+  let mut v = 0
+  for i in from..<to {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    let d = c - 0x30
+    if v > (2147483647 - d) / 10 {
+      return None
+    }
+    v = v * 10 + d
+  }
+  Some(v)
+}
+
+///|
+/// Parse a Feed media attachment id shaped `<msg>:<non-negative integer>` (`ATTACHMENT_ID_RE = /^(.+):(\d+)$/`).
+pub fn feed_attachment_parts(id : String) -> Option[(String, Int)] {
+  let mut colon = -1
+  let n = id.length()
+  for i in 0..<n {
+    if id.code_unit_at(i) == 0x3A {
+      colon = i
+    }
+  }
+  if colon <= 0 {
+    return None
+  }
+  match parse_uint_slice(id, colon + 1, n) {
+    Some(idx) => Some((id.slice(0, colon).to_string(), idx))
+    None => None
+  }
+}
+
+///|
+/// Whether a Feed media item is a video (FeedAttachmentHoverCards.tsx `isVideoMedia`).
+pub fn feed_is_video_media(item : comma_app_state::FeedMedia) -> Bool {
+  if ascii_lower(item.mime_type).starts_with("video/") {
+    return true
+  }
+  let name = ascii_lower(if item.filename != "" { item.filename } else { item.attachment_id })
+  name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".webm") || name.ends_with(".m4v") || name.ends_with(".mkv")
+}
+
+///|
+/// Match a Feed media item against loaded task files using Electron's 3-tier priority (`matchMediaTaskFile`):
+/// 1) `outcome_message_id` + trimmed filename; 2) trimmed filename; 3) `outcome_message_id` image/video by `media_index`.
+pub fn feed_match_media_file(files : Array[comma_app_state::TaskFileRow], entry : comma_app_state::FeedEntry, item : comma_app_state::FeedMedia, media_index : Int) -> Option[comma_app_state::TaskFileRow] {
+  let target = item.filename.trim(" \t\r\n").to_string()
+  if entry.outcome_message_id != "" && target != "" {
+    for fl in files {
+      if fl.message == entry.outcome_message_id && fl.name.trim(" \t\r\n").to_string() == target {
+        return Some(fl)
+      }
+    }
+  }
+  if target != "" {
+    for fl in files {
+      if fl.name.trim(" \t\r\n").to_string() == target {
+        return Some(fl)
+      }
+    }
+  }
+  if entry.outcome_message_id != "" && media_index >= 0 {
+    let mut k = 0
+    for fl in files {
+      let low = ascii_lower(fl.mime)
+      if fl.message == entry.outcome_message_id && (fl.image || low.starts_with("image/") || low.starts_with("video/")) {
+        if k == media_index {
+          return Some(fl)
+        }
+        k = k + 1
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Centered `object-cover` rect `(x, y, w, h)` for natural video dimensions `(vw, vh)` inside container `(sw, sh)`.
+pub fn feed_video_cover_rect(sw : Double, sh : Double, vw : Double, vh : Double) -> (Double, Double, Double, Double) {
+  if vw <= 0.0 || vh <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+    return (0.0, 0.0, sw, sh)
+  }
+  let sx = sw / vw
+  let sy = sh / vh
+  let k = if sx > sy { sx } else { sy }
+  let w = vw * k
+  let h = vh * k
+  ((sw - w) * 0.5, (sh - h) * 0.5, w, h)
+}
+
+fn feed_video_mime(label : String, mime : String) -> String {
+  if ascii_lower(mime).starts_with("video/") {
+    return mime
+  }
+  let guessed = comma_app_state::inline_video_type(label, mime)
+  if guessed != "" {
+    return guessed
+  }
+  let low = ascii_lower(label)
+  if low.ends_with(".mov") {
+    "video/quicktime"
+  } else if low.ends_with(".mkv") {
+    "video/x-matroska"
+  } else {
+    "video/mp4"
+  }
+}
+
+///|
+/// Context-carrying key for a Feed attachment so distinct `(group, conv)` entries sharing `<msg>:<idx>` never collide.
+pub fn feed_media_source_key(group : String, conv : String, msg : String, idx : Int) -> String {
+  if group == "" || conv == "" || msg == "" || idx < 0 {
+    return ""
+  }
+  "feedatt:\{group.length()}:\{group}\{conv.length()}:\{conv}\{msg.length()}:\{msg}\{idx}"
+}
+
+fn parse_len_prefixed(s : String, pos : Int) -> Option[(String, Int)] {
+  let n = s.length()
+  let mut colon = -1
+  for i in pos..<n {
+    if s.code_unit_at(i) == 0x3A {
+      colon = i
+      break
+    }
+  }
+  let len = match parse_uint_slice(s, pos, colon) { Some(v) => v; None => return None }
+  let start = colon + 1
+  if start + len > n {
+    return None
+  }
+  Some((s.slice(start, start + len).to_string(), start + len))
+}
+
+///|
+/// Parse a key created by `feed_media_source_key` back into `(group_id, conversation_id, message_id, index)`.
+pub fn parse_feed_media_source_key(key : String) -> Option[(String, String, String, Int)] {
+  if !key.starts_with("feedatt:") {
+    return None
+  }
+  let (g, p1) = match parse_len_prefixed(key, 8) { Some(x) => x; None => return None }
+  let (c, p2) = match parse_len_prefixed(key, p1) { Some(x) => x; None => return None }
+  let (m, p3) = match parse_len_prefixed(key, p2) { Some(x) => x; None => return None }
+  if g == "" || c == "" || m == "" {
+    return None
+  }
+  match parse_uint_slice(key, p3, key.length()) {
+    Some(idx) => Some((g, c, m, idx))
+    None => None
+  }
+}
+
+fn feed_media_key(m : comma_app_state::AppModel, e : comma_app_state::FeedEntry, item : comma_app_state::FeedMedia, idx : Int) -> String {
+  if e.group == "" || e.conversation == "" {
+    return ""
+  }
+  match feed_attachment_parts(item.attachment_id) {
+    Some((msg_id, att_idx)) => feed_media_source_key(e.group, e.conversation, msg_id, att_idx)
+    None =>
+      match m.task_files_view(e.conversation) {
+        Some(v) if v.status == "ready" =>
+          match feed_match_media_file(v.files, e, item, idx) {
+            Some(fl) => feed_media_source_key(e.group, e.conversation, fl.message, fl.index)
+            None => ""
+          }
+        _ => ""
+      }
+  }
+}
+
+fn feed_media_placeholder(parent : view::View, label : String, mime : String) -> Unit {
+  let _ = parent.box(fn(ph : view::View) -> Unit {
+    let _ = ph.fill().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+    let _ = file_type_icon_node(ph, label, mime=mime, size=comma_ui::tw(4.0))
+    let _ = ph.box(fn(w : view::View) -> Unit {
+      let _ = w.max_width(view::Live::Is(Some(180.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(label), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+    })
+  })
+}
+
+struct FeedSpanAsk {
+  id : Int
+  mut at : Int64
+  mut left : Int
+  mut waiting : Int64
+  mut req_len : Int
+  mut stopped : Bool
+  answer : (Bytes, Double, Bool) -> Unit
+  refused : () -> Unit
+  on_done : () -> Unit
+}
+
+struct FeedSpanHub {
+  key : String
+  asks : Array[FeedSpanAsk]
+  mut refs : Int
+  mut next_id : Int
+  mut stop_obs : () -> Unit
+}
+
+fn FeedSpanHub::has_waiter(self : FeedSpanHub, offset : Int64) -> Bool {
+  for a in self.asks {
+    if !a.stopped && a.waiting == offset {
+      return true
+    }
+  }
+  false
+}
+
+fn FeedSpanHub::ask(self : FeedSpanHub, m : comma_app_state::AppModel, a : FeedSpanAsk) -> Unit {
+  let n = if a.left < comma_app_state::media_part_max { a.left } else { comma_app_state::media_part_max }
+  let mut covered = false
+  for o in self.asks {
+    if !o.stopped && o.waiting == a.at && o.req_len >= n {
+      covered = true
+      break
+    }
+  }
+  a.waiting = a.at
+  a.req_len = n
+  if !covered {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(self.key, a.at, n))))
+  }
+}
+
+fn FeedSpanHub::take(self : FeedSpanHub, m : comma_app_state::AppModel, rows : Array[(Int64, comma_app_state::SpanRead)]) -> Unit {
+  let taken : Array[Int64] = []
+  let again : Array[FeedSpanAsk] = []
+  for a in self.asks {
+    if a.stopped || a.waiting < 0L { continue }
+    for r in rows {
+      if r.0 != a.waiting { continue }
+      a.waiting = -1L
+      a.req_len = 0
+      if !taken.contains(r.0) { taken.push(r.0) }
+      match r.1 {
+        comma_app_state::SpanRead::SpanHere(read, total) => {
+          let bytes = if read.length() > a.left { read.slice(0, a.left) } else { read }
+          let n = bytes.length()
+          a.at = a.at + n.to_int64()
+          a.left = a.left - n
+          let more = n > 0 && a.left > 0 && a.at < total
+          if !more { a.stopped = true; (a.on_done)() }
+          (a.answer)(bytes, total.to_double(), more)
+          if more && !a.stopped { again.push(a) } else { a.stopped = true; (a.on_done)() }
+        }
+        comma_app_state::SpanRead::SpanRefused(_) => {
+          a.stopped = true
+          (a.on_done)()
+          (a.answer)(Bytes::new(0), -2.0, false)
+          (a.refused)()
+        }
+      }
+      break
+    }
+  }
+  let live : Array[FeedSpanAsk] = []
+  for a in self.asks {
+    if !a.stopped { live.push(a) }
+  }
+  self.asks.clear()
+  for a in live { self.asks.push(a) }
+  for r in rows {
+    if !self.has_waiter(r.0) && !taken.contains(r.0) { taken.push(r.0) }
+  }
+  for o in taken {
+    if !self.has_waiter(o) {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForgetMediaSpan(self.key, o))))
+    }
+  }
+  for a in again { if !a.stopped { self.ask(m, a) } }
+}
+
+fn FeedSpanHub::stop(self : FeedSpanHub, m : comma_app_state::AppModel, a : FeedSpanAsk) -> Unit {
+  if a.stopped { (a.on_done)(); return }
+  a.stopped = true
+  (a.on_done)()
+  let at = a.waiting
+  a.waiting = -1L
+  a.req_len = 0
+  if at >= 0L && !self.has_waiter(at) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForgetMediaSpan(self.key, at))))
+  }
+}
+
+fn FeedDeck::acquire_span_hub(self : FeedDeck, m : comma_app_state::AppModel, key : String) -> FeedSpanHub {
+  match self.span_hubs.get(key) {
+    Some(h) => {
+      h.refs = h.refs + 1
+      return h
+    }
+    None => ()
+  }
+  let h = FeedSpanHub::{ key, asks: [], refs: 1, next_id: 0, stop_obs: fn() { () } }
+  self.span_hubs.set(key, h)
+  let w = signals::ref_new(signals::Watch::none())
+  let alive = signals::ref_new(true)
+  let taking = signals::ref_new(false)
+  let run = fn() -> Unit {
+    if !alive.v || taking.v { return }
+    let rows = w.v.read(fn() { m.media_spans_of(key) })
+    taking.v = true
+    signals::untracked(fn() { h.take(m, rows) })
+    taking.v = false
+    if alive.v {
+      let _ = w.v.read(fn() { m.media_spans_of(key) })
+    }
+  }
+  w.v = signals::watch(run)
+  let _ = w.v.read(fn() { m.media_spans_of(key) })
+  h.stop_obs = fn() {
+    if !alive.v { return }
+    alive.v = false
+    w.v.stop()
+  }
+  h
+}
+
+fn FeedDeck::release_span_hub(self : FeedDeck, h : FeedSpanHub) -> Unit {
+  h.refs = h.refs - 1
+  if h.refs <= 0 {
+    h.refs = 0
+    self.span_hubs.remove(h.key)
+    (h.stop_obs)()
+  }
+}
+
+fn feed_stream_track(m : comma_app_state::AppModel, hub : FeedSpanHub, cell_asks : Array[FeedSpanAsk], name : String, mime : String, refused : () -> Unit) -> player::MediaTrack {
+  player::MediaTrack::{
+    name,
+    mime,
+    audio: false,
+    read: fn(offset : Double, length : Int, answer : (Bytes, Double, Bool) -> Unit) {
+      let aid = hub.next_id
+      hub.next_id = hub.next_id + 1
+      let on_done = fn() {
+        let keep : Array[FeedSpanAsk] = []
+        for x in cell_asks { if x.id != aid { keep.push(x) } }
+        if keep.length() == cell_asks.length() { return }
+        cell_asks.clear()
+        for x in keep { cell_asks.push(x) }
+      }
+      let a = FeedSpanAsk::{ id: aid, at: if offset < 0.0 { 0L } else { offset.to_int64() }, left: length, waiting: -1L, req_len: 0, stopped: false, answer, refused, on_done }
+      if length <= 0 {
+        answer(Bytes::new(0), -1.0, false)
+        return fn() { () }
+      }
+      hub.asks.push(a)
+      cell_asks.push(a)
+      hub.ask(m, a)
+      fn() { hub.stop(m, a) }
+    },
+    direct: "",
+  }
+}
+
+fn feed_media_video_cell(c : view::View, f : Frame, deck : FeedDeck, cell_id : String, key : String, label : String, mime : String, single : Bool) -> Unit {
+  let m = f.model
+  let unplayable = signals::signal(false)
+  let media = player::Media::new(key="comma-feed-media/" + cell_id + "/" + key)
+  let stream_mime = feed_video_mime(label, mime)
+  c.switch_by(fn() { unplayable.get() }, fn(slot : view::View, gone : Bool) -> Unit {
+    let _ = slot.fill()
+    if gone {
+      feed_media_placeholder(slot, label, mime)
+      return
+    }
+    let hub = deck.acquire_span_hub(m, key)
+    let cell_asks : Array[FeedSpanAsk] = []
+    let opened = signals::ref_new(true)
+    let released = signals::ref_new(false)
+    let cleanup = fn() {
+      while cell_asks.length() > 0 { hub.stop(m, cell_asks[0]) }
+      if opened.v {
+        opened.v = false
+        media.close()
+      }
+      if !released.v {
+        released.v = true
+        deck.release_span_hub(hub)
+      }
+    }
+    let _ = slot.owns(cleanup)
+    media.open(feed_stream_track(m, hub, cell_asks, label, stream_mime, fn() { unplayable.set(true) }), play=false)
+    match media.native() {
+      None => {
+        cleanup()
+        feed_media_placeholder(slot, label, mime)
+      }
+      Some(nv) => {
+        let cover = fn() {
+          let (sw, sh) = if single { c.laid_size_told().unwrap_or((340.0, 191.25)) } else { (192.0, 144.0) }
+          let st = media.status()
+          feed_video_cover_rect(sw, sh, st.width, st.height)
+        }
+        let _ = slot.box(fn(nv_slot : view::View) -> Unit {
+          let _ = nv_slot.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .offset(view::Live::By(fn() { let r = cover(); (r.0, r.1) }))
+          .width(view::Live::By(fn() { Some(cover().2) }))
+          .height(view::Live::By(fn() { Some(cover().3) }))
+          let _ = ui::native(nv_slot, nv, kept=true, corners=fn() { (comma_tokens::radius_xl, comma_tokens::radius_xl, comma_tokens::radius_xl, comma_tokens::radius_xl) })
+        })
+        let _ = slot.box(fn(badge : view::View) -> Unit {
+          let _ = badge.over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_md), Some(comma_tokens::space_md)))
+          .width(view::Live::Is(Some(comma_tokens::space_3xl)))
+          .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .ground(view::Live::Is(comma_ui::alpha(comma_tokens::palette_alpha_black100, 0.55)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .points(view::Live::Is(false))
+          let _ = comma_ui::icon_node(badge, ic("PlayIcon"), comma_tokens::space_lg, fn() { comma_tokens::palette_base_white })
+        })
+        let _ = f.layer.node().box(fn(live : view::View) {
+          let _ = live.over(view::Live::Is(true)).points(view::Live::Is(false))
+          live.reacts(fn() { media.status().state < 0 }, fn(failed : Bool) {
+            if failed {
+              let _ = ui::after(live, 1.0, fn() {
+                if media.status().state < 0 { unplayable.set(true) }
+              }, later=true)
+            }
+          })
+        }).lives_with(slot)
+      }
+    }
+  })
+}
+
 // (an entry's media (FeedMediaStrip): one, a `max-w-[340px] aspect-video rounded-xl` frame; several, a sideways strip of
 // `192 × 144 rounded-xl` cells `gap-2` bleeding to the card's edge (`-mr-5 pr-5`), dragged sideways by the hand
-// (useHorizontalDragScroll: the drag moves it and opens nothing), its left edge fading once moved; each cell its file's
-// glyph and name until its picture is read (FeedMediaPlaceholder))
-fn feed_media_strip(parent : view::View, e : comma_app_state::FeedEntry) -> Unit {
-  let cell = fn(holder : view::View, x : comma_app_state::FeedMedia, single : Bool) {
+// (useHorizontalDragScroll: the drag moves it and opens nothing), its left edge fading once moved; direct `<msg>:<idx>`
+// keys carry `(group, conv, msg, idx)` without listing files, opaque ids lazily request ReadFiles on visibility entry
+// when status is ""/"error"/"indexing"; images load via LoadMedia once per visibility entry with cover fit and open
+// Lightbox on press; videos stream paused first frame with refcounted spans, unique player keys, and play badge)
+fn feed_media_strip(parent : view::View, f : Frame, deck : FeedDeck, e : comma_app_state::FeedEntry) -> Unit {
+  let m = f.model
+  let mut needs_lookup = false
+  for x in e.media {
+    if feed_attachment_parts(x.attachment_id) is None {
+      needs_lookup = true
+    }
+  }
+  let lb_open = signals::signal(false)
+  let lb_index = signals::signal(0)
+  let lb_title = signals::signal("")
+  let dragged = signals::ref_new(false)
+  let lb_images = fn() -> Array[comma_ui::GroupImage] {
+    let out : Array[comma_ui::GroupImage] = []
+    for i, item in e.media {
+      if feed_is_video_media(item) { continue }
+      let k = feed_media_key(m, e, item, i)
+      if k == "" { continue }
+      match m.media_of(k) {
+        Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => {
+          let lbl = if item.filename != "" { item.filename } else { item.attachment_id }
+          out.push(comma_ui::GroupImage::{ src: mem_key(k), alt: lbl, width: item.width.to_double(), height: item.height.to_double(), uploading: false, failed: false })
+        }
+        _ => ()
+      }
+    }
+    out
+  }
+  let cell = fn(holder : view::View, x : comma_app_state::FeedMedia, idx : Int, single : Bool) {
+    let label = if x.filename != "" { x.filename } else { x.attachment_id }
+    let is_video = feed_is_video_media(x)
     let _ = holder.box(fn(c : view::View) -> Unit {
       if single {
         let _ = c.max_width(view::Live::Is(Some(340.0))).height(view::Live::By(fn() { match c.laid_size_told() { Some((w, _)) => Some(w * 9.0 / 16.0); None => Some(191.25) } }))
       } else {
         let _ = c.width(view::Live::Is(Some(192.0))).height(view::Live::Is(Some(144.0))).shrink(view::Live::Is(0.0))
       }
-      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).clips(view::Live::Is(true))
+      let _ = c.clips(view::Live::Is(true))
       comma_ui::face(c, fn() { comma_tokens::radius_xl }, fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, 0.2) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
-      let label = if x.filename != "" { x.filename } else { x.attachment_id }
-      let _ = file_type_icon_node(c, label, mime=x.mime_type, size=comma_ui::tw(4.0))
-      let _ = c.box(fn(w : view::View) -> Unit {
-        let _ = w.max_width(view::Live::Is(Some(180.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(label), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      let cell_in = signals::signal(false)
+      let _ = c.on_visibility(fn(vis : Bool, _part : Option[(Double, Double, Double, Double)]) {
+        cell_in.set(vis)
+      }, margin=120.0)
+      c.switch_by(fn() { feed_media_key(m, e, x, idx) }, fn(slot : view::View, key : String) -> Unit {
+        let _ = slot.fill()
+        if key == "" {
+          feed_media_placeholder(slot, label, x.mime_type)
+          return
+        }
+        if is_video {
+          feed_media_video_cell(slot, f, deck, "\{e.id}/\{idx}", key, label, x.mime_type, single)
+          return
+        }
+        let asked = signals::ref_new(false)
+        slot.reacts(fn() { cell_in.get() }, fn(vis : Bool) {
+          if !vis {
+            asked.v = false
+            return
+          }
+          if asked.v { return }
+          let need = match signals::untracked(fn() { m.media_of(key) }) {
+            None => true
+            Some(comma_app_state::MediaState::MediaRefused(_)) => true
+            Some(comma_app_state::MediaState::MediaHere(bytes, _)) => bytes.length() == 0
+            _ => false
+          }
+          if need {
+            asked.v = true
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+          }
+        })
+        slot.switch_by(fn() {
+          match m.media_of(key) {
+            Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => true
+            _ => false
+          }
+        }, fn(iv : view::View, ready : Bool) -> Unit {
+          let _ = iv.fill()
+          if !ready {
+            feed_media_placeholder(iv, label, x.mime_type)
+            return
+          }
+          match signals::untracked(fn() { m.media_of(key) }) {
+            Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => {
+              let mk = mem_key(key)
+              ui::add_image(mk, bytes)
+              let _ = plain_button(iv, fn() { label }, fn() {
+                if dragged.v { return }
+                let imgs = signals::untracked(lb_images)
+                let mut pos = 0
+                for j, im in imgs {
+                  if im.src == mk { pos = j; break }
+                }
+                lb_index.set(pos)
+                lb_title.set(label)
+                comma_ui::cause(fn() { lb_open.set(true) })
+              }, fn(b : view::View) {
+                let _ = b.fill().image(view::Live::Is(Some((mk, "", 0)))).image_covers(view::Live::Is(true)).image_fades(view::Live::Is(false))
+              }, hover_ground=false)
+            }
+            _ => feed_media_placeholder(iv, label, x.mime_type)
+          }
+        })
       })
     })
   }
   let _ = parent.box(fn(m_ : view::View) -> Unit {
     let _ = m_.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="media"))))
+    m_.switch_by(fn() { lb_title.get() }, fn(ls : view::View, title : String) -> Unit {
+      if title != "" {
+        comma_ui::lightbox_node(f.layer, lb_images, lb_open, lb_index, title=title, owner=ls)
+      }
+    })
+    if needs_lookup {
+      let was_vis = signals::ref_new(false)
+      let _ = m_.on_visibility(fn(vis : Bool, _part : Option[(Double, Double, Double, Double)]) {
+        if vis && !was_vis.v {
+          was_vis.v = true
+          let status = match signals::untracked(fn() { m.task_files_view(e.conversation) }) { Some(v) => v.status; None => "" }
+          if status == "" || status == "error" || status == "indexing" {
+            m.ask_work(comma_app_state::WorkCmd::ReadFiles(e.conversation))
+          }
+        } else if !vis {
+          was_vis.v = false
+        }
+      }, margin=120.0)
+    }
     if e.media.length() == 1 {
-      cell(m_, e.media[0], true)
+      cell(m_, e.media[0], 0, true)
       return
     }
     let _ = m_.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0 - comma_ui::tw(5.0), 0.0)))
@@ -6308,23 +6887,39 @@ fn feed_media_strip(parent : view::View, e : comma_app_state::FeedEntry) -> Unit
       let _ = strip.height(view::Live::Is(Some(144.0))).clips(view::Live::Is(true))
       let _ = strip.fades(view::Live::By(fn() { let at = scroll.drawn(strip.tree); (if at > 0.5 { 18.0 } else { 0.0 }, 0.0, 0.0, 0.0) }))
       let _ = strip.scrolls(scroll, fn(row : view::View) {
-        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((0.0, 0.0, comma_ui::tw(5.0), 0.0)))
-        for x in e.media {
-          cell(row, x, false)
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, 0.0, comma_ui::tw(5.0), 0.0)))
+        for i, x in e.media {
+          cell(row, x, i, false)
         }
       }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
-      // (the hand's drag moves the strip, never the page nor the entry under it)
+      // (the hand's drag moves the strip, never opens a lightbox, the page nor the entry under it)
       let from = signals::ref_new(0.0)
+      let down_x = signals::ref_new(0.0)
       let _ = strip.claims(fn(dx : Double, dy : Double) { dx.abs() > comma_tokens::space_xs && dx.abs() > dy.abs() }, from=fn(_x : Double, _y : Double) { true })
       let _ = strip.on_drag(fn(d : view::Drag) {
         match d.kind {
-          view::DragIs::Down => from.v = scroll.at(strip.tree) + d.wx
-          view::DragIs::Moved | view::DragIs::Up => {
+          view::DragIs::Down => {
+            from.v = scroll.at(strip.tree) + d.wx
+            down_x.v = d.wx
+            dragged.v = false
+          }
+          view::DragIs::Moved => {
+            if (d.wx - down_x.v).abs() > comma_tokens::space_xs {
+              dragged.v = true
+            }
             let to = from.v - d.wx
             let reach = scroll.reach()
             scroll.put(if to < 0.0 { 0.0 } else if to > reach { reach } else { to })
           }
-          view::DragIs::Off => ()
+          view::DragIs::Up => {
+            let to = from.v - d.wx
+            let reach = scroll.reach()
+            scroll.put(if to < 0.0 { 0.0 } else if to > reach { reach } else { to })
+            if dragged.v {
+              let _ = ui::after(strip, 0.0, fn() { dragged.v = false }, later=true)
+            }
+          }
+          view::DragIs::Off => dragged.v = false
         }
       })
       let _ = strip.cursor(view::Live::Is(Some(view::Cursor::Grab)))
@@ -6357,21 +6952,13 @@ fn feed_attachments(parent : view::View, f : Frame, e : comma_app_state::FeedEnt
           })
           let _ = words_node(b, fn() { feed_pull_words(p.state) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
         })
-        comma_ui::hover_card_node(f.layer, c, fn(card : view::View) {
-          let _ = card.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
-          let _ = card.box(fn(h : view::View) -> Unit {
-            let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-            let _ = comma_ui::icon_node(h, ic(glyph), comma_ui::tw(4.0), ink)
-            let _ = words_node(h, fn() { "#\{p.number}" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-            let _ = words_node(h, fn() { feed_pull_words(p.state) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-          })
-          let _ = words_node(card, fn() { p.url }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
-        }, label="#\{p.number}", width=comma_ui::tw(80.0))
+        link_hover_card_node(f.layer, c, f.model, p.url, "#\{p.number}")
       }
       None => ()
     }
     for x in e.files {
       let file = x
+      let m = f.model
       let c = chip(row, file.name, fn() { select(e.outcome_message_id) }, fn(b : view::View) {
         let _ = b.max_width(view::Live::Is(Some(comma_ui::tw(60.0))))
         let _ = file_type_icon_node(b, file.name, mime=file.mime_type, size=comma_ui::tw(4.0))
@@ -6381,17 +6968,70 @@ fn feed_attachments(parent : view::View, f : Frame, e : comma_app_state::FeedEnt
           let _ = words_node(w, fn() { file.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
         })
       })
+      let open = signals::signal(false)
+      let was_open = signals::ref_new(false)
+      c.reacts(fn() { open.get() }, fn(is_open : Bool) {
+        if is_open && !was_open.v {
+          was_open.v = true
+          let status = match signals::untracked(fn() { m.task_files_view(e.conversation) }) {
+            Some(v) => v.status
+            None => ""
+          }
+          if status == "" || status == "error" || status == "indexing" {
+            m.ask_work(comma_app_state::WorkCmd::ReadFiles(e.conversation))
+          }
+        } else if !is_open {
+          was_open.v = false
+        }
+      }, at_start=false)
       comma_ui::hover_card_node(f.layer, c, fn(card : view::View) {
-        let _ = card.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
-        let _ = file_type_icon_node(card, file.name, mime=file.mime_type, size=comma_ui::tw(8.0))
-        let _ = card.box(fn(w : view::View) -> Unit {
-          let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          let _ = words_node(w, fn() { file.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-          if file.mime_type != "" {
-            let _ = words_node(w, fn() { file.mime_type }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        let target = file.name.trim(" \t\r\n").to_string()
+        card.switch_by(fn() -> (String, Option[comma_app_state::TaskFileRow]) {
+          match m.task_files_view(e.conversation) {
+            None => ("loading", None)
+            Some(v) =>
+              if v.status == "" {
+                ("loading", None)
+              } else if v.status == "ready" {
+                let mut found : Option[comma_app_state::TaskFileRow] = None
+                for fl in v.files {
+                  if fl.name.trim(" \t\r\n").to_string() == target {
+                    found = Some(if !v.team && e.group != "" && fl.message != "" { comma_app_state::TaskFileRow::{ ..fl, key: feed_media_source_key(e.group, e.conversation, fl.message, fl.index) } } else { fl })
+                    break
+                  }
+                }
+                ("ready", found)
+              } else {
+                ("fallback", None)
+              }
+          }
+        }, fn(slot : view::View, st : (String, Option[comma_app_state::TaskFileRow])) -> Unit {
+          let _ = slot.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+          match st {
+            ("loading", _) => {
+              let _ = slot.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("common_loading")))))
+              let _ = slot.box(fn(b1 : view::View) -> Unit {
+                let _ = b1.width(view::Live::Is(Some(160.0))).height(view::Live::Is(Some(14.0))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              })
+              let _ = slot.box(fn(b2 : view::View) -> Unit {
+                let _ = b2.width(view::Live::Is(Some(112.0))).height(view::Live::Is(Some(12.0))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              })
+            }
+            ("ready", Some(matched)) => task_file_card(slot, m, matched)
+            _ => {
+              let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+              let _ = file_type_icon_node(slot, file.name, mime=file.mime_type, size=comma_ui::tw(8.0))
+              let _ = slot.box(fn(w : view::View) -> Unit {
+                let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = words_node(w, fn() { file.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+                if file.mime_type != "" {
+                  let _ = words_node(w, fn() { file.mime_type }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                }
+              })
+            }
           }
         })
-      }, label=file.name, width=comma_ui::tw(80.0))
+      }, label=file.name, width=comma_ui::tw(80.0), open=open)
     }
   })
 }

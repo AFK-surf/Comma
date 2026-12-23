@@ -386,15 +386,15 @@ defmodule CommaWeb.ProactiveOwnerContextTest do
       now = ~U[2026-12-22 02:00:00Z]
       input = %{"candidates" => [%{"id" => "c1", "title" => "Alert"}]}
 
-      zh_msgs = RecommendationRenderer.attention_messages(input, "zh-CN", "Asia/Shanghai", now)
-      en_msgs = RecommendationRenderer.attention_messages(input, "en", "Asia/Shanghai", now)
+      [zh_sys, %{role: "user", content: zh_prefix}, %{role: "user", runtime_trailing: true}] =
+        RecommendationRenderer.attention_messages(input, "zh-CN", "Asia/Shanghai", now)
 
-      zh_sys = Enum.map_join(zh_msgs, "\n", & &1.content)
-      en_sys = Enum.map_join(en_msgs, "\n", & &1.content)
+      [en_sys, %{role: "user", content: en_prefix}, %{role: "user", runtime_trailing: true}] =
+        RecommendationRenderer.attention_messages(input, "en", "Asia/Shanghai", now)
 
-      assert zh_sys =~ "zh-CN"
-      assert en_sys =~ "en"
-      refute zh_sys == en_sys
+      assert Jason.decode!(zh_prefix)["outputLanguage"] == "zh-CN"
+      assert Jason.decode!(en_prefix)["outputLanguage"] == "en"
+      refute zh_sys.content == en_sys.content
     end
   end
 end

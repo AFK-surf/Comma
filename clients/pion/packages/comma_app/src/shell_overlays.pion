@@ -407,6 +407,9 @@ fn recorder_mark(side : Double) -> Double {
   side * 48.0 / 40.56
 }
 
+// (the Comma mark by that view box: it fills the icon slot it is in, the slot's size kept)
+let upcoming_mark : comma_icons::Icon = comma_icons::Icon::{ view: 40.56, svg: comma_icons::brand_comma_mark.svg.replace("viewBox=\"0 0 48 48\"", "viewBox=\"3.75 4.44 40.56 40.56\"") }
+
 // (a detected meeting app's mark, `side` across (MeetingRecorder.tsx `resolveMeetingPlatformLogo`, by the name
 // detection gives): FaceTime, Google Meet, Teams and Zoom their own (app tile) logos; else a provider's logo of that
 // name (Slack, Feishu, Lark) on an app tile (meetingAppTile: 2.5 in of 24, white, rounded 6 of 24, its 0.5 hairline
@@ -658,9 +661,13 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
   })
   // (the holder's place dragged from its corner, kept in the window `8` from its edges (DraggableRecorder clamp))
   let dragged : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
+  let rec_dragging : signals::Signal[Bool] = signals::signal(false)
   let drag_from : signals::Ref[Option[(Double, Double, Double, Double, (Double, Double, Double, Double))]] = signals::ref_new(None)
   parent.show(holder_shown, leave=comma_tokens::ms_toast_exit, fn(slot : view::View) -> Unit {
     let e = comma_ui::opening(slot, holder_shown, comma_tokens::ms_toast_enter, comma_tokens::ms_toast_exit)
+    if own is None {
+      f.layer.watch_recorder(slot, frozen=fn() { rec_dragging.get() })
+    }
     // (comma-meeting-recorder-enter: `translateY(-reveal-item)` and opacity over toast-enter on smooth-out)
     let _ = slot
     .shrink(view::Live::Is(0.0))
@@ -697,6 +704,7 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
         view::DragIs::Down => {
           let (dx, dy) = dragged.get()
           drag_from.v = Some((d.wx, d.wy, dx, dy, slot.rect()))
+          rec_dragging.set(true)
         }
         view::DragIs::Moved =>
           match drag_from.v {
@@ -712,7 +720,10 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
             }
             None => ()
           }
-        view::DragIs::Up | view::DragIs::Off => drag_from.v = None
+        view::DragIs::Up | view::DragIs::Off => {
+          drag_from.v = None
+          comma_ui::cause(fn() { rec_dragging.set(false) })
+        }
       }
     }
     // (a second's tick while it records: bounded, the node's, gone with it)
@@ -1673,9 +1684,8 @@ fn upcoming_button(
   glyph~ : Double = comma_ui::tw(3.5),
   leading? : comma_icons::Icon,
   trailing? : comma_icons::Icon,
+  leading_ink? : () -> Int64,
   disabled~ : () -> Bool = fn() { false },
-  hover_ground? : () -> Int64,
-  held_ground? : () -> Int64,
 ) -> Unit {
   let _ = parent.box(fn(cell : view::View) -> Unit {
     let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
@@ -1687,15 +1697,69 @@ fn upcoming_button(
       size=comma_ui::Size::Small,
       leading?=leading,
       trailing?=trailing,
+      leading_ink?=leading_ink,
       disabled~,
       full_width=true,
-      hover_ground?=hover_ground,
-      held_ground?=held_ground,
       height=high,
       words=comma_tokens::type_mini,
       icon_side=glyph,
     )
   })
+}
+
+///|
+/// One part of the capture row's split control in `rail` (`.comma-upcoming-meeting-capture-segment`): tertiary on the
+/// rail's ground, lit bg-secondary-hover under the pointer and bg-quaternary held, `--button-press-scale: 1`. As tall as
+/// the rail (whose edge is drawn over the parts, so the ground meets it at every scale and the words stand in the
+/// rail's middle), rounded on its outer side alone, in button-secondary-fg, text-primary under the pointer; `start`: the
+/// first, taking the room the last leaves. The button.
+fn upcoming_segment(
+  rail : view::View,
+  label : () -> String,
+  press : () -> Unit,
+  start~ : Bool,
+  glyph~ : Double,
+  leading~ : comma_icons::Icon,
+  leading_ink? : () -> Int64,
+  disabled~ : () -> Bool,
+  words_shown? : () -> String,
+) -> view::View {
+  let r = comma_tokens::radius_md
+  let made : Array[view::View] = []
+  let _ = rail.box(fn(cell : view::View) -> Unit {
+    if start {
+      let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    } else {
+      let _ = cell.shrink(view::Live::Is(0.0))
+    }
+    let b = comma_ui::button_node(
+      cell,
+      label,
+      press,
+      hierarchy=comma_ui::Hierarchy::TertiaryGray,
+      size=comma_ui::Size::Small,
+      leading~,
+      disabled~,
+      full_width=start,
+      hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
+      held_ground=fn() { comma_ui::colors().bg_quaternary },
+      rest_ink=fn() { comma_ui::colors().button_secondary_fg },
+      hover_ink=fn() { comma_ui::colors().text_primary },
+      leading_ink?=leading_ink,
+      height=comma_tokens::space_4xl,
+      words=comma_tokens::type_mini,
+      icon_side=glyph,
+      words_shown?=words_shown,
+      press_to=1.0,
+    )
+    // (inside the rail's edge, which it lies under: the first's `pl-1.5 pr-2`, the last's `padding-inline: md`)
+    let _ = b.padding(view::Live::By(fn() {
+      let edge = comma_ui::default_border_width(b)
+      if start { (comma_ui::tw(1.5) + edge, 0.0, comma_ui::tw(2.0), 0.0) } else { (comma_tokens::space_md, 0.0, comma_tokens::space_md + edge, 0.0) }
+    }))
+    made.push(b.corners(view::Live::Is(Some(if start { (r, 0.0, 0.0, r) } else { (0.0, r, r, 0.0) }))))
+  })
+  made[0]
 }
 
 ///|
@@ -1886,7 +1950,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
             if next_tone != "" {
               upcoming_dot(peek, next_tone, next_tone == "live")
             }
-            let tm = words_node(peek, fn() { upcoming_countdown(next_it.start_ms, m.clock.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+            let tm = words_node(peek, fn() { upcoming_countdown(next_it.start_ms, m.clock.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, tabular=true)
             let _ = tm.shrink(view::Live::Is(0.0))
             if extra > 0 {
               let _ = peek.box(fn(more : view::View) -> Unit {
@@ -1895,7 +1959,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                 .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs)))
                 .radius(view::Live::Is(comma_tokens::radius_full))
                 .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
-                let _ = words_node(more, fn() { msg("upcoming_meeting_stack_more", args=[("count", extra.to_string())]) }, comma_tokens::type_micro, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+                let _ = words_node(more, fn() { msg("upcoming_meeting_stack_more", args=[("count", extra.to_string())]) }, comma_tokens::type_micro, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, tabular=true)
               })
             }
             let _ = comma_ui::icon_node(peek, ic("ChevronRightSmallIcon"), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(peek), c.fg_quaternary) })
@@ -2077,70 +2141,49 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
               let can_start_local = can_local
               if can_send || can_start_local {
                 let split = can_send && can_start_local
-                let send_bot = fn(a : view::View, hierarchy : comma_ui::Hierarchy, high : Double, hover : Option[() -> Int64], held : Option[() -> Int64]) {
-                  let bot_url = it.meeting_url
-                  upcoming_button(
-                    a,
-                    fn() { msg(if sending_bot { "upcoming_meeting_sending_bot" } else { "upcoming_meeting_send_bot" }) },
-                    fn() {
-                      if !sending_bot {
-                        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(bot_url, title)))
-                      }
-                    },
-                    hierarchy~,
-                    high~,
-                    glyph=comma_ui::tw(4.0),
-                    leading=comma_icons::brand_comma_mark,
-                    disabled=fn() { sending_bot },
-                    hover_ground?=hover,
-                    held_ground?=held,
-                  )
+                let bot_url = it.meeting_url
+                let send_label = fn() { msg(if sending_bot { "upcoming_meeting_sending_bot" } else { "upcoming_meeting_send_bot" }) }
+                let send_bot = fn() {
+                  if !sending_bot {
+                    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(bot_url, title)))
+                  }
                 }
                 let record = fn() {
-                  let at = signals::untracked(fn() { m.clock.get() })
-                  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManualFor(at, occ_key))))
+                  if !sending_bot {
+                    let at = signals::untracked(fn() { m.clock.get() })
+                    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManualFor(at, occ_key))))
+                  }
                 }
+                let off = fn() { sending_bot }
+                let mark_ink = fn() { comma_ui::colors().text_primary }
                 let _ = acts.box(fn(rail : view::View) -> Unit {
                   let _ = rail.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
                   if split {
-                    // (one control: both segments tertiary on the rail's ground, the bot's taking the room, a 1px rule
-                    // between, each lit bg-secondary-hover under the pointer and bg-quaternary held
-                    // (`.comma-upcoming-meeting-capture-segment:active`))
+                    // (one control, `comma-btn-surface-secondary`: the bot's part taking the room, a rule as wide
+                    // as its edge, the recording's; raised as a secondary button is, pressed flush while either part is held)
                     let _ = rail
                     .height(view::Live::Is(Some(comma_tokens::space_4xl)))
                     .gap(view::Live::Is(0.0))
                     .lines_up(view::Live::Is(None))
-                    .clips(view::Live::Is(true))
                     .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("upcoming_meeting_reminder_label")))))
-                    comma_ui::face(rail, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().button_secondary_bg }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) })
-                    let hover = Some(fn() { comma_ui::colors().bg_secondary_hover })
-                    let held = Some(fn() { comma_ui::colors().bg_quaternary })
-                    send_bot(rail, comma_ui::Hierarchy::TertiaryGray, comma_tokens::space_4xl - 2.0 * comma_tokens::border_width_default, hover, held)
+                    let bot = upcoming_segment(rail, send_label, send_bot, start=true, glyph=comma_ui::tw(4.0), leading=upcoming_mark, leading_ink=mark_ink, disabled=off)
                     let _ = rail.box(fn(rule : view::View) -> Unit {
-                      let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().button_secondary_border }))
+                      let _ = rule.width(view::Live::By(fn() { Some(comma_ui::default_border_width(rule)) })).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().button_secondary_border }))
                     })
-                    let _ = rail.box(fn(cell : view::View) -> Unit {
-                      let _ = cell.shrink(view::Live::Is(0.0))
-                      let _ = comma_ui::button_node(
-                        cell,
-                        fn() { msg("upcoming_meeting_record_locally") },
-                        fn() { if !sending_bot { record() } },
-                        hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                        size=comma_ui::Size::Small,
-                        leading=ic("MicrophoneIcon"),
-                        disabled=fn() { sending_bot },
-                        hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
-                        held_ground=fn() { comma_ui::colors().bg_quaternary },
-                        height=comma_tokens::space_4xl - 2.0 * comma_tokens::border_width_default,
-                        words=comma_tokens::type_mini,
-                        icon_side=comma_ui::tw(3.5),
-                        words_shown=fn() { msg("upcoming_meeting_record_short") },
-                      )
-                    })
+                    let rec = upcoming_segment(rail, fn() { msg("upcoming_meeting_record_locally") }, record, start=false, glyph=comma_ui::tw(3.5), leading=ic("MicrophoneIcon"), disabled=off, words_shown=fn() { msg("upcoming_meeting_record_short") })
+                    let held = fn() { !sending_bot && (bot.pressed() || rec.pressed()) }
+                    comma_ui::face(
+                      rail,
+                      fn() { comma_tokens::radius_md },
+                      fn() { comma_ui::colors().button_secondary_bg },
+                      edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) },
+                      shadow=fn() { if held() { [] } else { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } },
+                      insets=fn() { comma_ui::surface_insets(comma_ui::Surface::Flat, held(), comma_ui::is_dark()) },
+                    )
                   } else if can_send {
-                    send_bot(rail, comma_ui::Hierarchy::SecondaryGray, comma_tokens::space_4xl, None, None)
+                    upcoming_button(rail, send_label, send_bot, glyph=comma_ui::tw(4.0), leading=upcoming_mark, leading_ink=mark_ink, disabled=off)
                   } else {
-                    upcoming_button(rail, fn() { msg("upcoming_meeting_record_locally") }, fn() { if !sending_bot { record() } }, leading=ic("MicrophoneIcon"), disabled=fn() { sending_bot })
+                    upcoming_button(rail, fn() { msg("upcoming_meeting_record_locally") }, record, leading=ic("MicrophoneIcon"), disabled=off)
                   }
                 })
               }

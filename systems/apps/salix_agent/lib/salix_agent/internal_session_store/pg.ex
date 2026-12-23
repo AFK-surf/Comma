@@ -583,7 +583,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
 
   defp lock_archive_agent(agent_id) do
     case Repo.query!(
-           "SELECT config_revision FROM salix_agents WHERE agent_id=$1 FOR SHARE",
+           "SELECT config_revision FROM salix_agents WHERE agent_id=$1 FOR KEY SHARE",
            [agent_id]
          ).rows do
       [[revision]] when revision > 0 -> :ok
@@ -1485,31 +1485,33 @@ defmodule SalixAgent.InternalSessionStore.PG do
       case write_step(:pg_tx, fn ->
              Repo.transaction(fn ->
                Process.put(entered_key, true)
-               fun.(key)
+
+               case fun.(key) do
+                 {:committed, pending, revision} ->
+                   {:committed, pending, revision,
+                    notify_in_tx(pending.agent_id, pending.session_id, revision)}
+
+                 {:rebased, pending, revision, new_through, new_archives} ->
+                   {:rebased, pending, revision, new_through, new_archives,
+                    notify_in_tx(pending.agent_id, pending.session_id, revision)}
+
+                 other ->
+                   other
+               end
              end)
            end) do
-        {:ok, {:committed, pending, revision}} ->
-          write_step(:notify, fn ->
-            SalixStore.SessionWorkNotifications.publish(
-              pending.agent_id,
-              pending.session_id,
-              revision
-            )
-          end)
+        {:ok, {:committed, pending, revision, notify_payload}} ->
+          if is_binary(notify_payload),
+            do: SalixStore.SessionWorkNotifications.expect_delivery(notify_payload)
 
           {:storage_committed, pending, revision}
 
         # The write landed over an archive publication, which moved
         # archived_through. Carry only the newly published archive spans so
         # kernel commit can advance the resident state incrementally.
-        {:ok, {:rebased, pending, revision, new_through, new_archives}} ->
-          write_step(:notify, fn ->
-            SalixStore.SessionWorkNotifications.publish(
-              pending.agent_id,
-              pending.session_id,
-              revision
-            )
-          end)
+        {:ok, {:rebased, pending, revision, new_through, new_archives, notify_payload}} ->
+          if is_binary(notify_payload),
+            do: SalixStore.SessionWorkNotifications.expect_delivery(notify_payload)
 
           {:storage_rebased, pending, revision, new_through, new_archives}
 
@@ -1558,6 +1560,31 @@ defmodule SalixAgent.InternalSessionStore.PG do
       Process.delete(key)
       Process.delete(entered_key)
     end
+  end
+
+  # PostgreSQL defers pg_notify until COMMIT and discards it on ROLLBACK, so
+  # emitting the hint inside the Session transaction removes a second Repo
+  # checkout per commit. Keep expect_delivery/1 post-commit for test clocks.
+  defp notify_in_tx(agent_id, session_id, revision) do
+    write_step(:notify, fn ->
+      case SalixStore.SessionWorkNotifications.encode(%{
+             agent_id: agent_id,
+             runtime_kind: "internal",
+             session_id: session_id,
+             revision: revision
+           }) do
+        {:ok, payload} ->
+          Repo.query!("SELECT pg_notify($1, $2)", [
+            SalixStore.SessionWorkNotifications.channel(),
+            payload
+          ])
+
+          payload
+
+        {:error, :invalid} ->
+          nil
+      end
+    end)
   end
 
   defp indeterminate(nil, reason), do: {:error, {:unavailable, reason}}
@@ -1632,11 +1659,11 @@ defmodule SalixAgent.InternalSessionStore.PG do
   # tla/salix/RpcDeliver.tla PgStageCommit abstracts this holder check.
   # tla/salix/SessionEpochFence.tla maps the captured epoch and Session revision
   # to the stale-writer fence; this ancestor lock also serializes owner changes.
-  # Agent SHARE remains held through the Session FOR UPDATE and commit;
+  # Agent KEY SHARE remains held through the Session FOR UPDATE and commit;
   # the SQL epoch check is finer than the model's holder identity.
   defp lock_agent(agent_id, epoch) do
     case Repo.query!(
-           "SELECT owner_epoch, config_revision FROM salix_agents WHERE agent_id = $1 FOR SHARE",
+           "SELECT owner_epoch, config_revision FROM salix_agents WHERE agent_id = $1 FOR KEY SHARE",
            [
              agent_id
            ]
@@ -2050,7 +2077,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
     error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
   end
 
-  # The agent held FOR SHARE at the caller's owner epoch (`lock_agent/2`, as
+  # The agent held FOR KEY SHARE at the caller's owner epoch (`lock_agent/2`, as
   # every Session write), then the Session's row, born when missing (as
   # `ensure_birth/2` births it for the Session's owner) and held FOR SHARE
   # against a concurrent retirement: its revision, or a rollback for a

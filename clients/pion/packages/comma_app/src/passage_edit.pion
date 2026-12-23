@@ -1,0 +1,253 @@
+// DocumentSelectionEdit.tsx. The question belongs to this mounted page. Only Add
+// copies a snapshot of its rendered text into the conversation's selection queue.
+import "comma_app_state"
+import "comma_ui"
+import "comma_tokens"
+import "signals"
+import "utf16"
+import "view"
+import "ui"
+
+struct PassageTarget {
+  m : comma_app_state::AppModel
+  thread : String
+  media : String
+  file : comma_app_state::ChatFile
+  mut version : Int
+  mut offsets : Map[String, Int]
+  asking : signals::Signal[Option[comma_app_state::DraftPassage]]
+}
+
+let passage_serial : signals::Ref[Int] = signals::ref_new(0)
+
+// The editor holds Markdown. Map the raw field boundaries through the same
+// scanner as the field's ink, so the quote never contains link destinations.
+fn passage_text(w : String, a : Int, z : Int) -> (String, Int, Int) {
+  let n = utf16::len(w)
+  let hidden = Array::make(n, false)
+  let _ = doc_inline_scan(w, 0L, hidden~)
+  let parts : Array[String] = []
+  let mut start = a
+  let mut end = z
+  let mut from = 0
+  for i in 0..<n {
+    if hidden[i] {
+      if from < i { parts.push(utf16::slice(w, from, i)) }
+      from = i + 1
+      if i < a { start -= 1 }
+      if i < z { end -= 1 }
+    }
+  }
+  if from < n { parts.push(utf16::slice(w, from, n)) }
+  (parts.join(""), start, end)
+}
+
+fn selected_passage(t : PassageTarget, e : DocEditing, p : DocFocus) -> Option[comma_app_state::DraftPassage] {
+  let (a, z) = picked_in(p)
+  if a >= z || p.at >= e.blocks.v.length() { return None }
+  let mut start = 0
+  let mut end = 0
+  let mut heading = ""
+  let mut len = 0
+  let parts : Array[String] = []
+  let append = fn(w : String, selected : Bool, inline : Bool) {
+    let (text, lo, hi) = if inline { passage_text(w, a, z) } else { (w, a, z) }
+    if selected {
+      start = len + lo
+      end = len + hi
+    }
+    parts.push(text)
+    len += utf16::len(text)
+  }
+  for i, b in e.blocks.v {
+    if b.cells.length() > 0 {
+      for row, cells in b.cells {
+        for col, w in cells { append(w, i == p.at && row * 1000 + col == p.cell, true) }
+      }
+    } else {
+      append(b.text, i == p.at, takes_inline(b.kind))
+      if i <= p.at && b.kind is comma_app_state::DocKind::DocHeading(_) { heading = parts[parts.length() - 1].trim(" \t\n\r").to_string() }
+    }
+  }
+  if start >= end || end > len || end - start > 4000 { return None }
+  let text = parts.join("")
+  let quote = utf16::slice(text, start, end)
+  if quote.trim(" \t\n\r").to_string() == "" { return None }
+  passage_serial.v = passage_serial.v + 1
+  Some(comma_app_state::DraftPassage::{
+    key: comma_app_state::passage_prefix + passage_serial.v.to_string(), file: t.file.name, media: t.media,
+    reference: t.m.passage_reference(t.thread, t.file), start, quote, heading,
+    before: utf16::slice(text, if start > 80 { start - 80 } else { 0 }, start),
+    after: utf16::slice(text, end, if end + 80 < len { end + 80 } else { len }),
+  })
+}
+
+fn page_field_sets(e : DocEditing, at : Int, cell : Int, w : String, mono : Bool) -> Array[ui::WordsSet] {
+  let sets = if mono { [] } else { doc_inline_sets(w, comma_ui::colors().markdown_text_link) }
+  match e.passage {
+    Some(target) => passage_marks(sets, target, e, at, cell, w, mono)
+    None => ()
+  }
+  sets
+}
+
+fn passage_marks(sets : Array[ui::WordsSet], t : PassageTarget, e : DocEditing, at : Int, cell : Int, w : String, mono : Bool) -> Unit {
+  let marks = t.m.passages_for(t.thread)
+  match t.asking.get() { Some(p) => marks.push(p); None => () }
+  if marks.length() == 0 { return }
+  // One prefix scan per revision, shared by every field that paints a mark.
+  let version = e.changed.get()
+  if t.version != version {
+    t.version = version
+    t.offsets = Map::new()
+    let mut pos = 0
+    for i, b in e.blocks.v {
+      if b.cells.length() > 0 {
+        for row, cells in b.cells {
+          for col, words in cells {
+            t.offsets.set(i.to_string() + ":" + (row * 1000 + col).to_string(), pos)
+            pos += utf16::len(passage_text(words, 0, 0).0)
+          }
+        }
+      } else {
+        t.offsets.set(i.to_string() + ":-1", pos)
+        pos += utf16::len(if takes_inline(b.kind) { passage_text(b.text, 0, 0).0 } else { b.text })
+      }
+    }
+  }
+  let offset = match t.offsets.get(at.to_string() + ":" + cell.to_string()) { Some(pos) => pos; None => return }
+  let n = utf16::len(w)
+  let mut nearby = false
+  for p in marks {
+    if p.media == t.media && p.start >= offset && p.start < offset + n { nearby = true; break }
+  }
+  if !nearby { return }
+  // Code and source fields show every character, including Markdown delimiters.
+  let hidden = if mono { [] } else { Array::make(n, false) }
+  let text = if mono { w } else {
+    let _ = doc_inline_scan(w, 0L, hidden~)
+    passage_text(w, 0, 0).0
+  }
+  for p in marks {
+    let a = p.start - offset
+    let z = a + utf16::len(p.quote)
+    if p.media != t.media || a < 0 || z > n { continue }
+    let mut lo = a
+    let mut hi = z
+    if !mono {
+      let mut count = 0
+      lo = -1
+      hi = -1
+      for j in 0..<n {
+        if !hidden[j] {
+          if count == a { lo = j }
+          count += 1
+          if count == z { hi = j + 1; break }
+        }
+      }
+    }
+    if lo >= 0 && hi > lo && utf16::slice(text, a, z) == p.quote {
+      sets.push(ui::WordsSet::{ from: lo, to: hi, weight: 0, style: ui::words_set_underline, color: 0L, ground: comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.14), leads: false, strike: false })
+    }
+  }
+}
+
+fn passage_window(page : view::View, layer : comma_ui::Layer, e : DocEditing, t : PassageTarget) -> () -> Unit {
+  let close = fn() { t.asking.set(None) }
+  let open = fn() {
+    match signals::untracked(fn() { e.focused.get() }) {
+      Some(p) if p.view.alive() && !p.field.composing() => t.asking.set(signals::untracked(fn() { selected_passage(t, e, p) }))
+      _ => ()
+    }
+  }
+  let _ = page.on_focused_key_first(fn(k : view::Key) -> Bool {
+    if is_quote_selection_key(k) { open(); return t.asking.get() is Some(_) }
+    false
+  })
+  layer.holder(page).show(fn() { t.asking.get() is Some(_) }, fn(slot : view::View) -> Unit {
+    let (p, q) = match signals::untracked(fn() { (e.focused.get(), t.asking.get()) }) {
+      (Some(p), Some(q)) => (p, q)
+      _ => return
+    }
+    let field = ui::Field::new()
+    let add = fn() {
+      if field.composing() || !slot.alive() || !p.view.alive() || t.asking.get() != Some(q) { return }
+      let m = t.m
+      // selectionsFit counts files only. A passage adds no file.
+      if staged_count(m.pasted_for(t.thread), m.attachments_for(t.thread)) > comma_app_state::ATTACHMENTS_MAX {
+        m.say("", said="chat_selections_full", tone=comma_app_state::NoticeTone::NoticeWarning, key="comma-document-full")
+        return
+      }
+      close()
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StagePassage(t.thread, q, field.text()))))
+    }
+    let card = slot.box(fn(c : view::View) -> Unit {
+      let _ = c.over(view::Live::Is(true)).beside(p.view.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_md, padding=comma_tokens::space_xl, piece=fn(_w, _h) { picked_piece(p) }, while_seen=true)
+      let pad = comma_tokens::space_lg
+      let _ = c.width(view::Live::By(fn() {
+        let available = layer.node().rect().2 - comma_tokens::space_xl * 2.0
+        let w = if available <= 384.0 { available } else { page.rect().2 }
+        Some(if w > 384.0 { 384.0 } else { w })
+      })) // --container-xs
+        .padding(view::Live::Is((pad, pad, pad, pad))).gap(view::Live::Is(comma_tokens::space_sm))
+        .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_edit")))))
+      comma_ui::face(c, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+      let _ = c.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = r.box(fn(bar : view::View) -> Unit {
+          let _ = bar.width(view::Live::Is(Some(comma_tokens::space_xxs))).fills_across(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
+        let _ = words_node(r, fn() { q.quote }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=2)
+      })
+      let _ = c.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_md))
+        let hint = msg("file_preview_document_edit_placeholder")
+        let holder = r.box(fn(h : view::View) -> Unit {
+          let _ = h.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
+        })
+        let f = ui::field(holder, field, label=hint, placeholder=hint, min_lines=1, max_lines=6, enter_sends=true,
+          submitted=fn(_s : String) { add() },
+          edited=fn(s : String) { if !field.composing() && utf16::len(s) > 4000 { field.set(comma_app_state::dynamic_ui_clip(s, 4000)) } },
+          size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line,
+          colors_by=fn() { let colors = comma_ui::colors(); (colors.text_primary, colors.text_quaternary, colors.fg_brand_primary) })
+        let _ = f.on_key_first(fn(k : view::Key) -> Bool {
+          if field.composing() || !field.focused() { return false }
+          if k.code == ui::key_escape { close(); return true }
+          if is_quote_selection_key(k) { add(); return true }
+          false
+        })
+        let _ = ui::after(f, 1.0, fn() { field.focus() })
+        let _ = comma_ui::button_node(r, fn() { msg("file_preview_document_edit_add") }, add, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, adornment=fn(k : view::View) {
+          let _ = words_node(k, fn() { "⌘L" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+        })
+      })
+    })
+    card.reacts(fn() { card.window_held() }, fn(down : Bool) {
+      if down {
+        let (x, y) = card.window_down_point()
+        let (l, top, w, h) = card.placed_window_now()
+        if x < l || x > l + w || y < top || y > top + h { close() }
+      }
+    }, at_start=false)
+    card.reacts(fn() { (picked_in(p), e.changed.get(), e.shape.get(), t.m.ui.workspace_id.get(), t.m.session_gate.get()) }, fn(_) { close() }, at_start=false)
+    card.reacts(fn() { card.focus_within() }, fn(on : Bool) { if !on && !card.window_held() { close() } }, at_start=false)
+  }, at_once=true)
+  open
+}
+
+// aiInputSelectionAttachment: w-60, size-16, line-clamp-3.
+fn passage_card(v : view::View, title : String) -> Unit {
+  let _ = v.box(fn(b : view::View) -> Unit {
+    let pad = comma_tokens::space_md
+    let _ = b.fill().row(view::Live::Is(true)).gap(view::Live::Is(pad)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((pad, pad, comma_tokens::space_3xl, pad))).radius(view::Live::Is(comma_tokens::radius_2xl))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_popup_primary })).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+    let _ = b.box(fn(pic : view::View) -> Unit {
+      let size = comma_ui::tw(16.0)
+      let _ = pic.width(view::Live::Is(Some(size))).height(view::Live::Is(Some(size))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().panel_bg_file })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = comma_ui::icon_node(pic, ic("ImageIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().ai_input_header_text_secondary })
+    })
+    let _ = words_node(b, fn() { title }, comma_ui::with_line(comma_tokens::type_mini, 18.0), fn() { comma_ui::colors().ai_input_panel_text_attachment_primary }, wrap=true, max_lines=3)
+  })
+}

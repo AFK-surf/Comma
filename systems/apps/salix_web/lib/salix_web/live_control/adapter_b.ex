@@ -69,14 +69,30 @@ defmodule SalixWeb.LiveControl.AdapterB do
          {:ok, m} <- SalixAgent.Models.get(@haiku),
          [allowed] <- filter.([Map.put(m, "served_by", "platform")]),
          true <- Enum.any?(allowed["choices"] || [%{}], &allowed?/1),
-         {:ok, %{"provider" => provider, "protocol" => "anthropic"} = llm}
-         when provider in ["anthropic", "cloudflare-ai-gateway"] <- resolve.(choice, s.tenant_id),
+         {:ok, llm} <- resolve.(choice, s.tenant_id),
+         true <- pixel_route?(llm),
          do: {:ok, llm},
          else: (_ -> :unavailable)
   end
 
   defp route(:normalized_1000, s, resolve),
     do: resolve.(VoiceCuaModel.resolve_choice(s, "router"), s.tenant_id)
+
+  defp pixel_route?(%{"provider" => provider, "protocol" => "anthropic"})
+       when provider in ["anthropic", "cloudflare-ai-gateway"],
+       do: true
+
+  defp pixel_route?(%{"provider" => provider} = llm)
+       when provider in ["anthropic", "cloudflare-ai-gateway"] do
+    AccountPool.platform_only_route?(llm) and
+      match?(
+        {:ok, [%{"provider" => p, "protocol" => "anthropic"} | _]}
+        when p in ["anthropic", "cloudflare-ai-gateway"],
+        AccountPool.platform_routes(@haiku)
+      )
+  end
+
+  defp pixel_route?(_), do: false
 
   @impl true
   def next_action(s, text, f, history) do

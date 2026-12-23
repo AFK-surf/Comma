@@ -1243,7 +1243,7 @@ defmodule SalixIM.Provider.Manuals do
             "source_message_id" =>
               "Optional admitted human source_message_id; required only when sending to a station:* conversation during a mixed activation that also carries a proactive_handoff.",
             "task_message_text" =>
-              "Optional Router parameter. Include the full text of a Worker message you reviewed in the current activation. Send it to the Task's original Comma chat. Set message_id to the Worker message ID and insert_at to the number of content blocks that come before it. Use content=[] and insert_at=0 for the text alone. Content can also include short text or inline Task references. Omit reply_to_message_id to use the parent message that the Worker answered.",
+              "Optional Router parameter. Include the full text of a Worker message you reviewed in the current activation. Send it to the Task's original Comma chat. Set message_id to the Worker message ID and insert_at to a content block index from 0 to length(content) (not a character offset). Use content=[] and insert_at=0 for the text alone. Content can also include short text or inline Task references. Omit reply_to_message_id to use the parent message that the Worker answered.",
             "content" => %{
               "type" => "array",
               "description" =>

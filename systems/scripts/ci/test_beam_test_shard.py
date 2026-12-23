@@ -144,6 +144,7 @@ class BeamTestShardTest(unittest.TestCase):
             self.assertEqual(plan.returncode, 0, plan.stderr)
             [job] = json.loads(plan.stdout)["include"]
             self.assertEqual("apps/comma_web/test" in job["shards"], "/lib/" in path)
+            self.assertEqual(job["auth_chain"], "/lib/" in path)
             self.check_batch(job["shards"])
 
     def test_bad_batch_publishes_no_lists(self):
@@ -171,18 +172,19 @@ class BeamTestShardTest(unittest.TestCase):
         (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
         result = self.run_planner("--plan", "--full")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # 700 recorded seconds fit one job: each group gets a shard per 95
-        # seconds, five for the longer group and three for the other, on the
-        # 8-CPU runner.
+        # 700 recorded seconds fit one job: billing_core and
+        # bridge_for_teams_core share the product group, so all 14 files take
+        # 8 shards (14 * 50 / 95 -> 8) on the 8-CPU runner.
         [job] = json.loads(result.stdout)["include"]
         self.assertEqual(job["partitions"], 8)
         self.check_batch(job["shards"])
         self.assertEqual(job["runner"], "blacksmith-8vcpu-ubuntu-2404")
         self.assertEqual(
             [shard.split(" ")[:2] for shard in job["shards"].split(";")],
-            [["1", "5"], ["2", "5"], ["3", "5"], ["4", "5"], ["5", "5"], ["1", "3"], ["2", "3"], ["3", "3"]],
+            [[str(i), "8"] for i in range(1, 9)],
         )
         self.assertIn("apps/billing_core/test", job["shards"].split(";")[0])
+        self.assertIn("apps/bridge_for_teams_core/test", job["shards"].split(";")[0])
 
     def write_app_tests(self, app, prefix, count, seconds, timings):
         tests = self.systems / f"apps/{app}/test"
@@ -252,69 +254,65 @@ class BeamTestShardTest(unittest.TestCase):
             self.assertEqual(job["runner"], f"blacksmith-{cpus}vcpu-ubuntu-2404")
 
         # With file overhead, the 80s shards weigh about 120s each.
-        # Pair their extra shard with the 100s shard on the same runner.
+        # Salix apps share one group, product apps the other: each job gets
+        # an even split of both groups' shards.
         self.write_app_tests("salix_web", "a", 3, 114.0, timings)
         self.write_app_tests("salix_store", "b", 3, 108.0, timings)
         self.write_app_tests("salix_calendar", "c", 3, 100.0, timings)
         planned = self.planned_jobs(timings)
         self.assertEqual([sum(groups.values()) for _, groups, _ in planned], [6, 6])
         self.assert_groups_spread(planned)
-        for _, groups, _ in planned:
-            self.assertEqual(groups["apps/billing_core/test"], groups["apps/salix_calendar/test"])
 
     def test_jobs_share_long_and_short_shards(self):
         # Four 200-second files give four 200-second shards; ninety 10-second
-        # files give ten 90-second shards. Consecutive chunks of seven
-        # would give the first job 1070 seconds and the second 630.
+        # files give ten 90-second shards across product and salix. Consecutive
+        # chunks of seven would give the first job 1070 seconds and the second 630.
         timings = {}
         self.write_app_tests("billing_core", "long", 4, 200.0, timings)
-        self.write_app_tests("bridge_for_teams_core", "short", 90, 10.0, timings)
+        self.write_app_tests("salix_web", "short", 90, 10.0, timings)
         planned = self.planned_jobs(timings)
         self.assertEqual(len(planned), 2)
         self.assertLessEqual(abs(planned[0][0] - planned[1][0]), 100, planned)
         self.assert_groups_spread(planned)
 
     def test_jobs_share_each_groups_shards(self):
-        # One 500-second shard, nine 100-second shards and four 100-second
-        # shards. Placing by recorded time alone would give the second job most
-        # of the nine middle shards to match the first job's long one.
+        # One 500-second file and thirteen 100-second files across both groups
+        # split evenly across two jobs.
         timings = {}
         self.write_app_tests("billing_core", "long", 1, 500.0, timings)
-        self.write_app_tests("bridge_for_teams_core", "middle", 9, 100.0, timings)
-        self.write_app_tests("salix_web", "short", 4, 100.0, timings)
+        self.write_app_tests("salix_web", "middle", 9, 100.0, timings)
+        self.write_app_tests("salix_store", "short", 4, 100.0, timings)
         planned = self.planned_jobs(timings)
         self.assertEqual(len(planned), 2)
         self.assert_groups_spread(planned)
 
     def test_full_jobs_share_each_groups_shards(self):
-        # Twenty shards fill two jobs. Placing each shard by its group's
-        # count, then recorded time, leaves the 104-second group six to four.
+        # Twenty shards fill two jobs: both groups spread evenly across jobs.
         timings = {}
         self.write_app_tests("billing_core", "long", 1, 500.0, timings)
         self.write_app_tests("bridge_for_teams_core", "a", 3, 110.0, timings)
-        self.write_app_tests("salix_web", "b", 3, 109.0, timings)
-        self.write_app_tests("salix_store", "c", 3, 108.0, timings)
-        self.write_app_tests("salix_calendar", "d", 10, 104.0, timings)
+        self.write_app_tests("salix_web", "b", 6, 109.0, timings)
+        self.write_app_tests("salix_store", "c", 10, 104.0, timings)
         planned = self.planned_jobs(timings)
         self.assertEqual([sum(groups.values()) for _, groups, _ in planned], [10, 10])
         self.assert_groups_spread(planned)
 
     def test_groups_first_shards_spread_across_jobs(self):
-        # Three groups of four equal shards: a group's first shard holds its
-        # longest file, and one job must not run all three.
+        # Two groups of six equal shards (twelve total, two jobs): each
+        # group's first shard holds its longest file, and one job must not run
+        # both.
         timings = {}
-        self.write_app_tests("bridge_for_teams_core", "a", 4, 100.0, timings)
-        self.write_app_tests("salix_web", "b", 4, 100.0, timings)
-        self.write_app_tests("salix_store", "c", 4, 100.0, timings)
+        self.write_app_tests("bridge_for_teams_core", "a", 6, 100.0, timings)
+        self.write_app_tests("salix_web", "b", 6, 100.0, timings)
         planned = self.planned_jobs(timings)
         self.assertEqual(len(planned), 2)
         self.assert_groups_spread(planned)
         firsts = [firsts for _, _, firsts in planned]
-        self.assertEqual(sum(firsts), 3)
+        self.assertEqual(sum(firsts), 2)
         self.assertLessEqual(max(firsts) - min(firsts), 1, firsts)
 
     def test_suite_sized_load_fills_two_8_cpu_jobs(self):
-        # About 1345 recorded seconds in five groups, like the whole suite,
+        # About 1345 recorded seconds in two groups, like the whole suite,
         # fill two 8-CPU runners with eight processes each: not seven each,
         # and not a third job.
         timings = {}
@@ -332,7 +330,7 @@ class BeamTestShardTest(unittest.TestCase):
         self.assertEqual([job["runner"] for job in jobs], ["blacksmith-8vcpu-ubuntu-2404"] * 2)
 
     def test_seventeen_possible_shards_fit_sixteen_cpus(self):
-        # 1380 seconds across five groups permit 4 + 4 + 2 + 5 + 2 shards.
+        # 1380 seconds across two groups permit 9 + 7 shards (total 16).
         timings = {}
         for app, count in [("salix_store", 49), ("salix_im", 52), ("salix_web", 28),
                            ("comma_web", 75), ("bridge_for_teams_core", 26)]:
@@ -384,6 +382,119 @@ class BeamTestShardTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 [job] = json.loads(result.stdout)["include"]
                 self.assertEqual(job["shards"], "1 1 apps/comma_web/test")
+                self.assertTrue(job["auth_chain"])
+
+    def test_partial_plan_promotes_to_full_at_ratio_threshold(self):
+        timings = {}
+        self.write_app_tests("salix_web", "w", 3, 25.0, timings)
+        self.write_app_tests("billing_core", "b", 1, 25.0, timings)
+        (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
+        changed = self.root / "changed-files"
+
+        # 75s / 100s = 75% (1 job) promotes to full.
+        changed.write_text("systems/apps/salix_web/test/w0_test.exs\n")
+        promoted = self.run_planner("--plan", str(changed))
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        self.assertIn("promoting to full plan", promoted.stderr)
+        [job] = json.loads(promoted.stdout)["include"]
+        self.assertIn("apps/salix_web/test", job["shards"])
+        self.assertIn("apps/billing_core/test", job["shards"])
+
+        # 25s / 100s = 25% (1 job) stays partial.
+        changed.write_text("systems/apps/billing_core/test/b0_test.exs\n")
+        partial = self.run_planner("--plan", str(changed))
+        self.assertEqual(partial.returncode, 0, partial.stderr)
+        self.assertNotIn("promoting to full plan", partial.stderr)
+        [job] = json.loads(partial.stdout)["include"]
+        self.assertEqual(job["shards"], "1 1 apps/billing_core/test")
+
+    def test_partial_plan_promotes_to_full_when_requiring_two_jobs(self):
+        timings = {}
+        self.write_app_tests("salix_web", "w", 10, 100.0, timings)
+        self.write_app_tests("billing_core", "b", 5, 100.0, timings)
+        (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
+        changed = self.root / "changed-files"
+
+        # 1000s / 1500s = 66.7% (< 75%), but ceil(1000 / 950) = 2 jobs -> promotes to full.
+        changed.write_text("systems/apps/salix_web/test/w0_test.exs\n")
+        promoted = self.run_planner("--plan", str(changed))
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        self.assertIn("promoting to full plan", promoted.stderr)
+        jobs = json.loads(promoted.stdout)["include"]
+        self.assertEqual(len(jobs), 2)
+        all_shards = ";".join(job["shards"] for job in jobs)
+        self.assertIn("apps/salix_web/test", all_shards)
+        self.assertIn("apps/billing_core/test", all_shards)
+
+        # 500s / 1500s = 33.3% (1 job) stays partial.
+        changed.write_text("systems/apps/billing_core/test/b0_test.exs\n")
+        partial = self.run_planner("--plan", str(changed))
+        self.assertEqual(partial.returncode, 0, partial.stderr)
+        self.assertNotIn("promoting to full plan", partial.stderr)
+        [job] = json.loads(partial.stdout)["include"]
+        self.assertNotIn("apps/salix_web/test", job["shards"])
+        self.assertIn("apps/billing_core/test", job["shards"])
+
+    def test_single_8vcpu_job_fills_eight_shards(self):
+        timings = {}
+        self.write_app_tests("billing_core", "b", 12, 45.0, timings)
+        (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
+        result = self.run_planner("--plan", "--full")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [job] = json.loads(result.stdout)["include"]
+        self.assertEqual(job["runner"], "blacksmith-8vcpu-ubuntu-2404")
+        self.assertEqual(job["partitions"], 8)
+        self.check_batch(job["shards"])
+
+        # A 5-shard job stays on blacksmith-4vcpu-ubuntu-2404 (not promoted to 8).
+        small = {}
+        self.write_app_tests("salix_web", "s", 9, 50.0, small)
+        small_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(small_dir.cleanup)
+        small_sys = Path(small_dir.name) / "systems"
+        (small_sys / "scripts/ci").mkdir(parents=True)
+        shutil.copyfile(PLANNER, small_sys / "scripts/ci/beam_test_shard.exs")
+        (small_sys / "scripts/ci/beam_test_timings.json").write_text(json.dumps(small))
+        (small_sys / "apps/salix_web/test").mkdir(parents=True)
+        for i in range(9):
+            (small_sys / f"apps/salix_web/test/s{i}_test.exs").write_text("use ExUnit.Case\n")
+        req = {"cwd": str(small_sys.resolve()), "args": ["--plan", "--full"]}
+        print(json.dumps(req), file=self.worker.stdin, flush=True)
+        status, stdout, stderr = json.loads(self.worker.stdout.readline())
+        self.assertEqual(status, 0, stderr)
+        [small_job] = json.loads(stdout)["include"]
+        self.assertEqual(small_job["runner"], "blacksmith-4vcpu-ubuntu-2404")
+        self.assertEqual(small_job["partitions"], 5)
+
+    def test_complement_plan_valid_and_fail_closed(self):
+        timings = {}
+        self.write_app_tests("billing_core", "b", 10, 40.0, timings)
+        self.write_app_tests("salix_web", "s", 10, 40.0, timings)
+        (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
+        skipped = self.root / "skipped.json"
+
+        # Strict subset runs only remaining app without promoting back to full.
+        skipped.write_text(json.dumps(["billing_core"]))
+        res = self.run_planner("--plan", "--complement", str(skipped))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("promoting to full plan", res.stderr)
+        [job] = json.loads(res.stdout)["include"]
+        self.assertIn("apps/salix_web/test", job["shards"])
+        self.assertNotIn("apps/billing_core/test", job["shards"])
+        self.check_batch(job["shards"])
+
+        # Empty, duplicate, unknown, full-coverage, and non-list inputs fail closed.
+        for bad in [
+            [],
+            ["billing_core", "billing_core"],
+            ["missing_app"],
+            ["billing_core", "salix_web"],
+            {"billing_core": True},
+        ]:
+            with self.subTest(bad=bad):
+                skipped.write_text(json.dumps(bad))
+                fail = self.run_planner("--plan", "--complement", str(skipped))
+                self.assertNotEqual(fail.returncode, 0)
 
     def test_unrelated_change_runs_no_job(self):
         self.write_test("native", "defmodule NativeTest do\n use ExUnit.Case\nend")

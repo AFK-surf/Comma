@@ -17,6 +17,8 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
   @rank_budget [max_rows_to_read: 2_097_152, max_bytes_to_read: 512 * 1024 * 1024]
   @probe_budget [max_rows_to_read: 4_194_304, max_bytes_to_read: 256 * 1024 * 1024]
   @zero_id "00000000-0000-0000-0000-000000000000"
+  @component_metadata "tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id, message_ts_us, component, build_id, message_identity, payload_identity"
+  @document_key "connect_id, workspace_id, channel_id, message_ts_us, change_epoch, message_identity, payload_identity"
 
   @doc "Existing complete component metadata; required before capturing a source."
   def indexed_components(scope, timestamp) do
@@ -164,53 +166,40 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     end
   end
 
-  @doc "Rank a finite window of distinct messages; one long attachment cannot fill it."
-  def candidates(scope, connects, query, vector, filters, count) when count in 1..200 do
+  @doc false
+  def candidates_sql(mode, kind \\ "") do
     rows =
-      if filters.mode == :semantic do
-        """
-        SELECT tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id,
-          message_ts_us, component, toString(build_id) AS build_id, message_identity, payload_identity,
-          indexOf(distances, arrayMin(distances)) AS unit, arrayMin(distances) AS distance,
-          toUInt64(0) AS match_offset, toUInt64(0) AS match_length
-        FROM (
-          SELECT *, arrayMap((v, k) ->
-            if(length(v)=256 AND ({kind:String}='' OR k={kind:String}),
-              cosineDistance(v, {vector:Array(Float32)}), toFloat64('inf')),
-            embeddings, kinds) AS distances
-          FROM (#{current_components()})
-        ) WHERE notEmpty(distances) AND isFinite(distance)
-        """
-      else
-        """
-        SELECT tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id,
-          message_ts_us, 'lexical' AS component, toString(build_id) AS build_id,
-          message_identity, payload_identity, toUInt64(1) AS unit,
-          toFloat64(positionCaseInsensitiveUTF8(search_text, {query:String})) AS distance,
-          toUInt64(positionCaseInsensitiveUTF8(search_text, {query:String})) AS match_offset,
-          toUInt64(lengthUTF8({query:String})) AS match_length
-        FROM #{@documents} FINAL #{scope_filter()}
-        WHERE NOT deleted AND positionCaseInsensitiveUTF8(search_text, {query:String}) > 0
-          AND ({kind:String}='' OR {kind:String}='message_text')
-          AND ({sender:String}='' OR actor_id={sender:String})
-        UNION ALL
-        SELECT tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id,
-          message_ts_us, component, toString(build_id) AS build_id, message_identity, payload_identity,
-          unit, toFloat64(positionCaseInsensitiveUTF8(chunk, {query:String})) AS distance,
-          toUInt64(positionCaseInsensitiveUTF8(chunk, {query:String})) AS match_offset,
-          toUInt64(lengthUTF8({query:String})) AS match_length
-        FROM (#{current_components()})
-        ARRAY JOIN chunks AS chunk, kinds AS kind, arrayEnumerate(chunks) AS unit
-        WHERE file_id != '' AND positionCaseInsensitiveUTF8(chunk, {query:String}) > 0
-          AND ({kind:String}='' OR kind={kind:String})
-        """
+      case {mode, kind} do
+        {:semantic, _} ->
+          """
+          SELECT tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id,
+            message_ts_us, component, toString(build_id) AS build_id, message_identity, payload_identity,
+            indexOf(distances, arrayMin(distances)) AS unit, arrayMin(distances) AS distance,
+            toUInt64(0) AS match_offset, toUInt64(0) AS match_length
+          FROM (
+            SELECT #{@component_metadata}, arrayMap((v, k) ->
+              if(length(v)=256 AND ({kind:String}='' OR k={kind:String}),
+                cosineDistance(v, {vector:Array(Float32)}), toFloat64('inf')),
+              embeddings, kinds) AS distances
+            FROM (#{current_components(:semantic)})
+          ) WHERE notEmpty(distances) AND isFinite(distance)
+          """
+
+        {:keyword, "message_text"} ->
+          keyword_document_rows()
+
+        {:keyword, ""} ->
+          keyword_document_rows() <> "\nUNION ALL\n" <> keyword_attachment_rows()
+
+        {:keyword, _} ->
+          keyword_attachment_rows()
       end
 
     # Group in primary-key order within each connect before the final merge.
     # A source outside every connect's best N already has N distinct sources
     # ahead of it in one connect, so it cannot enter the global best N. At
     # most 64*N rows reach the last aggregation, without a per-connect RPC.
-    sql = """
+    """
     SELECT tenant_id, group_id, workspace_id, channel_id, message_ts_us,
       hit.1 AS connect_id, hit.2 AS connect_generation, hit.3 AS component,
       hit.4 AS build_id, hit.5 AS message_identity, hit.6 AS payload_identity,
@@ -235,6 +224,11 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     LIMIT {count:UInt32} SETTINGS max_block_size=2048, optimize_aggregation_in_order=1
     FORMAT JSONEachRow
     """
+  end
+
+  @doc "Rank a finite window of distinct messages; one long attachment cannot fill it."
+  def candidates(scope, connects, query, vector, filters, count) when count in 1..200 do
+    sql = candidates_sql(filters.mode, filters.kind)
 
     params = [
       {"param_tenant_id", scope.tenant_id},
@@ -265,7 +259,55 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     """
   end
 
-  defp current_components do
+  defp keyword_document_rows do
+    """
+    SELECT tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id,
+      message_ts_us, 'lexical' AS component, toString(build_id) AS build_id,
+      message_identity, payload_identity, toUInt64(1) AS unit,
+      toFloat64(pos) AS distance, toUInt64(pos) AS match_offset,
+      toUInt64(lengthUTF8({query:String})) AS match_length
+    FROM (
+      SELECT tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id,
+        message_ts_us, build_id, message_identity, payload_identity,
+        positionCaseInsensitiveUTF8(search_text, {query:String}) AS pos
+      FROM #{@documents} FINAL #{scope_filter()}
+      WHERE NOT deleted AND ({sender:String}='' OR actor_id={sender:String}) AND pos > 0
+    )
+    """
+  end
+
+  defp keyword_attachment_rows do
+    """
+    SELECT tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id,
+      message_ts_us, component, toString(build_id) AS build_id, message_identity, payload_identity,
+      unit, toFloat64(pos) AS distance, toUInt64(pos) AS match_offset,
+      toUInt64(lengthUTF8({query:String})) AS match_length
+    FROM (
+      SELECT #{@component_metadata}, unit, positionCaseInsensitiveUTF8(chunk, {query:String}) AS pos
+      FROM (
+        SELECT #{@component_metadata}, chunks, kinds
+        FROM #{@table} FINAL #{scope_filter()}  AND file_id != ''
+        WHERE #{current_document_filter()}
+          AND ({kind:String}='' OR has(kinds, {kind:String}))
+          AND arrayExists(c -> positionCaseInsensitiveUTF8(c, {query:String}) > 0, chunks)
+      )
+      ARRAY JOIN chunks AS chunk, kinds AS kind, arrayEnumerate(chunks) AS unit
+      WHERE ({kind:String}='' OR kind={kind:String})
+    ) WHERE pos > 0
+    """
+  end
+
+  defp current_document_filter do
+    """
+    sipHash128(#{@document_key}) IN (
+      SELECT sipHash128(#{@document_key})
+      FROM #{@documents} FINAL #{scope_filter()}
+      WHERE NOT deleted AND ({sender:String}='' OR actor_id={sender:String})
+    )
+    """
+  end
+
+  defp current_components(:semantic) do
     # The lexical row is also the index's current message state. Joining its
     # narrow metadata suppresses removed slices and deletion tombstones before
     # ranking, without querying canonical content or inventing a second source
@@ -276,15 +318,9 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     # checks still decide what may be returned. MessageSearchComponentRow models
     # this immutable-packet/late-read boundary; this does not add a publisher.
     """
-    SELECT * FROM #{@table} #{scope_filter()}
+    SELECT #{@component_metadata}, embeddings, kinds FROM #{@table} #{scope_filter()}
     WHERE build_id IN (SELECT build_id FROM #{@table} FINAL #{scope_filter()})
-    AND (connect_id, workspace_id, channel_id, message_ts_us,
-      change_epoch, message_identity, payload_identity) IN (
-      SELECT connect_id, workspace_id, channel_id, message_ts_us,
-        change_epoch, message_identity, payload_identity
-      FROM #{@documents} FINAL #{scope_filter()}
-      WHERE NOT deleted AND ({sender:String}='' OR actor_id={sender:String})
-    )
+    AND #{current_document_filter()}
     """
   end
 

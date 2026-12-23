@@ -1107,6 +1107,13 @@ fn Bridge::thread_switched(self : Bridge, conv : String) -> Unit {
     self.follow.loading_seen = loading
     self.model_do(comma_app_state::AppAction::ChatLoading(loading))
   }
+  if self.wire.preview_history_seen.is_some() || self.ports.core.session_history_preview().is_some() {
+    self.wire.preview_history_seen = None
+    (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::ClearSessionHistoryPreview))
+  }
+  if signals::untracked(fn() { self.model.more.session_history_preview.get() }).is_some() {
+    self.fed(comma_app_state::MoreFeed::SessionHistoryPreview(None))
+  }
 }
 
 // The follow-ups' effects of the model.

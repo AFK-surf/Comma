@@ -1093,6 +1093,9 @@ defmodule CommaWeb.PluginConnections do
             nil
           )
 
+        :missing ->
+          stale_install_result(user, session, workspace["id"], plugin_id)
+
         _ ->
           with {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id) do
             {:ok, install_result(plugin, %{"state" => state})}
@@ -1402,6 +1405,9 @@ defmodule CommaWeb.PluginConnections do
             )
           end
 
+        opts["verify_only"] == true ->
+          verify_install_attempt(user, session, workspace, plugin_id, opts["authorization_state"])
+
         plugin_id == "stillfail" ->
           with_stillfail_install_compensation(workspace, plugin_id, fn ->
             PluginInstallAttempts.with_lock_rollback(workspace_id, plugin_id, fn attempt ->
@@ -1449,16 +1455,6 @@ defmodule CommaWeb.PluginConnections do
 
         status["connection"] == nil ->
           continue_install(user, session, workspace_id, plugin_id, status)
-
-        opts["verify_only"] == true ->
-          verify_install_attempt(
-            user,
-            session,
-            workspace_id,
-            plugin_id,
-            opts["authorization_state"],
-            attempt
-          )
 
         true ->
           begin_fresh_install(user, session, workspace_id, plugin_id, status, attempt)
@@ -2165,70 +2161,96 @@ defmodule CommaWeb.PluginConnections do
   defp registration_secret,
     do: Keyword.fetch!(SystemsRuntime.get_env(:comma_core, :auth, []), :secret)
 
-  defp verify_install_attempt(
-         user,
-         session,
-         workspace_id,
-         plugin_id,
-         authorization_state,
-         attempt
-       ) do
-    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
-         {:ok, definition} <-
-           SalixPlugins.get_definition(
-             workspace["salix_tenant_id"],
-             workspace["default_group_id"],
-             plugin_id
-           ) do
-      if is_nil(attempt.operation_kind) and
-           PluginInstallAttempts.active?(attempt, authorization_state) do
-        case authorization_status(workspace, definition, attempt.provider_state) do
-          {:completed, account} ->
-            # The opaque install attempt selects this exact account. The
-            # provider's group identifier is not a Google or Slack user ID.
-            with {:ok, :ok} <-
-                   record_member_consent(user, session, workspace_id, account) do
-              retire_superseded_composio_accounts(workspace, definition, attempt.provider_state)
+  # A pending check only reads. Provider I/O may outlive a cancellation or a
+  # second install, so fence every terminal result before applying it.
+  defp verify_install_attempt(user, session, workspace, plugin_id, state) do
+    workspace_id = workspace["id"]
 
-              with {:ok, refreshed_status} <- get(user, session, workspace_id, plugin_id) do
-                continue_install(
-                  user,
-                  session,
-                  workspace_id,
-                  plugin_id,
-                  refreshed_status,
-                  attempt
-                )
+    snapshot =
+      Repo.get_by(Comma.Data.PluginInstallAttempt,
+        workspace_id: workspace_id,
+        plugin_id: plugin_id
+      )
+
+    if current_install?(snapshot, state) do
+      with {:ok, definition} <- plugin_definition(workspace, plugin_id) do
+        case authorization_status(workspace, definition, snapshot.provider_state) do
+          :pending ->
+            pending_install_result(user, session, workspace_id, plugin_id, snapshot)
+
+          {:error, _} ->
+            pending_install_result(user, session, workspace_id, plugin_id, snapshot)
+
+          result ->
+            PluginInstallAttempts.with_lock(workspace_id, plugin_id, fn attempt ->
+              if attempt.generation == snapshot.generation and current_install?(attempt, state) do
+                with :ok <- lock_current_owner(user, session, workspace_id, workspace) do
+                  finish_install_attempt(
+                    user,
+                    session,
+                    workspace,
+                    plugin_id,
+                    definition,
+                    attempt,
+                    result
+                  )
+                end
+              else
+                stale_install_result(user, session, workspace_id, plugin_id)
               end
-            end
+            end)
+        end
+      end
+    else
+      stale_install_result(user, session, workspace_id, plugin_id)
+    end
+  end
 
-          :completed ->
-            # The consent that just completed is the app's one connection.
-            retire_superseded_composio_accounts(workspace, definition, attempt.provider_state)
+  defp current_install?(%{operation_kind: nil} = attempt, state),
+    do: PluginInstallAttempts.active?(attempt, state)
 
-            with {:ok, refreshed_status} <- get(user, session, workspace_id, plugin_id) do
-              continue_install(user, session, workspace_id, plugin_id, refreshed_status, attempt)
-            end
+  defp current_install?(_, _), do: false
 
-          :missing ->
-            cancel_install(
+  defp finish_install_attempt(user, session, workspace, plugin_id, definition, attempt, result) do
+    workspace_id = workspace["id"]
+
+    case result do
+      {:completed, account} ->
+        # The opaque install attempt selects this exact account. The
+        # provider's group identifier is not a Google or Slack user ID.
+        with {:ok, :ok} <-
+               record_member_consent(user, session, workspace_id, account) do
+          retire_superseded_composio_accounts(workspace, definition, attempt.provider_state)
+
+          with {:ok, refreshed_status} <- get(user, session, workspace_id, plugin_id) do
+            continue_install(
               user,
               session,
               workspace_id,
               plugin_id,
-              attempt.provider_state,
+              refreshed_status,
               attempt
             )
-
-          :pending ->
-            pending_install_result(user, session, workspace_id, plugin_id, attempt)
-
-          {:error, _} ->
-            pending_install_result(user, session, workspace_id, plugin_id, attempt)
+          end
         end
-      else
-        stale_install_result(user, session, workspace_id, plugin_id)
-      end
+
+      :completed ->
+        # The consent that just completed is the app's one connection.
+        retire_superseded_composio_accounts(workspace, definition, attempt.provider_state)
+
+        with {:ok, refreshed_status} <- get(user, session, workspace_id, plugin_id) do
+          continue_install(user, session, workspace_id, plugin_id, refreshed_status, attempt)
+        end
+
+      :missing ->
+        cancel_install(
+          user,
+          session,
+          workspace_id,
+          plugin_id,
+          attempt.provider_state,
+          attempt
+        )
     end
   end
 

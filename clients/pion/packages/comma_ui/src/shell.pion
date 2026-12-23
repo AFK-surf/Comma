@@ -500,7 +500,10 @@ pub fn ai_input_node(
     let _ = shell
     .max_width(view::Live::Is(Some(744.0)))
     .gap(view::Live::Is(comma_tokens::space_xs))
-    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_md)))
+    .padding(view::Live::By(fn() {
+      let bw = default_border_width(shell)
+      (comma_tokens::space_lg + bw, comma_tokens::space_lg + bw, comma_tokens::space_lg + bw, comma_tokens::space_md + bw)
+    }))
     .alpha(view::Live::By(fn() { if disabled() { 0.6 } else { 1.0 } }))
     face(shell, fn() { comma_tokens::radius_4xl }, fn() { colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
   })
@@ -738,32 +741,48 @@ fn markdown_table_node(parent : view::View, head : Array[markdown::TableCell], r
     return
   }
   let _ = parent.box(fn(tbl : view::View) -> Unit {
-    let _ = tbl.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let _ = tbl
+    .clips(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .padding(view::Live::By(fn() {
+      let bw = default_border_width(tbl)
+      (bw, bw, bw, bw)
+    }))
     face(tbl, fn() { comma_tokens::radius_xl }, fn() { colors().markdown_bg_tool })
-    let head_bot = if rows.length() == 0 { comma_tokens::radius_xl } else { 0.0 }
     let _ = tbl.box(fn(tr : view::View) -> Unit {
       let _ = tr
       .row(view::Live::Is(true))
       .ground(view::Live::By(fn() { colors().markdown_bg_table }))
-      .corners(view::Live::Is(Some((comma_tokens::radius_xl, comma_tokens::radius_xl, head_bot, head_bot))))
-      for cell in head {
+      .corners(view::Live::By(fn() {
+        let r = comma_tokens::radius_xl - default_border_width(tr)
+        let head_bot = if rows.length() == 0 { r } else { 0.0 }
+        Some((r, r, head_bot, head_bot))
+      }))
+      let mut hi = 0
+      while hi < cols {
+        let pad_l = if hi == 0 { comma_tokens::space_xl } else { comma_tokens::space_lg }
+        let pad_r = if hi == cols - 1 { comma_tokens::space_xl } else { comma_tokens::space_lg }
+        let cell = head[hi]
         let _ = tr.box(fn(td : view::View) -> Unit {
-          let _ = td.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+          let _ = td.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((pad_l, comma_tokens::space_md, pad_r, comma_tokens::space_md)))
           runs_node(td, cell.inlines, comma_tokens::type_small, comma_tokens::weight_semibold)
         })
+        hi += 1
       }
     })
     for row in rows {
       let _ = tbl.box(fn(rule : view::View) -> Unit {
-        let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { colors().markdown_border_table }))
+        let _ = rule.height(view::Live::By(fn() { Some(default_border_width(rule)) })).ground(view::Live::By(fn() { colors().markdown_border_table }))
       })
       let _ = tbl.box(fn(tr : view::View) -> Unit {
         let _ = tr.row(view::Live::Is(true))
         let mut ci = 0
         while ci < cols {
+          let pad_l = if ci == 0 { comma_tokens::space_xl } else { comma_tokens::space_lg }
+          let pad_r = if ci == cols - 1 { comma_tokens::space_xl } else { comma_tokens::space_lg }
           let inlines = if ci < row.length() { row[ci].inlines } else { [] }
           let _ = tr.box(fn(td : view::View) -> Unit {
-            let _ = td.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+            let _ = td.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((pad_l, comma_tokens::space_lg, pad_r, comma_tokens::space_lg)))
             runs_node(td, inlines, comma_tokens::type_small, comma_tokens::weight_regular)
           })
           ci += 1
@@ -772,7 +791,7 @@ fn markdown_table_node(parent : view::View, head : Array[markdown::TableCell], r
     }
     let _ = tbl.box(fn(o : view::View) -> Unit {
       let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
-      face(o, fn() { comma_tokens::radius_xl }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, colors().markdown_border_table) })
+      face(o, fn() { comma_tokens::radius_xl }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, colors().markdown_border_table) })
     })
   })
 }

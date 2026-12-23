@@ -3,6 +3,8 @@ import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import type { ChatRuntimeSnapshot } from "@comma/chat-contract";
 import type { ChatViewValue } from "../../src/contract.ts";
+import type { ChatPickAnswer } from "../../src/host.ts";
+import { FakeDesktop } from "../../src/testing/fake-desktop.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -62,8 +64,10 @@ function echoSends(host: FakeHost) {
 function setup({
   openDbMs = 0,
   uploadsLocalFiles = false,
-}: { openDbMs?: number; uploadsLocalFiles?: boolean } = {}) {
+  desktop,
+}: { openDbMs?: number; uploadsLocalFiles?: boolean; desktop?: FakeDesktop } = {}) {
   const host = new FakeHost();
+  if (desktop) host.desktop = desktop;
   host.uploadsLocalFiles = uploadsLocalFiles;
   // The host draws a preview: here the bytes it was given, marked.
   host.renderImagePreview = ({ bytes }) =>
@@ -518,6 +522,234 @@ describe("a window's view of a conversation", () => {
       draft: "See attached",
       draftAttachments: [{ name: "notes.txt", status: "failed" }],
     });
+    client.close();
+  });
+
+  it("refuses a send on a not-found conversation, keeping the draft and attachments", async () => {
+    const { host, client, time, watch } = setup();
+    echoSends(host);
+    host.api.on("GET", base, json(404, { error: "not_found" }));
+    host.api.on("POST", files, {
+      name: "notes.txt",
+      path: "/uploads/notes.txt",
+      size: 3,
+    });
+    const shown = watch<ChatViewValue>(view);
+    await time.pass(100);
+    expect(shown.value()?.state?.errorKind).toBe("not-found");
+
+    await client.call("chatView.setDraft", { ...named, draft: "Keep this draft" });
+    await client.call("chatView.attach", {
+      ...named,
+      files: [{ name: "notes.txt", size: 3, bytes: new Uint8Array([1, 2, 3]) }],
+    });
+    await time.pass(100);
+
+    const refused = client
+      .call("chatView.send", { ...named, text: "Keep this draft" })
+      .catch((error: unknown) => error);
+    await time.pass(100);
+
+    expect(await refused).toMatchObject({ code: "chat_refused" });
+    expect(host.api.seen("POST", `${base}/messages`)).toEqual([]);
+    expect(shown.value()?.state).toMatchObject({
+      draft: "Keep this draft",
+      draftAttachments: [{ name: "notes.txt", status: "uploaded" }],
+      messages: [],
+    });
+    client.close();
+  });
+
+  it("refuses a send on a forbidden conversation, keeping the draft", async () => {
+    const { host, client, time, watch } = setup();
+    echoSends(host);
+    host.api.on("GET", base, json(403, { error: "forbidden" }));
+    const shown = watch<ChatViewValue>(view);
+    await time.pass(100);
+    expect(shown.value()?.state?.errorKind).toBe("forbidden");
+
+    await client.call("chatView.setDraft", { ...named, draft: "Private draft" });
+    const refused = client
+      .call("chatView.send", { ...named, text: "Private draft" })
+      .catch((error: unknown) => error);
+    await time.pass(100);
+
+    expect(await refused).toMatchObject({ code: "chat_refused" });
+    expect(host.api.seen("POST", `${base}/messages`)).toEqual([]);
+    expect(shown.value()?.state).toMatchObject({
+      draft: "Private draft",
+      messages: [],
+    });
+    client.close();
+  });
+
+  it("still allows sending when initial read failed with a 500 server error", async () => {
+    const { host, client, time, watch } = setup();
+    echoSends(host);
+    host.api.on("GET", base, json(500, { error: "server_error" }));
+    const shown = watch<ChatViewValue>(view);
+    await time.pass(100);
+    expect(shown.value()?.state?.errorKind).toBe("network");
+
+    await client.call("chatView.setDraft", { ...named, draft: "Still sends" });
+    await client.call("chatView.send", { ...named, text: "Still sends" });
+    await time.pass(100);
+
+    expect(bodies(host)).toEqual(["Still sends"]);
+    client.close();
+  });
+
+  it("refuses chatView.retry after a conversation becomes not-found, keeping the failed row", async () => {
+    const { host, client, time, watch } = setup();
+    host.api.on("GET", base, json(500, { error: "server_error" }));
+    host.api.on("POST", `${base}/messages`, json(500, { error: "server_error" }));
+    const shown = watch<ChatViewValue>(view);
+    await time.pass(100);
+    expect(shown.value()?.state?.errorKind).toBe("network");
+
+    await client
+      .call("chatView.send", { ...named, text: "Queued before 404" })
+      .catch(() => undefined);
+    await time.pass(100);
+    const failed = shown.value()?.state?.messages.at(-1);
+    expect(failed).toMatchObject({ delivery: "failed", text: "Queued before 404" });
+    expect(host.api.seen("POST", `${base}/messages`)).toHaveLength(1);
+
+    host.api.on("GET", base, json(404, { error: "not_found" }));
+    await client.call("chatView.refresh", named);
+    await time.pass(100);
+    expect(shown.value()?.state?.errorKind).toBe("not-found");
+
+    const refused = client
+      .call("chatView.retry", { ...named, clientRequestId: failed!.clientRequestId! })
+      .catch((error: unknown) => error);
+    await time.pass(100);
+
+    expect(await refused).toMatchObject({ code: "chat_refused" });
+    expect(host.api.seen("POST", `${base}/messages`)).toHaveLength(1);
+    expect(shown.value()?.state?.messages.at(-1)).toMatchObject({
+      clientRequestId: failed!.clientRequestId,
+      delivery: "failed",
+      text: "Queued before 404",
+    });
+    client.close();
+  });
+
+  it("refuses chatView.retry after a conversation becomes forbidden, keeping the failed row", async () => {
+    const { host, client, time, watch } = setup();
+    host.api.on("GET", base, json(500, { error: "server_error" }));
+    host.api.on("POST", `${base}/messages`, json(500, { error: "server_error" }));
+    const shown = watch<ChatViewValue>(view);
+    await time.pass(100);
+
+    await client
+      .call("chatView.send", { ...named, text: "Queued before 403" })
+      .catch(() => undefined);
+    await time.pass(100);
+    const failed = shown.value()?.state?.messages.at(-1);
+    expect(failed).toMatchObject({ delivery: "failed" });
+    expect(host.api.seen("POST", `${base}/messages`)).toHaveLength(1);
+
+    host.api.on("GET", base, json(403, { error: "forbidden" }));
+    await client.call("chatView.refresh", named);
+    await time.pass(100);
+    expect(shown.value()?.state?.errorKind).toBe("forbidden");
+
+    const refused = client
+      .call("chatView.retry", { ...named, clientRequestId: failed!.clientRequestId! })
+      .catch((error: unknown) => error);
+    await time.pass(100);
+
+    expect(await refused).toMatchObject({ code: "chat_refused" });
+    expect(host.api.seen("POST", `${base}/messages`)).toHaveLength(1);
+    expect(shown.value()?.state?.messages.at(-1)).toMatchObject({
+      clientRequestId: failed!.clientRequestId,
+      delivery: "failed",
+    });
+    client.close();
+  });
+
+  it("still allows chatView.retry when the conversation has a network error", async () => {
+    const { host, client, time, watch } = setup();
+    host.api.on("GET", base, json(500, { error: "server_error" }));
+    host.api.on("POST", `${base}/messages`, json(500, { error: "server_error" }));
+    const shown = watch<ChatViewValue>(view);
+    await time.pass(100);
+
+    await client
+      .call("chatView.send", { ...named, text: "Retry on network" })
+      .catch(() => undefined);
+    await time.pass(100);
+    const failed = shown.value()?.state?.messages.at(-1);
+    expect(failed).toMatchObject({ delivery: "failed" });
+    expect(host.api.seen("POST", `${base}/messages`)).toHaveLength(1);
+
+    echoSends(host);
+    await client.call("chatView.retry", {
+      ...named,
+      clientRequestId: failed!.clientRequestId!,
+    });
+    await time.pass(100);
+
+    expect(host.api.seen("POST", `${base}/messages`)).toHaveLength(2);
+    expect(shown.value()?.state?.messages.at(-1)).toMatchObject({
+      text: "Retry on network",
+    });
+    client.close();
+  });
+
+  it("refuses a send when the conversation becomes not-found during in-flight attachment intake", async () => {
+    const desktop = new FakeDesktop();
+    let answer!: (picked: ChatPickAnswer) => void;
+    desktop.pick = () => new Promise((resolve) => (answer = resolve));
+    const { host, core, client, time, watch } = setup({ desktop });
+    const main = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    host.api.on("GET", base, json(500, { error: "server_error" }));
+    echoSends(host);
+
+    const shown = watch<ChatViewValue>(view);
+    await time.pass(100);
+    expect(shown.value()?.state?.errorKind).toBe("network");
+
+    await client.call("chatView.setDraft", { ...named, draft: "Wait for intake" });
+    const picking = client
+      .call("chatView.pickAttachments", named)
+      .catch((error: unknown) => error);
+    await time.pass(100);
+    expect(desktop.picks).toHaveLength(1);
+    // Close the picker dialog so sendCommit enters drainAttachmentIntake and waits for settlement.
+    await main.call("chat.intake.dialogClosed", {
+      intakeId: desktop.picks[0]!.intakeId,
+    });
+    await time.pass(100);
+
+    // Send starts while conversation is sendable (transient 500), passes the initial check,
+    // and then blocks waiting for the in-flight attachment intake to settle.
+    const refused = client
+      .call("chatView.send", { ...named, text: "Wait for intake" })
+      .catch((error: unknown) => error);
+    await time.pass(100);
+    expect(host.api.seen("POST", `${base}/messages`)).toEqual([]);
+
+    // While intake is in flight, the channel's poll loop receives 404 and marks the conversation not-found.
+    host.api.on("GET", base, json(404, { error: "not_found" }));
+    await time.pass(5_000);
+    expect(shown.value()?.state?.errorKind).toBe("not-found");
+
+    // Intake settles cleanly, so sendCommit must enforce its post-drain availability check.
+    answer({ cancelled: false, errors: [], items: [] });
+    await time.pass(100);
+    await picking;
+
+    expect(await refused).toMatchObject({ code: "chat_refused" });
+    expect(host.api.seen("POST", `${base}/messages`)).toEqual([]);
+    expect(shown.value()?.state).toMatchObject({
+      draft: "Wait for intake",
+      messages: [],
+    });
+    main.close();
     client.close();
   });
 

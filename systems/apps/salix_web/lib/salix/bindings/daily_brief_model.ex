@@ -300,6 +300,7 @@ defmodule Salix.Bindings.DailyBriefModel do
           provider_retry: false,
           require_billing_owner: true
         }
+        |> then(&if(view == :team, do: &1, else: Map.put(&1, :cache_prefix_messages, 1)))
       )
     end
   rescue

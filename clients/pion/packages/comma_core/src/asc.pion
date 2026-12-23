@@ -9,21 +9,76 @@ struct AscState {
   mut request : Option[Int]
   mut flight : String
   mut fresh : Bool
-  mut payload : Option[json::Json]
+  mut payload : Option[comma_protocol::AscDetail]
+  mut rollback : Option[comma_protocol::AscDetail]
+  mut xc_reqs : Array[(String, Int, Int)]
+  mut xc_seq : Int
+  mut action_seq : Int
+  mut review_action : String
 }
 
 fn new_asc(ws : String) -> AscState {
-  AscState::{ value: comma_protocol::asc_empty(ws), locale: "", request: None, flight: "", fresh: false, payload: None }
+  AscState::{ value: comma_protocol::asc_empty(ws), locale: "", request: None, flight: "", fresh: false, payload: None, rollback: None, xc_reqs: [], xc_seq: 0, action_seq: 0, review_action: "" }
+}
+
+fn is_asc_mutation(op : String) -> Bool { op == "xc-builds" || op == "clip-edit" || op == "review-act" }
+
+let asc_ws : String = " \t\r\n\u{000B}\u{000C}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
+fn asc_trim(s : String) -> String { s.trim(asc_ws).to_string() }
+fn asc_id_ok(s : String) -> Bool {
+  let t = asc_trim(s)
+  let b = t.to_bytes()
+  if b.length() == 0 || b.length() > 128 || t.contains("..") { return false }
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    let alnum = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    if i == 0 { if !alnum { return false } }
+    else if !alnum && c != 0x2E && c != 0x5F && c != 0x2D { return false }
+  }
+  true
+}
+
+fn review_act_valid(body : json::Json) -> Option[String] {
+  let action = body.get_str("action").unwrap_or("")
+  match action {
+    "submit" | "cancel" => if asc_id_ok(body.get_str("submission_id").unwrap_or("")) { Some(action) } else { None }
+    "remove_item" => if asc_id_ok(body.get_str("submission_id").unwrap_or("")) && asc_id_ok(body.get_str("item_id").unwrap_or("")) { Some(action) } else { None }
+    "update_review_detail" => {
+      if !asc_id_ok(body.get_str("review_detail_id").unwrap_or("")) { return None }
+      let str_keys = ["contact_first_name", "contact_last_name", "contact_phone", "contact_email", "demo_account_name", "demo_account_password", "notes"]
+      let mut any = body.get("demo_account_required") is Some(json::Json::Bool(_))
+      for k in str_keys { if body.get_str(k) is Some(s) && asc_trim(s) != "" { any = true } }
+      if any { Some(action) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn Core::cancel_xc(self : Core) -> Unit {
+  for pair in self.live.asc.xc_reqs { self.cancel_request(pair.1) }
+  self.live.asc.xc_reqs = []
+}
+
+fn Core::set_xc_detail(self : Core, id : String, state : comma_protocol::AscXcBuildState) -> Unit {
+  let a = self.live.asc
+  let next : Array[(String, comma_protocol::AscXcBuildState)] = []
+  let mut found = false
+  for pair in a.value.xc_details {
+    if pair.0 == id { next.push((id, state)); found = true } else { next.push(pair) }
+  }
+  if !found { next.push((id, state)) }
+  a.value = comma_protocol::AscSnapshot::{ ..a.value, xc_details: next }
 }
 
 fn Core::reset_asc(self : Core, ws : String) -> Unit {
   if self.live.asc.request is Some(id) { self.cancel_request(id) }
+  self.cancel_xc()
   self.live.asc = new_asc(ws)
 }
 
 pub fn Core::asc(self : Core) -> comma_protocol::AscSnapshot {
   let v = self.live.asc.value
-  if self.current_workspace == Some(v.workspace) { v } else { comma_protocol::asc_empty("") }
+  if self.current_workspace == Some(v.workspace) { comma_protocol::AscSnapshot::{ ..v, detail: self.live.asc.payload } } else { comma_protocol::asc_empty("") }
 }
 
 pub fn Core::asc_installed(self : Core, ws : String) -> Bool {
@@ -38,14 +93,67 @@ fn Core::asc_command(self : Core, ws : String, locale : String, op : String, arg
   if self.live.asc.value.workspace != ws { self.reset_asc(ws) }
   let a = self.live.asc
   let v = a.value
+  // Build detail reads live in their own queue so expanding a failed row works
+  // while a start/rerun POST is in flight.
+  if op == "xc-build" || op == "xc-build-retry" {
+    if v.view != "xcode-cloud" || arg == "" || arg.length() > 256 { return }
+    let app = match v.status { Some(s) => match s.app() { Some(x) => x.id; None => "" }; None => "" }
+    if app == "" { return }
+    let retry = op == "xc-build-retry"
+    if !retry {
+      for pair in v.xc_details { if pair.0 == arg { return } }
+    } else {
+      let kept : Array[(String, Int, Int)] = []
+      for pair in a.xc_reqs { if pair.0 == arg { self.cancel_request(pair.1) } else { kept.push(pair) } }
+      a.xc_reqs = kept
+    }
+    self.set_xc_detail(arg, comma_protocol::AscXcBuildState::Loading)
+    let path = comma_protocol::asc_xc_build_path(ws, arg, app)
+    a.xc_seq += 1
+    let seq = a.xc_seq
+    match self.api_request("GET", path, None, Pending::Live(self.lease_gen(), LiveReq::Asc(ws, "xc-build:" + seq.to_string() + ":" + arg))) {
+      Some(id) => a.xc_reqs.push((arg, id, seq))
+      None => self.set_xc_detail(arg, comma_protocol::AscXcBuildState::Error)
+    }
+    return
+  }
   // A change owns the next status read. Retarget it if the person selects
   // another tab in the meantime, without starting a second change.
   if v.acting != "" {
     if op == "show" && (arg == "" || comma_protocol::asc_views.contains(arg)) {
+      if arg != "xcode-cloud" { self.cancel_xc() }
       a.locale = locale
       a.payload = None
-      a.value = comma_protocol::AscSnapshot::{ ..v, view: arg, read_at: None, summary: None, reading: true }
+      a.rollback = None
+      a.value = comma_protocol::AscSnapshot::{ ..v, view: arg, read_at: None, summary: None, reading: true,
+        xc_details: if arg == "xcode-cloud" { v.xc_details } else { [] } }
     }
+    return
+  }
+  if is_asc_mutation(op) {
+    let want_view = match op { "xc-builds" => "xcode-cloud"; "clip-edit" => "app-clips"; _ => "app-review" }
+    if v.view != want_view { return }
+    guard comma_protocol::parse_body(arg.to_bytes()) is Some(body) else { return }
+    let ra = if op == "review-act" {
+      match review_act_valid(body) { Some(x) => x; None => return }
+    } else { "" }
+    if ra == "remove_item" {
+      guard a.payload is Some(comma_protocol::AscDetail::AppReview(rev)) else { return }
+      let sub_id = asc_trim(body.get_str("submission_id").unwrap_or(""))
+      let item_id = asc_trim(body.get_str("item_id").unwrap_or(""))
+      let mut ok = false
+      for s in rev.submissions {
+        if s.id == sub_id && s.items.length() > 1 {
+          for it in s.items { if it.id == item_id { ok = true } }
+        }
+      }
+      if !ok { return }
+    }
+    a.review_action = ra
+    a.rollback = a.payload
+    a.payload = asc_optimistic(a.payload, op, body)
+    a.value = comma_protocol::AscSnapshot::{ ..v, acting: op, failed_action: "", action_done: "" }
+    self.asc_send(op, "", Some(body))
     return
   }
   if op == "connect" || op == "default-app" {
@@ -62,9 +170,13 @@ fn Core::asc_command(self : Core, ws : String, locale : String, op : String, arg
     }
     if op == "connect" && v.task.is_some() { return }
     a.locale = locale
-    let body = if op == "connect" && locale == "" { comma_protocol::jobj([]) } else if op == "connect" { comma_protocol::jobj([("locale", comma_protocol::jstr(locale))]) }
-      else { comma_protocol::jobj([("app_id", comma_protocol::jstr(arg))]) }
-    a.value = comma_protocol::AscSnapshot::{ ..v, acting: op, failed_action: "" }
+    let body = if op == "connect" {
+      let fields : Array[(String, json::Json)] = []
+      if locale != "" { fields.push(("locale", comma_protocol::jstr(locale))) }
+      if arg == "vendor_number" { fields.push(("reason", comma_protocol::jstr(arg))) }
+      comma_protocol::jobj(fields)
+    } else { comma_protocol::jobj([("app_id", comma_protocol::jstr(arg))]) }
+    a.value = comma_protocol::AscSnapshot::{ ..v, acting: op, failed_action: "", action_done: "" }
     self.asc_send(op, "", Some(body))
     return
   }
@@ -75,13 +187,120 @@ fn Core::asc_command(self : Core, ws : String, locale : String, op : String, arg
     if op == "refresh" && a.flight == "status" { a.fresh = true }
     return
   }
-  if !same { a.payload = None }
-  a.value = comma_protocol::AscSnapshot::{ ..v, view: arg, reading: true, failed_action: "",
+  if !same {
+    a.payload = None
+    if arg != "xcode-cloud" { self.cancel_xc() }
+  }
+  a.value = comma_protocol::AscSnapshot::{ ..v, view: arg, reading: true, failed_action: if is_asc_mutation(v.failed_action) { v.failed_action } else { "" },
     summary: if locale == a.locale { v.summary } else { None },
+    xc_details: if !same && arg != "xcode-cloud" { [] } else { v.xc_details },
     read_at: if same { v.read_at } else { None }, stale: same && v.stale }
   a.locale = locale
   a.fresh = op == "refresh"
   if a.flight != "status" { self.asc_send("status", "", None) }
+}
+
+fn asc_optimistic(detail : Option[comma_protocol::AscDetail], op : String, body : json::Json) -> Option[comma_protocol::AscDetail] {
+  match (op, detail) {
+    ("xc-builds", Some(comma_protocol::AscDetail::XcodeCloud(xc))) => {
+      let action = body.get_str("action").unwrap_or("")
+      let zero = comma_protocol::AscXcCounts::{ errors: 0, test_failures: 0, warnings: 0, analyzer_warnings: 0 }
+      let next_run : Option[comma_protocol::AscXcRun] = if action == "start" {
+        let wf_id = body.get_str("workflow_id").unwrap_or("")
+        let ref_id = body.get_str("git_reference_id").unwrap_or("")
+        let mut wf_name = ""
+        for w in xc.workflows { if w.id == wf_id { wf_name = w.name } }
+        let mut ref_name = ""
+        let mut ref_kind = ""
+        for g in xc.git_references { if g.id == ref_id { ref_name = g.name; ref_kind = g.kind } }
+        Some(comma_protocol::AscXcRun::{ id: "pending-" + wf_id, number: None, execution_progress: "PENDING", completion_status: "",
+          workflow_id: wf_id, workflow_name: wf_name, git_reference: ref_name, git_reference_kind: ref_kind,
+          created_date: "", started_date: "", finished_date: "", issue_counts: zero, source_commit: None })
+      } else if action == "rerun" {
+        let run_id = body.get_str("build_run_id").unwrap_or("")
+        let mut found : Option[comma_protocol::AscXcRun] = None
+        for r in xc.build_runs {
+          if r.id == run_id {
+            found = Some(comma_protocol::AscXcRun::{ ..r, id: "pending-" + run_id, number: None,
+              execution_progress: "PENDING", completion_status: "", started_date: "", finished_date: "", issue_counts: zero })
+          }
+        }
+        found
+      } else { None }
+      match next_run {
+        None => detail
+        Some(nr) => {
+          let runs : Array[comma_protocol::AscXcRun] = [nr]
+          for r in xc.build_runs { runs.push(r) }
+          Some(comma_protocol::AscDetail::XcodeCloud(comma_protocol::AscXcodeCloud::{ ..xc, build_runs: runs }))
+        }
+      }
+    }
+    ("clip-edit", Some(comma_protocol::AscDetail::AppClips(clips))) => {
+      let exp_id = body.get_str("experience_id").unwrap_or("")
+      let loc_id = body.get_str("localization_id").unwrap_or("")
+      let subtitle = body.get_str("subtitle").unwrap_or("")
+      let clip_action = body.get_str("clip_action").unwrap_or("")
+      let out : Array[comma_protocol::AscClip] = []
+      for c in clips {
+        let exps : Array[comma_protocol::AscClipExp] = []
+        for e in c.default_experiences {
+          if e.id != exp_id { exps.push(e); continue }
+          let locs : Array[comma_protocol::AscClipLoc] = []
+          for l in e.localizations {
+            locs.push(if l.id == loc_id { comma_protocol::AscClipLoc::{ ..l, subtitle } } else { l })
+          }
+          exps.push(comma_protocol::AscClipExp::{ ..e, action: if clip_action != "" { clip_action } else { e.action }, localizations: locs })
+        }
+        out.push(comma_protocol::AscClip::{ ..c, default_experiences: exps })
+      }
+      Some(comma_protocol::AscDetail::AppClips(out))
+    }
+    ("review-act", Some(comma_protocol::AscDetail::AppReview(rev))) => {
+      let action = body.get_str("action").unwrap_or("")
+      if action == "submit" || action == "cancel" {
+        let sub_id = asc_trim(body.get_str("submission_id").unwrap_or(""))
+        let next_state = if action == "submit" { "WAITING_FOR_REVIEW" } else { "CANCELING" }
+        let subs : Array[comma_protocol::AscReviewSubmission] = []
+        for s in rev.submissions {
+          subs.push(if s.id == sub_id { comma_protocol::AscReviewSubmission::{ ..s, state: next_state, unresolved_issues: false } } else { s })
+        }
+        return Some(comma_protocol::AscDetail::AppReview(comma_protocol::AscAppReview::{ ..rev, submissions: subs }))
+      }
+      if action == "update_review_detail" {
+        guard rev.review_detail is Some(d) else { return detail }
+        let pick = fn(k : String, cur : String) -> String {
+          match body.get_str(k) { Some(raw) => { let t = asc_trim(raw); if t != "" { t } else { cur } }; None => cur }
+        }
+        let req = match body.get("demo_account_required") { Some(json::Json::Bool(b)) => b; _ => d.demo_account_required }
+        let has_pw = match body.get_str("demo_account_password") { Some(pw) => d.has_demo_password || asc_trim(pw) != ""; None => d.has_demo_password }
+        let next = comma_protocol::AscReviewDetail::{
+          ..d,
+          contact_first_name: pick("contact_first_name", d.contact_first_name),
+          contact_last_name: pick("contact_last_name", d.contact_last_name),
+          contact_phone: pick("contact_phone", d.contact_phone),
+          contact_email: pick("contact_email", d.contact_email),
+          demo_account_name: pick("demo_account_name", d.demo_account_name),
+          demo_account_required: req,
+          has_demo_password: has_pw,
+          notes: pick("notes", d.notes),
+        }
+        return Some(comma_protocol::AscDetail::AppReview(comma_protocol::AscAppReview::{ ..rev, review_detail: Some(next) }))
+      }
+      if action != "remove_item" { return detail }
+      let sub_id = asc_trim(body.get_str("submission_id").unwrap_or(""))
+      let item_id = asc_trim(body.get_str("item_id").unwrap_or(""))
+      let subs : Array[comma_protocol::AscReviewSubmission] = []
+      for s in rev.submissions {
+        if s.id != sub_id { subs.push(s); continue }
+        let items : Array[comma_protocol::AscReviewItem] = []
+        for it in s.items { if it.id != item_id { items.push(it) } }
+        subs.push(comma_protocol::AscReviewSubmission::{ ..s, items })
+      }
+      Some(comma_protocol::AscDetail::AppReview(comma_protocol::AscAppReview::{ ..rev, submissions: subs }))
+    }
+    _ => detail
+  }
 }
 
 fn Core::asc_send(self : Core, op : String, app : String, body : Option[json::Json]) -> Unit {
@@ -91,7 +310,8 @@ fn Core::asc_send(self : Core, op : String, app : String, body : Option[json::Js
   // late host reply to its id can no longer reach the current tab.
   if a.request is Some(id) { self.cancel_request(id) }
   a.flight = op
-  let path = comma_protocol::asc_path(ws, op, app, a.locale, a.fresh)
+  let path_op = match op { "xc-builds" => "xcode-cloud/builds"; "clip-edit" => "app-clips"; "review-act" => "app-review"; _ => op }
+  let path = comma_protocol::asc_path(ws, path_op, app, a.locale, a.fresh)
   a.request = self.api_request(if body.is_some() { "POST" } else { "GET" }, path, body, Pending::Live(self.lease_gen(), LiveReq::Asc(ws, op)))
   if a.request is None {
     self.asc_failure(comma_protocol::AscProblem::LoadFailed)
@@ -102,14 +322,28 @@ fn Core::asc_failure(self : Core, problem : comma_protocol::AscProblem) -> Unit 
   let a = self.live.asc
   a.flight = ""
   let v = a.value
+  let mutation = is_asc_mutation(v.acting)
+  a.review_action = ""
+  if a.rollback is Some(prev) { a.payload = Some(prev); a.rollback = None }
   let resume = v.reading && v.acting != ""
   let keep = problem == comma_protocol::AscProblem::LoadFailed
-  let stale = keep && (if v.view == "" { v.summary.is_some() } else { a.payload.is_some() })
+  let stale = keep && !mutation && (if v.view == "" { v.summary.is_some() } else { a.payload.is_some() })
   if !keep { a.payload = None }
+  let (failed_action, action_done, action_seq) = if mutation {
+    a.action_seq += 1
+    (v.acting, "", a.action_seq)
+  } else if v.acting != "" {
+    (v.acting, v.action_done, v.action_seq)
+  } else if keep {
+    (v.failed_action, v.action_done, v.action_seq)
+  } else {
+    ("", "", a.action_seq)
+  }
   a.value = comma_protocol::AscSnapshot::{ ..v, reading: resume && keep, acting: "",
-    failed_action: if v.acting != "" { v.acting } else if keep { v.failed_action } else { "" },
+    failed_action, action_done, action_seq,
     status: if keep { v.status } else { None }, summary: if keep { v.summary } else { None },
     read_at: if keep { v.read_at } else { None }, stale,
+    xc_details: if keep { v.xc_details } else { [] },
     problem: if keep && v.acting != "" { v.problem } else { Some(problem) } }
   // Resume the interrupted read with its original cache policy. A new user
   // command would clear the action error before the person could see it.
@@ -118,6 +352,31 @@ fn Core::asc_failure(self : Core, problem : comma_protocol::AscProblem) -> Unit 
 
 fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpResult, timed_out : Bool) -> Unit {
   let a = self.live.asc
+  if op.starts_with("xc-build:") {
+    if gen != self.lease_gen() || self.current_workspace != Some(ws) || a.value.view != "xcode-cloud" { return }
+    let rest = op.slice(9, op.length()).to_string()
+    let parts = rest.split(":")
+    if parts.length() < 2 { return }
+    let seq_str = parts[0]
+    let build_id = rest.slice(seq_str.length() + 1, rest.length()).to_string()
+    let kept : Array[(String, Int, Int)] = []
+    let mut found = false
+    for pair in a.xc_reqs {
+      if pair.0 == build_id && pair.2.to_string() == seq_str { found = true } else { kept.push(pair) }
+    }
+    if !found { return }
+    a.xc_reqs = kept
+    let next = match self.product_answer(r, timed_out, true) {
+      Ok(b) => match comma_protocol::decode_asc_xc_build(b, build_id) {
+        Ok(detail) => comma_protocol::AscXcBuildState::Ready(detail)
+        Err(_) => comma_protocol::AscXcBuildState::Error
+      }
+      Err(_) => comma_protocol::AscXcBuildState::Error
+    }
+    if gen != self.lease_gen() || self.current_workspace != Some(ws) { return }
+    self.set_xc_detail(build_id, next)
+    return
+  }
   if gen != self.lease_gen() || self.current_workspace != Some(ws) || a.flight != op { return }
   a.request = None
   a.flight = ""
@@ -138,6 +397,25 @@ fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpRe
     }
   }
   match op {
+    "xc-builds" | "clip-edit" | "review-act" => {
+      a.rollback = None
+      a.action_seq += 1
+      let done = match op {
+        "xc-builds" => "xc-started"
+        "clip-edit" => "clip-saved"
+        _ => match a.review_action {
+          "submit" => "review-submitted"
+          "cancel" => "review-withdrawn"
+          "remove_item" => "review-removed"
+          "update_review_detail" => "review-saved"
+          _ => ""
+        }
+      }
+      a.review_action = ""
+      a.value = comma_protocol::AscSnapshot::{ ..v, acting: "", failed_action: "", action_done: done, action_seq: a.action_seq, reading: true }
+      a.fresh = true
+      self.asc_send("status", "", None)
+    }
     "connect" | "default-app" => {
       if op == "connect" {
         match comma_protocol::decode_asc_connect(body) {
@@ -149,8 +427,9 @@ fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpRe
           _ => ()
         }
       }
+      self.cancel_xc()
       a.payload = None
-      a.value = comma_protocol::AscSnapshot::{ ..comma_protocol::asc_empty(ws), reading: true, view: v.view }
+      a.value = comma_protocol::AscSnapshot::{ ..comma_protocol::asc_empty(ws), reading: true, view: v.view, action_seq: a.action_seq }
       a.fresh = true
       self.asc_send("status", "", None)
     }
@@ -160,9 +439,10 @@ fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpRe
       let app = match s.app() { Some(x) => x.id; None => { bad(); return } }
       if app == "" { bad(); return }
       let same = match v.status { Some(old) => old.app() == s.app(); None => false }
-      if !same { a.payload = None }
+      if !same { a.payload = None; self.cancel_xc() }
       a.value = comma_protocol::AscSnapshot::{ ..v, status: Some(s), problem: None, task: None,
-        summary: if same { v.summary } else { None }, read_at: if same { v.read_at } else { None }, stale: same && v.stale }
+        summary: if same { v.summary } else { None }, xc_details: if same { v.xc_details } else { [] },
+        read_at: if same { v.read_at } else { None }, stale: same && v.stale }
       self.asc_send(if v.view == "" { "summary" } else { v.view }, app, None)
     }
     "summary" => {
@@ -174,8 +454,12 @@ fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpRe
       }
     }
     _ => {
-      if !(body is json::Json::Object(_)) { bad(); return }
-      a.payload = Some(body)
+      let app = match v.status { Some(s) => s.app(); None => None }
+      guard app is Some(x) else { bad(); return }
+      match comma_protocol::decode_asc_detail(body, op, x.id) {
+        Ok(detail) => a.payload = Some(detail)
+        Err(_) => { bad(); return }
+      }
       a.value = comma_protocol::AscSnapshot::{ ..v, reading: false, stale: false, read_at: Some(self.now_ms()), problem: None }
     }
   }

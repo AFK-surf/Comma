@@ -29,6 +29,8 @@ struct WorkLink {
   mut watched : Array[String]
   // Board cards whose collaborative HoverCard is currently open (subscribed to live task members).
   mut people_watched : Array[String]
+  // Feed/non-routed Tasks whose files were lazily requested via WorkCmd::ReadFiles (FIFO bounded).
+  mut files_watched : Array[String]
   // Hosted collaborative Tasks whose roster was already requested automatically so chat bubbles show member names/avatars even when details are collapsed.
   roster_asked : Array[String]
   mut memberships_asked : Bool
@@ -61,6 +63,7 @@ fn WorkLink::new() -> WorkLink {
     repos_asked: false,
     watched: [],
     people_watched: [],
+    files_watched: [],
     roster_asked: [],
     memberships_asked: false,
     done: 0,
@@ -89,6 +92,7 @@ fn WorkLink::forget(self : WorkLink) -> Unit {
   self.repos_asked = false
   self.watched = []
   self.people_watched = []
+  self.files_watched = []
   self.roster_asked.clear()
   self.memberships_asked = false
   self.asked = []
@@ -124,7 +128,56 @@ fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit
     comma_app_state::WorkCmd::OpenTerminal(t) => go(comma_core::TaskWorkCmd::OpenTerminal(t))
     comma_app_state::WorkCmd::OpenScreen(t) => go(comma_core::TaskWorkCmd::OpenScreen(t))
     // (a Task together keeps its files in its own folder)
-    comma_app_state::WorkCmd::ReadFiles(t) => if core.together_role(t) != "" { go(comma_core::TaskWorkCmd::ReadFolder(t)) } else { (self.ports.dispatch)(comma_core::CoreCmd::LoadTaskFiles(t)) }
+    comma_app_state::WorkCmd::ReadFiles(t) => {
+      if t != "" {
+        let mut at = -1
+        for i, x in w.files_watched {
+          if x == t {
+            at = i
+            break
+          }
+        }
+        if at >= 0 {
+          if at != w.files_watched.length() - 1 {
+            let moved : Array[String] = []
+            for i, x in w.files_watched {
+              if i != at { moved.push(x) }
+            }
+            moved.push(t)
+            w.files_watched = moved
+          }
+        } else {
+          if w.files_watched.length() >= 128 {
+            let active : Array[String] = []
+            for e in core.task_feed().entries {
+              if e.conversation_id != "" && !active.contains(e.conversation_id) {
+                active.push(e.conversation_id)
+              }
+            }
+            let mut evict = -1
+            for i, x in w.files_watched {
+              if !active.contains(x) {
+                evict = i
+                break
+              }
+            }
+            if evict < 0 && w.files_watched.length() >= 256 {
+              evict = 0
+            }
+            if evict >= 0 {
+              let kept : Array[String] = []
+              for i, x in w.files_watched {
+                if i != evict { kept.push(x) }
+              }
+              w.files_watched = kept
+            }
+          }
+          w.files_watched.push(t)
+          w.at = ([], -1, -1, -1, [])
+        }
+      }
+      if core.together_role(t) != "" { go(comma_core::TaskWorkCmd::ReadFolder(t)) } else { (self.ports.dispatch)(comma_core::CoreCmd::LoadTaskFiles(t)) }
+    }
     comma_app_state::WorkCmd::ReadRepos => {
       w.repos_asked = true
       (self.ports.dispatch)(comma_core::CoreCmd::ReadCodingRepos)
@@ -498,6 +551,23 @@ fn Bridge::work_shown(self : Bridge) -> Array[String] {
   out
 }
 
+fn Bridge::task_files_entry(self : Bridge, task : String) -> Option[comma_app_state::TaskFilesView] {
+  match self.folder_view(task) {
+    Some(f) => Some(f)
+    None => {
+      let ed = self.ports.core.task_edit(task)
+      if ed.files_status == "" {
+        return None
+      }
+      let files : Array[comma_app_state::TaskFileRow] = []
+      for f in ed.files {
+        files.push(attached_row(f))
+      }
+      Some(comma_app_state::TaskFilesView::{ task, status: ed.files_status, files, team: false, repos: [], docs: [], changes: [], busy: [] })
+    }
+  }
+}
+
 fn Bridge::task_work_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let w = self.wire.work
@@ -542,6 +612,14 @@ fn Bridge::task_work_from_core(self : Bridge) -> Unit {
       if !shown.contains(t) {
         match self.people_of_task(t) {
           Some(p) => people.push(p)
+          None => ()
+        }
+      }
+    }
+    for t in w.files_watched {
+      if !shown.contains(t) {
+        match self.task_files_entry(t) {
+          Some(f) => folders.push(f)
           None => ()
         }
       }
@@ -668,16 +746,60 @@ fn Bridge::people_ends(self : Bridge) -> Unit {
 // The source of a file no message of the route's conversation carries: a message's of the Task beside it, or one the
 // details list from messages not read (TaskFilePreviewCard.tsx `taskFileSource`).
 fn Bridge::beside_media_source(self : Bridge, key : String) -> Option[comma_protocol::FileSource] {
+  match comma_app::parse_feed_media_source_key(key) {
+    Some((g, c, msg, idx)) =>
+      return if g != "" && c != "" && msg != "" && idx >= 0 {
+        Some(comma_protocol::FileSource::Attachment(g, c, msg, idx))
+      } else {
+        None
+      }
+    None => ()
+  }
   let w = self.wire.work
   for f in w.side_files {
     if comma_app_state::chat_file_key(f) == key && f.index >= 0 && w.side != "" {
-      return Some(comma_protocol::FileSource::Attachment(self.group_of(w.side), w.side, f.message, f.index))
+      let g = self.group_of(w.side)
+      if g != "" {
+        return Some(comma_protocol::FileSource::Attachment(g, w.side, f.message, f.index))
+      }
     }
   }
   for t in self.work_shown() {
+    let g = self.group_of(t)
+    if g == "" {
+      continue
+    }
     for f in self.ports.core.task_edit(t).files {
       if comma_app_state::task_file_key(f.message_id, f.index.to_int()) == key {
-        return Some(comma_protocol::FileSource::Attachment(self.group_of(t), t, f.message_id, f.index.to_int()))
+        return Some(comma_protocol::FileSource::Attachment(g, t, f.message_id, f.index.to_int()))
+      }
+    }
+  }
+  for e in self.ports.core.task_feed().entries {
+    if e.group_id == "" || e.conversation_id == "" {
+      continue
+    }
+    for m in e.media {
+      match comma_app::feed_attachment_parts(m.attachment_id) {
+        Some((msg_id, idx)) if comma_app_state::task_file_key(msg_id, idx) == key =>
+          return Some(comma_protocol::FileSource::Attachment(e.group_id, e.conversation_id, msg_id, idx))
+        _ => ()
+      }
+    }
+    for f in self.ports.core.task_edit(e.conversation_id).files {
+      if comma_app_state::task_file_key(f.message_id, f.index.to_int()) == key {
+        return Some(comma_protocol::FileSource::Attachment(e.group_id, e.conversation_id, f.message_id, f.index.to_int()))
+      }
+    }
+  }
+  for t in w.files_watched {
+    let (_, g) = self.task_location(t)
+    if g == "" {
+      continue
+    }
+    for f in self.ports.core.task_edit(t).files {
+      if comma_app_state::task_file_key(f.message_id, f.index.to_int()) == key {
+        return Some(comma_protocol::FileSource::Attachment(g, t, f.message_id, f.index.to_int()))
       }
     }
   }

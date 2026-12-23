@@ -52,7 +52,7 @@ param(
   [switch]$StagingFull,
   [switch]$RawSetup,
   [switch]$SkipStrip,
-  [ValidateSet("lzma", "zlib")][string]$Compressor = "lzma",
+  [ValidateSet("lzma", "zlib", "off")][string]$Compressor = "lzma",
   [string]$AudioDir = ""
 )
 $ErrorActionPreference = "Stop"
@@ -509,9 +509,6 @@ $Setup = Join-Path $OutDir "$Name-Setup.exe"
 $RawSetupPath = Join-Path $OutDir "$Name-Setup.raw.exe"
 # (what an earlier packing in this folder left under these names: an inheriting build makes none of them)
 foreach ($f in @($Zip, $Setup, $RawSetupPath)) { if (Test-Path -LiteralPath $f) { Remove-Item -Force -LiteralPath $f } }
-# Explicitly use Windows System32 bsdtar (supports `-a` zip auto-format); never Git Bash's GNU tar on PATH.
-$SysTar = Join-Path $env:SystemRoot "System32\tar.exe"
-$TarExe = if (Test-Path -LiteralPath $SysTar) { $SysTar } else { "" }
 
 # The installer: per user (%LOCALAPPDATA%\Programs\<install name>), Start menu shortcut, uninstaller, solid LZMA. It is
 # also what the app's updater runs (Invar's win_update.h): `--updated /S` puts the new build in place as the app quits;
@@ -541,7 +538,7 @@ $Probes = (Get-ChildItem -LiteralPath $Pkg -Recurse -File | Where-Object { $_.Ex
 $Ends = (Get-ChildItem -LiteralPath $Pkg -Recurse -File -Filter *.exe | Where-Object { $_.FullName -ne (Join-Path $Pkg "Comma.exe") } | Sort-Object FullName | ForEach-Object {
   "          StrCpy `$0 `"`$INSTDIR\$($_.FullName.Substring($Pkg.Length + 1))`"`n          StrCpy `$Leaf `"$($_.Name)`"`n          Call EndHeld"
 }) -join "`n"
-$NsisCompressor = if ($Compressor -ceq "zlib") { "SetCompressor zlib" } else { "SetCompressor /SOLID lzma" }
+$NsisCompressor = if ($Compressor -ceq "off") { "SetCompress off" } elseif ($Compressor -ceq "zlib") { "SetCompressor zlib" } else { "SetCompressor /SOLID lzma" }
 @"
 Unicode true
 !ifdef RAW_SETUP
@@ -789,6 +786,7 @@ $Ends
     Quit
   `${EndIf}
   SetOutPath "`$INSTDIR"
+  SetDateSave off
   File /r "$Pkg\*"
   WriteUninstaller "`$INSTDIR\Uninstall.exe"
   CreateShortCut "`$SMPROGRAMS\$AppName.lnk" "`$INSTDIR\Comma.exe"
@@ -820,19 +818,15 @@ function Start-Bg([string]$File, [string[]]$ArgList) {
   [System.Diagnostics.Process]::Start($psi)
 }
 $Procs = @()
-if ($Installer -and $TarExe) {
-  $Procs += @{ Name = "tar.zip"; Proc = (Start-Bg $TarExe @("-a", "-c", "-f", $Zip, "-C", $OutDir, $Name)) }
-}
 if ($Installer) {
+  $py = Find-Tool "python" @()
+  if (-not $py) { $py = Find-Tool "python3" @() }
+  $archive = Join-Path $Clients "../systems/station/scripts/package-archive.py"
+  $Procs += @{ Name = "zip"; Proc = (Start-Bg $py @($archive, $Pkg, $Zip)) }
   $Procs += @{ Name = "makensis"; Proc = (Start-Bg $MakeNsis @("/V2", $Nsi)) }
 }
 if ($Installer -and $RawSetup) {
   $Procs += @{ Name = "makensis-raw"; Proc = (Start-Bg $MakeNsis @("/V2", "/DRAW_SETUP", $Nsi)) }
-}
-if ($Installer -and -not $TarExe) {
-  $phase = [Diagnostics.Stopwatch]::StartNew()
-  Compress-Archive -Path $Pkg -DestinationPath $Zip -CompressionLevel Optimal
-  if ($env:GITHUB_ACTIONS) { Write-Host "package zip $($phase.ElapsedMilliseconds)ms" }
 }
 foreach ($item in $Procs) {
   $item.Proc.WaitForExit()
@@ -840,7 +834,7 @@ foreach ($item in $Procs) {
     # Both processes run at once. The wait order does not give their durations.
     $ms = [long]($item.Proc.ExitTime - $item.Proc.StartTime).TotalMilliseconds
     Write-Host "package $($item.Name) ${ms}ms"
-    if ($item.Name -in @("makensis", "tar.zip")) {
+    if ($item.Name -in @("makensis", "zip")) {
       try {
         $start = [long]($item.Proc.StartTime.ToUniversalTime() - $packageStart).TotalMilliseconds
         $cpu = [long]$item.Proc.TotalProcessorTime.TotalMilliseconds

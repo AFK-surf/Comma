@@ -214,7 +214,8 @@ defmodule CommaWeb.ProactiveFirstAudit do
 
                 _ ->
                   if not bypass_billing? and
-                       ProactiveCheck.billing_cooldown_active?(profile.id, now) do
+                       ProactiveCheck.billing_cooldown_active?(profile.id, now) and
+                       not ProactiveCheck.billing_recovered?(fresh_ws) do
                     {:cancel, :billing_cooldown}
                   else
                     since_dt = DateTime.add(now, -@lookback_days * 86_400, :second)
@@ -425,7 +426,8 @@ defmodule CommaWeb.ProactiveFirstAudit do
               model,
               messages,
               @llm_max_tokens,
-              @llm_timeout_ms
+              @llm_timeout_ms,
+              "first_audit"
             )
           else
             _ -> {:error, :recommendation_model_unavailable}

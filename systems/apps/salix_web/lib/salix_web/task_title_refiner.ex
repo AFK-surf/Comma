@@ -9,7 +9,7 @@ defmodule SalixWeb.TaskTitleRefiner do
 
   require Logger
 
-  alias SalixAgent.{AnalyzeLLM, DependencyRunner, LLM, Titles}
+  alias SalixAgent.{AnalyzeLLM, DependencyRunner, LLM, LLMMetering, Titles}
 
   @max_tokens 128
 
@@ -54,9 +54,11 @@ defmodule SalixWeb.TaskTitleRefiner do
     analyze_llm = Keyword.get(opts, :analyze_llm, AnalyzeLLM)
     llm_mod = Keyword.get(opts, :llm, LLM)
 
-    with {:ok, llm_opts} <- resolve_llm_opts(analyze_llm, identity.agent_id) do
+    with {:ok, llm_opts} <- resolve_llm_opts(analyze_llm, identity.agent_id),
+         {:ok, billing_context} <-
+           LLMMetering.resolve_billing_context(identity.agent_id, billing(identity), llm_opts) do
       messages = build_messages(request)
-      call_opts = build_call_opts(llm_opts, identity)
+      call_opts = build_call_opts(llm_opts, billing_context)
 
       case llm_mod.complete(messages, [], call_opts, agent_id: identity.agent_id) do
         {:final, text} ->
@@ -179,18 +181,18 @@ defmodule SalixWeb.TaskTitleRefiner do
     ]
   end
 
-  defp build_call_opts(llm_opts, identity) when is_map(llm_opts) do
+  defp build_call_opts(llm_opts, billing_context) when is_map(llm_opts) do
     llm_opts
     |> Map.put_new("max_tokens", @max_tokens)
-    |> Map.put("billing_context", billing(identity))
+    |> Map.put("billing_context", billing_context)
     |> Map.put("entrypoint", "task_title_refinement")
     |> Map.put("actor_type", "system")
   end
 
-  defp build_call_opts(llm_opts, identity) when is_list(llm_opts) do
+  defp build_call_opts(llm_opts, billing_context) when is_list(llm_opts) do
     llm_opts
     |> Keyword.put_new(:max_tokens, @max_tokens)
-    |> Keyword.put(:billing_context, billing(identity))
+    |> Keyword.put(:billing_context, billing_context)
     |> Keyword.put(:entrypoint, "task_title_refinement")
     |> Keyword.put(:actor_type, "system")
   end

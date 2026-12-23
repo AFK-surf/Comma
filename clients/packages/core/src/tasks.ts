@@ -252,6 +252,53 @@ function refreshed(pages: Page[], first: Page): Page[] {
   ];
 }
 
+/** Effective last-update timestamp of a conversation in epoch milliseconds. */
+function conversationUpdatedAt(conversation: TaskConversation): number {
+  return epochMs(conversation.updated_at) ?? epochMs(conversation.created_at) ?? 0;
+}
+
+/**
+ * Merges exact reread conversations back into a server-ordered page without breaking descending `updated_at`
+ * order: entries whose timestamp did not change stay in place, and entries that moved or were off-page are
+ * merged in descending `updated_at` order (matching `among`).
+ */
+function mergeExactConversations(
+  pageData: TaskConversation[],
+  requestedIds: ReadonlySet<string>,
+  exactData: TaskConversation[]
+): TaskConversation[] {
+  const exactById = new Map<string, TaskConversation>();
+  for (const conversation of exactData) exactById.set(conversation.id, conversation);
+  const remaining = new Map(exactById);
+  const base: TaskConversation[] = [];
+  for (const conversation of pageData) {
+    if (!requestedIds.has(conversation.id) && !exactById.has(conversation.id)) {
+      base.push(conversation);
+      continue;
+    }
+    const fresh = exactById.get(conversation.id);
+    if (!fresh) continue;
+    if (!remaining.has(conversation.id)) continue;
+    if (conversationUpdatedAt(fresh) === conversationUpdatedAt(conversation)) {
+      base.push(fresh);
+      remaining.delete(conversation.id);
+    }
+  }
+  if (remaining.size === 0) return base;
+  const rest = [...remaining.values()].toSorted(
+    (a, b) => conversationUpdatedAt(b) - conversationUpdatedAt(a)
+  );
+  const out: TaskConversation[] = [];
+  let next = 0;
+  for (const item of base) {
+    const itemAt = conversationUpdatedAt(item);
+    while (next < rest.length && conversationUpdatedAt(rest[next]!) > itemAt)
+      out.push(rest[next++]!);
+    out.push(item);
+  }
+  return [...out, ...rest.slice(next)];
+}
+
 /** `hosted` among `items`, which are newest change first: each before the first that changed earlier. */
 function among(
   items: ProductInboxItem[],
@@ -669,8 +716,7 @@ export class Tasks {
           `${route`/v1/comma/groups/${workspace.group_id}/task-summaries`}?ids=${encodeURIComponent(conversations.join(","))}`,
           taskPageSchema(taskConversationSchema)
         );
-        const ids = new Set(conversations);
-        data = [...data.filter((c) => !ids.has(c.id)), ...exact.data];
+        data = mergeExactConversations(data, new Set(conversations), exact.data);
       }
       if (data.some((c) => c.group_id !== workspace.group_id && !c.together?.length))
         return yield* Effect.fail(

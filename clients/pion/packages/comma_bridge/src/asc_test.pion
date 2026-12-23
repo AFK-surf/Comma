@@ -88,8 +88,39 @@ test "ASC quick workspace switches, late answers, an uninstalled workspace" {
   let base = "/v1/comma/workspaces/ws_p/plugins/app-store-connect/"
   debug_assert(m.asc.get().failed_action == "default-app" && m.asc.get().reading, "refusal shown during recovery")
   debug_assert(h.respond("GET", base + "status", 200, asc_ok), "resume status")
-  debug_assert(h.respond("GET", base + "iap?app_id=a", 200, "{}"), "resume IAP for A")
+  debug_assert(h.respond("GET", base + "iap?app_id=a", 200, "{\"subscription_groups\":[],\"in_app_purchases\":[]}"), "resume IAP for A")
   ctw_sync(h, sigs, b)
   let v = m.asc.get()
   debug_assert(!v.reading && v.read_at.is_some() && v.failed_action == "default-app", "IAP available with refusal")
+}
+
+test "ASC xcode cloud detail fetch, start build, rollback and workspace switch travel through the bridge" {
+  let (h, sigs, b) = ctw_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "probe")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard"), ctw_ws("ws_q", "Other", "standard")])), "ws")
+  ctw_sync(h, sigs, b)
+  let m = b.model
+  let base = "/v1/comma/workspaces/ws_p/plugins/app-store-connect/"
+  b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenAsc("ws_p", "xcode-cloud")))
+  ctw_sync(h, sigs, b)
+  debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_p/plugins", 200, ctw_page([asc_catalog_row])), "catalog")
+  ctw_sync(h, sigs, b)
+  debug_assert(h.respond("GET", base + "status", 200, asc_ok), "status")
+  let xc = "{\"app_id\":\"a\",\"configured\":true,\"ci_product_name\":\"Orchard\",\"workflows\":[{\"id\":\"wf1\",\"name\":\"Release\",\"is_enabled\":true,\"clean\":false}],\"build_runs\":[{\"id\":\"r1\",\"number\":7,\"execution_progress\":\"COMPLETE\",\"completion_status\":\"FAILED\",\"workflow_id\":\"wf1\",\"workflow_name\":\"Release\"}],\"git_references\":[{\"id\":\"g1\",\"name\":\"main\",\"kind\":\"BRANCH\"}]}"
+  debug_assert(h.respond("GET", base + "xcode-cloud?app_id=a", 200, xc), "xc")
+  ctw_sync(h, sigs, b)
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::AscDo("xc-build", "r1")))
+  debug_assert(h.respond("GET", base + "xcode-cloud/builds/r1?app_id=a", 200, "{\"build_run\":{\"id\":\"r1\"},\"actions\":[]}"), "build detail")
+  ctw_sync(h, sigs, b)
+  debug_assert(m.asc.get().xc_details.length() == 1 && m.asc.get().xc_details[0].1 is comma_protocol::AscXcBuildState::Ready(_), "detail fed")
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::AscDo("xc-builds", "{\"action\":\"start\",\"workflow_id\":\"wf1\",\"git_reference_id\":\"g1\",\"clean\":false}")))
+  debug_assert(h.respond("POST", base + "xcode-cloud/builds", 200, "{\"action\":\"start\"}"), "start ok")
+  ctw_sync(h, sigs, b)
+  debug_assert(m.asc.get().action_done == "xc-started", "started fed")
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_q"))
+  ctw_sync(h, sigs, b)
+  debug_assert(m.asc.get().xc_details.is_empty() && m.asc.get().workspace == "", "cleared on ws switch")
 }

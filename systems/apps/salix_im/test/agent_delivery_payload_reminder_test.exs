@@ -37,6 +37,50 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
     refute routed["content"] =~ "metadata-spoof"
   end
 
+  test "Slack reminder renders bot_mentioned for both direct mentions and unmentioned replies" do
+    group_id = Ids.new_group_id(Ids.new_tenant_id())
+    router_id = Ids.new_agent_id(group_id)
+    group = %{"group_id" => group_id, "router_agent_id" => router_id}
+
+    router = %{
+      "agent_id" => router_id,
+      "role" => "router",
+      "router_session_id" => Ids.new_session_id()
+    }
+
+    base = %{
+      "provider" => "slack",
+      "connect_id" => "sl1",
+      "channel_id" => "C1",
+      "thread_ts" => "10.000",
+      "event_type" => "message"
+    }
+
+    assert {:ok, mentioned} =
+             AgentDeliveryPayload.provider_router_delivery(
+               group,
+               router,
+               "<@U_BOT> can you check this?",
+               Map.merge(base, %{"bot_mentioned" => true, "app_authored" => true}),
+               source_message_id: "im_provider:slack:sl1:app:C1:10.000"
+             )
+
+    assert mentioned["content"] =~ "\nbot_mentioned=true\n"
+    assert mentioned["content"] =~ "\napp_authored=true\n"
+
+    assert {:ok, unmentioned} =
+             AgentDeliveryPayload.provider_router_delivery(
+               group,
+               router,
+               "follow up without mention",
+               Map.put(base, "bot_mentioned", false),
+               source_message_id: "im_provider:slack:sl1:ev-2"
+             )
+
+    assert unmentioned["content"] =~ "\nbot_mentioned=false\n"
+    refute unmentioned["content"] =~ "app_authored="
+  end
+
   test "a group triage source keeps whether its batch holds an app's message, either way" do
     group_id = Ids.new_group_id(Ids.new_tenant_id())
     router_id = Ids.new_agent_id(group_id)

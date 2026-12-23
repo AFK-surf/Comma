@@ -147,7 +147,7 @@ impl Config {
     pub fn read(data: &Path) -> std::result::Result<Config, String> {
         let path = var("CONFIG").map(PathBuf::from).unwrap_or_else(|| data.join("config.json"));
         let raw: Value = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?,
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}:{}:{}", path.display(), e.line(), e.column()))?,
             Err(e) if e.kind() == ErrorKind::NotFound => Value::Null,
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
@@ -158,11 +158,11 @@ impl Config {
         let http = &raw["http"];
         let port = match &http["port"] {
             Value::Null => None,
-            v => Some(v.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("http.port: not a port: {v}"))?),
+            v => Some(v.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| "http.port: not a port".to_owned())?),
         };
         let host = match &http["host"] {
             Value::Null => "127.0.0.1".to_string(),
-            v => v.as_str().ok_or_else(|| format!("http.host: not a string: {v}"))?.to_string(),
+            v => v.as_str().ok_or_else(|| "http.host: not a string".to_owned())?.to_string(),
         };
         // As client/i18n's Lang::from_locale: none, empty or zh… is Chinese, anything else English.
         let english = raw["language"].as_str().map(|l| l.trim().to_ascii_lowercase()).is_some_and(|l| !l.is_empty() && !l.starts_with("zh"));

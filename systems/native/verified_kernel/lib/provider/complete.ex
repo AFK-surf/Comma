@@ -16,19 +16,30 @@ defmodule SalixVerifiedKernel.Provider.Complete do
     "overloaded_error" => 529
   }
 
+  defp anthropic_error(resp) do
+    err = if is_map(get(resp, "error")), do: get(resp, "error"), else: resp
+    status = coalesce([Map.get(@anthropic_error_statuses, get(err, "type")), 500])
+    Error.http("anthropic", status, encode(err))
+  end
+
   def response(protocol, resp, model, compact \\ false) do
     cond do
       protocol == "anthropic" ->
-        if not (is_map(resp) and Map.has_key?(resp, "content")) do
-          Error.state("anthropic", "failed", resp)
-        else
-          resp
-          |> Response.anthropic(model)
-          |> Usage.attach(
-            Usage.anthropic(get(resp, "usage")),
-            coalesce([get(resp, "model"), model]),
-            get(resp, "input_transformations")
-          )
+        cond do
+          is_map(resp) and Map.has_key?(resp, "content") ->
+            resp
+            |> Response.anthropic(model)
+            |> Usage.attach(
+              Usage.anthropic(get(resp, "usage")),
+              coalesce([get(resp, "model"), model]),
+              get(resp, "input_transformations")
+            )
+
+          is_map(resp) and (is_map(get(resp, "error")) or get(resp, "type") == "error") ->
+            anthropic_error(resp)
+
+          true ->
+            Error.state("anthropic", "failed", resp)
         end
 
       is_map(get(resp, "error")) ->
@@ -192,9 +203,7 @@ defmodule SalixVerifiedKernel.Provider.Complete do
 
         cond do
           type == "error" ->
-            err = if is_map(get(ev, "error")), do: get(ev, "error"), else: ev
-            status = coalesce([Map.get(@anthropic_error_statuses, get(err, "type")), 500])
-            {:halt, Error.http("anthropic", status, encode(err))}
+            {:halt, anthropic_error(ev)}
 
           type == "content_block_start" ->
             idx = get(ev, "index")
@@ -318,20 +327,21 @@ defmodule SalixVerifiedKernel.Provider.Complete do
 
             if get(block, "type") == "tool_use" do
               json = get(block, "_json")
-              decoded = if json == nil or json == "", do: %{}, else: decode(json)
+              empty? = json == nil or json == ""
+              decoded = if empty?, do: %{}, else: decode(json)
 
-              if is_map(decoded) do
-                {:cont, [block |> Map.delete("_json") |> Map.put("input", decoded) | acc]}
-              else
-                detail =
-                  cat([
-                    "streamed tool_use ",
-                    inspect(get(block, "name")),
-                    " arguments did not complete: ",
-                    encode(json)
-                  ])
+              cond do
+                stop == "max_tokens" ->
+                  {:halt, Error.permanent("anthropic", "output_token_limit")}
 
-                {:halt, Error.state("anthropic", "incomplete", detail)}
+                stop == nil ->
+                  {:halt, Error.transport("anthropic", "incomplete_stream")}
+
+                is_map(decoded) ->
+                  {:cont, [block |> Map.delete("_json") |> Map.put("input", decoded) | acc]}
+
+                true ->
+                  {:halt, Error.permanent("anthropic", "invalid_tool_arguments")}
               end
             else
               {:cont, [block | acc]}
@@ -489,14 +499,17 @@ defmodule SalixVerifiedKernel.Provider.Complete do
     events = Stream.events(raw)
 
     cond do
-      protocol == "anthropic" ->
+      protocol == "anthropic" and events != [] ->
         anthropic_stream(events, model)
 
       events == [] ->
         case decode(raw) do
           nil ->
-            if protocol == "chat" do
-              Error.transport("openai_chat", "incomplete_stream")
+            if protocol in ["chat", "anthropic"] do
+              Error.transport(
+                if(protocol == "chat", do: "openai_chat", else: "anthropic"),
+                "incomplete_stream"
+              )
             else
               Error.transport("openai_responses", :invalid_response_body)
             end

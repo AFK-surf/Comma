@@ -497,7 +497,7 @@ pub fn settings_slider_field_node(
         .words(view::Live::By(fn() {
           let shown = slider_clamp_d(spring_val.shown(s), least, most).round()
           format_value(shown)
-        }), look=words_in(comma_tokens::type_small, max_lines=1))
+        }), look=words_in(comma_tokens::type_small, max_lines=1, tabular=true))
         .ink(view::Live::By(fn() { colors().text_secondary }))
       })
     })

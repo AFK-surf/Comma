@@ -98,18 +98,39 @@ final class OutgoingFlightController {
     var target: CGRect?
     var composerFrame: CGRect = .zero
     var composerTextOrigin: CGPoint = .zero
+    /// Ends the flight once its motion has settled.
+    @ObservationIgnored private var clearTask: Task<Void, Never>?
+    /// Returns when the motion has settled; it throws when the flight ends sooner.
+    @ObservationIgnored private let settle: @MainActor () async throws -> Void
+
+    init(settle: @escaping @MainActor () async throws -> Void = {
+        try await Task.sleep(for: .milliseconds(Int(MessageSendMotion.durationMs) + 40))
+    }) {
+        self.settle = settle
+    }
 
     /// `text` is the sent text as the pending send holds it; `radius` is the composer's corner radius, which the
     /// bubble's corners grow out of.
     func launch(id: String, text: String, radius: CGFloat) {
+        clearTask?.cancel()
         target = nil
         flight = OutgoingFlight(id: id, text: MessageBubbles.inline(AgentCommand.bubbleText(text)), tail: true,
                                 source: composerFrame, sourceText: composerTextOrigin, sourceRadius: radius, start: .now)
-        let current = id
-        Task {
-            try? await Task.sleep(for: .milliseconds(Int(MessageSendMotion.durationMs) + 40))
-            if flight?.id == current { flight = nil; target = nil }
+        clearTask = Task {
+            do { try await settle() } catch { return }
+            // A flight cancelled just as its wait ended leaves the next one alone.
+            if !Task.isCancelled { cancel(id) }
         }
+    }
+
+    /// Ends the flight now, if it is `id`'s or no `id` is given: the sent row shows its own bubble at once, inside
+    /// the transcript, which clips it.
+    func cancel(_ id: String? = nil) {
+        guard let flight, id == nil || flight.id == id else { return }
+        clearTask?.cancel()
+        clearTask = nil
+        self.flight = nil
+        target = nil
     }
 
     func elapsedMs(_ date: Date) -> Double {
@@ -148,6 +169,8 @@ struct OutgoingSlot<Bubble: View>: View {
                 }
                 .frame(height: flying && size.height > 0 ? max(0, size.height * min(1, height)) : nil, alignment: .bottom)
         }
+        // A row that leaves the transcript reports no frame any more; its surface would stay at the last one.
+        .onDisappear { controller.cancel(id) }
     }
 }
 

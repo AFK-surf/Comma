@@ -170,16 +170,24 @@ pub fn encode_voice_command(text : String, device_id : Option[String], request_i
   encode(jobj(pairs))
 }
 
-pub fn encode_voice_client_metrics(s : VoiceCallAudioStats) -> String {
+pub fn encode_voice_client_metrics(s : VoiceCallAudioStats, rtt_ms~ : Option[Int] = None) -> String {
   let underruns = if s.underruns < 0 { 0 } else if s.underruns > 1000000 { 1000000 } else { s.underruns }
   let jitter_ms = if s.jitter_ms < 0 { 0 } else if s.jitter_ms > 60000 { 60000 } else { s.jitter_ms }
   let buffer_ms = if s.buffer_ms < 0 { 0 } else if s.buffer_ms > 60000 { 60000 } else { s.buffer_ms }
-  encode(jobj([
+  let pairs = [
     ("type", jstr("client.metrics")),
     ("underruns", jint(underruns.to_int64())),
     ("jitter_ms", jint(jitter_ms.to_int64())),
     ("buffer_ms", jint(buffer_ms.to_int64())),
-  ]))
+  ]
+  match rtt_ms {
+    Some(ms) => {
+      let clamped = if ms < 0 { 0 } else if ms > 60000 { 60000 } else { ms }
+      pairs.push(("rtt_ms", jint(clamped.to_int64())))
+    }
+    None => ()
+  }
+  encode(jobj(pairs))
 }
 
 #derive(Eq)
@@ -674,4 +682,24 @@ test "B9 R2 voice error code and fallback message are trimmed and bounded" {
   for _ in 0..<VOICE_MAX_STRING { code = code + "错" }
   vc_eq(decode_voice_server_frame("{\"type\":\"error\",\"code\":\"  " + code + "x \"}"), Some(VoiceServerFrame::Error(code)))
   vc_eq(decode_voice_server_frame("{\"type\":\"error\",\"code\":\"   \",\"message\":\"  retry  \"}"), Some(VoiceServerFrame::Error("retry")))
+}
+
+test "voice client metrics omits rtt_ms when None and clamps Some to 0..60000" {
+  let stats = VoiceCallAudioStats::{ underruns: 2, buffer_ms: 120, jitter_ms: 8 }
+  vc_eq(
+    encode_voice_client_metrics(stats, rtt_ms=None),
+    "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":8,\"buffer_ms\":120}",
+  )
+  vc_eq(
+    encode_voice_client_metrics(stats, rtt_ms=Some(42)),
+    "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":8,\"buffer_ms\":120,\"rtt_ms\":42}",
+  )
+  vc_eq(
+    encode_voice_client_metrics(stats, rtt_ms=Some(-5)),
+    "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":8,\"buffer_ms\":120,\"rtt_ms\":0}",
+  )
+  vc_eq(
+    encode_voice_client_metrics(stats, rtt_ms=Some(99999)),
+    "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":8,\"buffer_ms\":120,\"rtt_ms\":60000}",
+  )
 }

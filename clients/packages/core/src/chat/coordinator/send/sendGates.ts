@@ -42,6 +42,20 @@ export function assertNoAttachmentIntakeFailure(entry: ChatEntry) {
 }
 
 /**
+ * A conversation that the server refused as gone or inaccessible cannot accept
+ * new sends; reject before consuming the draft or its attachments.
+ */
+export function assertConversationAvailableForSend(entry: ChatEntry) {
+  const errorKind = entry.channel.getSnapshot().errorKind;
+  if (errorKind === "not-found") {
+    throw new ChatError("This conversation is no longer available.");
+  }
+  if (errorKind === "forbidden") {
+    throw new ChatError("You can’t open this conversation.");
+  }
+}
+
+/**
  * Send admission for an in-flight native attachment intake. A message must
  * carry every file the user selected for it: while the picker dialog is
  * still open the send fails fast and retryably; after the dialog closed,

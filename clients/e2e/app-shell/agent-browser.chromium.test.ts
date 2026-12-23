@@ -46,19 +46,23 @@ test("remote browser paints frames and admits mouse and keyboard only after take
     .call("setBrowserFrame", surface.toDataURL("image/jpeg").split(",")[1]);
 
   await app.open(page, taskUrl);
-  const browserButton = page
-    .locator("header")
-    .getByRole("button", { name: "Browser", exact: true });
+  // At 1280x800 the Properties panel folds behind the header toggle popover.
+  const panelToggle = page.getByTestId("task-panel-toggle");
+  const popover = page.getByTestId("task-panel-popover");
+  const browserButton = popover.getByTestId("task-panel-browser-button");
+  const openProperties = async () => {
+    if (!(await popover.isVisible())) await panelToggle.click();
+    await expect(popover).toBeVisible();
+  };
   await eventually(({ scopedReads }) => scopedReads > 0);
-  await expect(page.getByRole("button", { name: "Browser", exact: true })).toHaveCount(
-    0
-  );
+  await openProperties();
+  await expect(browserButton).toHaveCount(0);
   await app.stub().call("setBrowserActive", true);
   await stepUntil(() => browserButton.isVisible(), nextRead);
-  await expect(browserButton).toHaveAttribute("aria-expanded", "false");
+  await expect(browserButton).toHaveText("Cloud browser");
+  await expect(browserButton).toHaveAttribute("aria-pressed", "false");
   await browserButton.click();
-  await expect(browserButton).toHaveAttribute("aria-expanded", "true");
-  const panel = page.getByRole("region", { name: "Agent browser" });
+  const panel = page.getByRole("region", { name: "Cloud browser" });
   const canvas = panel.locator("canvas");
   await stepUntil(
     async () => (await canvas.evaluate((node: HTMLCanvasElement) => node.width)) === 16
@@ -100,26 +104,28 @@ test("remote browser paints frames and admits mouse and keyboard only after take
   await expect(panel.getByRole("alert")).toHaveText(
     "Some browser changes were saved. Recent changes on other sites may be missing after recovery."
   );
-  // It floats over the chat; docked, it is a Chat Sidebar tab, and pops out again.
-  await panel.getByRole("button", { name: "Dock to sidebar" }).click();
-  const tab = page.getByRole("tab", { name: "Agent browser" });
-  await expect(tab).toBeVisible();
-  await expect(panel.getByRole("button", { name: "Pop out" })).toBeVisible();
-  await expect(browserButton).toHaveAttribute("aria-expanded", "true");
-  await panel.getByRole("button", { name: "Pop out" }).click();
+  // From the Properties panel it opens floating, docks to the Chat Sidebar, and pops out again.
+  const tab = page.getByRole("tab", { name: "Cloud browser" });
   await expect(tab).toHaveCount(0);
   await expect(panel.getByRole("button", { name: "Dock to sidebar" })).toBeVisible();
-  await browserButton.click();
-  await expect(browserButton).toHaveAttribute("aria-expanded", "false");
+  await panel.getByRole("button", { name: "Dock to sidebar" }).click();
+  await expect(tab).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Pop out" })).toBeVisible();
+  await panel.getByRole("button", { name: "Pop out" }).click();
+  await expect(tab).toHaveCount(0);
+  await panel.getByRole("button", { name: "Hide browser" }).click();
   await expect(panel).not.toBeVisible();
   const stopped = (await state()).streams;
   await testClock().advance(500);
   expect((await state()).streams).toBe(stopped);
+  await openProperties();
+  await expect(browserButton).toHaveAttribute("aria-pressed", "false");
   await browserButton.click();
   await panel.getByRole("button", { name: "More browser actions" }).click();
   await page.getByRole("menuitem", { name: "Close browser", exact: true }).click();
-  await expect(browserButton).toHaveCount(0);
   await expect(panel).not.toBeVisible();
+  await openProperties();
+  await expect(browserButton).toHaveCount(0);
   await app.stub().call("setBrowserActive", true);
   await stepUntil(() => browserButton.isVisible(), nextRead);
   await browserButton.click();
@@ -137,5 +143,6 @@ test("remote browser paints frames and admits mouse and keyboard only after take
   await clearSharedLogins();
   await confirmation.getByRole("button", { name: "Clear and close" }).click();
   await eventually(({ cleared }) => cleared);
+  await openProperties();
   await expect(browserButton).toHaveCount(0);
 });

@@ -1376,6 +1376,7 @@ pub enum MoreFeed {
   HistoryBoundaries(Array[String])
   // How many times the connection came back (the core's `connection_back`).
   ConnectionBack(Int)
+  DocumentSources(Array[(String, String, String)])
   ChatFiles(Array[ChatFile])
   ChatReplies(Array[ReplyLink])
   ChatSenders(Array[ChatSender])
@@ -1416,6 +1417,8 @@ pub enum MoreFeed {
   SessionHistoryRich(Option[SessionHistoryRichFeed])
   // The computer-use card's Session history (computer_use.pion), read apart from the panel's.
   ComputerUseHistory(Option[SessionHistoryRichFeed])
+  // The participant hover card's preview Session history, read apart from the panel's and CU card's.
+  SessionHistoryPreview(Option[SessionHistoryRichFeed])
   // Credential-free Public Task / Document Share page state.
   PublicShare(PublicShareState)
   // Canonical participant activity / error status for the open conversation.
@@ -2032,6 +2035,8 @@ pub enum MoreCmd {
   // thread, (the upload's key, name, bytes) each; the message names them by their keys (`QueueSend`).
   UploadCarried(String, Array[(String, String, Bytes)])
   RemoveAttachment(String)
+  // A passage shares the selection order but contributes no picture.
+  StagePassage(String, DraftPassage, String)
   // A screen's selection staged with its picture (draftSelections.ts, `about.kind` "screen"): its thread, its
   // picture's attachment key (a paste's), what the person wrote about it, and which screen it is; gone with its picture.
   StageScreenNote(DraftScreenNote)
@@ -2102,6 +2107,9 @@ pub enum MoreCmd {
   // the computer-use card's history (conversation, participant), followed apart from the panel's; let go
   LoadComputerUseHistory(String, String)
   StopComputerUseHistory
+  // participant hover card preview history (conversation, participant); cleared immediately on close
+  LoadSessionHistoryPreview(String, String)
+  ClearSessionHistoryPreview
   // credential-free Public Task Share (`/s/<token>`): initial load, load next page, download document/attachment
   LoadPublicShare(String)
   LoadPublicShareMore(String, Int64)
@@ -2318,7 +2326,9 @@ pub struct MoreState {
   drafts : signals::Signal[Array[(String, String)]]
   // The texts staged for each thread's next message (a Home card's Edit in chat), as tiles over its words.
   snippets : signals::Signal[Array[DraftSnippet]]
-  // What the person wrote about each screen's picture staged in a thread's composer, gone with its picture.
+  passages : signals::Signal[Array[DraftPassage]]
+  document_sources : signals::Signal[Array[(String, String, String)]]
+  // Selection order across pictures, unpictured browser elements and document passages.
   screen_notes : signals::Signal[Array[DraftScreenNote]]
   // Whether the host has told the composers' files (MoreFeed::Attachments): a file attached is there once it took it.
   mut attachments_bridged : Bool
@@ -2377,6 +2387,8 @@ pub struct MoreState {
   // The computer-use card's history as read, and the one it asked to follow (conversation, participant).
   computer_use_history_rich : signals::Signal[Option[SessionHistoryRichFeed]]
   computer_use_following : signals::Signal[Option[(String, String)]]
+  // The participant hover card's preview history, cleared on hover close / workspace switch / sign-out.
+  pub session_history_preview : signals::Signal[Option[SessionHistoryRichFeed]]
   public_share : signals::Signal[PublicShareState]
   participant_status : signals::Signal[Option[ParticipantStatusFeed]]
   chat_live : signals::Signal[Array[ChatLive]]
@@ -2487,6 +2499,7 @@ pub fn AppModel::pasted_for(self : AppModel, thread : String) -> Attachments {
 /// name ("" none), when its frame was held (`at`, Unix ms), and for an element what it is on its page.
 #derive(Eq)
 pub struct DraftScreenNote {
+  pub log_key : String
   pub thread : String
   pub key : String
   pub note : String
@@ -2592,14 +2605,24 @@ fn selection_picture_name(x : DraftScreenNote, i : Int, count : Int) -> String {
 /// (`screen-2.png`); by its key.
 pub fn screen_picture_names(notes : Array[DraftScreenNote]) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
+  let logs : Array[String] = []
   for i, x in notes {
+    if x.key.starts_with(passage_prefix) { continue }
     out.push((x.key, selection_picture_name(x, i, notes.length())))
+    if x.log_key != "" && !logs.contains(x.log_key) { logs.push(x.log_key) }
+  }
+  // selectionFiles numbers each shared log like the last selection that gave it.
+  for key in logs {
+    let mut number = 0
+    for i, x in notes { if x.log_key == key { number = i + 1 } }
+    out.push((key, if logs.length() == 1 { "app-logs.txt" } else { "app-logs-" + number.to_string() + ".txt" }))
   }
   out
 }
 
 // (an element staged with no picture: no file of the thread's is it)
 fn unpictured(x : DraftScreenNote) -> Bool {
+  if x.key.starts_with(passage_prefix) { return true }
   match x.element {
     Some(e) => !e.pictured
     None => false
@@ -2643,7 +2666,8 @@ let element_share_least : Int = 400
 
 // (draftSelections.ts `clipped`)
 fn clipped_to(s : String, most : Int) -> String {
-  if s.length() <= most { s } else { s.slice(0, most).to_string() + "\n...[truncated]" }
+  let clipped = dynamic_ui_clip(s, most)
+  if clipped == s { s } else { clipped + "\n...[truncated]" }
 }
 
 // (`escapedAttribute`: an XML attribute's value)
@@ -2731,7 +2755,7 @@ fn element_lines(lines : Array[String], el : DraftElement, picture : String, cou
 /// (`shared_screen_line`, in the order first staged), and last, for the agent alone, what the picked elements are on
 /// their pages (`<browser_element_context>` in a `<user-reminder>`, which the chat takes off the message it shows),
 /// each part a blank line apart; none, the words.
-pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote]) -> String {
+pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote], passages~ : Array[DraftPassage] = []) -> String {
   if notes.length() == 0 {
     return words
   }
@@ -2761,6 +2785,8 @@ pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote])
   if screens.length() > 0 {
     parts.push(screens.join("\n"))
   }
+  let documents = passage_context(notes, passages)
+  if documents != "" { parts.push(documents) }
   let elements : Array[(Int, DraftScreenNote, DraftElement)] = []
   for i, x in notes {
     match x.element {
@@ -3029,6 +3055,8 @@ pub fn MoreState::new() -> MoreState {
     send_missing: signals::signal([]),
     drafts: signals::signal([]),
     snippets: signals::signal([]),
+    passages: signals::signal([]),
+    document_sources: signals::signal([]),
     screen_notes: signals::signal([]),
     attachments_bridged: false,
     together: signals::signal([]),
@@ -3072,6 +3100,7 @@ pub fn MoreState::new() -> MoreState {
     session_history_rich: signals::signal(None),
     computer_use_history_rich: signals::signal(None),
     computer_use_following: signals::signal(None),
+    session_history_preview: signals::signal(None),
     history_stream_active: signals::signal(false),
     public_share: signals::signal(PublicShareState::PublicShareLoading),
     participant_status: signals::signal(None),
@@ -3122,6 +3151,8 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.skill_page.set(None)
   self.mentions.set([])
   self.snippets.set([])
+  self.passages.set([])
+  self.document_sources.set([])
   self.screen_notes.set([])
   self.together.set([])
   self.search_for.set("")
@@ -3166,6 +3197,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.history_stream_active.set(false)
   self.computer_use_history_rich.set(None)
   self.computer_use_following.set(None)
+  self.session_history_preview.set(None)
   self.participant_status.set(None)
   self.chat_live.set([])
   self.task_participants.set([])
@@ -3479,6 +3511,20 @@ fn with_span(rows : Array[(String, Int64, SpanRead)], key : String, offset : Int
   kept
 }
 
+// A log belongs to all surviving selections of one screen. Remove it from the
+// model before handing the release to the host, which may feed files back immediately.
+fn MoreState::keep_screen_notes(self : MoreState, keep : Array[DraftScreenNote], effects : Array[Effect]) -> Unit {
+  let live : Array[String] = []
+  for x in keep { live.push(x.log_key) }
+  for x in self.screen_notes.untracked() {
+    if x.log_key == "" || live.contains(x.log_key) { continue }
+    live.push(x.log_key)
+    self.attachments.set(self.attachments.untracked().remove(x.log_key))
+    effects.push(Effect::More(MoreCmd::RemoveAttachment(x.log_key)))
+  }
+  self.screen_notes.set(keep)
+}
+
 fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
   let s = self.more
   let busy = signals::untracked(fn() { s.busy.get() })
@@ -3645,6 +3691,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
         s.media_spans.set(with_span(signals::untracked(fn() { s.media_spans.get() }), key, offset, Some(r)))
       }
     MoreFeed::ChatDownload(key, st) => s.chat_downloads.set(with_pair(signals::untracked(fn() { s.chat_downloads.get() }), key, st))
+    MoreFeed::DocumentSources(xs) => s.document_sources.set(xs)
     MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
     MoreFeed::ChatReplies(xs) => s.chat_replies.set(xs)
     MoreFeed::ChatSenders(xs) => s.chat_senders.set(xs)
@@ -3722,9 +3769,6 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
           }
         }
       }
-      if kept_notes.length() != notes.length() {
-        s.screen_notes.set(kept_notes)
-      }
       let prev = signals::untracked(fn() { s.attachments.get() })
       let qc_added_ws : Array[String] = []
       for entry in a.by {
@@ -3757,6 +3801,11 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
         self.bump_quick_chat_draft_epoch(ws_id~)
       }
       s.attachments.set(a)
+      if kept_notes.length() != notes.length() {
+        let effects : Array[Effect] = []
+        s.keep_screen_notes(kept_notes, effects)
+        return effects
+      }
     }
     MoreFeed::Together(xs) => if signals::untracked(fn() { s.together.get() }) != xs { s.together.set(xs) }
     MoreFeed::AttachPictures(xs) => s.attach_pictures.set(xs)
@@ -3786,6 +3835,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::SessionHistory(h) => s.session_history.set(h)
     MoreFeed::SessionHistoryRich(h) => s.session_history_rich.set(h)
     MoreFeed::ComputerUseHistory(h) => s.computer_use_history_rich.set(h)
+    MoreFeed::SessionHistoryPreview(h) => s.session_history_preview.set(h)
     MoreFeed::PublicShare(ps) => s.public_share.set(ps)
     MoreFeed::ParticipantStatus(ps) => s.participant_status.set(ps)
     MoreFeed::ChatLive(xs) => if signals::untracked(fn() { s.chat_live.get() }) != xs { s.chat_live.set(xs) }
@@ -3937,8 +3987,9 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
     }
     MoreCmd::LoadMedia(key) =>
       match signals::untracked(fn() { self.media_of(key) }) {
-        // (an avatar's failed read is never kept as its answer: asked again, it is read anew (useProfileAvatarUrl.ts))
-        Some(MediaState::MediaRefused(_)) if avatar_media_key(key) => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
+        // (an avatar's failed read, or a Feed media key's refusal / empty bytes on visibility re-entry, is read anew)
+        Some(MediaState::MediaRefused(_)) if avatar_media_key(key) || key.starts_with("feedatt:") => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
+        Some(MediaState::MediaHere(bytes, _)) if bytes.length() == 0 && key.starts_with("feedatt:") => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
         // (asked once: a refusal stays until the thread is read again)
         Some(_) => return []
         None => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
@@ -4021,20 +4072,37 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       let keep : Array[DraftScreenNote] = []
       for x in notes {
         if x.key != key {
-          keep.push(x)
+          keep.push(if x.log_key == key { DraftScreenNote::{ ..x, log_key: "" } } else { x })
         }
       }
-      if keep.length() != notes.length() {
-        s.screen_notes.set(keep)
-      }
+      let effects = [Effect::More(c)]
+      if keep.length() != notes.length() { s.keep_screen_notes(keep, effects) }
+      else if keep != notes { s.screen_notes.set(keep) }
+      return effects
+    }
+    MoreCmd::StagePassage(thread, p, note) => {
+      s.stage_passage(thread, p, note)
+      return []
     }
     MoreCmd::StageScreenNote(note) => {
-      let next = signals::untracked(fn() { s.screen_notes.get() }).copy()
+      let next : Array[DraftScreenNote] = []
+      for x in s.screen_notes.untracked() {
+        if note.element is None && x.thread == note.thread && x.device == note.device && x.screen == note.screen {
+          next.push(DraftScreenNote::{ ..x, log_key: note.log_key })
+        } else { next.push(x) }
+      }
       next.push(note)
       s.screen_notes.set(next)
       return []
     }
     MoreCmd::DropScreenNote(key) => {
+      if key.starts_with(passage_prefix) {
+        let remaining : Array[DraftPassage] = []
+        for p in signals::untracked(fn() { s.passages.get() }) {
+          if p.key != key { remaining.push(p) }
+        }
+        s.passages.set(remaining)
+      }
       let notes = signals::untracked(fn() { s.screen_notes.get() })
       let keep : Array[DraftScreenNote] = []
       for x in notes {
@@ -4043,7 +4111,9 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
         }
       }
       if keep.length() != notes.length() {
-        s.screen_notes.set(keep)
+        let effects : Array[Effect] = []
+        s.keep_screen_notes(keep, effects)
+        return effects
       }
       return []
     }
@@ -4092,6 +4162,9 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
     }
     MoreCmd::StopSessionHistoryStream => {
       s.history_stream_active.set(false)
+    }
+    MoreCmd::ClearSessionHistoryPreview => {
+      s.session_history_preview.set(None)
     }
     MoreCmd::SetTaskOrder(bucket, visible) => {
       // Optimistically update bucket order matching `core/src/task-order.ts` (`placed`) while the PUT is in flight.
@@ -4661,7 +4734,8 @@ fn AppModel::apply_more(self : AppModel, a : MoreAct) -> Array[Effect] {
 }
 
 // (the open thread changed: its search, files and media let go)
-fn AppModel::more_thread_left(self : AppModel) -> Unit {
+fn AppModel::more_thread_left(self : AppModel) -> Array[Effect] {
+  let fx : Array[Effect] = []
   let s = self.more
   if signals::untracked(fn() { s.search_for.get() }) != "" {
     s.search_for.set("")
@@ -4693,9 +4767,14 @@ fn AppModel::more_thread_left(self : AppModel) -> Unit {
   if signals::untracked(fn() { s.session_history_rich.get() }) is Some(_) {
     s.session_history_rich.set(None)
   }
+  if signals::untracked(fn() { s.session_history_preview.get() }) is Some(_) {
+    s.session_history_preview.set(None)
+    fx.push(Effect::More(MoreCmd::ClearSessionHistoryPreview))
+  }
   if signals::untracked(fn() { s.participant_status.get() }) is Some(_) {
     s.participant_status.set(None)
   }
+  fx
 }
 
 // (a key a Task open takes: K and M the Task before and after it on the board as the board lists them (its columns in

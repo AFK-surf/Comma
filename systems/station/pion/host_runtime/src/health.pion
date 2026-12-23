@@ -1,0 +1,36 @@
+import "http"
+
+pub fn health(raw : String, port : String) -> Bool {
+  let req = match http::parse_request(raw) {
+    Err(_) => return false
+    Ok(r) => r
+  }
+  if req.method != "GET" || req.path != "/healthz" { return false }
+  let mut host = ""
+  let mut origin = ""
+  let mut first = true
+  for line in raw.split("\r\n") {
+    if line.contains("\n") || line.contains("\r") { return false }
+    if first { first = false; continue }
+    if line == "" { break }
+    let i = line.index_of(":")
+    if i <= 0 { return false }
+    let name = http::ascii_lower(line.slice(0, i))
+    if name.trim() != name { return false }
+    let value = http::ascii_lower(line.slice(i + 1, line.length()).trim())
+    if name == "host" {
+      if host != "" || value == "" { return false }
+      host = value
+    }
+    if name == "origin" {
+      if origin != "" || value == "" { return false }
+      origin = value
+    }
+  }
+  for local in ["127.0.0.1", "localhost", "[::1]"] {
+    if host == local || host == local + ":" + port {
+      return origin == "" || origin == "http://" + host
+    }
+  }
+  false
+}

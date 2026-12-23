@@ -194,6 +194,7 @@ defmodule SalixVoice.CallActor do
       reconnecting?: false,
       held_speech: [],
       client_underruns: 0,
+      client_metrics_logged_ms: nil,
       profile_task: nil,
       # Quick Control Computer's text-only channel: no voice model, no speech, no call ending in Home.
       text_only?: args[:text_only?] == true,
@@ -916,12 +917,20 @@ defmodule SalixVoice.CallActor do
 
     SalixVoice.Telemetry.client_metrics(metrics, transport)
 
-    if Map.get(metrics, :underruns, 0) > 0,
-      do:
+    now_ms = SystemsClock.monotonic_time(:millisecond)
+    last = state.client_metrics_logged_ms
+
+    state =
+      if Map.get(metrics, :underruns, 0) > 0 or is_nil(last) or now_ms - last >= 30_000 do
         Logger.info(
           "voice client metrics call=#{state.call_id} " <>
             Enum.map_join(Enum.sort(metrics), " ", fn {key, value} -> "#{key}=#{value}" end)
         )
+
+        %{state | client_metrics_logged_ms: now_ms}
+      else
+        state
+      end
 
     noreply(state)
   end

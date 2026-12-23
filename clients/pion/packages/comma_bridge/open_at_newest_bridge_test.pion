@@ -35,7 +35,7 @@ struct Oan {
 }
 
 // (signed in over the scripted server, two workspaces, the window made)
-fn oan_signed_in() -> Oan {
+fn oan_signed_in(loc~ : String = "") -> Oan {
   comma_app::set_locale(comma_i18n::Locale::En)
   let host = comma_core::FakeHost::new(test_info())
   let sig = comma_core::CoreSignals::new(host.core)
@@ -51,7 +51,7 @@ fn oan_signed_in() -> Oan {
     traffic_lights: false,
   }
   let b = Bridge::new(ports)
-  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0, loc~)
   let settle = fn() {
     let _ = sig.apply(host.core)
     b.sync()

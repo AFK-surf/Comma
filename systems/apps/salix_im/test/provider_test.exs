@@ -11317,6 +11317,136 @@ defmodule SalixIM.ProviderTest do
         |> Map.put("reply_to_message_id", home_other["message_id"])
 
       reject.(wrong_parent, [draft_input], 0)
+
+      char_offset_result =
+        send_draft.(
+          reply_params
+          |> Map.put("request_id", "char-offset-insert-at")
+          |> Map.put("content", [%{"type" => "text", "text" => "Summary:\n\n"}])
+          |> Map.put("task_message_text", %{"message_id" => draft_id, "insert_at" => 10}),
+          [draft_input],
+          0
+        )
+
+      assert char_offset_result.error
+      assert char_offset_result.content =~ "insert_at (10)"
+      assert char_offset_result.content =~ "0 to 1"
+      assert char_offset_result.content =~ "not a character offset"
+
+      empty_oob_result =
+        send_draft.(
+          reply_params
+          |> Map.put("request_id", "empty-oob-insert-at")
+          |> Map.put("content", [])
+          |> Map.put("task_message_text", %{"message_id" => draft_id, "insert_at" => 1}),
+          [draft_input],
+          0
+        )
+
+      assert empty_oob_result.error
+      assert empty_oob_result.content =~ "0 to 0"
+
+      neg_result =
+        send_draft.(
+          reply_params
+          |> Map.put("request_id", "negative-insert-at")
+          |> Map.put("task_message_text", %{"message_id" => draft_id, "insert_at" => -1}),
+          [draft_input],
+          0
+        )
+
+      assert neg_result.error
+      assert neg_result.content =~ "insert_at (-1)"
+
+      bad_block_result =
+        send_draft.(
+          reply_params
+          |> Map.put("request_id", "bad-block-type")
+          |> Map.put("content", [%{"type" => "file", "path" => "/a.txt", "file_name" => "a.txt"}]),
+          [draft_input],
+          0
+        )
+
+      assert bad_block_result.error
+      assert bad_block_result.content =~ "Invalid content with task_message_text"
+
+      bad_ref_result =
+        send_draft.(
+          reply_params
+          |> Map.put("request_id", "bad-ref-shape")
+          |> Map.put("task_message_text", %{"message_id" => draft_id}),
+          [draft_input],
+          0
+        )
+
+      assert bad_ref_result.error
+      assert bad_ref_result.content =~ "Invalid task_message_text:"
+
+      for {req_id, bad_params} <- [
+            {"non-int-insert-at",
+             reply_params
+             |> Map.put("task_message_text", %{"message_id" => draft_id, "insert_at" => "1"})},
+            {"extra-ref-key",
+             reply_params
+             |> Map.put("task_message_text", %{
+               "message_id" => draft_id,
+               "insert_at" => 0,
+               "extra" => true
+             })},
+            {"bad-msg-id",
+             reply_params
+             |> Map.put("task_message_text", %{"message_id" => "not-a-msg-id", "insert_at" => 0})}
+          ] do
+        result = send_draft.(Map.put(bad_params, "request_id", req_id), [draft_input], 0)
+        assert result.error
+        assert result.content =~ "Invalid task_message_text:"
+      end
+
+      nil_content_result =
+        send_draft.(
+          reply_params
+          |> Map.put("request_id", "nil-content")
+          |> Map.put("content", nil),
+          [draft_input],
+          0
+        )
+
+      refute nil_content_result.error
+      assert nil_content_result.status == "guidance"
+      assert nil_content_result.content =~ "missing required params: content"
+
+      # Outside a valid Task delivery context, out-of-range insert_at still returns the delivery refusal first.
+      reject.(
+        reply_params
+        |> Map.put("request_id", "no-delivery-oob")
+        |> Map.put("content", [%{"type" => "text", "text" => "Prefix:\n\n"}])
+        |> Map.put("task_message_text", %{"message_id" => draft_id, "insert_at" => 10}),
+        [],
+        0
+      )
+
+      prefixed_result =
+        send_draft.(
+          reply_params
+          |> Map.put("request_id", "valid-insert-at-1")
+          |> Map.put("content", [%{"type" => "text", "text" => "Summary:\n\n"}])
+          |> Map.put("task_message_text", %{"message_id" => draft_id, "insert_at" => 1}),
+          [draft_input],
+          0
+        )
+
+      refute prefixed_result.error
+
+      assert %{"message_id" => prefixed_id, "inserted" => true} =
+               Jason.decode!(prefixed_result.content)
+
+      assert {:ok, prefixed_message} =
+               Conversations.get_group_conversation_message(group_id, home_id, prefixed_id)
+
+      assert prefixed_message["content"] == [
+               %{"type" => "text", "text" => "Summary:\n\n"},
+               %{"type" => "text", "text" => body}
+             ]
     end
 
     @tag :message_replies
@@ -16343,7 +16473,7 @@ defmodule SalixIM.ProviderTest do
     duplicate = Enum.find(left.messages, &(&1[:tool_call_id] == "replay-duplicate"))
 
     assert duplicate, inspect(Enum.take(left.messages, -4), limit: :infinity)
-    assert duplicate[:public_summary] =~ "person waiting in this activation"
+    assert duplicate[:public_summary] =~ "No person is waiting for a reply in this activation"
   end
 
   test "Slack Router participation is isolated by connect, installation, channel, and thread identity",
@@ -16828,6 +16958,280 @@ defmodule SalixIM.ProviderTest do
            ]
 
     assert SalixIM.OpenQuestionCards.open(:slack, connect, "D1", nil) == []
+  end
+
+  test "a Slack one-click question card submits on a single press and ignores duplicate presses",
+       %{
+         tenant: tenant,
+         group_id: group_id,
+         agent_id: agent_id
+       } do
+    secret = "slack-oneclick-secret"
+    connect = seed_slack_inbound_connect(group_id, tenant, "sl-oneclick", secret)
+    MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C1", "ts" => "700.1"})
+
+    assert {:ok, %{"ts" => "700.1"}} =
+             SalixIM.Provider.Slack.call(nil, tenant, connect, "slack.reply_message", %{
+               "channel" => "C1",
+               "thread_ts" => "700.0",
+               "text" => "Deploy release 1.2 now?",
+               "question" => %{
+                 "type" => "options",
+                 "locale" => "zh-CN",
+                 "assignee" => "U9",
+                 "options" => [
+                   %{"label" => "Approve", "recommended" => true},
+                   %{"label" => "Hold"},
+                   %{"label" => "Cancel"}
+                 ]
+               }
+             })
+
+    posted = MockSlack.last_request("chat.postMessage").params
+    blocks = Jason.decode!(posted["blocks"])
+    actions = Enum.find(blocks, &(&1["block_id"] == "bft_question_actions"))
+    [hold_btn, cancel_btn, approve_btn] = actions["elements"]
+
+    assert Enum.all?(actions["elements"], &(&1["type"] == "button"))
+    assert Enum.map(actions["elements"], & &1["text"]["text"]) == ["Hold", "Cancel", "Approve"]
+    assert approve_btn["style"] == "primary"
+    refute Map.has_key?(hold_btn, "style")
+    refute Map.has_key?(cancel_btn, "style")
+    assert length(Enum.uniq(Enum.map(actions["elements"], & &1["action_id"]))) == 3
+
+    marks = fn ->
+      for method <- ["reactions.add", "reactions.remove"],
+          request <- MockSlack.requests(method),
+          request.params["name"] in ["bell", "white_check_mark"],
+          do: {method, request.params["timestamp"], request.params["name"]}
+    end
+
+    assert eventually(fn -> marks.() == [{"reactions.add", "700.1", "bell"}] end)
+
+    press = fn user, button, action_ts ->
+      payload = %{
+        "type" => "block_actions",
+        "api_app_id" => "A1",
+        "team" => %{"id" => "T1"},
+        "user" => %{"id" => user},
+        "channel" => %{"id" => "C1"},
+        "message" => %{
+          "ts" => "700.1",
+          "thread_ts" => "700.0",
+          "text" => posted["text"],
+          "blocks" => blocks
+        },
+        "actions" => [Map.put(button, "action_ts", action_ts)]
+      }
+
+      raw = "payload=" <> URI.encode_www_form(Jason.encode!(payload))
+
+      SalixIM.ProviderHTTP.handle_slack_interaction(
+        "A1",
+        payload,
+        sign_slack_body(raw, secret),
+        raw
+      )
+    end
+
+    SalixAgent.LLM.Mock.script([{:final, "ack"}])
+    assert {:ok, :accepted} = press.("U1", approve_btn, "700.2")
+
+    assert_router_session_delivery(
+      tenant,
+      group_id,
+      agent_id,
+      "im_provider:slack:#{connect["connect_id"]}:question:C1:700.1",
+      "Approve"
+    )
+
+    [update] = MockSlack.requests("chat.update")
+    assert update.params["ts"] == "700.1"
+    answered = Jason.decode!(update.params["blocks"])
+    refute Enum.any?(answered, &(&1["type"] in ["actions", "input"]))
+    refute Enum.any?(answered, &(&1["block_id"] == "bft_question_waiting"))
+
+    assert List.last(answered)["elements"] == [
+             %{"type" => "mrkdwn", "text" => "✓ <@U1> 回答：Approve"}
+           ]
+
+    assert eventually(fn ->
+             Enum.sort(marks.()) == [
+               {"reactions.add", "700.1", "bell"},
+               {"reactions.add", "700.1", "white_check_mark"},
+               {"reactions.remove", "700.1", "bell"}
+             ]
+           end)
+
+    # A second press (even on another button) is idempotently ignored.
+    assert {:ok, :accepted} = press.("U2", cancel_btn, "700.3")
+
+    assert [%{params: %{"user" => "U2", "text" => "这个问题已经有人回答过了。"}}] =
+             MockSlack.requests("chat.postEphemeral")
+
+    assert length(MockSlack.requests("chat.update")) == 1
+    assert SalixIM.OpenQuestionCards.open(:slack, connect, "C1", "700.0") == []
+  end
+
+  test "Slack send entry point preserves multiple: true and renders radio buttons instead of one-click buttons",
+       %{
+         tenant: tenant,
+         group_id: group_id
+       } do
+    secret = "slack-multi-secret"
+    connect = seed_slack_inbound_connect(group_id, tenant, "sl-multi", secret)
+    MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C1", "ts" => "890.1"})
+
+    assert {:ok, %{"ts" => "890.1"}} =
+             SalixIM.Provider.Slack.call(nil, tenant, connect, "slack.post_channel_message", %{
+               "channel" => "C1",
+               "text" => "Pick all applicable",
+               "question" => %{
+                 "type" => "options",
+                 "multiple" => true,
+                 "options" => [%{"label" => "Yes"}, %{"label" => "No"}]
+               }
+             })
+
+    posted = MockSlack.last_request("chat.postMessage").params
+    blocks = Jason.decode!(posted["blocks"])
+    actions = Enum.find(blocks, &(&1["block_id"] == "bft_question_actions"))
+
+    assert [
+             %{"type" => "radio_buttons"},
+             %{"type" => "button", "action_id" => "bft_question_send"}
+           ] = actions["elements"]
+
+    MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C1", "ts" => "890.2"})
+
+    assert {:ok, %{"ts" => "890.2"}} =
+             SalixIM.Provider.Slack.call(nil, tenant, connect, "slack.reply_message", %{
+               "channel" => "C1",
+               "thread_ts" => "890.1",
+               "text" => "Pick all applicable in thread",
+               "question" => %{
+                 "type" => "options",
+                 "multiple" => true,
+                 "options" => [%{"label" => "Yes"}, %{"label" => "No"}]
+               }
+             })
+
+    reply_posted = MockSlack.last_request("chat.postMessage").params
+    reply_blocks = Jason.decode!(reply_posted["blocks"])
+    reply_actions = Enum.find(reply_blocks, &(&1["block_id"] == "bft_question_actions"))
+
+    assert [
+             %{"type" => "radio_buttons"},
+             %{"type" => "button", "action_id" => "bft_question_send"}
+           ] = reply_actions["elements"]
+
+    assert eventually(fn ->
+             Enum.any?(
+               MockSlack.requests("reactions.add"),
+               &(&1.params["timestamp"] == "890.1" and &1.params["name"] == "bell")
+             ) and
+               Enum.any?(
+                 MockSlack.requests("reactions.add"),
+                 &(&1.params["timestamp"] == "890.2" and &1.params["name"] == "bell")
+               )
+           end)
+  end
+
+  test "a Slack text question card submits the typed answer, rewrites the card, and swaps bell to check",
+       %{
+         tenant: tenant,
+         group_id: group_id,
+         agent_id: agent_id
+       } do
+    secret = "slack-text-card-secret"
+    connect = seed_slack_inbound_connect(group_id, tenant, "sl-text-card", secret)
+    MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C1", "ts" => "750.1"})
+
+    assert {:ok, %{"ts" => "750.1"}} =
+             SalixIM.Provider.Slack.call(nil, tenant, connect, "slack.reply_message", %{
+               "channel" => "C1",
+               "thread_ts" => "750.0",
+               "text" => "Which release tag should we deploy?",
+               "question" => %{
+                 "type" => "text",
+                 "locale" => "en",
+                 "assignee" => "U9",
+                 "placeholder" => "v1.2.3"
+               }
+             })
+
+    posted = MockSlack.last_request("chat.postMessage").params
+    blocks = Jason.decode!(posted["blocks"])
+    actions = Enum.find(blocks, &(&1["block_id"] == "bft_question_actions"))
+    [send_btn] = actions["elements"]
+    assert Enum.any?(blocks, &(&1["type"] == "input" and &1["block_id"] == "bft_question_text"))
+    assert send_btn["action_id"] == "bft_question_send"
+
+    marks = fn ->
+      for method <- ["reactions.add", "reactions.remove"],
+          request <- MockSlack.requests(method),
+          request.params["name"] in ["bell", "white_check_mark"],
+          do: {method, request.params["timestamp"], request.params["name"]}
+    end
+
+    assert eventually(fn -> marks.() == [{"reactions.add", "750.1", "bell"}] end)
+
+    payload = %{
+      "type" => "block_actions",
+      "api_app_id" => "A1",
+      "team" => %{"id" => "T1"},
+      "user" => %{"id" => "U9"},
+      "channel" => %{"id" => "C1"},
+      "message" => %{
+        "ts" => "750.1",
+        "thread_ts" => "750.0",
+        "text" => posted["text"],
+        "blocks" => blocks
+      },
+      "state" => %{
+        "values" => %{
+          "bft_question_text" => %{"bft_question_text" => %{"value" => "v2.4.0-rc1"}}
+        }
+      },
+      "actions" => [Map.put(send_btn, "action_ts", "750.2")]
+    }
+
+    raw = "payload=" <> URI.encode_www_form(Jason.encode!(payload))
+    SalixAgent.LLM.Mock.script([{:final, "ack"}])
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_interaction(
+               "A1",
+               payload,
+               sign_slack_body(raw, secret),
+               raw
+             )
+
+    assert_router_session_delivery(
+      tenant,
+      group_id,
+      agent_id,
+      "im_provider:slack:#{connect["connect_id"]}:question:C1:750.1",
+      "v2.4.0-rc1"
+    )
+
+    [update] = MockSlack.requests("chat.update")
+    assert update.params["ts"] == "750.1"
+    answered = Jason.decode!(update.params["blocks"])
+    refute Enum.any?(answered, &(&1["type"] in ["actions", "input"]))
+    refute Enum.any?(answered, &(&1["block_id"] == "bft_question_waiting"))
+
+    assert List.last(answered)["elements"] == [
+             %{"type" => "mrkdwn", "text" => "✓ <@U9> answered: v2.4.0-rc1"}
+           ]
+
+    assert eventually(fn ->
+             Enum.sort(marks.()) == [
+               {"reactions.add", "750.1", "bell"},
+               {"reactions.add", "750.1", "white_check_mark"},
+               {"reactions.remove", "750.1", "bell"}
+             ]
+           end)
   end
 
   test "Slack thread replies settle through explicit exact-target egress only", %{

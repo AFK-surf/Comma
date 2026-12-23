@@ -14,6 +14,7 @@ defmodule SalixAgent.PlatformModelsTest do
     platform = AccountPool.platform_tenant()
 
     on_exit(fn ->
+      SalixStore.S3.delete(SalixStore.Keys.ctl_system_platform_models())
       Store.query("DELETE FROM subscription_accounts WHERE tenant_id=$1", [platform])
     end)
 
@@ -272,10 +273,16 @@ defmodule SalixAgent.PlatformModelsTest do
 
     assert {:ok, llm} = ModelChoice.resolve_llm(routed, c.tenant)
     llm = Map.new(llm, fn {key, value} -> {to_string(key), value} end)
-    assert llm["base_url"] == "https://gateway.example.test/v1"
-    assert llm["api_key"] == "sk-platform-0123456789"
+    assert llm["base_url"] == "catalog://"
+    assert llm["catalog_tenant"] == AccountPool.platform_tenant()
+    assert llm["catalog_model"] == "gpt-6-sol"
     assert llm["model"] == "gpt-6-sol"
+    assert llm["platform"] == true
+    assert llm["platform_only"] == true
     assert llm["credential_scope"] == "platform"
+    refute Map.has_key?(llm, "protocol")
+    refute Map.has_key?(llm, "api_key")
+    refute Map.has_key?(llm, "auth_token")
 
     assert {:ok, public} = ModelChoice.public(routed, c.tenant)
     assert public["name"] == "Comma"
@@ -342,13 +349,378 @@ defmodule SalixAgent.PlatformModelsTest do
       }
 
       assert {:ok, llm} = ModelChoice.resolve_llm(choice, c.tenant)
+      assert llm["base_url"] == "catalog://"
+      assert llm["catalog_model"] == model
       assert llm["model"] == model
-      assert llm["protocol"] == "anthropic"
+      assert llm["platform"] == true
+      assert llm["platform_only"] == true
+      assert llm["credential_scope"] == "platform"
+      refute Map.has_key?(llm, "protocol")
+      refute Map.has_key?(llm, "api_key")
+      refute Map.has_key?(llm, "auth_token")
       assert llm["reasoning_effort"] == if(model == "claude-sonnet-5-5", do: "low")
     end
 
     assert {:error, :invalid_model_configuration} =
              PlatformModels.routed_record("claude-haiku-4-5", "turbo")
+  end
+
+  test "cross-provider platform failover updates metering provider and request SKU to the serving route",
+       c do
+    platform = AccountPool.platform_tenant()
+
+    {:ok, openrouter} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openrouter",
+        "api_key" => "sk-or-v1-platform-primary",
+        "priority" => 10
+      })
+
+    {:ok, anthropic} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "anthropic",
+        "api_key" => "sk-ant-platform-secondary",
+        "priority" => 1
+      })
+
+    choice = %{"kind" => "platform", "tier" => "worker", "model" => "claude-sonnet-5-5"}
+    assert {:ok, llm} = ModelChoice.resolve_llm(choice, c.tenant)
+    assert llm["provider"] == "openrouter"
+    preview_model = llm["model"]
+
+    assert {:ok, routes} = AccountPool.platform_routes("claude-sonnet-5-5")
+    or_route = Enum.find(routes, &(&1["key_id"] == openrouter["id"]))
+    ant_route = Enum.find(routes, &(&1["key_id"] == anthropic["id"]))
+    assert or_route["provider"] == "openrouter"
+    assert ant_route["provider"] == "anthropic"
+    assert or_route["sku"] != ant_route["sku"]
+
+    admit = fn _billing -> :ok end
+
+    # Primary OpenRouter returns 503; secondary Anthropic answers.
+    call_ant = fn opts ->
+      if opts["provider"] == "openrouter",
+        do: {:error, %{"status" => 503, "retryable" => true, "message" => "upstream down"}},
+        else:
+          {:final, "ok",
+           %{"model" => "claude-sonnet-5-5-20261201", "usage" => %{"input_tokens" => 10}}}
+    end
+
+    assert {:final, "ok", meta} =
+             AccountPool.dispatch(Map.put(llm, "platform_admit", admit), call_ant)
+
+    assert meta["served_route"] == %{
+             "provider" => "anthropic",
+             "model" => ant_route["sku"],
+             "protocol" => ant_route["protocol"]
+           }
+
+    refute Map.has_key?(meta["funding"], "provider")
+    refute Map.has_key?(meta["funding"], "model")
+    refute Map.has_key?(meta["funding"], "account_id")
+
+    preview_fact = %{
+      provider: "openrouter",
+      model: preview_model,
+      sku: preview_model,
+      protocol: or_route["protocol"],
+      tenant_account_pool: true
+    }
+
+    served_fact = SalixAgent.LLMMetering.served_by(preview_fact, meta)
+    assert served_fact.provider == "anthropic"
+    assert served_fact.model == ant_route["sku"]
+    assert served_fact.sku == ant_route["sku"]
+    assert served_fact.protocol == ant_route["protocol"]
+    assert served_fact.credential_scope == "platform"
+    assert served_fact.tenant_account_pool == false
+
+    dispatched_fact = SalixAgent.LLM.dispatch_meter_result(preview_fact, {:final, "ok", meta}, 15)
+    assert dispatched_fact.provider == "anthropic"
+    assert dispatched_fact.model == ant_route["sku"]
+    assert dispatched_fact.provider_model == "claude-sonnet-5-5-20261201"
+
+    # Reverse direction: primary Anthropic returns 503; secondary OpenRouter answers.
+    Store.query("DELETE FROM subscription_accounts WHERE tenant_id=$1 AND id IN ($2, $3)", [
+      platform,
+      openrouter["id"],
+      anthropic["id"]
+    ])
+
+    {:ok, _openrouter} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openrouter",
+        "api_key" => "sk-or-v1-platform-secondary",
+        "priority" => 1
+      })
+
+    {:ok, _anthropic} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "anthropic",
+        "api_key" => "sk-ant-platform-primary",
+        "priority" => 10
+      })
+
+    assert {:ok, rev_llm} = ModelChoice.resolve_llm(choice, c.tenant)
+    assert rev_llm["provider"] == "anthropic"
+
+    call_or = fn opts ->
+      if opts["provider"] == "anthropic",
+        do: {:error, %{"status" => 503, "retryable" => true, "message" => "upstream down"}},
+        else: {:ok, %{"model" => "anthropic/claude-sonnet-5.5"}}
+    end
+
+    assert {:ok, rev_meta} =
+             AccountPool.dispatch(Map.put(rev_llm, "platform_admit", admit), call_or)
+
+    assert rev_meta["served_route"]["provider"] == "openrouter"
+    assert rev_meta["served_route"]["model"] == or_route["sku"]
+
+    rev_fact =
+      SalixAgent.LLMMetering.served_by(
+        %{provider: "anthropic", model: rev_llm["model"], protocol: ant_route["protocol"]},
+        rev_meta
+      )
+
+    assert rev_fact.provider == "openrouter"
+    assert rev_fact.model == or_route["sku"]
+
+    # Non-failover error from the secondary key still records the route that answered.
+    call_err = fn opts ->
+      if opts["provider"] == "anthropic",
+        do: {:error, %{"status" => 503, "retryable" => true}},
+        else: {:error, %{"status" => 400, "message" => "bad request"}}
+    end
+
+    err_result = AccountPool.dispatch(Map.put(rev_llm, "platform_admit", admit), call_err)
+    assert {:error, %{"status" => 400, "served_route" => err_route}} = err_result
+    assert err_route["provider"] == "openrouter"
+    assert err_route["model"] == or_route["sku"]
+
+    err_fact =
+      SalixAgent.LLM.dispatch_meter_result(
+        %{
+          provider: "anthropic",
+          model: rev_llm["model"],
+          sku: rev_llm["model"],
+          protocol: ant_route["protocol"]
+        },
+        err_result,
+        20
+      )
+
+    assert err_fact.provider == "openrouter"
+    assert err_fact.model == or_route["sku"]
+    assert err_fact.sku == or_route["sku"]
+    assert err_fact.protocol == or_route["protocol"]
+    assert err_fact.llm_error["status"] == 400
+
+    # decide_error tuples preserve served_route alongside usage without leaking raw response.
+    decide_fact =
+      SalixAgent.LLM.dispatch_meter_result(
+        %{provider: "anthropic", model: rev_llm["model"], protocol: "anthropic"},
+        {:error,
+         %{
+           "served_route" => err_route,
+           decide_error: :invalid_json,
+           usage: %{"input_tokens" => 5}
+         }},
+        12
+      )
+
+    assert decide_fact.provider == "openrouter"
+    assert decide_fact.model == or_route["sku"]
+    assert decide_fact.usage == %{"input_tokens" => 5}
+    assert decide_fact.llm_error == %{"code" => "invalid_json"}
+
+    # Exhausted failover still preserves served_route on the returned error.
+    exhausted_err =
+      AccountPool.dispatch(
+        Map.put(rev_llm, "platform_admit", admit),
+        fn _opts -> {:error, %{"status" => 503, "retryable" => true}} end
+      )
+
+    assert {:error, %{"status" => 503, "served_route" => exhausted_route}} = exhausted_err
+    assert exhausted_route["provider"] == "anthropic"
+
+    # Cross-protocol failover with missing usage reads the served protocol, not the preview protocol.
+    cross_proto_fact =
+      SalixAgent.LLM.dispatch_meter_result(
+        %{provider: "anthropic", model: "claude-sonnet-5-5", protocol: "anthropic"},
+        {:ok,
+         %{
+           "served_route" => %{
+             "provider" => "openai",
+             "model" => "gpt-6-sol",
+             "protocol" => "responses"
+           }
+         }},
+        10
+      )
+
+    assert cross_proto_fact.protocol == "responses"
+    assert cross_proto_fact.usage == %{"usage_reported" => false}
+
+    # Uninferrable custom endpoint reports "unknown" instead of retaining the preview primary provider.
+    {:ok, _custom} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "custom",
+        "api_key" => "sk-custom-0123456789",
+        "base_url" => "https://proxy.example.test/v1",
+        "protocol" => "responses",
+        "models" => ["custom-sonnet"]
+      })
+
+    custom_llm = %{
+      "model" => "custom-sonnet",
+      "catalog_model" => "custom-sonnet",
+      "catalog_tenant" => platform,
+      "base_url" => "catalog://",
+      "provider" => "openrouter",
+      "credential_scope" => "platform",
+      "platform" => true,
+      "platform_only" => true,
+      "platform_admit" => admit
+    }
+
+    assert {:ok, custom_meta} =
+             AccountPool.dispatch(custom_llm, fn _opts -> {:ok, %{"ok" => true}} end)
+
+    custom_fact =
+      SalixAgent.LLMMetering.served_by(
+        %{provider: "openrouter", model: "anthropic/claude-sonnet-5.5", protocol: "anthropic"},
+        custom_meta
+      )
+
+    assert custom_fact.provider == "unknown"
+    assert custom_fact.model == "custom-sonnet"
+    assert custom_fact.protocol == "responses"
+  end
+
+  test "routed platform catalog routes defer unsealing, fail over across platform keys, require platform_admit, and never fall back to tenant profiles",
+       c do
+    platform = AccountPool.platform_tenant()
+
+    # Tenant owns both a subscription and an API key that must never be touched.
+    SalixAgent.TestSupport.subscription!(c.tenant, "claude")
+
+    {:ok, _} =
+      AccountPool.create(c.tenant, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "anthropic",
+        "api_key" => "sk-tenant-must-never-be-used"
+      })
+
+    {:ok, _primary} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "anthropic",
+        "api_key" => "sk-platform-primary",
+        "priority" => 10
+      })
+
+    {:ok, _secondary} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "anthropic",
+        "api_key" => "sk-platform-secondary",
+        "priority" => 1
+      })
+
+    choice = %{"kind" => "platform", "tier" => "worker", "model" => "claude-sonnet-5-5"}
+    assert {:ok, llm} = ModelChoice.resolve_llm(choice, c.tenant)
+    assert AccountPool.platform_route?(llm)
+    assert AccountPool.platform_only_route?(llm)
+    assert AccountPool.platform_record_route_allowed?(llm)
+
+    # Missing platform_admit fails closed with 503 and zero tenant fallback.
+    never_call = fn _ -> flunk("must not dispatch without platform_admit") end
+
+    assert {:error,
+            %{
+              "status" => 503,
+              "body" => "no enabled profile serves claude-sonnet-5-5",
+              "provider" => "catalog"
+            }} = AccountPool.dispatch(llm, never_call)
+
+    # Conflicting atom/string platform_only fails platform_record_route_allowed?/1 closed.
+    conflicting =
+      llm
+      |> Map.put("platform_record_only", true)
+      |> Map.to_list()
+      |> then(&[{:platform_only, false} | &1])
+
+    refute AccountPool.platform_record_route_allowed?(conflicting)
+
+    # Normal platform_only calls admit.(nil) (entitlement-driven), strips platform_only,
+    # unseals Anthropic protocol at dispatch, and fails over from primary to secondary.
+    seen = Agent.start_link(fn -> [] end) |> elem(1)
+    on_exit(fn -> if Process.alive?(seen), do: Agent.stop(seen) end)
+
+    decision = %{billing_exemption: "free_router_model"}
+
+    admit = fn billing ->
+      Agent.update(seen, &[{:admit, billing} | &1])
+      {:ok, decision}
+    end
+
+    call = fn opts ->
+      Agent.update(seen, &[{:call, opts["api_key"], opts["protocol"], opts} | &1])
+
+      if opts["api_key"] == "sk-platform-primary",
+        do: {:error, %{"status" => 503, "retryable" => true, "message" => "boom"}},
+        else: {:ok, %{"ok" => true}}
+    end
+
+    assert {:ok, %{"funding" => %{"scope" => "platform"} = funding} = meta} =
+             AccountPool.dispatch(Map.put(llm, "platform_admit", admit), call)
+
+    refute Map.has_key?(funding, "billing")
+    assert funding["admission_decision"] == decision
+
+    served_fact = SalixAgent.LLMMetering.served_by(%{}, meta)
+    assert served_fact.credential_scope == "platform"
+    assert served_fact.tenant_account_pool == false
+    assert served_fact.billing_exemption == "free_router_model"
+    refute Map.has_key?(served_fact, :settlement)
+
+    events = Enum.reverse(Agent.get(seen, & &1))
+
+    assert [
+             {:admit, nil},
+             {:call, "sk-platform-primary", "anthropic", first_opts},
+             {:call, "sk-platform-secondary", "anthropic", second_opts}
+           ] = events
+
+    refute Map.has_key?(first_opts, "platform_only")
+    refute Map.has_key?(second_opts, "platform_only")
+
+    # platform_record_only: true pins billing to "record" without tenant fallback.
+    Agent.update(seen, fn _ -> [] end)
+    record_only = Map.put(llm, "platform_record_only", true)
+
+    assert {:error,
+            %{"error_class" => "billing_unavailable", "reason" => "platform_record_unavailable"}} =
+             AccountPool.dispatch(record_only, never_call)
+
+    assert {:ok, %{"funding" => %{"scope" => "platform", "billing" => "record"}} = rec_meta} =
+             AccountPool.dispatch(
+               Map.put(record_only, "platform_admit", admit),
+               fn _opts -> {:ok, %{}} end
+             )
+
+    rec_fact =
+      SalixAgent.LLMMetering.served_by(%{billing_exemption: "free_router_model"}, rec_meta)
+
+    assert rec_fact.settlement == "record"
+    refute Map.has_key?(rec_fact, :billing_exemption)
+
+    assert [{:admit, "record"}] = Agent.get(seen, & &1)
   end
 
   test "the platform route table names models of the worker tier only", c do

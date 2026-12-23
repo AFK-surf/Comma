@@ -646,3 +646,24 @@ test "x-comma-client: the phone says its package's version, and none where it ha
   // (no package here: the host reads no version, so the default says none)
   debug_assert(header(phone_info(ch, 7L)) == "ios/ios", "unpackaged: " + header(phone_info(ch, 7L)))
 }
+
+test "the phone's lines stay set as iOS sets them: nothing the app draws turns the browser's on" {
+  let was = comma_ui::lines_as_web_on()
+  let web = ui::web_lines_on()
+  let dark = comma_ui::dark_override()
+  comma_ui::set_lines_as_web(false)
+  let (_app, b) = mobile_demo()
+  demo_sign_in(b)
+  let nav = MobileNav::new()
+  set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav) }, w=402.0, h=874.0, dark=false, theme=comma_ui::ui_theme, platform=1)
+  t.run_shown(300.0)
+  debug_assert(!ui::web_lines_on(), "Home")
+  nav.open_task("t-smoke")
+  t.run_shown(800.0)
+  debug_assert(!ui::web_lines_on(), "a Task")
+  t.dispose()
+  comma_ui::set_lines_as_web(was)
+  ui::set_web_lines(web)
+  comma_ui::set_dark(dark)
+}

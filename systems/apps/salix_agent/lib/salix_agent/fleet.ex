@@ -81,8 +81,11 @@ defmodule SalixAgent.Fleet do
   still composes it.)
   """
   @spec server_running?(String.t()) :: boolean()
-  def server_running?(agent_id) when is_binary(agent_id),
-    do: SystemsRuntime.Registry.lookup(SalixAgent.Registry, agent_id) != []
+  def server_running?(agent_id) when is_binary(agent_id) do
+    SalixAgent.Registry
+    |> SystemsRuntime.Registry.lookup(agent_id)
+    |> Enum.any?(fn {pid, _value} -> SystemsRuntime.Proc.alive?(pid) end)
+  end
 
   @doc """
   Wait for the registered Server to finish its claim and retire old session
@@ -426,9 +429,12 @@ defmodule SalixAgent.Fleet do
   end
 
   defp session_actor_keys(agent_id) do
-    SystemsRuntime.Registry.select(SalixAgent.Registry, [
+    SalixAgent.Registry
+    |> SystemsRuntime.Registry.select([
       {{{:internal_session, agent_id, :"$1"}, :"$2", :"$3"}, [],
-       [{{:internal_session, agent_id, :"$1"}}]}
+       [{{{{:internal_session, agent_id, :"$1"}}, :"$2"}}]}
     ])
+    |> Enum.filter(fn {_key, pid} -> SystemsRuntime.Proc.alive?(pid) end)
+    |> Enum.map(fn {key, _pid} -> key end)
   end
 end

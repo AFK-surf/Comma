@@ -296,3 +296,19 @@ test "cards: a task_create request and its completion's body" {
   debug_assert(decode_agent_request(j("{\"id\":\"t\",\"type\":\"task_create\",\"status\":\"pending\"}")).is_none(), "no task_create")
   debug_assert(encode(agent_task_create_body("request", [("conversation_id", ""), ("target_label", "Lin")])) == "{\"kind\":\"request\",\"target_label\":\"Lin\"}", "only what was said")
 }
+
+test "cards: a browser_control request decodes and rejects bad outcomes" {
+  match decode_agent_request(j("{\"id\":\"b1\",\"type\":\"browser_control\",\"status\":\"pending\",\"browser\":{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"url\":\"https://example.com\",\"title\":\"Sign in\"}}")) {
+    Some(r) =>
+    match r.kind {
+      AgentRequestKind::BrowserControl(ag, sess, url, title) =>
+        debug_assert(ag == "ag_1" && sess == "s_1" && url == "https://example.com" && title == "Sign in", "decoded browser_control fields")
+      _ => debug_assert(false, "browser_control")
+    }
+    None => debug_assert(false, "decoded")
+  }
+  debug_assert(decode_agent_request(j("{\"id\":\"b2\",\"type\":\"browser_control\",\"status\":\"completed\",\"outcome\":\"returned\",\"browser\":{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"url\":null,\"title\":null}}")).is_some(), "returned outcome accepted")
+  debug_assert(decode_agent_request(j("{\"id\":\"b3\",\"type\":\"browser_control\",\"status\":\"completed\",\"outcome\":\"closed\",\"browser\":{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\"}}")).is_some(), "closed outcome accepted")
+  debug_assert(decode_agent_request(j("{\"id\":\"b4\",\"type\":\"browser_control\",\"status\":\"completed\",\"outcome\":\"connected\",\"browser\":{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\"}}")).is_none(), "unknown outcome rejected")
+  debug_assert(decode_agent_request(j("{\"id\":\"b5\",\"type\":\"browser_control\",\"status\":\"pending\"}")).is_none(), "missing browser rejected")
+}

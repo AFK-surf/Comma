@@ -178,7 +178,7 @@ test "computer use: off by default reads no history; on, the open chat's working
 test "computer use: the session is read from the card's own history; the panel's History of another participant leaves it be" {
   let m = cu_model()
   let rich = fn(conv : String, part : String, records : Array[SessionHistoryRichRecord]) {
-    SessionHistoryRichFeed::{ conversation: conv, participant: part, records, live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }
+    SessionHistoryRichFeed::{ conversation: conv, participant: part, records, recent_records: [], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }
   }
   let _ = m.dispatch(AppAction::FollowComputerUse)
   m.more.computer_use_history_rich.set(Some(rich("t1", "p9", cu_use(1, "start"))))

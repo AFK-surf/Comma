@@ -236,6 +236,13 @@ defmodule Salix.Bindings.MeetingMemory do
         {:ok, _} -> :ok
         {:error, r} -> Logger.warning("[meeting_memory] #{mid} knowledge failed: #{inspect(r)}")
       end
+    else
+      {:error, :unavailable} ->
+        Logger.warning("[meeting_memory] #{mid} knowledge scope temporarily unavailable")
+        :unavailable
+
+      _ ->
+        :skip
     end
   rescue
     e -> Logger.warning("[meeting_memory] #{mid} knowledge crashed: #{Exception.message(e)}")

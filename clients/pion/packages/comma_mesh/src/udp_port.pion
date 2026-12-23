@@ -1,0 +1,281 @@
+// The endpoint's UDP socket (pion-native's `udp`): datagrams in, and out in runs. Nothing here waits: what the system has
+// no room for is kept in order until it has. As AFK-surf/group's mesh sends: on Linux a run of one length to one address
+// goes as one the system cuts (GSO), until it refuses that once and takes the datagrams each for itself; on Apple's
+// systems by their batched calls, which say how many of them went.
+
+import "iroh_endpoint"
+import "netaddr"
+import "udp"
+
+/// Bytes the system had no room for that wait for it; what comes past them is lost, as on any network.
+let stuck_most : Int = 8388608
+let socket_buffer : Int64 = 4194304L
+/// The place of a datagram on Apple's systems, a byte longer than what is taken: their batched call says nothing of one it
+/// cut short, so one that fills its place is taken for that.
+let apple_slot : Int = 2049
+/// The place of a train of datagrams on Linux, a byte longer than any it joins.
+let linux_slot : Int = 65537
+/// What Linux says of a run it cannot cut: the device or the route has not the checksums for it (EIO), or the kernel does
+/// not know how (EINVAL). Any other refusal (no route, no memory) is the moment's.
+let eio : Int = 5
+let einval : Int = 22
+
+/// A run of datagrams the system had no room for, from `off` on.
+struct Stuck {
+  to : udp::SocketAddr
+  data : Bytes
+  mut off : Int
+  segment : Int
+  ecn : Int
+}
+
+struct UdpPort {
+  io : Int64
+  slot : Int
+  sock : udp::UdpSocket
+  /// The socket is IPv6's and takes IPv4 as well.
+  dual : Bool
+  port : Int
+  mut bufs : udp::RecvBuffers
+  stuck : Array[Stuck]
+  mut stuck_bytes : Int
+  mut tx_from : Option[netaddr::SocketAddr]
+  mut tx_to : udp::SocketAddr
+  mut rx_from : Option[udp::SocketAddr]
+  mut rx_src : Option[netaddr::SocketAddr]
+  train : Bytes
+  /// The datagrams of a run. 1 where the system cuts none.
+  train_most : Int
+  /// Runs go out by the batched calls, not as one the system cuts.
+  mut batched : Bool
+  batch : udp::TxBatch
+  mut run_len : Int
+  mut run_seg : Int
+  mut run_count : Int
+  mut run_ecn : Int
+}
+
+/// The endpoint's socket: IPv6's that takes IPv4 as well, or IPv4's alone where the machine has no other (`v4`: that one
+/// in any case).
+fn UdpPort::open(io : Int64, v4 : Bool) -> Result[UdpPort, String] {
+  let any6 = if v4 { Err(udp::UdpError::Os(0)) } else { udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::V6(0L, 0L), 0), v6only=false) }
+  let (sock, dual) = match any6 {
+    Ok(s) => (s, true)
+    Err(_) => match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::v4(0, 0, 0, 0), 0)) {
+      Ok(s) => (s, false)
+      Err(e) => return Err("no UDP socket: " + e.message())
+    }
+  }
+  let _ = sock.set_send_buffer_size(socket_buffer)
+  let _ = sock.set_recv_buffer_size(socket_buffer)
+  let port = match sock.local_addr() {
+    Ok(a) => a.port
+    Err(e) => {
+      let _ = sock.close()
+      return Err("no port of the UDP socket: " + e.message())
+    }
+  }
+  let slot = c_udp(io, port, if dual { 1 } else { 0 })
+  if slot < 0 {
+    let _ = sock.close()
+    return Err("no UDP socket to wait on")
+  }
+  let apple = sock.set_apple_fast_path(true) is Ok(_)
+  let segments = sock.max_gso_segments().unwrap_or(1)
+  Ok(UdpPort::{
+    io,
+    slot,
+    sock,
+    dual,
+    port,
+    bufs: if apple { udp::RecvBuffers::new(32, apple_slot) } else { udp::RecvBuffers::new(8, linux_slot) },
+    stuck: [],
+    stuck_bytes: 0,
+    tx_from: None,
+    tx_to: udp::SocketAddr::new(udp::IpAddr::localhost_v4(), port),
+    rx_from: None,
+    rx_src: None,
+    train: Bytes::new(65536),
+    train_most: if segments > 64 { 64 } else if segments < 1 { 1 } else { segments },
+    batched: apple,
+    batch: udp::TxBatch::new(),
+    run_len: 0,
+    run_seg: 0,
+    run_count: 0,
+    run_ecn: 0,
+  })
+}
+
+fn UdpPort::close(self : UdpPort) -> Unit {
+  c_drop(self.io, self.slot)
+  let _ = self.sock.close()
+}
+
+/// Gives the system a run of datagrams, from `off` on, and says how far it is done with: less than `len` where there is
+/// no room for the rest now. What the system will not send is lost, as on any network: QUIC sends it again, or by
+/// another path.
+fn UdpPort::give(self : UdpPort, to : udp::SocketAddr, data : Bytes, off : Int, len : Int, seg : Int, ecn : Int) -> Int {
+  let one = len - off <= seg
+  // Whether the system would not cut this run, for a reason that is the cutting's.
+  let mut uncut = false
+  if one || (!self.batched && self.train_most > 1) {
+    let sent = self.sock.try_send(udp::Transmit::{
+      destination: to,
+      ecn: udp::EcnCodepoint::from_bits(ecn),
+      contents: data,
+      offset: off,
+      length: len - off,
+      segment_size: if one { None } else { Some(seg) },
+      src_ip: None,
+    })
+    match sent {
+      Ok(_) => return len
+      Err(e) if e.is_would_block() => return off
+      Err(_) if one => return len
+      Err(e) => uncut = e == udp::UdpError::Os(eio) || e == udp::UdpError::Os(einval)
+    }
+  }
+  // Each datagram for itself, as many a call as the system takes, and never a wait for the rest.
+  let mut batch = self.batch
+  let mut at = off
+  let mut most = udp::BATCH_SIZE
+  while at < len {
+    batch.clear()
+    let mut end = at
+    while end < len && batch.count() < most {
+      let n = if len - end < seg { len - end } else { seg }
+      if !batch.push(to, end, n, ecn?=udp::EcnCodepoint::from_bits(ecn)) {
+        break
+      }
+      end = end + n
+    }
+    if end == at {
+      return at
+    }
+    let mut n = 1
+    match self.sock.send_batch(batch, data) {
+      Ok(sent) => {
+        n = sent
+        most = udp::BATCH_SIZE
+        // The first goes alone where the run did not: it was the cutting that was refused, and will be again.
+        if uncut { self.batched = true }
+      }
+      Err(e) if e.is_would_block() => return at
+      // The first of them was refused: it is lost, and the rest go on, one a call until one is taken. Without a network
+      // each is refused, and a batch made for each would be made of all that are left.
+      Err(_) => most = 1
+    }
+    uncut = false
+    at = if at + n * seg < len { at + n * seg } else { len }
+  }
+  len
+}
+
+/// Sends the run in `train`, or keeps what is left of it behind what waits for the system's room.
+fn UdpPort::end_run(self : UdpPort) -> Unit {
+  if self.run_count == 0 {
+    return
+  }
+  self.run_count = 0
+  let len = self.run_len
+  let off = if self.stuck.length() > 0 { 0 } else { self.give(self.tx_to, self.train, 0, len, self.run_seg, self.run_ecn) }
+  if off < len && self.stuck_bytes + len - off <= stuck_most {
+    self.stuck.push(Stuck::{ to: self.tx_to, data: self.train.slice(off, len), off: 0, segment: self.run_seg, ecn: self.run_ecn })
+    self.stuck_bytes = self.stuck_bytes + len - off
+  }
+}
+
+/// Sends what waits for the system's room, in order, as far as there is any.
+fn UdpPort::send_stuck(self : UdpPort) -> Unit {
+  let mut n = 0
+  while n < self.stuck.length() {
+    let r = self.stuck[n]
+    let off = self.give(r.to, r.data, r.off, r.data.length(), r.segment, r.ecn)
+    self.stuck_bytes = self.stuck_bytes - (off - r.off)
+    r.off = off
+    if off < r.data.length() {
+      break
+    }
+    n = n + 1
+  }
+  drop_first(self.stuck, n)
+}
+
+/// Adds a datagram to the run, or begins the next run with it: those of one length to one address go together, as far as
+/// the system can. `flush` sends the last.
+fn UdpPort::send(self : UdpPort, dst : netaddr::SocketAddr, ecn : Int, data : Bytes) -> Unit {
+  let n = data.length()
+  let same = match self.tx_from {
+    Some(a) => physical_equal(a, dst) || same_addr(a, dst)
+    None => false
+  }
+  if !same || ecn != self.run_ecn || n > self.run_seg || self.run_count == self.train_most || self.run_len + n > 65000 {
+    self.end_run()
+  }
+  if !same {
+    self.tx_from = Some(dst)
+    self.tx_to = to_udp_addr(dst, self.dual)
+  }
+  if self.run_count == 0 {
+    self.run_len = 0
+    self.run_seg = n
+    self.run_ecn = ecn
+  }
+  data.blit_to(self.train, 0, self.run_len, n)
+  self.run_len = self.run_len + n
+  self.run_count = self.run_count + 1
+  if n < self.run_seg {
+    self.end_run()
+  }
+}
+
+fn UdpPort::flush(self : UdpPort) -> Unit {
+  self.end_run()
+  c_want(self.io, self.slot, if self.stuck.length() > 0 { 1 } else { 0 })
+}
+
+/// What waits on the socket, into the engine: a few rounds, so that the engine's answers are not kept from going out.
+/// Whether any datagram came.
+fn UdpPort::take_in(self : UdpPort, ep : iroh_endpoint::IrohEndpoint, now : Int64) -> Bool {
+  let mut any = false
+  for _ in 0..<4 {
+    let n = self.sock.recv_status(self.bufs)
+    if n <= 0 {
+      return any
+    }
+    for i in 0..<n {
+      let m = self.bufs.meta(i)
+      // One longer than its place is cut short: none of ours, and nothing the engine could read.
+      if m.len == 0 || m.truncated || m.len >= self.bufs.slot_size() {
+        continue
+      }
+      let same = match self.rx_from {
+        Some(a) => physical_equal(a, m.addr)
+        None => false
+      }
+      if !same {
+        self.rx_from = Some(m.addr)
+        self.rx_src = from_udp_addr(m.addr)
+      }
+      let src = match self.rx_src {
+        Some(a) => a
+        None => continue
+      }
+      any = true
+      let ecn = match m.ecn {
+        Some(c) => c.to_bits()
+        None => 0
+      }
+      let base = i * self.bufs.slot_size()
+      let all = self.bufs.data()
+      let step = if m.stride > 0 { m.stride } else { m.len }
+      let mut at = 0
+      while at < m.len {
+        let end = if at + step < m.len { at + step } else { m.len }
+        ep.ingest_udp_owned(now, src, ecn, all.slice(base + at, base + end))
+        at = end
+      }
+    }
+  }
+  any
+}

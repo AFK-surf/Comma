@@ -583,5 +583,99 @@ defmodule SalixLlm.AnthropicMessagesContractTest do
       assert {:ok, resp} = SiteProxy.complete(llm(base), %{messages: [%{"role" => "user"}]})
       assert get_in(resp, ["choices", Access.at(0), "finish_reason"]) == "content_filter"
     end
+
+    test "cache_prefix_messages marks only the prefix breakpoint with 5m ephemeral cache_control on Anthropic and Vertex",
+         %{base: base} do
+      req = %{
+        cache_prefix_messages: 1,
+        messages: [
+          %{"role" => "system", "content" => "system prompt"},
+          %{"role" => "user", "content" => "shared window json"},
+          %{"role" => "user", "content" => "step prompt"}
+        ]
+      }
+
+      vertex =
+        llm(
+          String.trim_trailing(base, "/") <> "/v1/projects/p/locations/global",
+          %{"model" => "claude-sonnet-5-5", "max_tokens" => 64}
+        )
+
+      for opts <- [llm(base, %{"model" => "claude-sonnet-5-5", "max_tokens" => 64}), vertex] do
+        MockServer.set(text_response("ok"))
+        assert {:ok, _resp} = SiteProxy.complete(opts, req)
+        body = MockServer.last().body
+
+        assert body["system"] == "system prompt"
+
+        assert body["messages"] == [
+                 %{
+                   "role" => "user",
+                   "content" => [
+                     %{
+                       "type" => "text",
+                       "text" => "shared window json",
+                       "cache_control" => %{"type" => "ephemeral"}
+                     }
+                   ]
+                 },
+                 %{"role" => "user", "content" => "step prompt"}
+               ]
+      end
+
+      # prompt_caching: false suppresses cache_control even when cache_prefix_messages is set.
+      MockServer.set(text_response("ok"))
+
+      assert {:ok, _resp} =
+               SiteProxy.complete(
+                 llm(base, %{"model" => "claude-sonnet-5-5", "prompt_caching" => false}),
+                 req
+               )
+
+      assert MockServer.last().body["messages"] == [
+               %{"role" => "user", "content" => "shared window json"},
+               %{"role" => "user", "content" => "step prompt"}
+             ]
+
+      # Empty target content or out-of-bounds prefix count stays untouched without empty blocks.
+      for edge_req <- [
+            %{cache_prefix_messages: 1, messages: [%{"role" => "user", "content" => ""}]},
+            %{cache_prefix_messages: 5, messages: [%{"role" => "user", "content" => "hi"}]}
+          ] do
+        MockServer.set(text_response("ok"))
+        assert {:ok, _resp} = SiteProxy.complete(llm(base), edge_req)
+        assert MockServer.last().body["messages"] == edge_req.messages
+      end
+
+      # OpenAI chat_completions and responses never leak cache_prefix_messages or cache_control.
+      for {protocol, resp} <- [
+            {"chat_completions",
+             %{"choices" => [%{"message" => %{"content" => "ok"}, "finish_reason" => "stop"}]}},
+            {"responses",
+             %{
+               "id" => "resp_1",
+               "output" => [
+                 %{"type" => "message", "content" => [%{"type" => "output_text", "text" => "ok"}]}
+               ]
+             }}
+          ] do
+        MockServer.set(resp)
+
+        assert {:ok, _resp} =
+                 SiteProxy.complete(
+                   %{
+                     "protocol" => protocol,
+                     "model" => "gpt-5",
+                     "base_url" => base,
+                     "api_key" => "k"
+                   },
+                   req
+                 )
+
+        body = MockServer.last().body
+        refute Map.has_key?(body, "cache_prefix_messages")
+        refute Jason.encode!(body) =~ "cache_control"
+      end
+    end
   end
 end

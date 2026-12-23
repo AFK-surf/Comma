@@ -171,6 +171,27 @@ defmodule SalixAgent.EventArchiveEmitTest do
       assert encoded =~ ~s(["base_url","https://provider.example"])
     end
 
+    test "non-credential option keys sharing credential substrings survive while secrets stay redacted" do
+      Emit.llm_request(:complete, [], [],
+        credential_scope: "platform",
+        max_tokens: 128,
+        context_tokens: 4_096,
+        auth_token: "sk-auth-SECRET",
+        headers: [{"x-credential-scope", "sk-hdr-SECRET"}]
+      )
+
+      assert_received {:archived, fact}
+      encoded = Jason.encode!(fact.payload)
+
+      assert encoded =~ ~s(["credential_scope","platform"])
+      assert encoded =~ ~s(["max_tokens",128])
+      assert encoded =~ ~s(["context_tokens",4096])
+      refute encoded =~ "sk-auth-SECRET"
+      refute encoded =~ "sk-hdr-SECRET"
+      assert encoded =~ ~s(["auth_token","[redacted]"])
+      assert encoded =~ ~s(["x-credential-scope","[redacted]"])
+    end
+
     test "resident provider requests archive the exact body with dispatch identity" do
       body = ~s({"model":"test","messages":[{"role":"user","content":"雪"}]})
 

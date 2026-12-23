@@ -10,10 +10,11 @@ import { realMainClock, type MainClock } from "../../clock";
 /**
  * Microphone intake for Main.
  *
- * Main has no Web Audio, so the microphone is read by a tiny native helper
- * (`MicCaptureHost`, AVAudioEngine with voice processing) that streams raw
- * Int16 mono PCM on stdout and JSON events on stderr. This module owns the
- * process; the capture service only sees Float32 frames.
+ * Main has no Web Audio, so the microphone is read by a tiny single-shot native
+ * helper (`MicCaptureHost`, using direct CoreAudio input or AVAudioEngine with
+ * voice processing) that streams raw Int16 mono PCM on stdout and JSON events on
+ * stderr. This module owns the process; the capture service only sees Float32
+ * frames and typed restart requests.
  */
 export interface MicrophoneSession {
   stop(): Promise<void>;
@@ -21,9 +22,11 @@ export interface MicrophoneSession {
 
 export interface MicrophoneStartInput {
   deviceId?: string;
+  forceDirect?: boolean;
   onError: (error: Error) => void;
   onFrames: (frames: Float32Array) => void;
   sampleRate: number;
+  signal?: AbortSignal;
 }
 
 export interface MicrophoneCapture {
@@ -50,13 +53,52 @@ export type SpawnMicrophoneHost = (
 ) => MicrophoneHostProcess;
 
 const READY_TIMEOUT_MS = 8_000;
+const RESTART_DRAIN_MS = 100;
 const STOP_GRACE_MS = 1_500;
 const EXIT_MICROPHONE_DENIED = 3;
+const EXIT_VOICE_PROCESSING_SILENT = 4;
+const EXIT_AUDIO_QUEUE_STOPPED = 5;
 
 export class MicrophoneDeniedError extends Error {
   constructor() {
     super("Microphone access was denied by macOS.");
     this.name = "MicrophoneDeniedError";
+  }
+}
+
+export class MicrophoneStartAbortedError extends Error {
+  constructor() {
+    super("Microphone start was cancelled.");
+    this.name = "MicrophoneStartAbortedError";
+  }
+}
+
+export type MicrophoneRestartMode = "direct" | "reopen";
+
+export class MicrophoneRestartError extends Error {
+  readonly mode: MicrophoneRestartMode;
+  constructor(mode: MicrophoneRestartMode, message: string) {
+    super(message);
+    this.name = "MicrophoneRestartError";
+    this.mode = mode;
+  }
+}
+
+class MicrophoneReadyTimeoutError extends Error {
+  readonly retryable: boolean;
+  constructor(retryable = true) {
+    super("The microphone helper did not become ready in time.");
+    this.name = "MicrophoneReadyTimeoutError";
+    this.retryable = retryable;
+  }
+}
+
+class MicrophonePrematureSignalExitError extends Error {
+  readonly retryable: boolean;
+  constructor(retryable = true) {
+    super("The microphone helper exited before it was ready (code null).");
+    this.name = "MicrophonePrematureSignalExitError";
+    this.retryable = retryable;
   }
 }
 
@@ -127,88 +169,130 @@ export class HelperMicrophoneCapture implements MicrophoneCapture {
     });
   }
 
-  start(input: MicrophoneStartInput): Promise<MicrophoneSession> {
-    const child = this.#spawn(this.#executablePath, [
+  async start(input: MicrophoneStartInput): Promise<MicrophoneSession> {
+    if (input.signal?.aborted) {
+      throw new MicrophoneStartAbortedError();
+    }
+    const readMonotonicMs = () => this.#clock.monotonicNowMs?.() ?? this.#clock.now();
+    const startedAtMs = readMonotonicMs();
+    if (input.forceDirect) {
+      return await this.#startOnce(input, {
+        fullTimeoutMs: this.#readyTimeoutMs,
+        readMonotonicMs,
+        startedAtMs,
+        timeoutMs: this.#readyTimeoutMs,
+        voiceProcessing: false,
+      });
+    }
+    const firstTimeoutMs =
+      this.#readyTimeoutMs > 1
+        ? Math.floor(this.#readyTimeoutMs / 2)
+        : this.#readyTimeoutMs;
+    try {
+      return await this.#startOnce(input, {
+        fullTimeoutMs: this.#readyTimeoutMs,
+        readMonotonicMs,
+        startedAtMs,
+        timeoutMs: firstTimeoutMs,
+        voiceProcessing: true,
+      });
+    } catch (error) {
+      if (!isRetryableStartupError(error) || input.signal?.aborted) {
+        throw error;
+      }
+      const elapsedMs = Math.max(0, readMonotonicMs() - startedAtMs);
+      const remainingMs = Math.min(
+        this.#readyTimeoutMs,
+        this.#readyTimeoutMs - elapsedMs
+      );
+      if (remainingMs <= 0) {
+        throw error;
+      }
+      return await this.#startOnce(input, {
+        fullTimeoutMs: this.#readyTimeoutMs,
+        readMonotonicMs,
+        startedAtMs,
+        timeoutMs: remainingMs,
+        voiceProcessing: false,
+      });
+    }
+  }
+
+  #startOnce(
+    input: MicrophoneStartInput,
+    options: {
+      fullTimeoutMs: number;
+      readMonotonicMs: () => number;
+      startedAtMs: number;
+      timeoutMs: number;
+      voiceProcessing: boolean;
+    }
+  ): Promise<MicrophoneSession> {
+    if (input.signal?.aborted) {
+      return Promise.reject(new MicrophoneStartAbortedError());
+    }
+    const args = [
       "--sample-rate",
       String(Math.round(input.sampleRate)),
       ...(input.deviceId ? ["--device", input.deviceId] : []),
-    ]);
+      ...(options.voiceProcessing ? [] : ["--no-voice-processing"]),
+    ];
+    const child = this.#spawn(this.#executablePath, args);
     const decoder = new Int16FrameDecoder(input.onFrames);
     let ready = false;
+    let settled = false;
     let stopping = false;
     let exited = false;
+    let stdoutEnded = !child.stdout;
+    let postReadyErrorReported = false;
+    let pendingRestartError: MicrophoneRestartError | undefined;
+    let cancelRestartDrain: (() => void) | undefined;
+    let alreadyDirectInput = !options.voiceProcessing;
     let stopTask: Promise<void> | undefined;
 
+    const onStdoutData = (chunk: Buffer) => {
+      if (stopping) return;
+      decoder.push(chunk);
+    };
+
+    const flushPendingRestartError = () => {
+      if (stopping || !pendingRestartError) return;
+      const deferred = pendingRestartError;
+      pendingRestartError = undefined;
+      cancelRestartDrain?.();
+      cancelRestartDrain = undefined;
+      input.onError(deferred);
+    };
+
+    const onStdoutEnded = () => {
+      if (stdoutEnded) return;
+      stdoutEnded = true;
+      flushPendingRestartError();
+    };
+
+    const reportPostReadyError = (error: Error) => {
+      if (stopping || postReadyErrorReported) return;
+      postReadyErrorReported = true;
+      if (error instanceof MicrophoneRestartError && !stdoutEnded && child.stdout) {
+        // Let already-written tail PCM drain from stdout before Main starts the
+        // next helper, bounded so a wedged child can never stall recovery.
+        pendingRestartError = error;
+        cancelRestartDrain = this.#clock.setTimer(RESTART_DRAIN_MS, () => {
+          cancelRestartDrain = undefined;
+          flushPendingRestartError();
+        });
+        return;
+      }
+      input.onError(error);
+    };
+
     return new Promise<MicrophoneSession>((resolve, reject) => {
-      const cancelTimeout = this.#clock.setTimer(this.#readyTimeoutMs, () => {
-        if (ready) return;
-        void stop();
-        reject(new Error("The microphone helper did not become ready in time."));
-      });
-
-      let stderrBuffer = "";
-      child.stderr?.on("data", (chunk: Buffer | string) => {
-        stderrBuffer += chunk.toString();
-        let newline = stderrBuffer.indexOf("\n");
-        while (newline !== -1) {
-          const line = stderrBuffer.slice(0, newline).trim();
-          stderrBuffer = stderrBuffer.slice(newline + 1);
-          newline = stderrBuffer.indexOf("\n");
-          if (!line) continue;
-          const event = parseHostEvent(line);
-          if (!event) continue;
-          if (event.event === "ready" && !ready) {
-            ready = true;
-            cancelTimeout();
-            resolve({ stop: () => stop() });
-          } else if (event.event === "error") {
-            const error =
-              event.message === "microphone_denied"
-                ? new MicrophoneDeniedError()
-                : new Error(event.message || "The microphone helper failed.");
-            if (!ready) {
-              cancelTimeout();
-              void stop();
-              reject(error);
-            } else if (!stopping) {
-              input.onError(error);
-            }
-          }
-        }
-      });
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        if (stopping) return;
-        decoder.push(chunk);
-      });
-
-      child.on("error", (error) => {
-        cancelTimeout();
-        if (!ready) reject(error);
-        else if (!stopping) input.onError(error);
-      });
-
-      child.on("exit", (code) => {
-        exited = true;
-        cancelTimeout();
-        if (!ready) {
-          reject(
-            code === EXIT_MICROPHONE_DENIED
-              ? new MicrophoneDeniedError()
-              : new Error(
-                  `The microphone helper exited before it was ready (code ${code}).`
-                )
-          );
-        } else if (!stopping && code !== 0) {
-          input.onError(
-            new Error(`The microphone helper exited unexpectedly (code ${code}).`)
-          );
-        }
-      });
-
       const stop = () =>
         (stopTask ??= new Promise<void>((done) => {
           stopping = true;
+          pendingRestartError = undefined;
+          cancelRestartDrain?.();
+          cancelRestartDrain = undefined;
           if (exited || child.exitCode !== null) {
             done();
             return;
@@ -234,8 +318,156 @@ export class HelperMicrophoneCapture implements MicrophoneCapture {
             /* already exited */
           }
         }));
+
+      const onAbort = () => {
+        if (ready || settled) return;
+        void stop();
+        settleReject(new MicrophoneStartAbortedError());
+      };
+
+      const cleanupStartup = () => {
+        cancelTimeout();
+        input.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const settleResolve = (session: MicrophoneSession) => {
+        if (settled) return;
+        settled = true;
+        cleanupStartup();
+        resolve(session);
+      };
+
+      const settleReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupStartup();
+        reject(error);
+      };
+
+      const onTimeout = () => {
+        if (ready || settled) return;
+        void stop();
+        settleReject(new MicrophoneReadyTimeoutError(!alreadyDirectInput));
+      };
+
+      let cancelTimeout = this.#clock.setTimer(options.timeoutMs, onTimeout);
+
+      input.signal?.addEventListener("abort", onAbort, { once: true });
+
+      let stderrBuffer = "";
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        stderrBuffer += chunk.toString();
+        let newline = stderrBuffer.indexOf("\n");
+        while (newline !== -1) {
+          const line = stderrBuffer.slice(0, newline).trim();
+          stderrBuffer = stderrBuffer.slice(newline + 1);
+          newline = stderrBuffer.indexOf("\n");
+          if (!line) continue;
+          const event = parseHostEvent(line);
+          if (!event) continue;
+          if (
+            event.event === "starting" &&
+            event.voiceProcessing === false &&
+            !ready &&
+            !settled &&
+            !alreadyDirectInput
+          ) {
+            alreadyDirectInput = true;
+            cancelTimeout();
+            const elapsedMs = Math.max(
+              0,
+              options.readMonotonicMs() - options.startedAtMs
+            );
+            const remainingFullMs = Math.max(0, options.fullTimeoutMs - elapsedMs);
+            if (remainingFullMs === 0) {
+              onTimeout();
+            } else {
+              cancelTimeout = this.#clock.setTimer(remainingFullMs, onTimeout);
+            }
+          } else if (event.event === "ready" && !ready && !stopping) {
+            ready = true;
+            // Attach stdout only once ready so pre-ready frames can never leak
+            // and the first PCM chunk stays buffered in the pipe until ready.
+            if (child.stdout) {
+              if (child.stdout.readableEnded) {
+                stdoutEnded = true;
+              } else {
+                child.stdout.once("end", onStdoutEnded);
+                child.stdout.once("close", onStdoutEnded);
+              }
+              child.stdout.on("data", onStdoutData);
+            }
+            settleResolve({ stop: () => stop() });
+          } else if (event.event === "error") {
+            if (!ready) {
+              const error =
+                event.message === "microphone_denied"
+                  ? new MicrophoneDeniedError()
+                  : new Error(event.message || "The microphone helper failed.");
+              void stop();
+              settleReject(error);
+            } else {
+              reportPostReadyError(classifyPostReadyError(event.message, undefined));
+            }
+          }
+        }
+      });
+
+      child.on("error", (error) => {
+        if (!ready) settleReject(error);
+        else reportPostReadyError(error);
+      });
+
+      child.on("exit", (code) => {
+        exited = true;
+        if (!ready) {
+          settleReject(
+            input.signal?.aborted
+              ? new MicrophoneStartAbortedError()
+              : code === EXIT_MICROPHONE_DENIED
+                ? new MicrophoneDeniedError()
+                : code === null
+                  ? new MicrophonePrematureSignalExitError(!alreadyDirectInput)
+                  : new Error(
+                      `The microphone helper exited before it was ready (code ${code}).`
+                    )
+          );
+        } else if (code !== 0) {
+          reportPostReadyError(classifyPostReadyError(undefined, code));
+        }
+      });
     });
   }
+}
+
+function classifyPostReadyError(
+  message: string | undefined,
+  code: number | null | undefined
+): Error {
+  if (message === "microphone_denied" || code === EXIT_MICROPHONE_DENIED) {
+    return new MicrophoneDeniedError();
+  }
+  if (message === "voice_processing_silent" || code === EXIT_VOICE_PROCESSING_SILENT) {
+    return new MicrophoneRestartError("direct", "Voice processing produced silence.");
+  }
+  if (
+    message === "audio_queue_stopped" ||
+    message?.startsWith("audio_queue_enqueue_failed") ||
+    code === EXIT_AUDIO_QUEUE_STOPPED
+  ) {
+    return new MicrophoneRestartError("reopen", message || "Microphone input stopped.");
+  }
+  return new Error(
+    message || `The microphone helper exited unexpectedly (code ${code}).`
+  );
+}
+
+function isRetryableStartupError(error: unknown): boolean {
+  return (
+    (error instanceof MicrophoneReadyTimeoutError ||
+      error instanceof MicrophonePrematureSignalExitError) &&
+    error.retryable
+  );
 }
 
 /** Turns arbitrary byte chunks into whole Int16 samples scaled to [-1, 1]. */
@@ -261,7 +493,9 @@ export class Int16FrameDecoder {
   }
 }
 
-function parseHostEvent(line: string): { event: string; message?: string } | null {
+function parseHostEvent(
+  line: string
+): { event: string; message?: string; voiceProcessing?: boolean } | null {
   try {
     const parsed: unknown = JSON.parse(line);
     if (
@@ -270,9 +504,11 @@ function parseHostEvent(line: string): { event: string; message?: string } | nul
       typeof (parsed as { event?: unknown }).event === "string"
     ) {
       const message = (parsed as { message?: unknown }).message;
+      const voiceProcessing = (parsed as { voiceProcessing?: unknown }).voiceProcessing;
       return {
         event: (parsed as { event: string }).event,
         ...(typeof message === "string" ? { message } : {}),
+        ...(typeof voiceProcessing === "boolean" ? { voiceProcessing } : {}),
       };
     }
   } catch {

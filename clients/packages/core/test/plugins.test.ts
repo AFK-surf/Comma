@@ -520,7 +520,7 @@ describe("installing a plugin", () => {
     expect(JSON.stringify(cached())).not.toContain(accepted);
   });
 
-  it("opens its authorization, checks it every 2 s, and shows it installed once the browser is done", async () => {
+  it("opens its authorization, backs off its checks, and shows it installed once the browser is done", async () => {
     const t = setup();
     t.api.on("GET", catalogPath, { data: [plugin("github")] });
     let authorized = false;
@@ -554,7 +554,7 @@ describe("installing a plugin", () => {
 
     await t.time.pass(6_000, 250);
     const checks = t.api.seen("POST", `${catalogPath}/github/install`).slice(1);
-    expect(checks.length).toBe(3);
+    expect(checks.length).toBe(2);
     expect(checks[0]!.body).toEqual({
       contract: "unified_v1",
       authorization_state: "attempt-1",
@@ -562,7 +562,7 @@ describe("installing a plugin", () => {
     });
 
     authorized = true;
-    await t.time.pass(2_100, 250);
+    await t.time.pass(5_100, 250);
     expect(shown()).toMatchObject({
       plugins: [{ id: "github", installed: true, activity: "idle" }],
       installed: ["github"],
@@ -618,8 +618,8 @@ describe("installing a plugin", () => {
     await t.time.pass(100);
     expect(asked).toHaveLength(1);
 
-    // Asked every 5 s, each time with what the server sealed last.
-    await t.time.pass(9_900, 250);
+    // Asked at 5 s and 13 s, each time with what the server sealed last.
+    await t.time.pass(12_900, 250);
     expect(asked.slice(1)).toEqual([
       { contract: "unified_v1", registration: "sealed" },
       { contract: "unified_v1", registration: "sealed+" },
@@ -627,7 +627,7 @@ describe("installing a plugin", () => {
     expect(shown()).toMatchObject({ plugins: [{ id: "lark", activity: "scanning" }] });
 
     made = true;
-    await t.time.pass(5_000, 250);
+    await t.time.pass(8_000, 250);
     expect(shown()).toMatchObject({
       plugins: [{ id: "lark", installed: true, activity: "idle" }],
       installed: ["lark"],
@@ -709,7 +709,7 @@ describe("installing a plugin", () => {
     expect(shown()).toMatchObject({ plugins: [{ id: "lark", activity: "scanning" }] });
 
     step = "signed_in";
-    await t.time.pass(5_000, 250);
+    await t.time.pass(8_000, 250);
     expect(shown()).toMatchObject({
       plugins: [{ id: "lark", installed: true, activity: "idle" }],
     });
@@ -876,7 +876,7 @@ describe("installing a plugin", () => {
       );
       await t.time.pass(100);
       void t.client.call("plugin.install", { workspace: WS, plugin: "lark" });
-      await t.time.pass(10_200, 250);
+      await t.time.pass(16_200, 250);
       expect(notices().notices).toEqual([]);
       expect(shown()).toMatchObject({
         plugins: [{ id: "lark", activity: "scanning" }],
@@ -896,7 +896,7 @@ describe("installing a plugin", () => {
       const { t, notices } = scan(() => new Promise(() => {}));
       await t.time.pass(100);
       void t.client.call("plugin.install", { workspace: WS, plugin: "lark" });
-      await t.time.pass(110_000, 1_000);
+      await t.time.pass(115_000, 1_000);
       expect(notices().notices).toMatchObject([
         { kind: "scan_failed", plugin: "lark", scan: "failed" },
       ]);
@@ -911,7 +911,7 @@ describe("installing a plugin", () => {
       );
       await t.time.pass(100);
       void t.client.call("plugin.install", { workspace: WS, plugin: "lark" });
-      await t.time.pass(40_000, 250);
+      await t.time.pass(50_000, 250);
       expect(checks).toBeGreaterThanOrEqual(6);
       expect(notices().notices).toEqual([]);
       expect(shown()).toMatchObject({
@@ -978,7 +978,7 @@ describe("installing a plugin", () => {
     });
     await t.time.pass(120_500, 1_000);
     const checks = t.api.seen("POST", `${catalogPath}/github/install`).length - 1;
-    expect(checks).toBeLessThanOrEqual(60);
+    expect(checks).toBe(16);
     expect(notices().notices).toMatchObject([
       {
         kind: "authorization_timed_out",
@@ -1137,6 +1137,26 @@ describe("installing a plugin", () => {
     expect(aborted).toBe(true);
     expect(await outcome).toEqual({ error: "cancelled" });
     expect(notices().notices).toEqual([]);
+  });
+
+  it("stops checking a rejected authorization even on focus", async () => {
+    const t = setup();
+    const path = `${catalogPath}/linear/install`;
+    t.api.on("GET", catalogPath, { data: [plugin("linear")] });
+    t.api.on("POST", path, (request) =>
+      (request.body as { verify_only?: boolean }).verify_only
+        ? json(403, { error: "plugin_forbidden" })
+        : json(200, { plugin: plugin("linear"), authorization: { state: "attempt" } })
+    );
+    t.core.observeSession(signedIn());
+    const shown = t.watch<PluginsValue>({ topic: "plugins", workspace: WS });
+    await t.time.pass(100);
+    void t.client.call("plugin.install", { workspace: WS, plugin: "linear" });
+    await t.time.pass(3_000, 250);
+    await t.client.call("plugin.authorization.check", {});
+    await t.time.pass(15_000, 250);
+    expect(t.api.seen("POST", path)).toHaveLength(2);
+    expect(shown()).toMatchObject({ plugins: [{ id: "linear", activity: "idle" }] });
   });
 
   it("checks an authorization at once when a window gets the focus back", async () => {
@@ -1365,10 +1385,10 @@ describe("installing a plugin", () => {
     await t.time.pass(100);
     await answer;
     stop();
-    await t.time.pass(4_100, 250);
+    await t.time.pass(5_100, 250);
     expect(t.api.seen("POST", installPath)).toHaveLength(3);
     authorized = true;
-    await t.time.pass(2_100, 250);
+    await t.time.pass(5_100, 250);
     expect(t.api.seen("POST", installPath)).toHaveLength(4);
 
     // Shown again with the server out of reach: what the check found is kept.

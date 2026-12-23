@@ -268,6 +268,7 @@ pub enum NetEvent {
   Command(comma_core::CoreCmd)
   // Desktop voice call WebSocket events (voice_ws.pion).
   VoiceCallOpened(Int)
+  VoiceCallRtt(Int, Int)
   VoiceCallMessage(Int, String)
   VoiceCallClosed(Int, Int, String)
   LiveControlOpened(Int); LiveControlFrame(Int, String); LiveControlClosed(Int, Int, String)
@@ -329,6 +330,7 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::VaultChanged(id, r) => Some(comma_core::Input::VaultChanged(id, answer_of(r)))
     NetEvent::Command(c) => Some(comma_core::Input::Cmd(c))
     NetEvent::VoiceCallOpened(id) => Some(comma_core::Input::VoiceCallOpened(id))
+    NetEvent::VoiceCallRtt(id, rtt_ms) => Some(comma_core::Input::VoiceCallRtt(id, rtt_ms))
     NetEvent::VoiceCallMessage(id, text) => Some(comma_core::Input::VoiceCallMessage(id, text))
     NetEvent::VoiceCallClosed(id, code, reason) => Some(comma_core::Input::VoiceCallClosed(id, code, reason))
     NetEvent::LiveControlOpened(id) => Some(comma_core::Input::LiveControlOpened(id))

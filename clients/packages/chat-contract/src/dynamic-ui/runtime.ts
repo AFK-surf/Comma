@@ -211,7 +211,28 @@ export function runtimeBootstrap(
   };
 
   let initialized = false;
-  window.addEventListener("message", (initial: MessageEvent) => {
+  const cleanups: Array<() => void> = [];
+  const runCleanups = () => {
+    while (cleanups.length) cleanups.pop()?.();
+  };
+  let teardown = runCleanups;
+  const onWindow = <K extends keyof WindowEventMap>(
+    type: K,
+    listener: (event: WindowEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions
+  ) => {
+    window.addEventListener(type, listener, options);
+    cleanups.push(() => window.removeEventListener(type, listener, options));
+  };
+  const onDocument = <K extends keyof DocumentEventMap>(
+    type: K,
+    listener: (event: DocumentEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions
+  ) => {
+    document.addEventListener(type, listener, options);
+    cleanups.push(() => document.removeEventListener(type, listener, options));
+  };
+  const onInitial = (initial: MessageEvent) => {
     if (
       !initialized &&
       initial.source === parent &&
@@ -228,6 +249,7 @@ export function runtimeBootstrap(
     )
       return;
     initialized = true;
+    window.removeEventListener("message", onInitial);
     const port = initial.ports[0]!;
     let worker: Worker | undefined;
     let cards: CardEngine | undefined;
@@ -241,7 +263,6 @@ export function runtimeBootstrap(
     let onViewState: ((next: unknown) => void) | undefined;
     let resizeObserver: ResizeObserver | undefined;
     let mutationObserver: MutationObserver | undefined;
-    let onWindowResize: (() => void) | undefined;
     const timers: number[] = [];
     const send = (message: unknown) => port.postMessage(message);
     // The wheel scrolls the chat natively: this frame never scrolls, so the
@@ -258,8 +279,8 @@ export function runtimeBootstrap(
         deltaMode: event.deltaMode,
       });
     };
-    document.addEventListener("wheel", onWheel, { passive: false });
-    document.addEventListener(
+    onDocument("wheel", onWheel, { passive: false });
+    onDocument(
       "click",
       (event) => {
         const link =
@@ -275,7 +296,7 @@ export function runtimeBootstrap(
     );
     // A right-click on a link asks the host for the menu chat gives its own
     // links; the host cannot see events inside this frame.
-    document.addEventListener(
+    onDocument(
       "contextmenu",
       (event) => {
         const link =
@@ -344,7 +365,7 @@ export function runtimeBootstrap(
     // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
     const leaves = (link: Element, next: EventTarget | null) =>
       !(next instanceof Node) || !link.contains(next);
-    document.addEventListener(
+    onDocument(
       "pointerover",
       (event) => {
         if (stopped || !event.isTrusted || event.pointerType === "touch") return;
@@ -353,7 +374,7 @@ export function runtimeBootstrap(
       },
       true
     );
-    document.addEventListener(
+    onDocument(
       "pointerout",
       (event) => {
         if (stopped || !event.isTrusted || !pointerLink) return;
@@ -363,7 +384,7 @@ export function runtimeBootstrap(
       },
       true
     );
-    document.addEventListener(
+    onDocument(
       "focusin",
       (event) => {
         if (stopped || !event.isTrusted) return;
@@ -372,7 +393,7 @@ export function runtimeBootstrap(
       },
       true
     );
-    document.addEventListener(
+    onDocument(
       "focusout",
       (event) => {
         if (stopped || !event.isTrusted || !focusLink) return;
@@ -382,7 +403,7 @@ export function runtimeBootstrap(
       },
       true
     );
-    document.addEventListener(
+    onDocument(
       "keydown",
       (event) => {
         if (stopped || !event.isTrusted || event.key !== "Escape" || !reportedLink)
@@ -392,17 +413,21 @@ export function runtimeBootstrap(
       },
       true
     );
-    const stop = (reason: string) => {
+    const cleanupRuntime = () => {
       if (stopped) return;
       stopped = true;
-      document.removeEventListener("wheel", onWheel);
-      if (onWindowResize) window.removeEventListener("resize", onWindowResize);
+      runCleanups();
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
       worker?.terminate();
       cards?.dispose();
       timers.forEach(clearInterval);
       document.body.replaceChildren();
+    };
+    teardown = cleanupRuntime;
+    const stop = (reason: string) => {
+      if (stopped) return;
+      cleanupRuntime();
       send({ type: "error", reason });
     };
     try {
@@ -459,17 +484,18 @@ export function runtimeBootstrap(
         payload.view !== null &&
         !Array.isArray(payload.view) &&
         typeof payload.view.type === "string";
+      if (!payload || !Number.isInteger(payload.version) || payload.version < 1)
+        throw Error("Invalid UI payload");
+      // A widget names the lowest runtime level that shows it (level.ts).
+      // Check it before payload shape so newer widgets report a version mismatch
+      // instead of "Invalid UI payload" when a future level omits html/script.
+      if (payload.version > level) throw Error("UI needs a newer runtime");
       if (
-        !payload ||
-        !Number.isInteger(payload.version) ||
-        payload.version < 1 ||
         (!isDeclarative &&
           (typeof payload.html !== "string" || typeof payload.script !== "string")) ||
         JSON.stringify(payload).length > 262144
       )
         throw Error("Invalid UI payload");
-      // A widget names the lowest runtime level that shows it (level.ts).
-      if (payload.version > level) throw Error("UI needs a newer runtime");
       const content = document.createElement("div");
       content.className = "wc-root";
       content.style.display = "flow-root";
@@ -2453,8 +2479,8 @@ export function runtimeBootstrap(
               stop(error instanceof Error ? error.message : "Invalid UI update");
             }
           });
-          for (const eventName of ["click", "input", "change"])
-            document.addEventListener(eventName, (event) => {
+          for (const eventName of ["click", "input", "change"] as const)
+            onDocument(eventName, (event) => {
               if (stopped || !(event.target instanceof Element)) return;
               const value = {
                 value: (event.target as HTMLInputElement).value ?? "",
@@ -2493,8 +2519,7 @@ export function runtimeBootstrap(
         }
       };
       reportHeight();
-      onWindowResize = reportHeight;
-      window.addEventListener("resize", reportHeight);
+      onWindow("resize", reportHeight);
       if (typeof ResizeObserver === "function") {
         resizeObserver = new ResizeObserver(reportHeight);
         resizeObserver.observe(content);
@@ -2510,7 +2535,8 @@ export function runtimeBootstrap(
     } catch (error) {
       stop(error instanceof Error ? error.message : "UI could not start");
     }
-    port.addEventListener("message", (event) => {
+    if (stopped) return;
+    const onPortMessage = (event: MessageEvent) => {
       if (event.data?.type === "stop") stop("UI stopped");
       if (event.data?.type === "state") {
         worker?.postMessage(event.data);
@@ -2527,10 +2553,17 @@ export function runtimeBootstrap(
         cardProgress = event.data.value;
         cards?.receiveState(cardProgress);
       }
-    });
+    };
+    port.addEventListener("message", onPortMessage);
+    cleanups.push(() => port.removeEventListener?.("message", onPortMessage));
     port.start();
-  });
+  };
+  onWindow("message", onInitial);
   parent.postMessage({ type: "comma-ui:ready" }, "*");
+  return () => {
+    initialized = true;
+    teardown();
+  };
 }
 
 export function dynamicUiDocument() {

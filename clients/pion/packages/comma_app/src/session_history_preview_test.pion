@@ -1,0 +1,541 @@
+// Tester UI integration tests for participant hover preview card (Wave P-390):
+// - loading / error / empty / populated four states
+// - trailing 3-minute mini timeline (3 swim lanes, axis ticks, last 3 entries)
+// - nested span hover inspector keeps outer hover card open
+// - hover open/leave/click lifecycle on `session_participants_node`
+
+fn sh_preview_sample_feed(conv : String, part : String, now : Int64) -> comma_app_state::SessionHistoryRichFeed {
+  let ws = now - comma_app_state::session_mini_window_ms
+  let mk = fn(
+    id : String,
+    kind : String,
+    event_kind : String,
+    ts : Int64,
+    summary : String,
+    dur : Int64,
+    lane : String,
+    tool_name : String,
+    call_id : String,
+    operation : String,
+    metrics : Option[comma_app_state::SessionHistoryModelMetrics],
+  ) {
+    let exec = if lane == "" {
+      None
+    } else {
+      Some(comma_app_state::SessionHistoryExecution::{
+        id: if call_id != "" { call_id } else { "ex_" + id },
+        lane,
+        started_at_ms: ts,
+        first_token_at_ms: if lane == "model" { Some(ts + 280L) } else { None },
+        observed_at_ms: ts + dur,
+        completed_at_ms: Some(ts + dur),
+        duration_ms: dur,
+        live: false,
+      })
+    }
+    comma_app_state::SessionHistoryRichRecord::{
+      id,
+      kind,
+      event_kind,
+      summary,
+      summary_code: "",
+      input_text: if kind == "user" { summary } else { "" },
+      input_source: None,
+      timestamp_ms: ts,
+      lane,
+      duration_ms: dur,
+      live: false,
+      execution: exec,
+      tool_calls: [],
+      call_id,
+      is_tool_event: kind == "tool",
+      tool_name,
+      operation,
+      action: "",
+      dest_id: "",
+      dest_name: "",
+      metrics,
+      raw_json: "{\"id\":\"" + id + "\"}",
+    }
+  }
+  let m_metrics = Some(comma_app_state::SessionHistoryModelMetrics::{
+    model: "claude-sonnet-4",
+    input_tokens: Some(8400L),
+    output_tokens: Some(320L),
+    cache_read_tokens: Some(6100L),
+    cache_write_tokens: None,
+    ttft_ms: Some(280L),
+  })
+  comma_app_state::SessionHistoryRichFeed::{
+    conversation: conv,
+    participant: part,
+    records: [
+      mk("1", "user", "input", ws - 30000L, "Old outside-window prompt", 0L, "", "", "", "", None),
+      mk("2", "assistant", "model", ws + 12000L, "Earlier planning draft", 1400L, "model", "", "", "", None),
+      mk("3", "user", "input", ws + 60000L, "Verify release notes", 0L, "", "", "", "", None),
+      mk("4", "assistant", "model", ws + 82000L, "Drafted rollout summary", 1850L, "model", "", "", "", m_metrics),
+      mk("5", "tool", "success", ws + 128000L, "Read 118 lines", 420L, "tool", "fs.read_file", "call_prev_1", "workspace · docs/release.md", None),
+    ],
+    recent_records: [],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "live",
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "",
+  }
+}
+
+test "session_history preview: renders loading, error, empty, and populated states with 3-lane mini timeline and last 3 entries" {
+  let now = 1720000300000L
+  let ws = now - comma_app_state::session_mini_window_ms
+  let m = comma_app_state::AppModel::new()
+  let exiting = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(comma_tokens::width_xs + comma_tokens::space_xl)))
+    session_history_preview_node(root, m, "t-q4", "w-1", "Kai", now_ms=fn() { now }, exiting=fn() { exiting.get() })
+  }, w=440.0, h=520.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(80.0)
+  // State 0a: None => loading
+  debug_assert(shows(t, "Kai") && shows(t, msg("session_history_title")) && shows(t, msg("session_history_loading")) && shows(t, msg("session_history_view_all")), "none renders loading")
+  // State 0b: explicit loading with no records
+  let empty_feed = comma_app_state::SessionHistoryRichFeed::{
+    conversation: "t-q4",
+    participant: "w-1",
+    records: [],
+    recent_records: [],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "connecting",
+    loading: true,
+    has_more: false,
+    next_before: "",
+    error: "",
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(empty_feed)))))
+  t.run_for(80.0)
+  debug_assert(shows(t, msg("session_history_loading")), "loading state shown")
+  // State 1: error with no records
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(comma_app_state::SessionHistoryRichFeed::{ ..empty_feed, loading: false, error: "unavailable" })))))
+  t.run_for(80.0)
+  debug_assert(shows(t, msg("session_history_failed")) && !shows(t, msg("session_history_loading")), "error state shown")
+  // State 2: empty loaded
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(comma_app_state::SessionHistoryRichFeed::{ ..empty_feed, loading: false, error: "" })))))
+  t.run_for(80.0)
+  debug_assert(shows(t, msg("session_history_empty")) && !shows(t, msg("session_history_failed")), "empty state shown")
+  // State 3: populated with 5 records => mini timeline + last 3 rows only
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(sh_preview_sample_feed("t-q4", "w-1", now))))))
+  t.run_for(120.0)
+  debug_assert(shows(t, msg("session_mini_window")), "mini timeline heading shown")
+  debug_assert(shows(t, msg("session_timeline_input")) && shows(t, msg("session_timeline_model")) && shows(t, msg("session_timeline_tools")), "all 3 lanes rendered")
+  debug_assert(shows(t, comma_app_state::session_local_time_short(ws)), "left axis tick rendered")
+  debug_assert(shows(t, comma_app_state::session_local_time_short(ws + 90000L)), "mid axis tick rendered")
+  debug_assert(shows(t, comma_app_state::session_local_time_short(now)), "right axis tick rendered")
+  debug_assert(shows(t, "Verify release notes") && shows(t, "Drafted rollout summary") && shows(t, "workspace · docs/release.md"), "last 3 rows rendered")
+  debug_assert(!shows(t, "Old outside-window prompt") && !shows(t, "Earlier planning draft"), "older rows omitted from preview list")
+  debug_assert(shows(t, msg("session_history_view_all")), "footer hint shown")
+  // Exit latch: clearing store while exiting keeps last snapshot instead of flashing spinner
+  comma_ui::cause(fn() { exiting.set(true) })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ClearSessionHistoryPreview)))
+  t.run_for(60.0)
+  debug_assert(shows(t, "workspace · docs/release.md") && !shows(t, msg("session_history_loading")), "exit latch prevents spinner flash")
+  t.dispose()
+}
+
+test "session_history preview: hovering a mini-timeline span opens inspector without closing outer hover card" {
+  let now = 1720000300000L
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(sh_preview_sample_feed("t-q4", "w-1", now))))))
+  let hover_open = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    let _ = root.fill().padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    let anchor = plain_button(root, fn() { "Kai" }, fn() { () }, fn(b : view::View) {
+      let _ = words_node(b, fn() { "Kai" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary })
+    })
+    comma_ui::hover_card_node(
+      layer,
+      anchor,
+      fn(card : view::View) {
+        session_history_preview_node(card, m, "t-q4", "w-1", "Kai", layer=layer, now_ms=fn() { now }, exiting=fn() { !hover_open.get() })
+      },
+      label="Kai",
+      width=comma_tokens::width_xs + comma_tokens::space_xl,
+      open=hover_open,
+    )
+    comma_ui::layer_node(root, layer)
+  }, w=640.0, h=640.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(60.0)
+  let btn_r = match t.query(view::Role::Button, label="Kai") { Some(n) => n.rect; None => abort("Kai button") }
+  t.move_to(btn_r.0 + btn_r.2 * 0.5, btn_r.1 + btn_r.3 * 0.5)
+  t.run_for(350.0)
+  debug_assert(hover_open.get() && shows(t, msg("session_mini_window")), "outer hover card opened")
+  let tool_lbl = msg("session_item_success") + " · Read 118 lines"
+  let span_hit = t.query(view::Role::Button, label=tool_lbl)
+  debug_assert(span_hit is Some(_), "tool span button present: " + drawn_words(t).join(" | "))
+  let sr = match span_hit { Some(n) => n.rect; None => abort("tool span") }
+  t.move_to(sr.0 + sr.2 * 0.5, sr.1 + sr.3 * 0.5)
+  t.run_for(120.0)
+  debug_assert(hover_open.get() && shows(t, msg("session_history_view_all")), "outer hover card stays open while inspecting span")
+  debug_assert(shows(t, msg("session_inspector_duration")) && shows(t, "420ms"), "span inspector shows duration")
+  t.dispose()
+}
+
+test "session_history preview: sidebar participant hover loads preview, leaves panel intact, clears on leave and click" {
+  let now = 1720000300000L
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+  more_fed(m, comma_app_state::MoreFeed::TaskParticipants([
+    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active" },
+    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-2", name: "Lin", actor_role: "worker", state: "idle" },
+  ]))
+  let panel_feed = sh_preview_sample_feed("t-q4", "w-2", now)
+  more_fed(m, comma_app_state::MoreFeed::SessionHistoryRich(Some(panel_feed)))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    let _ = root.fill().padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+    session_participants_node(root, m, "t-q4")
+  }, w=800.0, h=640.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  let kai_lbl = msg("session_history_open", args=[("name", "Kai")])
+  let kai_r = match t.query(view::Role::Button, label=kai_lbl) { Some(n) => n.rect; None => abort("Kai participant") }
+  t.move_to(kai_r.0 + kai_r.2 * 0.5, kai_r.1 + kai_r.3 * 0.5)
+  t.run_for(350.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::LoadSessionHistoryPreview("t-q4", "w-1")), "hover dispatches preview load")
+  debug_assert(shows(t, msg("session_history_loading")) && shows(t, msg("session_history_view_all")), "hover opens preview loading state")
+  more_fed(m, comma_app_state::MoreFeed::SessionHistoryPreview(Some(sh_preview_sample_feed("t-q4", "w-1", now))))
+  t.run_for(120.0)
+  debug_assert(shows(t, msg("session_mini_window")) && shows(t, "workspace · docs/release.md"), "populated preview shown")
+  match m.more.session_history_rich.get() {
+    Some(h) => debug_assert(h.participant == "w-2", "panel session history slot untouched")
+    None => debug_assert(false, "panel session history lost")
+  }
+  // Leave hover => clears preview immediately.
+  t.move_to(1.0, 1.0)
+  t.run_for(280.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ClearSessionHistoryPreview) && m.more.session_history_preview.get() is None, "leave clears preview")
+  // Re-hover then click => opens sidebar full history panel and dismisses preview.
+  t.move_to(kai_r.0 + kai_r.2 * 0.5, kai_r.1 + kai_r.3 * 0.5)
+  t.run_for(350.0)
+  t.click(view::Role::Button, label=kai_lbl)
+  t.run_for(250.0)
+  debug_assert(m.right_sidebar_open.get() && asked_more(fx, comma_app_state::MoreCmd::LoadSessionHistory("t-q4", "w-1", None)), "click opens panel history")
+  debug_assert(m.more.session_history_preview.get() is None, "click clears preview")
+  t.dispose()
+}
+
+test "session_history preview: SSE 403 with empty records renders error state, not loading" {
+  let now = 1720000300000L
+  let m = comma_app_state::AppModel::new()
+  let feed = comma_app_state::SessionHistoryRichFeed::{
+    conversation: "t-q4",
+    participant: "w-1",
+    records: [],
+    recent_records: [],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "closed",
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "forbidden",
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(feed)))))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(comma_tokens::width_xs + comma_tokens::space_xl)))
+    session_history_preview_node(root, m, "t-q4", "w-1", "Kai", now_ms=fn() { now })
+  }, w=440.0, h=360.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(80.0)
+  debug_assert(shows(t, msg("session_history_failed")) && !shows(t, msg("session_history_loading")) && !shows(t, msg("session_history_empty")), "SSE 403 renders error, not loading")
+  t.dispose()
+}
+
+test "session_history preview: live-only records do not enter empty state and show live elapsed duration" {
+  let now = 1720000300000L
+  let clock = signals::signal(now)
+  let m = comma_app_state::AppModel::new()
+  let live_rec = comma_app_state::SessionHistoryRichRecord::{
+    id: "live_1",
+    kind: "assistant",
+    event_kind: "model",
+    summary: "Streaming response",
+    summary_code: "",
+    input_text: "",
+    input_source: None,
+    timestamp_ms: now - 2000L,
+    lane: "model",
+    duration_ms: 0L,
+    live: true,
+    execution: Some(comma_app_state::SessionHistoryExecution::{
+      id: "ex_live_1",
+      lane: "model",
+      started_at_ms: now - 2000L,
+      first_token_at_ms: None,
+      observed_at_ms: now - 500L,
+      completed_at_ms: None,
+      duration_ms: 0L,
+      live: true,
+    }),
+    tool_calls: [],
+    call_id: "",
+    is_tool_event: false,
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{\"id\":\"live_1\"}",
+  }
+  let feed = comma_app_state::SessionHistoryRichFeed::{
+    conversation: "t-q4",
+    participant: "w-1",
+    records: [],
+    recent_records: [],
+    live_records: [live_rec],
+    clock_offset_ms: 0L,
+    stream_status: "live",
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "",
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(feed)))))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(comma_tokens::width_xs + comma_tokens::space_xl)))
+    session_history_preview_node(root, m, "t-q4", "w-1", "Kai", now_ms=fn() { clock.get() })
+  }, w=440.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(80.0)
+  debug_assert(!shows(t, msg("session_history_empty")), "live-only feed does not show empty state")
+  debug_assert(shows(t, msg("session_mini_window")) && shows(t, "Streaming response"), "mini timeline and live row shown")
+  debug_assert(shows(t, "2s"), "live duration 2s shown: " + drawn_words(t).join(" | "))
+  comma_ui::cause(fn() { clock.set(now + 3000L) })
+  t.run_for(80.0)
+  debug_assert(shows(t, "5s"), "live duration updated to 5s: " + drawn_words(t).join(" | "))
+  t.dispose()
+}
+
+test "session_history preview: mini-timeline inspector stays open and rebinds anchor across 1s refresh" {
+  let now = 1720000300000L
+  let clock = signals::signal(now)
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(sh_preview_sample_feed("t-q4", "w-1", now))))))
+  let hover_open = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    let _ = root.fill().padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    let anchor = plain_button(root, fn() { "Kai" }, fn() { () }, fn(b : view::View) {
+      let _ = words_node(b, fn() { "Kai" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary })
+    })
+    comma_ui::hover_card_node(
+      layer,
+      anchor,
+      fn(card : view::View) {
+        session_history_preview_node(card, m, "t-q4", "w-1", "Kai", layer=layer, now_ms=fn() { clock.get() }, exiting=fn() { !hover_open.get() })
+      },
+      label="Kai",
+      width=comma_tokens::width_xs + comma_tokens::space_xl,
+      open=hover_open,
+    )
+    comma_ui::layer_node(root, layer)
+  }, w=640.0, h=640.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(60.0)
+  let btn_r = match t.query(view::Role::Button, label="Kai") { Some(n) => n.rect; None => abort("Kai button") }
+  t.move_to(btn_r.0 + btn_r.2 * 0.5, btn_r.1 + btn_r.3 * 0.5)
+  t.run_for(350.0)
+  let tool_lbl = msg("session_item_success") + " · Read 118 lines"
+  let sr1 = match t.query(view::Role::Button, label=tool_lbl) { Some(n) => n.rect; None => abort("tool span 1") }
+  t.move_to(sr1.0 + sr1.2 * 0.5, sr1.1 + sr1.3 * 0.5)
+  t.run_for(120.0)
+  debug_assert(shows(t, msg("session_inspector_duration")) && shows(t, "420ms"), "inspector opened")
+  let ir1 = match t.query(view::Role::Group, label=msg("session_timeline_tools")) { Some(n) => n.rect; None => abort("inspector card 1") }
+  // Move pointer inside inspector card, then advance clock across multiple 1s refreshes (shifting the span bar left).
+  t.move_to(ir1.0 + ir1.2 * 0.5, ir1.1 + ir1.3 * 0.5)
+  t.run_for(120.0)
+  comma_ui::cause(fn() { clock.set(now + 15000L) })
+  t.run_for(250.0)
+  debug_assert(hover_open.get() && shows(t, msg("session_inspector_duration")) && shows(t, "420ms"), "inspector stays open across 1s refresh while pointer is inside")
+  let sr2 = match t.query(view::Role::Button, label=tool_lbl) { Some(n) => n.rect; None => abort("tool span 2") }
+  let ir2 = match t.query(view::Role::Group, label=msg("session_timeline_tools")) { Some(n) => n.rect; None => abort("inspector card 2") }
+  debug_assert(sr2.0 < sr1.0 - 5.0, "span shifted left after 15s clock advance: \{sr1.0} -> \{sr2.0}")
+  debug_assert(ir2.0 < ir1.0 - 5.0, "inspector rebound to new span anchor node: \{ir1.0} -> \{ir2.0}")
+  // Moving pointer out of inspector closes it cleanly.
+  t.move_to(1.0, 1.0)
+  t.run_for(250.0)
+  debug_assert(!shows(t, msg("session_inspector_duration")), "inspector closed after pointer left")
+  t.dispose()
+}
+
+test "session_history preview: mini timeline renders full recent_records while preview list shows deduplicated last 3" {
+  let now = 1720000300000L
+  let base = sh_preview_sample_feed("t-q4", "w-1", now)
+  let ws = now - comma_app_state::session_mini_window_ms
+  let recent_extra = comma_app_state::SessionHistoryRichRecord::{
+    ..base.records[0],
+    id: "2",
+    kind: "user",
+    event_kind: "input",
+    summary: "Recent prompt inside 180s",
+    input_text: "Recent prompt inside 180s",
+    timestamp_ms: ws + 12000L,
+  }
+  let r3 = base.records[2]
+  let r4 = base.records[3]
+  let r5 = base.records[4]
+  let feed = comma_app_state::SessionHistoryRichFeed::{
+    ..base,
+    records: [r3, r4, r5],
+    recent_records: [recent_extra, r3, r4, r5],
+  }
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(feed)))))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(comma_tokens::width_xs + comma_tokens::space_xl)))
+    session_history_preview_node(root, m, "t-q4", "w-1", "Kai", now_ms=fn() { now })
+  }, w=440.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(80.0)
+  // Mini timeline shows the buffered record 2 span even though durable records only hold 3..5.
+  let recent_lbl = msg("session_item_input") + " · Recent prompt inside 180s"
+  debug_assert(t.query(view::Role::Button, label=recent_lbl) is Some(_), "mini timeline renders recent_records span not in limit=3 page: " + drawn_words(t).join(" | "))
+  // Preview list deduplicates records + recent_records and shows only last 3 (3, 4, 5).
+  debug_assert(shows(t, "Verify release notes") && shows(t, "Drafted rollout summary") && shows(t, "workspace · docs/release.md"), "last 3 entries shown")
+  debug_assert(!shows(t, "Recent prompt inside 180s"), "older recent_records entry omitted from last-3 list")
+  t.dispose()
+}
+
+test "session_history preview R3 P2-1a: recent frame before GET keeps loading state without showing recent records early" {
+  let now = 1720000300000L
+  let base = sh_preview_sample_feed("t-q4", "w-1", now)
+  let recent_only = comma_app_state::SessionHistoryRichFeed::{
+    ..base,
+    records: [],
+    recent_records: [base.records[2]],
+    live_records: [],
+    loading: true,
+    error: "",
+  }
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(recent_only)))))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(comma_tokens::width_xs + comma_tokens::space_xl)))
+    session_history_preview_node(root, m, "t-q4", "w-1", "Kai", now_ms=fn() { now })
+  }, w=440.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(80.0)
+  debug_assert(shows(t, msg("session_history_loading")) && !shows(t, "Verify release notes"), "recent_records before GET must keep loading state")
+  t.dispose()
+}
+
+test "session_history preview R3 P2-1b: folded 2-row durable page does not pull older recent_records into preview list" {
+  let now = 1720000300000L
+  let ws = now - comma_app_state::session_mini_window_ms
+  let base = sh_preview_sample_feed("t-q4", "w-1", now)
+  let older_recent = comma_app_state::SessionHistoryRichRecord::{
+    ..base.records[2],
+    id: "1",
+    summary: "Earlier 180s prompt",
+    input_text: "Earlier 180s prompt",
+    timestamp_ms: ws + 10000L,
+  }
+  let run_rec = comma_app_state::SessionHistoryRichRecord::{
+    ..base.records[4],
+    id: "4",
+    kind: "session.async_tool_call_progress",
+    event_kind: "running",
+    call_id: "fold_1",
+    is_tool_event: true,
+    summary: "Reading",
+    operation: "workspace · README.md",
+    timestamp_ms: ws + 70000L,
+    execution: None,
+  }
+  let res_rec = comma_app_state::SessionHistoryRichRecord::{
+    ..base.records[4],
+    id: "5",
+    call_id: "fold_1",
+    summary: "Read 12 lines",
+    operation: "workspace · README.md",
+  }
+  let u_rec = comma_app_state::SessionHistoryRichRecord::{
+    ..base.records[2],
+    id: "3",
+    summary: "Check readme",
+    input_text: "Check readme",
+    timestamp_ms: ws + 50000L,
+  }
+  // Durable page has 3 records (u_rec, run_rec, res_rec) which fold into 2 rows; recent_records also holds older_recent.
+  let feed = comma_app_state::SessionHistoryRichFeed::{
+    ..base,
+    records: [u_rec, run_rec, res_rec],
+    recent_records: [older_recent, u_rec, run_rec, res_rec],
+    live_records: [],
+  }
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(feed)))))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(comma_tokens::width_xs + comma_tokens::space_xl)))
+    session_history_preview_node(root, m, "t-q4", "w-1", "Kai", now_ms=fn() { now })
+  }, w=440.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(80.0)
+  let older_lbl = msg("session_item_input") + " · Earlier 180s prompt"
+  debug_assert(t.query(view::Role::Button, label=older_lbl) is Some(_), "mini timeline still shows earlier recent_records span")
+  debug_assert(shows(t, "Check readme") && shows(t, "workspace · README.md"), "2 folded durable rows rendered")
+  debug_assert(!shows(t, "Earlier 180s prompt"), "preview list must not backfill 3rd row from recent_records")
+  t.dispose()
+}
+
+test "session_history preview R3 P2-2: SSE record append refreshes last-3 list without tearing down open inspector" {
+  let now = 1720000300000L
+  let base = sh_preview_sample_feed("t-q4", "w-1", now)
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(base)))))
+  let hover_open = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    let _ = root.fill().padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    let anchor = plain_button(root, fn() { "Kai" }, fn() { () }, fn(b : view::View) {
+      let _ = words_node(b, fn() { "Kai" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary })
+    })
+    comma_ui::hover_card_node(
+      layer,
+      anchor,
+      fn(card : view::View) {
+        session_history_preview_node(card, m, "t-q4", "w-1", "Kai", layer=layer, now_ms=fn() { now }, exiting=fn() { !hover_open.get() })
+      },
+      label="Kai",
+      width=comma_tokens::width_xs + comma_tokens::space_xl,
+      open=hover_open,
+    )
+    comma_ui::layer_node(root, layer)
+  }, w=640.0, h=640.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(60.0)
+  let btn_r = match t.query(view::Role::Button, label="Kai") { Some(n) => n.rect; None => abort("Kai button") }
+  t.move_to(btn_r.0 + btn_r.2 * 0.5, btn_r.1 + btn_r.3 * 0.5)
+  t.run_for(350.0)
+  let tool_lbl = msg("session_item_success") + " · Read 118 lines"
+  let sr1 = match t.query(view::Role::Button, label=tool_lbl) { Some(n) => n.rect; None => abort("tool span") }
+  t.move_to(sr1.0 + sr1.2 * 0.5, sr1.1 + sr1.3 * 0.5)
+  t.run_for(120.0)
+  let ir1 = match t.query(view::Role::Group, label=msg("session_timeline_tools")) { Some(n) => n.rect; None => abort("inspector opened") }
+  t.move_to(ir1.0 + ir1.2 * 0.5, ir1.1 + ir1.3 * 0.5)
+  t.run_for(120.0)
+  // Append record 6 (changes last 3 rows) while keeping record 5 span in window.
+  let r6 = comma_app_state::SessionHistoryRichRecord::{
+    ..base.records[2],
+    id: "6",
+    summary: "Appended live follow-up",
+    input_text: "Appended live follow-up",
+    timestamp_ms: now - 5000L,
+  }
+  let next_recs = base.records.copy()
+  next_recs.push(r6)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryPreview(Some(comma_app_state::SessionHistoryRichFeed::{ ..base, records: next_recs })))))
+  t.run_for(120.0)
+  debug_assert(hover_open.get() && shows(t, msg("session_inspector_duration")) && shows(t, "420ms"), "inspector stays open when last-3 list updates")
+  debug_assert(shows(t, "Appended live follow-up"), "preview list refreshed with appended record 6")
+  debug_assert(t.query(view::Role::Group, label=msg("session_timeline_tools")) is Some(_), "inspector group still mounted")
+  t.dispose()
+}

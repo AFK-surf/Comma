@@ -214,6 +214,7 @@ export class VoiceCall {
   /** The pending reopen of a dropped call, or its 15 s deadline. */
   #resumeTimer: Fiber.Fiber<unknown, unknown> | null = null;
   #metricsTimer: Fiber.Fiber<unknown, unknown> | null = null;
+  #rttMs: number | undefined;
   #stats: VoiceCallAudioStats | null = null;
   #transcriptSeq = 0;
   /** The interim (not final) end of the newest caption turn: replaced by the next fragment of that turn. */
@@ -624,7 +625,11 @@ export class VoiceCall {
   #on(event: VoiceCallSocketEvent): void {
     if (this.#value.phase === "idle") return;
     switch (event.kind) {
+      case "rtt":
+        this.#rttMs = event.ms;
+        return;
       case "open": {
+        this.#rttMs = undefined;
         const dev = this.#localDeviceIdAttr();
         this.#sentLocalDeviceId = dev.local_device_id ?? null;
         this.#ports.command({
@@ -927,6 +932,7 @@ export class VoiceCall {
         underruns: stats.underruns,
         jitter_ms: Math.round(stats.jitterMs),
         buffer_ms: Math.round(stats.bufferMs),
+        rtt_ms: this.#rttMs,
       }),
     });
   }

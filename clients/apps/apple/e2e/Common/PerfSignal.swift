@@ -20,6 +20,8 @@ enum PerfSignal: String, CaseIterable, Sendable {
     case releaseMicrophone
     /// Captures the fixture window without the simulator compositor's landscape crop.
     case captureMiniApp
+    /// Drives `HomeView.chooseStatus(.done)` directly without a switcher tap IPC delay.
+    case turnHomeToDone
 
     var name: String { "surf.comma.perf." + rawValue }
 

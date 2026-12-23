@@ -169,7 +169,13 @@ defmodule CommaWeb.TeamModelPolicyTest do
 
   test "a standard Workspace is not governed", ctx do
     standard = Comma.WorkspaceTestSupport.create_ready_workspace!(ctx.user)
-    own = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "allow_paid" => false}
+
+    own_id =
+      SalixAgent.Models.listed()
+      |> Enum.find(&Map.has_key?(&1["routes"], "codex"))
+      |> Map.fetch!("id")
+
+    own = %{"kind" => "catalog", "model" => own_id, "allow_paid" => false}
     router = "/v1/comma/workspaces/#{standard["id"]}/agents/#{standard["router_agent_id"]}/model"
 
     # A standard Workspace's choices run on its own Profiles: without one
@@ -189,12 +195,12 @@ defmodule CommaWeb.TeamModelPolicyTest do
       |> json(200)
 
     assert length(catalog["models"]) == length(SalixAgent.Models.list())
-    assert Enum.find(catalog["models"], &(&1["id"] == "gpt-6.1-sol"))["listed"] == true
+    assert Enum.find(catalog["models"], &(&1["id"] == own_id))["listed"] == true
     assert Enum.find(catalog["models"], &(&1["id"] == "gpt-4o"))["listed"] == false
 
     unscoped = call(:get, "/v1/comma/model-catalog", ctx.token) |> json(200)
     assert length(unscoped["models"]) == length(SalixAgent.Models.list())
-    assert Enum.find(unscoped["models"], &(&1["id"] == "gpt-6.1-sol"))["listed"] == true
+    assert Enum.find(unscoped["models"], &(&1["id"] == own_id))["listed"] == true
     assert Enum.find(unscoped["models"], &(&1["id"] == "gpt-4o"))["listed"] == false
 
     assert call(:put, router, ctx.token, %{"selection" => own}) |> json(200)
@@ -260,10 +266,15 @@ defmodule CommaWeb.TeamModelPolicyTest do
     assert {:ok, @a} = CommaWeb.AgentManagement.default_task_model(scope)
 
     # Unrestricted Team catalog hides models older than 3 months while keeping configured defaults.
+    recent_openai_id =
+      SalixAgent.Models.listed()
+      |> Enum.find(&Map.has_key?(&1["routes"], "openai"))
+      |> Map.fetch!("id")
+
     base = "/v1/comma/workspaces/#{ctx.workspace["id"]}"
     models = call(:get, base <> "/agent-models", ctx.token) |> json(200)
     ids = models["cloud_task_model_ids"]
-    assert "gpt-6.1-sol" in ids
+    assert recent_openai_id in ids
     assert "gpt-5.5" in ids
     assert "gpt-5.2" in ids
     refute "gpt-4o" in ids
@@ -304,6 +315,47 @@ defmodule CommaWeb.TeamModelPolicyTest do
 
     assert {:error, :model_not_allowed_by_org} =
              CommaWeb.AgentManagement.session_model(scope, pinned)
+  end
+
+  test "session_model routes explicit allow_paid through TeamModelPolicy.task_choice", ctx do
+    choice = Map.put(@b, "reasoning_effort", "high")
+
+    scope = %{
+      tenant_id: ctx.workspace["salix_tenant_id"],
+      group_id: ctx.workspace["default_group_id"]
+    }
+
+    project!(ctx.org_id, 2, %{"allowed_models" => [choice], "default_task_model" => choice})
+
+    assert {:ok, ^choice} =
+             CommaWeb.AgentManagement.session_model(scope, %{
+               "kind" => "catalog",
+               "model" => @b["model"],
+               "allow_paid" => false
+             })
+
+    assert {:error, :model_not_allowed_by_org} =
+             CommaWeb.AgentManagement.session_model(scope, %{
+               "kind" => "catalog",
+               "model" => @b["model"],
+               "allow_paid" => true
+             })
+
+    assert {:error, :invalid_model_configuration} =
+             CommaWeb.AgentManagement.session_model(scope, %{
+               "kind" => "catalog",
+               "model" => @b["model"],
+               "allow_paid" => nil
+             })
+
+    project!(ctx.org_id, 3, %{"allowed_models" => [], "default_task_model" => choice})
+
+    assert {:ok, ^choice} =
+             CommaWeb.AgentManagement.session_model(scope, %{
+               "kind" => "catalog",
+               "model" => @b["model"],
+               "allow_paid" => false
+             })
   end
 
   test "personal and team workspace members cannot write arbitrary platform models", ctx do

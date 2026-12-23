@@ -249,7 +249,11 @@ defmodule Comma.ChatSuggestions do
 
     opts = opts |> with_max_tokens() |> metering_opts(source.billing_context)
 
-    case LLM.complete(messages, [], opts, agent_id: source.agent_id) do
+    identity =
+      [agent_id: source.agent_id]
+      |> maybe_put_session_id(source.agent_id)
+
+    case LLM.complete(messages, [], opts, identity) do
       {:final, text} -> parse_result(text)
       {:final, text, _trace_meta} -> parse_result(text)
       {:final, text, _provider_meta, _trace_meta} -> parse_result(text)
@@ -312,11 +316,18 @@ defmodule Comma.ChatSuggestions do
 
   defp with_max_tokens(_opts), do: %{"max_tokens" => @max_tokens}
 
+  defp maybe_put_session_id(identity, agent_id) when is_binary(agent_id) and agent_id != "" do
+    Keyword.put(identity, :session_id, "comma:chat_suggestions:" <> agent_id)
+  end
+
+  defp maybe_put_session_id(identity, _agent_id), do: identity
+
   defp metering_opts(opts, billing_context) when is_list(opts) do
     opts
     |> Keyword.put(:billing_context, billing_context || %{})
     |> Keyword.put(:entrypoint, "chat_suggestions")
     |> Keyword.put(:actor_type, "system")
+    |> Keyword.put(:prompt_caching, false)
   end
 
   defp metering_opts(opts, billing_context) when is_map(opts) do
@@ -324,6 +335,8 @@ defmodule Comma.ChatSuggestions do
     |> Map.put("billing_context", billing_context || %{})
     |> Map.put("entrypoint", "chat_suggestions")
     |> Map.put("actor_type", "system")
+    |> Map.delete(:prompt_caching)
+    |> Map.put("prompt_caching", false)
   end
 
   # ---- output parsing ----

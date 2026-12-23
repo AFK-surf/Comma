@@ -78,7 +78,8 @@ defmodule SalixAgent.LlmResolver do
              not explicit_session_model?(session_or_context),
          {:ok, %{"role" => "router"} = record} <- resolve_router_record(agent_or_id) do
       cond do
-        not SalixAgent.AccountPool.platform_route?(llm_opts) ->
+        not SalixAgent.AccountPool.platform_route?(llm_opts) or
+            SalixAgent.AccountPool.platform_only_route?(llm_opts) ->
           voice_cua_router_llm(llm_opts, record)
 
         # Already the QCC model on the platform route: only its effort goes down, keeping the route's settlement.

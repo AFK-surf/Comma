@@ -1,0 +1,12 @@
+// systems/station/src/mesh/screens.ts: LOGS, logs(), and the LogSession state frames.
+test "a log stream addresses the listed instance and carries only a valid package" {
+  let q = [("instance", "one"), ("mode", "all")]
+  let path = "/screens/simulator%3AA/logs?mode=all&instance=one"
+  debug_assert(screen_debug_path("simulator:A", "logs", q) == Ok(path), "sibling of view")
+  q.push(("app", "org.example-demo"))
+  debug_assert(screen_debug_path("simulator:A", "logs", q) == Ok(path + "&app=org.example-demo"), "one app")
+  q[2] = ("app", "bad&mode=app")
+  debug_assert(screen_debug_path("simulator:A", "logs", q) == Ok(path), "malformed package omitted")
+  debug_assert(screen_debug_path("display", "logs", q) is Err(_), "only devices")
+  debug_assert(screen_debug_path("android:b", "logs", []) is Err(_), "instance required")
+}

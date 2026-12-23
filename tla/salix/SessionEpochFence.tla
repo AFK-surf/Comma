@@ -55,7 +55,7 @@
 (* - SalixAgent.OwnershipCell (fence/install; local mirror only)           *)
 (***************************************************************************)
 (* PG mapping: InternalSessionStore.PG keeps the caller's captured epoch  *)
-(* and checks it under Agent FOR SHARE before Session FOR UPDATE. The    *)
+(* and checks it under Agent FOR KEY SHARE before Session FOR UPDATE.   *)
 (* Session revision replaces the object ETag. This is stronger than the  *)
 (* local object monotonicity checked here; RpcDeliver.PgSpec covers the  *)
 (* atomic owner-check/write boundary. No runtime epoch is adopted on retry.*)

@@ -453,14 +453,15 @@ test "Desktop surfaces: nested submenus: ancestors stay open, switching rows lea
 }
 
 test "Desktop surfaces: only a replacement removes the exiting submenu immediately from pointer hits" {
-  let a = signals::signal(true)
-  let b = signals::signal(false)
-  let siblings = [a, b]
+  let level : signals::Ref[Option[(SubmenuGroup, SubmenuEntry, SubmenuEntry)]] = signals::ref_new(None)
   let last : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let hit = ui::ref_new("")
   let t = layered(fn(page : view::View, layer : Layer) {
     let _ = page.says(view::Live::Is(Some(view::said(view::Role::Button, label="Page")))).on_press(fn() { hit.v = "page" })
-    show_submenu(layer.holder(page), siblings, a, fn(panel : view::View) -> Unit {
+    let group = SubmenuGroup::new(page, [])
+    let (a, b) = (group.entry(), group.entry())
+    level.v = Some((group, a, b))
+    a.panel(layer, page, fn(panel : view::View, _e : Eased) -> Unit {
       last.v = Some(panel)
       let _ = panel.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
       .width(view::Live::Is(Some(180.0))).height(view::Live::Is(Some(120.0)))
@@ -468,19 +469,21 @@ test "Desktop surfaces: only a replacement removes the exiting submenu immediate
       .on_press(fn() { hit.v = "panel" })
     })
   })
-  let mounted = fn() { match last.v { Some(p) => p.alive(); None => false } }
+  let mounted = fn() { match last.v { Some(p) => p.alive() && !p.shown_nowhere(); None => false } }
+  guard level.v is Some((group, a, b)) else { return }
+  group.open_now(a.id)
   t.run_for(200.0)
   t.tap(60.0, 60.0)
   debug_assert(hit.v == "panel", "the open panel receives a tap")
-  set_submenu_open(siblings, a, false)
+  group.shut(true)
   t.run_for(8.0)
   debug_assert(mounted(), "ordinary close keeps the panel during exit")
   t.run_for(comma_tokens::ms_menu_exit + 16.0)
   debug_assert(!mounted(), "ordinary exit completes")
-  set_submenu_open(siblings, a, true)
+  group.open_now(a.id)
   t.run_for(200.0)
   debug_assert(mounted(), "reopened")
-  set_submenu_open(siblings, b, true)
+  group.open_now(b.id)
   t.run_for(8.0)
   debug_assert(!mounted(), "replaced before the first frame")
   t.tap(60.0, 60.0)

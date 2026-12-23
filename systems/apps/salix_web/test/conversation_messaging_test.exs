@@ -1875,8 +1875,13 @@ defmodule SalixWeb.ConversationMessagingTest do
              SalixAgent.ModelChoice.resolve_llm(evidence["selected_model"], context.tenant_id)
 
     llm = Map.new(llm, fn {key, value} -> {to_string(key), value} end)
+    assert llm["base_url"] == "catalog://"
+    assert llm["platform_only"] == true
+    assert llm["credential_scope"] == "platform"
     assert llm["model"] == chosen
     assert llm["reasoning_effort"] == evidence["selected_model"]["reasoning_effort"]
+    refute Map.has_key?(llm, "api_key")
+    refute Map.has_key?(llm, "protocol")
 
     transport = fn url, opts ->
       assert url == "https://gateway.example.test/v1/responses"
@@ -1897,12 +1902,24 @@ defmodule SalixWeb.ConversationMessagingTest do
        }}
     end
 
+    admit_seen = SystemsRuntime.Atomics.new(1, [])
+
     assert {:final, "ok"} =
-             SalixLlm.Provider.complete(
-               [%{role: "user", content: "Check route"}],
-               [],
-               Map.put(llm, "transport", transport)
+             AccountPool.dispatch(
+               Map.put(llm, "platform_admit", fn nil ->
+                 SystemsRuntime.Atomics.put(admit_seen, 1, 1)
+                 :ok
+               end),
+               fn opts ->
+                 SalixLlm.Provider.complete(
+                   [%{role: "user", content: "Check route"}],
+                   [],
+                   Map.put(opts, "transport", transport)
+                 )
+               end
              )
+
+    assert SystemsRuntime.Atomics.get(admit_seen, 1) == 1
 
     {:ok, review} =
       ConversationServer.update_group_conversation(group_id, id, %{

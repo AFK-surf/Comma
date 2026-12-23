@@ -11,6 +11,7 @@ pub let agent_browser_default_width : Double = 720.0
 #derive(Eq)
 pub enum AgentBrowserPlace {
   Closed
+  Inline
   Floating
   Docked
 }
@@ -142,11 +143,24 @@ pub struct AgentBrowserTab {
 }
 
 #derive(Eq)
+pub struct AgentBrowserFrame {
+  pub seq : Int
+  pub data : String
+}
+
+pub fn agent_browser_frame_empty() -> AgentBrowserFrame {
+  AgentBrowserFrame::{ seq: 0, data: "" }
+}
+
+#derive(Eq)
 pub struct AgentBrowserState {
-  // Current conversation's own discovered ready browser (drives the task header trigger only).
+  // Current conversation's own discovered ready browser (drives the Properties panel / header trigger only).
   pub header_binding : Option[AgentBrowserBinding]
-  // Active/docked browser panel's binding (owns the open Floating/Docked view independently of navigation).
+  // Active/docked browser panel's binding (owns the open Inline/Floating/Docked view independently of navigation).
   pub binding : Option[AgentBrowserBinding]
+  // Binding of the currently mounted inline browser_control chat card (if any), so closing Floating/Docked
+  // returns seamlessly to Inline without dropping the live SSE stream.
+  pub active_inline : Option[AgentBrowserBinding]
   // Independent docked browser memory keyed by `AgentBrowserBinding::key()` (`agentBrowserPlace.ts`).
   pub docked_bindings : Array[AgentBrowserBinding]
   pub place : AgentBrowserPlace
@@ -169,6 +183,7 @@ pub fn agent_browser_empty() -> AgentBrowserState {
   AgentBrowserState::{
     header_binding: None,
     binding: None,
+    active_inline: None,
     docked_bindings: [],
     place: AgentBrowserPlace::Closed,
     spot: None,
@@ -193,6 +208,8 @@ pub enum AgentBrowserAct {
   SetHeaderBinding(Option[AgentBrowserBinding])
   CloseOwnedBrowser(String, String)
   OpenFromHeader
+  OpenInline(AgentBrowserBinding)
+  CloseInline(AgentBrowserBinding)
   LeaveConversation
   SetPlace(AgentBrowserPlace)
   SetSpot(FloatingSpot)
@@ -442,7 +459,7 @@ fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[
         self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: hb, binding: next_binding, docked_bindings: docked })
         return []
       }
-      if cur.place == AgentBrowserPlace::Floating && cur_key != hb_key {
+      if (cur.place == AgentBrowserPlace::Floating || cur.place == AgentBrowserPlace::Inline) && cur_key != hb_key {
         if docked.length() > 0 {
           let keep = docked[docked.length() - 1]
           self.agent_browser.set(AgentBrowserState::{
@@ -496,7 +513,7 @@ fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[
         }
         return []
       }
-      if cur.place == AgentBrowserPlace::Floating {
+      if cur.place == AgentBrowserPlace::Floating || cur.place == AgentBrowserPlace::Inline {
         if next_docked.length() > 0 {
           let keep = next_docked[next_docked.length() - 1]
           self.agent_browser.set(AgentBrowserState::{
@@ -524,10 +541,23 @@ fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[
         None => return []
       }
       let cur_key = match cur.binding { Some(b) => b.key(); None => "" }
+      if cur.place == AgentBrowserPlace::Inline && cur_key == hb.key() {
+        // Promoting an active inline browser from the Properties panel pops it out to Floating without restarting the stream.
+        self.agent_browser.set(AgentBrowserState::{ ..cur, place: AgentBrowserPlace::Floating })
+        return []
+      }
       if cur.place != AgentBrowserPlace::Closed && cur_key == hb.key() {
         let docked = ab_docked_without(cur.docked_bindings, cur_key)
         if cur.place == AgentBrowserPlace::Docked {
           self.close_docked_agent_browser_tab(cur_key)
+        }
+        // If an inline card for this browser is mounted, return seamlessly to Inline without dropping the stream.
+        match cur.active_inline {
+          Some(ai) if ai.key() == cur_key => {
+            self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Inline })
+            return []
+          }
+          _ => ()
         }
         if docked.length() > 0 {
           let keep = docked[docked.length() - 1]
@@ -546,13 +576,14 @@ fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[
       }
       // Opening B's floating browser while A is docked preserves A in `docked_bindings` and keeps A's sidebar tab.
       let fx : Array[Effect] = []
-      if cur.place == AgentBrowserPlace::Floating {
+      if cur.place == AgentBrowserPlace::Floating || cur.place == AgentBrowserPlace::Inline {
         fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
       }
       self.agent_browser.set(AgentBrowserState::{
         ..agent_browser_empty(),
         header_binding: Some(hb),
         binding: Some(hb),
+        active_inline: cur.active_inline,
         docked_bindings: cur.docked_bindings,
         place: AgentBrowserPlace::Floating,
         spot: cur.spot,
@@ -560,15 +591,82 @@ fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[
       fx.push(Effect::AgentBrowser(AgentBrowserFx::OpenView(hb.workspace_id, hb.agent_id, hb.session_id)))
       fx
     }
+    AgentBrowserAct::OpenInline(b) => {
+      if b.workspace_id == "" || b.agent_id == "" || b.session_id == "" {
+        return []
+      }
+      let cur_key = match cur.binding { Some(x) => x.key(); None => "" }
+      let next_key = b.key()
+      let merged = match cur.header_binding {
+        Some(h) if h.key() == next_key => h
+        _ => b
+      }
+      if cur_key == next_key && cur.place != AgentBrowserPlace::Closed {
+        // Keep Floating, Docked, or existing Inline without stealing back or restarting the stream;
+        // still record `active_inline` so closing Floating/Docked returns seamlessly to Inline.
+        if cur.active_inline != Some(merged) {
+          self.agent_browser.set(AgentBrowserState::{ ..cur, active_inline: Some(merged) })
+        }
+        return []
+      }
+      let fx : Array[Effect] = []
+      if cur.place == AgentBrowserPlace::Floating || cur.place == AgentBrowserPlace::Inline {
+        fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
+      }
+      self.agent_browser.set(AgentBrowserState::{
+        ..agent_browser_empty(),
+        header_binding: cur.header_binding,
+        binding: Some(merged),
+        active_inline: Some(merged),
+        docked_bindings: cur.docked_bindings,
+        place: AgentBrowserPlace::Inline,
+        spot: cur.spot,
+      })
+      fx.push(Effect::AgentBrowser(AgentBrowserFx::OpenView(merged.workspace_id, merged.agent_id, merged.session_id)))
+      fx
+    }
+    AgentBrowserAct::CloseInline(b) => {
+      let key = b.key()
+      let next_active_inline = match cur.active_inline {
+        Some(ai) if ai.key() == key => None
+        other => other
+      }
+      let cur_key = match cur.binding { Some(x) => x.key(); None => "" }
+      if cur.place == AgentBrowserPlace::Inline && cur_key == key {
+        if cur.docked_bindings.length() > 0 {
+          let keep = cur.docked_bindings[cur.docked_bindings.length() - 1]
+          self.agent_browser.set(AgentBrowserState::{
+            ..agent_browser_empty(),
+            header_binding: cur.header_binding,
+            binding: Some(keep),
+            active_inline: next_active_inline,
+            docked_bindings: cur.docked_bindings,
+            place: AgentBrowserPlace::Docked,
+            spot: cur.spot,
+          })
+          return [Effect::AgentBrowser(AgentBrowserFx::CloseView), Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+        }
+        self.agent_browser.set(AgentBrowserState::{
+          ..cur,
+          active_inline: next_active_inline,
+          place: AgentBrowserPlace::Closed,
+        })
+        return [Effect::AgentBrowser(AgentBrowserFx::CloseView)]
+      }
+      if next_active_inline != cur.active_inline {
+        self.agent_browser.set(AgentBrowserState::{ ..cur, active_inline: next_active_inline })
+      }
+      []
+    }
     AgentBrowserAct::LeaveConversation => {
-      // Leaving a conversation clears the header slot and closes Floating; any Docked browser is preserved/restored.
+      // Leaving a conversation clears the header slot and closes Floating/Inline; any Docked browser is preserved/restored.
       if cur.place == AgentBrowserPlace::Docked {
         if cur.header_binding is Some(_) {
           self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: None })
         }
         return []
       }
-      if cur.place == AgentBrowserPlace::Floating {
+      if cur.place == AgentBrowserPlace::Floating || cur.place == AgentBrowserPlace::Inline {
         if cur.docked_bindings.length() > 0 {
           let keep = cur.docked_bindings[cur.docked_bindings.length() - 1]
           self.agent_browser.set(AgentBrowserState::{
@@ -605,6 +703,18 @@ fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[
         ab_docked_put(cur.docked_bindings, b)
       } else {
         ab_docked_without(cur.docked_bindings, b.key())
+      }
+      if place == AgentBrowserPlace::Closed {
+        match cur.active_inline {
+          Some(ai) if ai.key() == b.key() => {
+            if was_docked {
+              self.close_docked_agent_browser_tab(b.key())
+            }
+            self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: next_docked, place: AgentBrowserPlace::Inline })
+            return []
+          }
+          _ => ()
+        }
       }
       if place == AgentBrowserPlace::Closed && !was_docked && next_docked.length() > 0 {
         let keep = next_docked[next_docked.length() - 1]
@@ -647,14 +757,24 @@ fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[
       []
     }
     AgentBrowserAct::ViewUpdated(next) => {
-      self.agent_browser.set(AgentBrowserState::{
+      let next_frame = AgentBrowserFrame::{ seq: next.frame_seq, data: next.frame_data }
+      if signals::untracked(fn() { self.agent_browser_frame.get() }) != next_frame {
+        self.agent_browser_frame.set(next_frame)
+      }
+      let next_meta = AgentBrowserState::{
         ..next,
         header_binding: cur.header_binding,
         binding: cur.binding,
+        active_inline: cur.active_inline,
         docked_bindings: cur.docked_bindings,
         place: cur.place,
         spot: cur.spot,
-      })
+        frame_seq: 0,
+        frame_data: "",
+      }
+      if next_meta != cur {
+        self.agent_browser.set(next_meta)
+      }
       []
     }
     AgentBrowserAct::SelectTab(tab) => [Effect::AgentBrowser(AgentBrowserFx::SelectTab(tab))]

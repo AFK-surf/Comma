@@ -22,7 +22,7 @@ to this file.
 - `comma_desktop`: the desktop app. The render thread runs Invar's window and the core; one worker thread runs `comma_net::NetHost`; only `Send` values cross (`HostCall`, `NetEvent`), and a bearer never does. The OS integration goes through Invar's `hostapi` only. Optional helpers are found where they are, never pretended. On Windows the net worker starts once the window is up, so a second launch handing over never opens the vault or the cache. It needs Invar's native host: build it on its own, never in the pure packages' test run.
 - `comma_web`: the app in the browser on Invar's Web host (no DOM widgets). Sessions use HttpOnly cookies and any in-memory bearer stays in `VaultBook`; zero session credentials or device private keys (e.g. `stations.endpointKey`) are ever written to browser storage. Non-credential preferences and per-account UI caches persist in IndexedDB (`comma-web-store-v1`) under an explicit key allowlist (`comma_web/src/store.pion` + `web/store-bridge.mjs`). Standalone `/c/<token>` external email guest sessions keep their scoped guest token only in browser `sessionStorage` (`comma:collab-guest:v1:*`), use `credentials: "omit"` + `referrerPolicy: "no-referrer"`, and never touch account `VaultBook` or cookies.
 - `comma_mobile`: the phone app (iOS and Android, one code) laid out as the native iOS app; no IO and no native host in the package (`app/` is the entry). Secrets are kept by the platform (Keychain, Android Keystore-sealed file).
-- `comma_mesh`: this device's endpoint on the mesh: the clients' iroh (`clients/packages/mesh/native`), never rewritten in Pion, loaded at run time where the package carries it (a build without it reaches no station, and says so), and `comma/mesh/1` on it.
+- `comma_mesh`: this device's endpoint on the mesh, and `comma/mesh/1` on it. During the transition the default backend is `native`: the clients' Rust iroh (`clients/packages/mesh/native`), loaded at run time where the package carries it (a build without it reaches no station, and says so). The package also has an optional backend in Pion (`COMMA_MESH_BACKEND=pion`), for running both against the same peers until a later change switches to it and removes the Rust library here.
 - `comma_host`: what the native apps share around the core: the net worker, the Mini App host (bundle served from memory under a strict CSP, calls only through comma_core's broker), the file picker and the desktop's window book.
 
 ## Rules
@@ -49,7 +49,9 @@ to this file.
   and iOS sources' tokens and springs); a floating surface shows its ground before its words (`ground_share`,
   `words_share`) or fades as one group (`group_alpha`, as Settings' and New task's cards do), never words over words.
 - Comma's surfaces are solid on the desktop and in the browser (`comma_ui`, `comma_app`, as the React components):
-  never glass there. The phone app (`comma_mobile`, iOS and Android) follows the iOS app: what floats over its content
+  never glass there, but for the Windows tray menu, which stands on the system's acrylic where the host gives it
+  (`tray_menu.pion`) and is solid where not.
+  The phone app (`comma_mobile`, iOS and Android) follows the iOS app: what floats over its content
   (the tab bar and the router's circle, Home's status switcher and task header's capsule, the composer, the bars'
   round buttons and capsules, the tab bar's menu and pull menus) is Liquid Glass, as `.commaGlass`
   (`Shared/Design/CommaGlass.swift`) is, built directly from Invar's native `lg` components

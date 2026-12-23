@@ -7,6 +7,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { consumeAgentBrowserOrigin } from "./agentBrowserPlace";
 
 /** Where the reader put the window, in CSS pixels from the chat's top left corner, and how wide they made it. */
 export type FloatingSpot = { x: number; y: number; width: number };
@@ -95,12 +96,15 @@ type Gesture = {
  */
 export function FloatingAgentBrowser({
   area,
+  browserKey,
   children,
 }: {
   area: RefObject<HTMLElement | null>;
+  browserKey?: string | undefined;
   children: ReactNode;
 }) {
   const root = useRef<HTMLDivElement>(null);
+  const entered = useRef(false);
   const [spot, setSpot] = useState<FloatingSpot>();
   const [bounds, setBounds] = useState<FloatingArea>();
   const [shape, setShape] = useState<FloatingShape>({ chrome: 0, ratio: 16 / 9 });
@@ -159,6 +163,64 @@ export function FloatingAgentBrowser({
   }, [area, measureArea]);
 
   const placed = spot && bounds ? placeWindow(spot, bounds, shape) : undefined;
+  const activeAnim = useRef<Animation | null>(null);
+
+  // Animate once when first placed: isotropic FLIP from an inline card's
+  // footprint when popped out from chat, or a crisp compositor PiP entrance.
+  useLayoutEffect(() => {
+    if (!placed || entered.current || !root.current) return;
+    entered.current = true;
+    const node = root.current;
+    const reduced =
+      document.documentElement.dataset.commaReducedMotion === "true" ||
+      (typeof matchMedia === "function" &&
+        matchMedia("(prefers-reduced-motion: reduce)").matches);
+    const origin = browserKey ? consumeAgentBrowserOrigin(browserKey) : undefined;
+    if (reduced || typeof node.animate !== "function") return;
+    activeAnim.current?.cancel();
+    const target = node.getBoundingClientRect();
+    let anim: Animation;
+    if (origin && target.width > 0 && target.height > 0) {
+      const dx = origin.left - target.left;
+      const dy = origin.top - target.top;
+      // Uniform scale keeps the 44px toolbar typography & icons undistorted.
+      const scale = Math.max(0.5, Math.min(1.6, origin.width / target.width));
+      node.style.transformOrigin = "top left";
+      anim = node.animate(
+        [
+          {
+            transform: `translate(${dx}px, ${dy}px) scale(${scale})`,
+            opacity: 0.92,
+          },
+          { transform: "translate(0px, 0px) scale(1)", opacity: 1 },
+        ],
+        {
+          duration: 240,
+          easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+        }
+      );
+    } else {
+      anim = node.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: 150,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      });
+    }
+    activeAnim.current = anim;
+    const cleanup = () => {
+      if (activeAnim.current === anim) {
+        activeAnim.current = null;
+        node.style.removeProperty("transform-origin");
+      }
+    };
+    void anim.finished.then(cleanup, cleanup);
+    return () => {
+      if (activeAnim.current === anim) {
+        anim.cancel();
+        activeAnim.current = null;
+        node.style.removeProperty("transform-origin");
+      }
+    };
+  }, [browserKey, placed]);
 
   const begin = (event: PointerEvent<HTMLElement>, kind: Gesture["kind"]) => {
     if (!placed || event.button !== 0) return;

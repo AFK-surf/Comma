@@ -299,6 +299,13 @@ defmodule SalixIM.Provider.LarkSuite.API do
     do: do_request(connect, method, path, opts, region)
 
   defp do_request(connect, method, path, opts, region) do
+    opts =
+      if path in ["/bot/v3/info", "/auth/v3/tenant_access_token/internal"] do
+        SalixStore.OAuth.Adapters.LarkSuite.auth_timeouts() ++ opts
+      else
+        opts
+      end
+
     retries = Keyword.get(opts, :read_retries, 0)
     safe_retry? = Keyword.get(opts, :safe_retry, false)
     opts = Keyword.drop(opts, [:read_retries, :safe_retry])

@@ -3108,7 +3108,12 @@ defmodule SalixAgent.Round do
   defp response_meta({:assistant, _content, _calls, _provider_meta, meta}) when is_map(meta),
     do: meta
 
-  defp response_meta({:error, %{} = meta}), do: %{"llm_error" => meta}
+  defp response_meta({:error, %{} = meta}) do
+    case meta["served_route"] do
+      %{} = route -> %{"llm_error" => meta, "served_route" => route}
+      _ -> %{"llm_error" => meta}
+    end
+  end
 
   defp response_meta(_response), do: %{}
 

@@ -317,10 +317,11 @@ pub fn merge_history_records(
 }
 
 ///|
-/// One Session history read and followed (`history.ts`): the History panel's, or the computer-use card's (`cu`), each
-/// with its own page, stream, reconnect and lease, so neither lets go of the other's.
+/// One Session history read and followed (`history.ts`): the History panel's (`slot == 0`), the computer-use card's
+/// (`slot == 1`), or the participant hover card's preview (`slot == 2`), each with its own page, stream, reconnect
+/// and lease, so none lets go of the others'.
 pub struct HistorySlot {
-  cu : Bool
+  slot : Int
   mut gen : Int
   mut stream_gen : Int
   mut view : Option[SessionHistoryCoreView]
@@ -333,8 +334,8 @@ pub struct HistorySlot {
   mut timer : Option[Int]
 }
 
-fn history_slot_new(cu : Bool) -> HistorySlot {
-  HistorySlot::{ cu, gen: 0, stream_gen: 0, view: None, stream_id: None, reader: comma_protocol::SseReader::new(), retry: 0, checkpoint: None, ledger_head: None, pending_recent: [], timer: None }
+fn history_slot_new(slot : Int) -> HistorySlot {
+  HistorySlot::{ slot, gen: 0, stream_gen: 0, view: None, stream_id: None, reader: comma_protocol::SseReader::new(), retry: 0, checkpoint: None, ledger_head: None, pending_recent: [], timer: None }
 }
 
 // (the slot whose stream `id` is, if one)
@@ -343,6 +344,8 @@ fn Core::history_slot_of(self : Core, id : Int) -> Option[HistorySlot] {
     Some(self.chatx.history)
   } else if self.chatx.cu_history.stream_id == Some(id) {
     Some(self.chatx.cu_history)
+  } else if self.chatx.preview_history.stream_id == Some(id) {
+    Some(self.chatx.preview_history)
   } else {
     None
   }
@@ -407,7 +410,7 @@ fn Core::schedule_history_reconnect(self : Core, s : HistorySlot) -> Unit {
   }
   let idx = if s.retry < HISTORY_RETRY_MS.length() { s.retry } else { HISTORY_RETRY_MS.length() - 1 }
   s.retry = s.retry + 1
-  s.timer = Some(self.set_timer(Timer::HistoryReconnect(self.lease_gen(), s.stream_gen, s.cu), HISTORY_RETRY_MS[idx]))
+  s.timer = Some(self.set_timer(Timer::HistoryReconnect(self.lease_gen(), s.stream_gen, s.slot), HISTORY_RETRY_MS[idx]))
   match s.view {
     Some(h) => {
       s.view = Some(SessionHistoryCoreView::{ ..h, stream_status: "reconnecting" })
@@ -417,8 +420,14 @@ fn Core::schedule_history_reconnect(self : Core, s : HistorySlot) -> Unit {
   }
 }
 
-fn Core::on_history_reconnect(self : Core, gen : Int, sgen : Int, cu : Bool) -> Unit {
-  let s = if cu { self.chatx.cu_history } else { self.chatx.history }
+fn Core::on_history_reconnect(self : Core, gen : Int, sgen : Int, slot : Int) -> Unit {
+  let s = if slot == 1 {
+    self.chatx.cu_history
+  } else if slot == 2 {
+    self.chatx.preview_history
+  } else {
+    self.chatx.history
+  }
   s.timer = None
   if gen != self.lease_gen() || sgen != s.stream_gen || s.view.is_none() {
     return
@@ -438,13 +447,14 @@ fn Core::on_history_stream_opened(self : Core, s : HistorySlot, id : Int, status
       comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
       comma_protocol::SessionRefusal::NotSession =>
         if status == 403 {
-          // (the card's history refused for good: a page still on its way is not taken, so it does not say otherwise)
-          if s.cu {
+          // (the card's or preview's history refused for good: a page still on its way is not taken, so it does not say otherwise)
+          if s.slot != 0 {
             s.gen = s.gen + 1
           }
+          s.stream_gen = s.stream_gen + 1
           match s.view {
             Some(h) => {
-              s.view = Some(SessionHistoryCoreView::{ ..h, stream_status: "closed", error: "forbidden" })
+              s.view = Some(SessionHistoryCoreView::{ ..h, loading: false, stream_status: "closed", error: "forbidden" })
               self.bump_chatx()
             }
             None => ()
@@ -510,6 +520,31 @@ fn Core::on_history_stream_chunk(self : Core, s : HistorySlot, id : Int, bytes :
         } else {
           h.records
         }
+        // Keep the trailing 180s snapshot buffer intact for the mini timeline without dropping `<= ledger_head` records
+        // (`clients/packages/core/src/history.ts:370-374`). Empty checkpoint frames keep the existing buffer.
+        let next_recent = {
+          let merged_recent = if frame.phase == "update" || frame.records.length() > 0 {
+            merge_history_records(h.recent_records, frame.records)
+          } else {
+            h.recent_records
+          }
+          if frame.server_time_ms > 0L {
+            let cutoff = frame.server_time_ms - 180000L
+            let kept : Array[comma_protocol::HistoryRecord] = []
+            for rec in merged_recent {
+              let obs = match rec.execution {
+                Some(ex) if ex.observed_at_ms > 0L => ex.observed_at_ms
+                _ => rec.timestamp_ms
+              }
+              if obs >= cutoff {
+                kept.push(rec)
+              }
+            }
+            kept
+          } else {
+            merged_recent
+          }
+        }
         let clock_offset_ms = if h.stream_status == "live" {
           h.clock_offset_ms
         } else {
@@ -518,6 +553,7 @@ fn Core::on_history_stream_chunk(self : Core, s : HistorySlot, id : Int, bytes :
         s.view = Some(SessionHistoryCoreView::{
           ..h,
           records: next_records,
+          recent_records: next_recent,
           live_records: frame.live_records,
           clock_offset_ms,
           stream_status: "live",

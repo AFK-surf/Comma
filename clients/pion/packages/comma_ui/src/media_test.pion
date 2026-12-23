@@ -1,0 +1,532 @@
+// P-422 (inline video Cmd/Ctrl+Click full window) and P-423 (media progress hover indicator)
+// behavioral tests against Electron ChatPanelMedia.tsx / ChatPanelMediaPlayer.tsx.
+
+import "comma_tokens"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+fn seek_rect(t : ui::Tester) -> (Double, Double, Double, Double) {
+  rect_of(t, view::Role::Slider, "Seek")
+}
+
+fn active_hover_line(t : ui::Tester, sr : (Double, Double, Double, Double), active : Int64) -> Option[view::Drawn] {
+  let thumb_w = comma_tokens::space_xxs * 1.5
+  let tr = (sr.0 + thumb_w / 2.0, sr.1, sr.2 - thumb_w, sr.3)
+  drawn_in(t, tr, fn(d : view::Drawn) {
+    d.ground == active && d.alpha > 0.001 && near(d.w, 1.0, by=0.05) && near(d.h, comma_tokens::space_sm, by=0.2)
+  })
+}
+
+fn hover_line_index(t : ui::Tester, sr : (Double, Double, Double, Double), active : Int64) -> Option[Int] {
+  let thumb_w = comma_tokens::space_xxs * 1.5
+  let x0 = sr.0 + thumb_w / 2.0 - 0.5
+  let x1 = sr.0 + sr.2 - thumb_w / 2.0 + 0.5
+  let all = t.drawn()
+  for i in 0..<all.length() {
+    let d = all[i]
+    if d.ground == active && d.alpha > 0.001 && near(d.w, 1.0, by=0.05) && near(d.h, comma_tokens::space_sm, by=0.2) && d.x >= x0 && d.x + d.w <= x1 && d.y >= sr.1 - 0.5 && d.y + d.h <= sr.1 + sr.3 + 0.5 {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn thumb_index(t : ui::Tester, sr : (Double, Double, Double, Double), active : Int64) -> Option[Int] {
+  let thumb_w = comma_tokens::space_xxs * 1.5
+  let thumb_h = comma_tokens::space_2xl + comma_tokens::space_xxs
+  let all = t.drawn()
+  for i in 0..<all.length() {
+    let d = all[i]
+    if d.ground == active && near(d.w, thumb_w, by=0.2) && near(d.h, thumb_h, by=0.2) && d.x >= sr.0 - 0.5 && d.x + d.w <= sr.0 + sr.2 + 0.5 {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn expected_hover_x(sr : (Double, Double, Double, Double), frac : Double) -> Double {
+  let thumb_w = comma_tokens::space_xxs * 1.5
+  let track_w = sr.2 - thumb_w
+  let clamped = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+  let raw = clamped * track_w - 0.5
+  let max_left = if track_w > 1.0 { track_w - 1.0 } else { 0.0 }
+  let left = if raw < 0.0 { 0.0 } else if raw > max_left { max_left } else { raw }
+  sr.0 + thumb_w / 2.0 + left
+}
+
+test "P-422 inline video: plain click and wrong modifier stay inline; platform Cmd/Ctrl+Click opens full window" {
+  // macOS (platform 0): Cmd+Click opens, Ctrl+Click does not.
+  ui::set_platform(Some(0))
+  let m = player::Media::new(key="p422-mac")
+  m.pin(media_status_at(0.0, 60000.0, width=1920.0, height=1080.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0)))
+      let _ = media_player_node(row, layer, m, label="clip.mp4", inline=true)
+    })
+  })
+  let (vx, vy, vw, vh) = rect_of(t, view::Role::Group, "clip.mp4")
+  let (sx, sy) = (vx + vw / 2.0, vy + vh / 3.0)
+  t.hold_mods(0)
+  t.tap(sx, sy)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label="Video preview") is None, "plain click keeps inline")
+  t.hold_mods(ui::mod_ctrl)
+  t.tap(sx, sy)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label="Video preview") is None, "Ctrl+Click on macOS does not open")
+  t.hold_mods(ui::mod_cmd)
+  t.tap(sx, sy)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 1, "Cmd+Click on macOS opens exactly one full window")
+  debug_assert(t.unnamed_press_faults().length() == 0, "no unnamed press faults on video surface")
+  // Already in full window: Cmd+Click on its stage stays on the single preview dialog.
+  let full_vr = rect_of(t, view::Role::Group, "Video")
+  t.tap(full_vr.0 + full_vr.2 / 2.0, full_vr.1 + full_vr.3 / 3.0)
+  t.run_shown(200.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 1, "Cmd+Click in full window does not close or duplicate")
+  t.hold_mods(0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 0, "Escape closes full window")
+  ui::set_platform(None)
+  t.dispose()
+
+  // Non-macOS (platform 5, Linux): Ctrl+Click opens, Cmd+Click does not.
+  ui::set_platform(Some(5))
+  let m2 = player::Media::new(key="p422-linux")
+  m2.pin(media_status_at(0.0, 60000.0, width=1920.0, height=1080.0))
+  let t2 = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0)))
+      let _ = media_player_node(row, layer, m2, label="clip-linux.mp4", inline=true)
+    })
+  })
+  let (vx2, vy2, vw2, vh2) = rect_of(t2, view::Role::Group, "clip-linux.mp4")
+  let (sx2, sy2) = (vx2 + vw2 / 2.0, vy2 + vh2 / 3.0)
+  t2.hold_mods(ui::mod_cmd)
+  t2.tap(sx2, sy2)
+  t2.run_shown(300.0)
+  debug_assert(t2.all(view::Role::Dialog, label="Video preview").length() == 0, "Cmd+Click on Linux does not open")
+  t2.hold_mods(ui::mod_ctrl)
+  t2.tap(sx2, sy2)
+  t2.run_shown(400.0)
+  debug_assert(t2.all(view::Role::Dialog, label="Video preview").length() == 1, "Ctrl+Click on Linux opens exactly one full window")
+  t2.hold_mods(0)
+  t2.key(ui::key_escape)
+  t2.run_shown(400.0)
+  debug_assert(t2.all(view::Role::Dialog, label="Video preview").length() == 0, "Escape closes Linux full window")
+  ui::set_platform(None)
+  t2.dispose()
+}
+
+test "P-422 inline video: closing full window opened via Cmd/Ctrl+Click restores focus to Full window button" {
+  ui::set_platform(Some(0))
+  let pip = signals::signal(false)
+  let m = player::Media::new(key="p422-focus")
+  m.pin(media_status_at(0.0, 60000.0, width=1920.0, height=1080.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(col : view::View) -> Unit {
+      let _ = col.width(view::Live::Is(Some(820.0))).gap(view::Live::Is(12.0))
+      let _ = button_node(col, fn() { "Outside control" }, fn() { () })
+      let _ = media_player_node(col, layer, m, label="focus.mp4", pip~, inline=true)
+    })
+  })
+  let vr = rect_of(t, view::Role::Group, "focus.mp4")
+  let (sx, sy) = (vr.0 + vr.2 / 2.0, vr.1 + vr.3 / 3.0)
+  // Focus external control, Cmd+Click video surface, close with Escape -> focus returns to Full window button.
+  t.tab()
+  t.run_shown(100.0)
+  debug_assert(t.focus_said().contains("Outside control"), "external control initially focused: \{t.focus_said()}")
+  t.hold_mods(ui::mod_cmd)
+  t.tap(sx, sy)
+  t.hold_mods(0)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 1, "Cmd+Click opens single preview")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 0, "Escape closes preview")
+  debug_assert(t.focus_said().contains("Full window"), "Escape restores focus to Full window button: \{t.focus_said()}")
+  // Focus external control again, Cmd+Click, click Close preview -> focus returns to Full window button.
+  t.click(view::Role::Button, label="Outside control")
+  t.tab()
+  t.run_shown(50.0)
+  // Re-focus Outside control directly via Shift+Tab if needed, or click button inside a fresh frame.
+  if !t.focus_said().contains("Outside control") {
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.run_shown(50.0)
+  }
+  t.hold_mods(ui::mod_cmd)
+  t.tap(sx, sy)
+  t.hold_mods(0)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 1, "second Cmd+Click opens single preview")
+  t.click(view::Role::Button, label="Close preview")
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 0, "Close preview button closes preview")
+  debug_assert(t.focus_said().contains("Full window"), "Close preview restores focus to Full window button: \{t.focus_said()}")
+  // PiP open/close path remains intact and unaffected.
+  pip.set(true)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Region, label="Picture in picture") is Some(_), "PiP opens cleanly")
+  hover(t, rect_of(t, view::Role::Region, "Picture in picture"))
+  t.click(view::Role::Button, label="Back to video")
+  t.run_shown(400.0)
+  debug_assert(!pip.get() && t.query(view::Role::Region, label="Picture in picture") is None, "PiP closes back to inline")
+  ui::set_platform(None)
+  t.dispose()
+}
+
+test "P-422 inline video: guards PiP, detached; matches Electron error open; preserves playback, volume, seek, control bar, and context menu" {
+  ui::set_platform(Some(0))
+  let pip = signals::signal(false)
+  let attached = signals::signal(true)
+  let menus = ui::ref_new(0)
+  let m = player::Media::new(key="p422-guards")
+  // Loading video (duration -1, state 2) can still open full window.
+  m.pin(media_status_at(0.0, -1.0, width=1920.0, height=1080.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0))).on_menu(fn(_m : view::Menu) { menus.v = menus.v + 1 })
+      let _ = media_player_node(row, layer, m, label="guarded.mp4", pip~, attached=fn() { attached.get() }, inline=true)
+    })
+  })
+  let vr = rect_of(t, view::Role::Group, "guarded.mp4")
+  let (sx, sy) = (vr.0 + vr.2 / 2.0, vr.1 + vr.3 / 3.0)
+  // Right-click still bubbles to ancestor on_menu.
+  t.right_click(sx, sy)
+  debug_assert(menus.v == 1, "right click triggers ancestor context menu: \{menus.v}")
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 0, "right click does not open full window")
+  // Loading state still opens via Cmd+Click.
+  t.hold_mods(ui::mod_cmd)
+  t.tap(sx, sy)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 1, "loading video opens exactly one full window via Cmd+Click")
+  t.hold_mods(0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  // Toolbar expand button still opens exactly one preview while bar is hovered.
+  hover(t, vr)
+  t.click(view::Role::Button, label="Full window")
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 1, "toolbar expand still opens single full window")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  // In PiP: Cmd+Click on placeholder surface does not open full window.
+  pip.set(true)
+  t.run_shown(400.0)
+  t.hold_mods(ui::mod_cmd)
+  t.tap(sx, sy)
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 0, "PiP suppresses surface Cmd+Click")
+  pip.set(false)
+  t.run_shown(400.0)
+  // Error state (state < 0): Electron ChatPanelMedia.tsx / ChatPanelMediaPlayer.tsx:1182 keep Full window enabled, so Cmd+Click matches.
+  m.pin(player::MediaStatus::{ state: -1, duration: 60000.0, position: 0.0, buffered: 0.0, playing: false, buffering: false, ended: false, width: 1920.0, height: 1080.0 })
+  t.run_shown(100.0)
+  t.hold_mods(ui::mod_cmd)
+  t.tap(sx, sy)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 1, "error state opens full window matching Electron expand button")
+  t.hold_mods(0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  // Detached: Cmd+Click does not open.
+  m.pin(media_status_at(0.0, 60000.0, width=1920.0, height=1080.0))
+  attached.set(false)
+  t.run_shown(100.0)
+  t.hold_mods(ui::mod_cmd)
+  t.tap(sx, sy)
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 0, "detached suppresses surface Cmd+Click")
+  t.hold_mods(0)
+  ui::set_platform(None)
+  t.dispose()
+
+  // Live player state: plain click does not play/pause; Play, Volume, Seek drag, and Cmd+Click on control bar stay intact.
+  ui::set_platform(Some(0))
+  let ml = player::Media::new(key="p422-live")
+  let tl = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0)))
+      let _ = media_player_node(row, layer, ml, label="live.mp4", inline=true)
+    })
+  })
+  ml.open(player::MediaTrack::{ name: "live.mp4", mime: "video/mp4", audio: false, read: fn(_o : Double, _l : Int, _a : (Bytes, Double, Bool) -> Unit) { fn() { () } }, direct: "" }, play=false)
+  let nvl = match ml.native() { Some(v) => v; None => abort("no live video native view") }
+  tl.set_player(nvl.id(), duration=60000.0, position=10000.0, playing=false, natural=(1920.0, 1080.0))
+  tl.run_shown(150.0)
+  let lvr = rect_of(tl, view::Role::Group, "live.mp4")
+  let (lsx, lsy) = (lvr.0 + lvr.2 / 2.0, lvr.1 + lvr.3 / 3.0)
+  // Plain click on surface keeps playback paused and stays inline.
+  tl.hold_mods(0)
+  tl.tap(lsx, lsy)
+  tl.run_shown(150.0)
+  debug_assert(!ml.status().playing, "plain click on video surface does not toggle playback")
+  debug_assert(tl.all(view::Role::Dialog, label="Video preview").length() == 0, "plain click keeps inline")
+  // Hover bottom bar: Play toggles real player command; Volume mutes on second press; Seek drag seeks without opening preview.
+  hover(tl, lvr)
+  let play_r = rect_of(tl, view::Role::Button, "Play")
+  tl.hold_mods(ui::mod_cmd)
+  tl.tap(play_r.0 + play_r.2 / 2.0, play_r.1 + play_r.3 / 2.0)
+  tl.hold_mods(0)
+  tl.run_shown(150.0)
+  debug_assert(tl.all(view::Role::Dialog, label="Video preview").length() == 0, "Cmd+Click on Play button does not open full window")
+  let mut saw_play = false
+  for v in tl.views() {
+    if v.starts_with("control") && v.contains(" 1 ") { saw_play = true }
+  }
+  debug_assert(saw_play || ml.status().playing, "Play button sends real play command or starts playback")
+  let vol_r = rect_of(tl, view::Role::Button, "Volume 100%")
+  tl.hold_mods(ui::mod_cmd)
+  tl.tap(vol_r.0 + vol_r.2 / 2.0, vol_r.1 + vol_r.3 / 2.0)
+  tl.run_shown(100.0)
+  tl.tap(vol_r.0 + vol_r.2 / 2.0, vol_r.1 + vol_r.3 / 2.0)
+  tl.hold_mods(0)
+  tl.run_shown(100.0)
+  debug_assert(tl.all(view::Role::Dialog, label="Video preview").length() == 0, "Cmd+Click on Volume button does not open full window")
+  debug_assert(ml.volume().1 || ml.volume().0 == 0.0, "Volume button still toggles real mute state")
+  let sr = seek_rect(tl)
+  let sy_bar = sr.1 + sr.3 / 2.0
+  tl.hold_mods(ui::mod_cmd)
+  tl.press_at(sr.0 + sr.2 * 0.25, sy_bar)
+  tl.hold_move(sr.0 + sr.2 * 0.75, sy_bar)
+  tl.release(sr.0 + sr.2 * 0.75, sy_bar)
+  tl.hold_mods(0)
+  tl.run_shown(150.0)
+  debug_assert(tl.all(view::Role::Dialog, label="Video preview").length() == 0, "Cmd+Drag on Seek bar does not open full window")
+  let mut sought = -1.0
+  for v in tl.views() {
+    if v.starts_with("control") && v.contains(" 3 ") {
+      let parts = v.split(" ")
+      match parts[parts.length() - 1].to_string().to_double() {
+        Some(x0) => sought = x0
+        None => ()
+      }
+    }
+  }
+  debug_assert((sought - 45000.0).abs() < 6000.0, "Seek drag issues real seek near 45s: \{sought}")
+  ui::set_platform(None)
+  tl.dispose()
+}
+
+test "P-423 audio progress bar: hover indicator tracks pointer, clamps edges, stays beneath thumb, clears on leave/drag/finger/duration/detached" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = player::Media::new(key="p423-audio")
+  let attached = signals::signal(true)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(480.0)))
+      let _ = media_player_node(row, layer, m, kind=MediaKind::Audio, label="Voice note", attached=fn() { attached.get() })
+    })
+  })
+  m.open(player::MediaTrack::{ name: "note.mp3", mime: "audio/mpeg", audio: true, read: fn(_o : Double, _l : Int, _a : (Bytes, Double, Bool) -> Unit) { fn() { () } }, direct: "" }, play=false)
+  let nv = match m.native() { Some(v) => v; None => abort("no audio native view") }
+  t.set_player(nv.id(), duration=60000.0, position=12000.0)
+  t.run_shown(100.0)
+  let active = colors().markdown_text_primary
+  let sr = seek_rect(t)
+  let thumb_w = comma_tokens::space_xxs * 1.5
+  let track_w = sr.2 - thumb_w
+  let sy = sr.1 + sr.3 / 2.0
+  // Unhovered: no indicator drawn.
+  t.move_to(5.0, 5.0)
+  t.run_shown(100.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "unhovered audio bar renders no hover indicator")
+  // Hover at 75% (unplayed position; played is 20%).
+  let hx = sr.0 + thumb_w / 2.0 + track_w * 0.75
+  t.move_to(hx, sy)
+  t.run_shown(100.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, expected_hover_x(sr, 0.75), by=0.5), "hover line x at 75%: \{d.x} vs \{expected_hover_x(sr, 0.75)}")
+    None => abort("expected hover indicator at 75%")
+  }
+  // Z-order: hover indicator sits strictly before the real playback thumb.
+  match (hover_line_index(t, sr, active), thumb_index(t, sr, active)) {
+    (Some(hi), Some(ti)) => debug_assert(hi < ti, "hover indicator must draw beneath thumb: \{hi} vs \{ti}")
+    _ => abort("expected both hover indicator and thumb in drawn list")
+  }
+  // Left & right inset edges clamp inside [0, track_w - 1].
+  t.move_to(sr.0, sy)
+  t.run_shown(50.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, sr.0 + thumb_w / 2.0, by=0.5), "left edge clamped: \{d.x}")
+    None => abort("expected clamped indicator at left edge")
+  }
+  t.move_to(sr.0 + sr.2 - 0.1, sy)
+  t.run_shown(50.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, expected_hover_x(sr, 1.0), by=0.5), "right edge clamped: \{d.x}")
+    None => abort("expected clamped indicator at right edge")
+  }
+  // Dragging clears indicator on pointerdown, re-shows and clamps on drag pointermove (matching Electron), and updates on release.
+  t.press_at(hx, sy)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "indicator clears on pointerdown")
+  let hx_drag = sr.0 + thumb_w / 2.0 + track_w * 0.4
+  t.hold_move(hx_drag, sy)
+  t.run_shown(50.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, expected_hover_x(sr, 0.4), by=0.5), "drag pointermove shows indicator at 40%: \{d.x} vs \{expected_hover_x(sr, 0.4)}")
+    None => abort("expected hover indicator during drag pointermove inside track")
+  }
+  t.hold_move(sr.0 - 20.0, sy)
+  t.run_shown(50.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, sr.0 + thumb_w / 2.0, by=0.5), "drag pointermove clamps left edge: \{d.x}")
+    None => abort("expected clamped hover indicator during left overshoot drag")
+  }
+  t.hold_move(sr.0 + sr.2 + 20.0, sy)
+  t.run_shown(50.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, expected_hover_x(sr, 1.0), by=0.5), "drag pointermove clamps right edge: \{d.x}")
+    None => abort("expected clamped hover indicator during right overshoot drag")
+  }
+  t.release(sr.0 + sr.2 + 20.0, sy)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "indicator stays hidden after drag released outside")
+  t.press_at(hx, sy)
+  t.hold_move(hx_drag, sy)
+  t.release(hx_drag, sy)
+  t.run_shown(50.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, expected_hover_x(sr, 0.4), by=0.5), "indicator stays at 40% when drag released inside slider: \{d.x}")
+    None => abort("expected indicator on release inside slider")
+  }
+  // Dragging vertically off slider and releasing keeps it hidden.
+  t.press_at(hx, sy)
+  t.hold_move(hx, 5.0)
+  t.release(hx, 5.0)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "indicator stays hidden after drag released vertically outside")
+  // Moving back then leaving the window clears indicator.
+  t.move_to(hx, sy)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is Some(_), "indicator visible before leave")
+  t.leave()
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "window leave clears indicator")
+  // Finger pointing suppresses indicator.
+  t.move_to(hx, sy)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is Some(_), "indicator visible under mouse")
+  ui::set_pointing(Some(ui::Pointing::Finger))
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "finger pointing hides indicator")
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "switching back to mouse without moving keeps indicator hidden")
+  t.move_to(hx, sy)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is Some(_), "mouse move after switching back restores indicator")
+  // Reactive duration <= 0 hides indicator, restoring duration brings it back.
+  t.set_player(nv.id(), duration=0.0)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "duration 0 hides indicator")
+  t.set_player(nv.id(), duration=60000.0)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is Some(_), "positive duration restores indicator")
+  // Switching media source clears stale hover coordinates.
+  m.open(player::MediaTrack::{ name: "next.mp3", mime: "audio/mpeg", audio: true, read: fn(_o : Double, _l : Int, _a : (Bytes, Double, Bool) -> Unit) { fn() { () } }, direct: "" }, play=false)
+  let nv2 = match m.native() { Some(v) => v; None => abort("no second audio native view") }
+  t.set_player(nv2.id(), duration=60000.0, position=0.0)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "source switch clears stale hover indicator")
+  // Move pointer on new source, verify fresh position, then detach: hides indicator.
+  let hx2 = sr.0 + thumb_w / 2.0 + track_w * 0.6
+  t.move_to(hx2, sy)
+  t.run_shown(50.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, expected_hover_x(sr, 0.6), by=0.5), "hover line x on new source at 60%: \{d.x}")
+    None => abort("indicator restored after hover move on new source")
+  }
+  attached.set(false)
+  t.run_shown(50.0)
+  debug_assert(active_hover_line(t, sr, active) is None, "detached hides indicator")
+  ui::set_pointing(None)
+  t.dispose()
+
+  // Error state (state < 0) never renders hover indicator.
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let me = player::Media::new(key="p423-audio-err")
+  me.pin(player::MediaStatus::{ state: -1, duration: 60000.0, position: 12000.0, buffered: 60000.0, playing: false, buffering: false, ended: false, width: 0.0, height: 0.0 })
+  let te = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(480.0)))
+      let _ = media_player_node(row, layer, me, kind=MediaKind::Audio, label="Broken note")
+    })
+  })
+  let sre = seek_rect(te)
+  te.move_to(sre.0 + thumb_w / 2.0 + (sre.2 - thumb_w) * 0.75, sre.1 + sre.3 / 2.0)
+  te.run_shown(50.0)
+  debug_assert(active_hover_line(te, sre, colors().markdown_text_primary) is None, "error state hides indicator")
+  ui::set_pointing(None)
+  te.dispose()
+}
+
+test "P-423 video progress bar: hover indicator works inline and inside full window bar" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  ui::set_platform(Some(0))
+  let m = player::Media::new(key="p423-video")
+  m.pin(media_status_at(10000.0, 60000.0, width=1920.0, height=1080.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0)))
+      let _ = media_player_node(row, layer, m, label="demo.mp4", inline=true)
+    })
+  })
+  let active = colors().markdown_sound_video_bg_tracker
+  let vr = rect_of(t, view::Role::Group, "demo.mp4")
+  hover(t, vr)
+  let sr = seek_rect(t)
+  let thumb_w = comma_tokens::space_xxs * 1.5
+  let hx = sr.0 + thumb_w / 2.0 + (sr.2 - thumb_w) * 0.7
+  t.move_to(hx, sr.1 + sr.3 / 2.0)
+  t.run_shown(200.0)
+  match active_hover_line(t, sr, active) {
+    Some(d) => debug_assert(near(d.x, expected_hover_x(sr, 0.7), by=0.5), "inline video hover line x at 70%: \{d.x}")
+    None => abort("expected hover indicator on inline video bar")
+  }
+  // Open full window via Cmd+Click, then hover the full-window bar's seek slider.
+  t.hold_mods(ui::mod_cmd)
+  t.tap(vr.0 + vr.2 / 2.0, vr.1 + vr.3 / 3.0)
+  t.hold_mods(0)
+  t.run_shown(400.0)
+  let full_vr = rect_of(t, view::Role::Group, "Video")
+  hover(t, full_vr)
+  let full_sr = seek_rect(t)
+  let full_hx = full_sr.0 + thumb_w / 2.0 + (full_sr.2 - thumb_w) * 0.65
+  t.move_to(full_hx, full_sr.1 + full_sr.3 / 2.0)
+  t.run_shown(200.0)
+  match active_hover_line(t, full_sr, active) {
+    Some(d) => debug_assert(near(d.x, expected_hover_x(full_sr, 0.65), by=0.5), "full-window hover line x at 65%: \{d.x}")
+    None => abort("expected hover indicator on full-window video bar")
+  }
+  ui::set_platform(None)
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-423 hover indicator geometry helpers and P-422 platform modifier mapping" {
+  debug_assert(media_hover_fraction(10.0, 3.0, 3.0) is None, "zero visual track returns None")
+  debug_assert(media_hover_fraction(10.0, 2.0, 3.0) is None, "negative visual track returns None")
+  debug_assert(media_hover_fraction(0.0, 103.0, 3.0) == Some(0.0), "left inset clamps to 0")
+  debug_assert(media_hover_fraction(1.5, 103.0, 3.0) == Some(0.0), "track start maps to 0")
+  debug_assert(media_hover_fraction(51.5, 103.0, 3.0) == Some(0.5), "track middle maps to 0.5")
+  debug_assert(media_hover_fraction(120.0, 103.0, 3.0) == Some(1.0), "right inset clamps to 1")
+  debug_assert(media_hover_indicator_left(-0.5, 100.0, 1.0) == 0.0, "negative part clamps to 0")
+  debug_assert(media_hover_indicator_left(0.0, 100.0, 1.0) == 0.0, "start clamps half indicator width")
+  debug_assert(near(media_hover_indicator_left(0.5, 100.0, 1.0), 49.5, by=0.001), "middle centers indicator")
+  debug_assert(media_hover_indicator_left(1.0, 100.0, 1.0) == 99.0, "end clamps inside track")
+  debug_assert(media_hover_indicator_left(2.0, 100.0, 1.0) == 99.0, "overflow clamps inside track")
+  debug_assert(media_hover_indicator_left(0.5, 0.5, 1.0) == 0.0, "narrow track clamps to 0")
+  ui::set_platform(Some(0))
+  debug_assert(media_full_window_mod() == ui::mod_cmd, "macOS uses Cmd")
+  ui::set_platform(Some(3))
+  debug_assert(media_full_window_mod() == ui::mod_ctrl, "Windows uses Ctrl")
+  ui::set_platform(Some(5))
+  debug_assert(media_full_window_mod() == ui::mod_ctrl, "Linux uses Ctrl")
+  ui::set_platform(None)
+}

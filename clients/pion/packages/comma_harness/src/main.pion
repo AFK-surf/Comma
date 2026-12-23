@@ -196,6 +196,10 @@ fn run_scenario(spec : json::Json) -> String {
   ui::sizes_across_known([("", 2)])
   ui::words_over_known([("", 4)])
   t.run_shown(320.0)
+  if mode == "task_agent_browser" && t.query(view::Role::Button, label=comma_app::msg("chat_browser_open")) is None {
+    t.click(view::Role::Button, label=comma_app::msg("task_panel_toggle"))
+    t.run_shown(32.0)
+  }
 
   let mut t_ms = 0
   let mut baseline_headline_x = drawn_rect(t, comma_app::msg("chat_empty_title")).0

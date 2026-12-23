@@ -21,7 +21,7 @@ defmodule SalixWeb.GroupTriageEvaluator do
 
   @behaviour SalixIM.Ports.GroupTriageEvaluator
 
-  alias SalixAgent.LLM
+  alias SalixAgent.{LLM, LLMMetering}
 
   @max_tokens 1_600
 
@@ -30,7 +30,9 @@ defmodule SalixWeb.GroupTriageEvaluator do
     identity = Map.take(identity, [:tenant_id, :agent_id, :session_id, :round_id])
     resolver = Keyword.get(opts, :analyze_llm, SalixAgent.AnalyzeLLM)
 
-    with {:ok, llm_opts} <- resolver.resolve(identity.agent_id) do
+    with {:ok, llm_opts} <- resolve_model(resolver, identity.agent_id),
+         {:ok, billing_context} <-
+           LLMMetering.resolve_billing_context(identity.agent_id, billing(identity), llm_opts) do
       messages = [
         %{role: "system", content: system_prompt(request)},
         %{role: "user", content: Jason.encode!(request)}
@@ -38,7 +40,7 @@ defmodule SalixWeb.GroupTriageEvaluator do
 
       decide = if wake?(request), do: &wake_decision/1, else: &decision/1
 
-      case LLM.complete(messages, [], opts(llm_opts, identity), identity) do
+      case LLM.complete(messages, [], opts(llm_opts, billing_context), identity) do
         {:final, text} -> decide.(text)
         {:final, text, _trace} -> decide.(text)
         {:final, text, _provider, _trace} -> decide.(text)
@@ -48,8 +50,6 @@ defmodule SalixWeb.GroupTriageEvaluator do
         {:error, _meta} -> {:error, :model_failed}
         _other -> {:error, :unexpected_model_result}
       end
-    else
-      _error -> {:error, :model_unavailable}
     end
   end
 
@@ -195,19 +195,26 @@ defmodule SalixWeb.GroupTriageEvaluator do
   end
 
   # System work of the Router, metered under its own entrypoint.
-  defp opts(llm_opts, identity) when is_map(llm_opts) do
+  defp resolve_model(resolver, agent_id) do
+    case resolver.resolve(agent_id) do
+      {:ok, llm_opts} -> {:ok, llm_opts}
+      _error -> {:error, :model_unavailable}
+    end
+  end
+
+  defp opts(llm_opts, billing_context) when is_map(llm_opts) do
     llm_opts
     |> Map.put_new("max_tokens", @max_tokens)
-    |> Map.put("billing_context", billing(identity))
+    |> Map.put("billing_context", billing_context)
     # The metering entrypoint keeps its first name so usage stays one series.
     |> Map.put("entrypoint", "lark_suite_triage")
     |> Map.put("actor_type", "system")
   end
 
-  defp opts(llm_opts, identity) when is_list(llm_opts) do
+  defp opts(llm_opts, billing_context) when is_list(llm_opts) do
     llm_opts
     |> Keyword.put_new(:max_tokens, @max_tokens)
-    |> Keyword.put(:billing_context, billing(identity))
+    |> Keyword.put(:billing_context, billing_context)
     |> Keyword.put(:entrypoint, "lark_suite_triage")
     |> Keyword.put(:actor_type, "system")
   end

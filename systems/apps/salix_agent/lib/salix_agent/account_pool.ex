@@ -685,8 +685,8 @@ defmodule SalixAgent.AccountPool do
 
         if protocol in source["protocols"] and
              (platform? or SalixAgent.ModelDiscovery.public_endpoint?(url)),
-          do: {:ok, %{protocol => SalixAgent.ModelDiscovery.normalize_url(url, protocol)}},
-          else: {:error, :invalid_input}
+           do: {:ok, %{protocol => SalixAgent.ModelDiscovery.normalize_url(url, protocol)}},
+           else: {:error, :invalid_input}
 
       _ ->
         {:error, :invalid_input}
@@ -1642,7 +1642,7 @@ defmodule SalixAgent.AccountPool do
     base =
       config
       |> Map.drop(
-        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_admit platform_override_from platform_record_only)
+        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_only platform_admit platform_override_from platform_record_only)
       )
       |> Map.put("model", model)
       |> put_route_session(identity)
@@ -1656,6 +1656,9 @@ defmodule SalixAgent.AccountPool do
           cond do
             attempts == [] and config["platform_record_only"] == true ->
               platform_record_only_error("platform_record_unavailable")
+
+            attempts == [] and config["platform_only"] == true ->
+              unavailable(model)
 
             attempts == [] ->
               not_served(tenant, model, config)
@@ -1699,6 +1702,19 @@ defmodule SalixAgent.AccountPool do
   # A QCC turn the Router serves as the QCC model in place of the recorded one
   # (`platform_override_from`) is settled as that record says, while it still
   # names that model.
+  # A platform-only routed catalog model (`SalixAgent.PlatformModels.routed_record/3`):
+  # platform keys only, never `PlatformRouter.serving/2` and never tenant fallback.
+  # Settlement stays entitlement-driven (`nil`) unless `platform_record_only` pins `"record"`.
+  defp catalog_attempts(
+         _tenant,
+         base,
+         model,
+         %{"platform" => true, "platform_only" => true} = config
+       ) do
+    billing = if config["platform_record_only"] == true, do: "record", else: nil
+    platform_attempts(base, model, billing, config["platform_admit"])
+  end
+
   defp catalog_attempts(
          tenant,
          base,
@@ -1829,18 +1845,12 @@ defmodule SalixAgent.AccountPool do
            |> String.trim()
            |> String.downcase()
 
-         provider =
-           SalixAgent.LLMProvider.provider(%{
-             "provider" => if(record["source"] != "custom", do: record["source"]),
-             "base_url" => get_in(record, ["endpoints", protocol]),
-             "model" => request
-           })
-
          %{
            "key_id" => record["id"],
            "source" => record["source"],
            "protocol" => protocol,
-           "provider" => provider || "unknown",
+           "provider" =>
+             billing_provider(record["source"], get_in(record, ["endpoints", protocol]), request),
            "sku" => sku
          }
        end}
@@ -1875,7 +1885,10 @@ defmodule SalixAgent.AccountPool do
 
   defp platform_attempts(base, model, billing, admit) do
     with {:ok, keys} <- Store.usable_api_keys(@platform) do
-      served = %{"scope" => "platform", "billing" => billing}
+      served =
+        if billing,
+          do: %{"scope" => "platform", "billing" => billing},
+          else: %{"scope" => "platform"}
 
       attempts =
         for record <- keys, {:ok, request, protocol} <- [key_route(record, model)] do
@@ -2892,8 +2905,12 @@ defmodule SalixAgent.AccountPool do
 
   # A plan's pool route on top of the request's own settings.
   defp pool_opts(base, tenant, provider, model) do
+    {session, base} = Map.pop(Map.drop(base, @route_fields), "route_session")
     {:ok, route} = resolve_config(%{"account_pool" => provider, "model" => model}, tenant)
-    base |> Map.drop(@route_fields) |> Map.merge(route)
+
+    base
+    |> Map.merge(route)
+    |> maybe_put_prompt_cache_key(session)
   end
 
   defp key_attempts(tenant, base, model, keys) do
@@ -3106,8 +3123,23 @@ defmodule SalixAgent.AccountPool do
       })
       |> Models.put_anthropic_stream_efforts(base["model"], record)
       |> put_source_headers(record, session)
+      |> maybe_put_prompt_cache_key(session)
     end
   end
+
+  # Auto-populate a per-session `prompt_cache_key` only for OpenAI catalog
+  # routes (subscription pools like Codex/Grok/Copilot and OpenAI API keys).
+  # Non-OpenAI routes are never auto-populated, and an explicit non-empty
+  # caller `prompt_cache_key` is preserved untouched.
+  defp maybe_put_prompt_cache_key(%{"provider" => "openai"} = opts, session)
+       when is_binary(session) and session != "" do
+    case opts["prompt_cache_key"] do
+      key when is_binary(key) and key != "" -> opts
+      _ -> Map.put(opts, "prompt_cache_key", session)
+    end
+  end
+
+  defp maybe_put_prompt_cache_key(opts, _session), do: opts
 
   # OpenCode Go refuses a request without an `x-opencode-session` id (HTTP 400
   # `MissingSessionID`): one per Session keeps its requests on one routing and
@@ -3115,19 +3147,41 @@ defmodule SalixAgent.AccountPool do
   defp put_source_headers(opts, %{"source" => "opencode-go"} = record, session),
     do: Map.put(opts, "default_headers", %{"x-opencode-session" => session || record["id"]})
 
+  # OpenRouter enables provider sticky routing from the first request when
+  # `x-session-id` is set, covering both `chat_completions` and `anthropic`
+  # protocols. Requests without a Session omit it so unrelated calls are not
+  # pinned to the same sticky lane.
+  defp put_source_headers(opts, %{"source" => "openrouter"}, session)
+       when is_binary(session) and session != "",
+       do: Map.put(opts, "default_headers", %{"x-session-id" => session})
+
   defp put_source_headers(opts, _record, _session), do: opts
 
-  # The Session a catalog request belongs to, for a source that keys its
-  # routing by it (`put_source_headers/3`).
+  # The Session a catalog request belongs to, for sources that key routing or
+  # prompt caching by it (`put_source_headers/3`, `maybe_put_prompt_cache_key/2`).
   defp put_route_session(base, identity) do
-    case identity[:session_id] || base["session_id"] do
-      session when is_binary(session) and session != "" ->
+    case route_session_id(identity) || present_session_id(base["session_id"]) do
+      session when is_binary(session) ->
         Map.put(base, "route_session", SalixAgent.LLM.prompt_cache_key(session))
 
-      _ ->
+      nil ->
         base
     end
   end
+
+  defp route_session_id(identity) when is_map(identity) do
+    present_session_id(Map.get(identity, :session_id)) ||
+      present_session_id(Map.get(identity, "session_id"))
+  end
+
+  defp route_session_id(identity) when is_list(identity) do
+    present_session_id(Keyword.get(identity, :session_id))
+  end
+
+  defp route_session_id(_identity), do: nil
+
+  defp present_session_id(session) when is_binary(session) and session != "", do: session
+  defp present_session_id(_), do: nil
 
   # A key serves nothing its owner turned off for it.
   defp key_route(record, model) do
@@ -3240,12 +3294,16 @@ defmodule SalixAgent.AccountPool do
           case tag_funding(result, funding) do
             {:error, meta} = error ->
               # Keep the first answer that another Profile could not change.
+              tagged = tag_served_route(error, opts)
+
               if not started?.() and fail_over?(meta),
-                do: run_attempts(rest, calls, started?, identity, first_error(last, error)),
-                else: error
+                do: run_attempts(rest, calls, started?, identity, first_error(last, tagged)),
+                else: tagged
 
             ok ->
-              tag_served(ok, served)
+              ok
+              |> tag_served(served)
+              |> tag_served_route(opts)
           end
         end
     end
@@ -3272,9 +3330,39 @@ defmodule SalixAgent.AccountPool do
 
   defp excluded_protocol?(_opts), do: false
 
+  defp billing_provider(source, base_url, request) do
+    SalixAgent.LLMProvider.provider(%{
+      "provider" => if(source != "custom", do: source),
+      "base_url" => base_url,
+      "model" => request
+    }) || "unknown"
+  end
+
+  defp served_route(opts) when is_map(opts) do
+    %{
+      "provider" => billing_provider(opts["provider"], opts["base_url"], opts["model"]),
+      "model" => opts["model"],
+      "protocol" => opts["protocol"]
+    }
+    |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+    |> Map.new()
+  end
+
   # On a platform Router's route, the response meta names what served it:
   # `%{"scope" => "platform" | "tenant", "billing" => ...}`. Metering reads it.
   defp tag_served(result, served), do: tag_meta(result, "funding", served)
+
+  defp tag_served_route({:error, %{} = meta}, opts) when is_map(opts) do
+    route = served_route(opts)
+    if route == %{}, do: {:error, meta}, else: {:error, Map.put_new(meta, "served_route", route)}
+  end
+
+  defp tag_served_route(result, opts) when is_map(opts) do
+    route = served_route(opts)
+    if route == %{}, do: result, else: tag_meta(result, "served_route", route)
+  end
+
+  defp tag_served_route(result, _opts), do: result
 
   defp tag_meta(result, _key, nil), do: result
 
@@ -3330,8 +3418,16 @@ defmodule SalixAgent.AccountPool do
 
   def platform_route?(_), do: false
 
+  @doc "Whether a resolved route is a platform-only routed catalog route."
+  def platform_only_route?(opts) when is_map(opts) or is_list(opts) do
+    catalog_route?(opts) and
+      Enum.any?(opts, fn {key, value} -> to_string(key) == "platform_only" and value == true end)
+  end
+
+  def platform_only_route?(_), do: false
+
   @route_control_keys MapSet.new(~w(
-    platform platform_record_only credential_scope catalog_tenant catalog_model
+    platform platform_only platform_record_only credential_scope catalog_tenant catalog_model
     base_url account_pool_tenant protocol platform_override_from platform_admit
   ))
 
@@ -4020,6 +4116,32 @@ defmodule SalixAgent.AccountPool do
     }
   end
 
+  def resolve_config(%{"catalog_model" => model, "platform_only" => true} = config, _tenant)
+      when is_binary(model) and model != "" do
+    # Platform-routed catalog models (`SalixAgent.PlatformModels.routed_record/3`)
+    # stay unsealed until `dispatch_catalog/4` selects a platform API key.
+    # Keep the primary platform route's preview `model` and `provider` so
+    # pre-dispatch metering matches `platform_routes/1`; `open_platform_key/4`
+    # overwrites both with the actual serving key at dispatch.
+    preview_model =
+      if(is_binary(config["model"]) and config["model"] != "", do: config["model"], else: model)
+
+    {:ok,
+     config
+     |> Map.take(
+       ~w(max_tokens context_tokens reasoning reasoning_effort thinking prompt_caching prompt_cache_ttl supports_images provider)
+     )
+     |> Map.merge(%{
+       "model" => preview_model,
+       "catalog_model" => model,
+       "catalog_tenant" => @platform,
+       "base_url" => "catalog://",
+       "credential_scope" => "platform",
+       "platform" => true,
+       "platform_only" => true
+     })}
+  end
+
   def resolve_config(%{"catalog_model" => model} = config, tenant) do
     with :ok <- validate_config(config, tenant) do
       # The Profile is chosen per request in dispatch; until then the route only
@@ -4027,7 +4149,7 @@ defmodule SalixAgent.AccountPool do
       {:ok,
        config
        |> Map.take(
-         ~w(max_tokens context_tokens reasoning reasoning_effort thinking prompt_caching supports_images credential_scope)
+         ~w(max_tokens context_tokens reasoning reasoning_effort thinking prompt_caching prompt_cache_ttl supports_images credential_scope)
        )
        |> Map.merge(%{
          "model" => model,
@@ -4052,7 +4174,7 @@ defmodule SalixAgent.AccountPool do
             resolved =
               Map.take(
                 config,
-                ~w(model max_tokens context_tokens reasoning reasoning_effort thinking prompt_caching supports_images)
+                ~w(model max_tokens context_tokens reasoning reasoning_effort thinking prompt_caching prompt_cache_ttl supports_images)
               )
 
             resolved =

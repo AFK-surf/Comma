@@ -296,7 +296,8 @@ final class TaskSearchPresentationTests: XCTestCase {
         defer { dock.animator?.stopAnimation(true); window.isHidden = true; window.rootViewController = nil; original?.makeKeyAndVisible() }
         try await Task.sleep(for: .milliseconds(650))
         dock.view.layoutIfNeeded()
-        XCTAssertEqual(dock.state.sideInset, 0, "Duo's status column must not create two transcript gutters")
+        XCTAssertEqual(dock.state.leadingInset, window.safeAreaInsets.left, "Duo's status column must not create two transcript gutters")
+        XCTAssertEqual(dock.state.trailingInset, window.safeAreaInsets.right, "Duo's vertical status bar must keep its real trailing safe area")
         let controls = descendants(dock.view).filter(isVisible)
         let nodes = accessibilityNodes(dock.view)
         let menu = try XCTUnwrap(nodes.first { $0.accessibilityLabel == String(localized: "Task actions") })
@@ -503,6 +504,7 @@ final class TaskSearchPresentationTests: XCTestCase {
         XCTAssertEqual(browser.view.frame.minX, 544, accuracy: 1, "Browser controls stay beyond the fold gap")
         XCTAssertEqual(browser.view.frame.maxX, dock.panel.bounds.maxX, accuracy: 1)
         dock.state.browser = nil
+        try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(dock.panel.bounds.width, 480, accuracy: 1, "Closing the browser restores the original Task width")
         XCTAssertNil(dock.view.hitTest(CGPoint(x: 900, y: 350), with: nil), "Closing returns input to the adjacent app")
 
@@ -514,6 +516,7 @@ final class TaskSearchPresentationTests: XCTestCase {
         let workerReady = ContinuousClock.now + .seconds(3)
         while next.boundWorker == nil, ContinuousClock.now < workerReady { try await Task.sleep(for: .milliseconds(20)) }
         dock.update(pane: next, revealRequest: 1, placement: .leading(width: 480))
+        try await Task.sleep(for: .milliseconds(50))
         XCTAssertNil(dock.state.browser, "Another Task must not inherit the old Task's browser")
         XCTAssertEqual(dock.panel.bounds.width, 480, accuracy: 1)
         dock.openBrowser()

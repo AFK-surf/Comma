@@ -137,9 +137,18 @@ pub fn asc_path(ws : String, op : String, app : String, locale : String, fresh :
   }
 }
 
-// Only the displayed account and panel cross the bridge. View payloads stay in Core.
+pub fn asc_xc_build_path(ws : String, build : String, app : String) -> String {
+  let path = plugin_path(ws, "app-store-connect") + "/xcode-cloud/builds/" + enc(build)
+  if app == "" { path } else { path + "?app_id=" + enc(app) }
+}
+
+// Only the displayed account and panel cross the bridge. Only decoded display fields leave Core.
 #derive(Eq)
 pub struct AscSnapshot {
+  detail : Option[AscDetail]
+  xc_details : Array[(String, AscXcBuildState)]
+  action_done : String
+  action_seq : Int
   workspace : String
   status : Option[AscStatus]
   summary : Option[AscSummary]
@@ -154,6 +163,6 @@ pub struct AscSnapshot {
 }
 
 pub fn asc_empty(ws : String) -> AscSnapshot {
-  AscSnapshot::{ workspace: ws, status: None, summary: None, problem: None, task: None, reading: false,
+  AscSnapshot::{ detail: None, xc_details: [], action_done: "", action_seq: 0, workspace: ws, status: None, summary: None, problem: None, task: None, reading: false,
     acting: "", failed_action: "", stale: false, view: "", read_at: None }
 }

@@ -1,0 +1,469 @@
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+test "logs bound the displayed and paused lines, never replay cleared sequences and attach the newest hundred" {
+  let book = log_book()
+  let line = fn(i : Int) { ScreenLogLine::{ seq: i.to_int64(), at: "12:00", level: "Info", app: "Orders[8]", text: i.to_string(), crash: i == 1004 } }
+  book.receive(ScreenLogEvent::LogStart)
+  for i in 0..<1002 { book.receive(ScreenLogEvent::LogBatch([line(i), line(i)], 0L)) }
+  debug_assert(book.shown.length() == 1000 && book.shown[0].seq == 2L, "bounded, in order")
+  book.pause()
+  book.receive(ScreenLogEvent::LogBatch([line(1003), line(1004)], 4L))
+  debug_assert(book.shown[999].seq == 1001L && book.held.length() == 2 && book.crash && book.dropped == 4L, "paused")
+  debug_assert(book.recent().starts_with("12:00 Info Orders[8]: 904\n") && book.recent().ends_with(": 1004"), "tail includes held")
+  book.pause()
+  debug_assert(book.shown[999].seq == 1004L && book.held.length() == 0, "resumed")
+  book.clear()
+  book.receive(ScreenLogEvent::LogBatch([line(1004)], 0L))
+  debug_assert(book.recent() == "" && !book.crash, "cleared")
+  book.receive(ScreenLogEvent::LogStart)
+  book.receive(ScreenLogEvent::LogBatch([line(0)], 0L))
+  debug_assert(book.recent() == "12:00 Info Orders[8]: 0", "fresh stream")
+  book.pause()
+  book.receive(ScreenLogEvent::LogStart)
+  debug_assert(book.paused, "pause survives restart")
+  let tail = log_book(limit=500)
+  for i in 0..<501 { tail.receive(ScreenLogEvent::LogBatch([line(i)], 0L)) }
+  debug_assert(tail.shown.length() == 500 && tail.shown[0].seq == 1L, "shorter tail for chat")
+}
+
+test "screen log tails: eight most recent streams, filters and workspaces isolated, clear skips replay" {
+  let tails = ScreenLogTails::new()
+  let key = fn(i : Int) { ("workspace", "computer", "android:" + i.to_string(), "one") }
+  let line = ScreenLogLine::{ seq: 1L, at: "", level: "Error", app: "Orders", text: "failed", crash: false }
+  for i in 0..<9 {
+    let book = log_book()
+    book.receive(ScreenLogEvent::LogBatch([line], 0L))
+    tails.remember(key(i), "app", book)
+  }
+  debug_assert(tails.entries.length() == 8 && tails.recent(key(0)) == "" && tails.recent(key(1)) == "Error Orders: failed", "evicted the oldest")
+  debug_assert(tails.recent(("other", "computer", "android:8", "one")) == "", "workspace")
+  let all = log_book()
+  all.receive(ScreenLogEvent::LogBatch([ScreenLogLine::{ ..line, text: "system" }], 0L))
+  tails.remember(key(8), "all", all)
+  debug_assert(tails.recent(key(8)) == "Error Orders: system", "latest filter")
+  tails.clear(key(8))
+  all.receive(ScreenLogEvent::LogBatch([line], 0L))
+  debug_assert(tails.recent(key(8)) == "", "no replay")
+}
+
+test "Ask Comma stages logs beside the picture and omits them after clearing" {
+  let model = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  model.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  model.sidebar.host.set("c-42")
+  let recent = signals::ref_new("10:00:01 Error Orders: payment failed")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    bind_screen_logs(root, ScreenLogTails::new(), "dev", "android:A", fn(_d) { ScreenNow::ScreenLive }, fn() { "one" }, fn(_i, _mode, _emit, _end) { fn() { () } })
+    match log_sources.get("dev") { Some(s) => s.recent = fn() { recent.v }; None => abort("registered") }
+  }, w=400.0, h=300.0)
+  t.draw()
+  let send = fn() { screen_send_to_chat(model, "png".to_bytes(), "why", ("dev", "android:A", "Pixel")) }
+  debug_assert(send(), "accepted")
+  let files = sp_attached(fx)
+  debug_assert(files.length() == 2 && files[0].1 == "screen.png" && files[1] == ("c-42", "app-logs.txt", recent.v.to_bytes()), "two files")
+  recent.v = ""
+  fx.clear()
+  debug_assert(send() && sp_attached(fx).length() == 1, "picture alone")
+  t.dispose()
+}
+
+test "remote logs: normal EOF retries quietly, errors persist until the next header, unavailable is per instance" {
+  let instance = signals::signal("one")
+  let opened : Array[String] = []
+  let events : Array[(ScreenLogEvent) -> Unit] = []
+  let ends : Array[(Bool, String) -> Unit] = []
+  let port = scripted_screen().port()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let s = comma_app_state::ScreenTab::{ device: "dev-log", task: "", screen: "android:A", apps: [] }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    bind_screen_logs(root, ScreenLogTails::new(), s.device, s.screen, port.now, fn() { instance.get() }, fn(i, _mode, emit, end) {
+      opened.push(i)
+      events.push(emit)
+      ends.push(end)
+      fn() { () }
+    })
+    screen_logs(root, Frame::{ model: m, layer: own_layer(root, None) }, s, port, fn() { true })
+  }, w=520.0, h=500.0)
+  t.draw()
+  (events[0])(ScreenLogEvent::LogStart)
+  (ends[0])(false, "")
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_logs_stopped", args=[("why", "")])).is_none(), "no error for EOF")
+  t.run_for(1100.0)
+  debug_assert(opened.length() == 2, "retried EOF")
+  (events[1])(ScreenLogEvent::LogStart)
+  (ends[1])(false, "offline")
+  t.run_for(1100.0)
+  let note = msg("remote_screen_logs_stopped", args=[("why", "offline")])
+  debug_assert(opened.length() == 3 && t.find(note).is_some(), "still stopped on retry")
+  (events[2])(ScreenLogEvent::LogStart)
+  t.draw()
+  debug_assert(t.find(note).is_none(), "cleared on header")
+  (ends[2])(true, "")
+  instance.set("")
+  t.draw()
+  instance.set("one")
+  t.run_for(1200.0)
+  debug_assert(opened.length() == 3 && t.find(msg("remote_screen_logs_unavailable")).is_some(), "same instance stays unsupported")
+  instance.set("two")
+  t.draw()
+  debug_assert(opened == ["one", "one", "one", "two"] && t.find(msg("remote_screen_logs_unavailable")).is_none(), "new instance gets a new stream")
+  t.dispose()
+}
+
+test "remote logs: a thousand rows open at the last line and only the window is drawn" {
+  let book = log_book()
+  for i in 0..<1000 {
+    book.receive(ScreenLogEvent::LogBatch([ScreenLogLine::{ seq: i.to_int64(), at: "11:30:15", level: "Info", app: "Orders", text: "record-" + i.to_string(), crash: false }], 0L))
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = root.box(fn(v : view::View) { log_window(v, book, own_layer(root, None)) })
+  }, w=500.0, h=240.0)
+  t.run_for(200.0)
+  let lines = drawn_words(t)
+  debug_assert(lines.length() > 0 && lines.length() < 50 && lines.join("|").contains("record-999"), "latest window: " + lines.join("|"))
+  t.assert_audit_with(ui::AuditPolicy::default(), label="screen logs window")
+  t.dispose()
+}
+
+fn rv_line(i : Int) -> ScreenLogLine {
+  ScreenLogLine::{ seq: i.to_int64(), at: "2026-12-22 11:30:15.123456-0800", level: "Info", app: "Orders[8]", text: "record-" + i.to_string(), crash: false }
+}
+
+struct RvRig {
+  video : ScriptedScreen
+  free : signals::Signal[Bool]
+  closed : Array[String]
+  t : ui::Tester
+  opened : Array[(String, String)]
+  events : Array[(ScreenLogEvent) -> Unit]
+  ends : Array[(Bool, String) -> Unit]
+  instance : signals::Signal[String]
+  m : comma_app_state::AppModel
+}
+
+fn rv_rig() -> RvRig {
+  let instance = signals::signal("one")
+  let opened : Array[(String, String)] = []
+  let events : Array[(ScreenLogEvent) -> Unit] = []
+  let ends : Array[(Bool, String) -> Unit] = []
+  let video = scripted_screen()
+  video.now.set(ScreenNow::ScreenLive)
+  let port = video.port()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let free = signals::signal(true)
+  let closed : Array[String] = []
+  let s = comma_app_state::ScreenTab::{ device: "dev-rv", task: "", screen: "android:A", apps: [] }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_device_prefs(root, m)
+    bind_screen_logs(root, ScreenLogTails::new(), s.device, s.screen, port.now, fn() { instance.get() }, fn(i, mode, emit, end) {
+      opened.push((i, mode))
+      events.push(emit)
+      ends.push(end)
+      fn() { closed.push(i) }
+    })
+    screen_logs(root, Frame::{ model: m, layer: own_layer(root, None) }, s, port, fn() { free.get() })
+  }, w=520.0, h=500.0)
+  t.draw()
+  RvRig::{ video, free, closed, t, opened, events, ends, instance, m }
+}
+
+fn rv_feed(r : RvRig, k : Int, from : Int, to : Int) -> Unit {
+  let xs : Array[ScreenLogLine] = []
+  for i in from..<to { xs.push(rv_line(i)) }
+  (r.events[k])(ScreenLogEvent::LogBatch(xs, 0L))
+  r.t.run_for(150.0)
+}
+
+test "remote logs select: a log line can be picked with the mouse and copied (Electron user-select text)" {
+  let r = rv_rig()
+  (r.events[0])(ScreenLogEvent::LogStart)
+  rv_feed(r, 0, 0, 3)
+  let q = match rect_of_words(r.t, "record-1") { Some(x) => x; None => abort("row drawn") }
+  r.t.move_to(q.0 + q.2 * 0.5, q.1 + q.3 * 0.5)
+  r.t.run_for(50.0)
+  let ibeam = r.t.cursor() == view::Cursor::IBeam
+  r.t.drag(q.0 + 2.0, q.1 + q.3 * 0.5, q.0 + q.2 - 2.0, q.1 + q.3 * 0.5)
+  r.t.run_for(50.0)
+  r.t.key(ui::key_code_copy, mods=ui::mod_cmd)
+  r.t.run_for(50.0)
+  debug_assert(ibeam && r.t.clipboard().contains("record-1"), "ibeam=\{ibeam} clip=[\{r.t.clipboard()}] sel=[\{r.t.ctx().selected_text()}]")
+  r.t.dispose()
+}
+
+test "remote logs follow: at the 1000-line cap the newest line stays in sight" {
+  let r = rv_rig()
+  (r.events[0])(ScreenLogEvent::LogStart)
+  rv_feed(r, 0, 0, 1000)
+  debug_assert(drawn_words(r.t).join("|").contains("record-999"), "filled")
+  for k in 0..<5 { rv_feed(r, 0, 1000 + k * 7, 1000 + (k + 1) * 7) }
+  r.t.run_for(300.0)
+  debug_assert(drawn_words(r.t).join("|").contains("record-1034"), "newest: \{drawn_words(r.t).join("|")}")
+  r.t.dispose()
+}
+
+test "remote logs follow: scrolled up stays where it is read; back at the foot follows again" {
+  let r = rv_rig()
+  (r.events[0])(ScreenLogEvent::LogStart)
+  rv_feed(r, 0, 0, 300)
+  let q = match rect_of_words(r.t, "record-29") { Some(x) => x; None => abort("row") }
+  r.t.wheel(q.0 + 20.0, q.1 + 5.0, -900.0)
+  r.t.run_for(600.0)
+  let before = drawn_words(r.t).join("|")
+  debug_assert(!before.contains("record-299"), "scrolled up: " + before)
+  rv_feed(r, 0, 300, 340)
+  let after = drawn_words(r.t).join("|")
+  debug_assert(before == after, "held: " + before + " -> " + after)
+  r.t.wheel(q.0 + 20.0, q.1 + 5.0, 99999.0)
+  r.t.run_for(800.0)
+  rv_feed(r, 0, 340, 350)
+  r.t.run_for(200.0)
+  debug_assert(drawn_words(r.t).join("|").contains("record-349"), "follows: " + drawn_words(r.t).join("|"))
+  r.t.dispose()
+}
+
+test "remote logs follow: scrolled up at the cap, what is read stays put as the head is let go" {
+  let r = rv_rig()
+  (r.events[0])(ScreenLogEvent::LogStart)
+  rv_feed(r, 0, 0, 1000)
+  let q = match rect_of_words(r.t, "record-99") { Some(x) => x; None => abort("row") }
+  r.t.wheel(q.0 + 20.0, q.1 + 5.0, -2000.0)
+  r.t.run_for(600.0)
+  let before = drawn_words(r.t).join("|")
+  rv_feed(r, 0, 1000, 1020)
+  r.t.run_for(200.0)
+  let after = drawn_words(r.t).join("|")
+  debug_assert(before == after, "held: " + before + " -> " + after)
+  r.t.dispose()
+}
+
+test "remote logs unsupported: closing and opening the pane asks again (Electron effect on open)" {
+  let r = rv_rig()
+  (r.ends[0])(true, "")
+  r.t.draw()
+  r.t.tap_text(msg("remote_screen_logs"))
+  r.t.run_for(300.0)
+  r.t.tap_text(msg("remote_screen_logs"))
+  r.t.run_for(300.0)
+  debug_assert(r.opened.length() == 2, "opened \{r.opened.length()}")
+  r.t.dispose()
+}
+
+test "remote logs reconnect: the picture's link going does not take the pane away (Electron: active && capabilities.logs)" {
+  let r = rv_rig()
+  (r.events[0])(ScreenLogEvent::LogStart)
+  rv_feed(r, 0, 0, 5)
+  r.video.now.set(ScreenNow::ScreenConnecting)
+  r.t.run_for(200.0)
+  debug_assert(r.closed.length() == 0 && screen_recent_logs("dev-rv", "android:A").contains("record-4"), "frozen frame keeps the tail")
+  debug_assert(drawn_words(r.t).join("|").contains("record-4"), "pane gone: [\{drawn_words(r.t).join("|")}]")
+  r.t.dispose()
+}
+
+test "remote logs filter: old lines stay until the other filter's header (Electron restartLogs on filter)" {
+  let r = rv_rig()
+  (r.events[0])(ScreenLogEvent::LogStart)
+  rv_feed(r, 0, 0, 5)
+  r.t.tap_text(msg("remote_screen_logs_all"))
+  r.t.run_for(200.0)
+  debug_assert(drawn_words(r.t).join("|").contains("record-4"), "retained")
+  (r.ends[1])(false, "503")
+  r.t.run_for(1200.0)
+  debug_assert(drawn_words(r.t).join("|").contains("record-4"), "retained through retry")
+  (r.events[2])(ScreenLogEvent::LogStart)
+  r.t.run_for(200.0)
+  debug_assert(!drawn_words(r.t).join("|").contains("record-4"), "fresh header")
+  r.t.dispose()
+}
+
+test "remote logs said: the toggle says whether it is expanded" {
+  let r = rv_rig()
+  debug_assert(r.t.query(view::Role::Button, label=msg("remote_screen_logs"), expanded=true).is_some(), "expanded")
+  r.t.dispose()
+}
+
+test "remote logs unicode: a non-ASCII log goes as UTF-8" {
+  let s = "订单失败 🚨"
+  debug_assert(s.to_bytes().to_string() == s && s.to_bytes().length() == 17, "bytes \{s.to_bytes().length()}")
+}
+
+test "remote logs backoff: 1 s, 3 s, 10 s, 10 s where no header comes" {
+  let r = rv_rig()
+  let mut n = 1
+  for wait in [1000.0, 3000.0, 10000.0, 10000.0] {
+    (r.ends[n - 1])(false, "offline")
+    r.t.run_for(wait - 100.0)
+    debug_assert(r.opened.length() == n, "early at \{wait}")
+    r.t.run_for(200.0)
+    n += 1
+    debug_assert(r.opened.length() == n, "late at \{wait}")
+  }
+  r.t.dispose()
+  let after = r.opened.length()
+  (r.ends[n - 1])(false, "offline")
+  debug_assert(r.opened.length() == after, "disposed")
+}
+
+test "remote logs long line: 4096 unbroken characters with control codes lay out and copy whole" {
+  let r = rv_rig()
+  (r.events[0])(ScreenLogEvent::LogStart)
+  let xs : Array[String] = []
+  for _i in 0..<4000 { xs.push("x") }
+  let s = xs.join("") + "\u{1b}[31m\u{0}<script>"
+  (r.events[0])(ScreenLogEvent::LogBatch([ScreenLogLine::{ ..rv_line(1), text: s }], 0L))
+  r.t.run_for(300.0)
+  r.t.tap_by_name(msg("remote_screen_logs_copy"))
+  debug_assert(r.t.clipboard().ends_with(s), "whole")
+  r.t.dispose()
+}
+
+test "remote logs controls, held frame, crash, timestamp and shared tail" {
+  let r = rv_rig()
+  let t = r.t
+  (r.events[0])(ScreenLogEvent::LogStart)
+  (r.events[0])(ScreenLogEvent::LogBatch([ScreenLogLine::{ ..rv_line(1), crash: true }], 3L))
+  t.run_for(250.0)
+  debug_assert(t.find(msg("remote_screen_logs_crashed")).is_some(), "badge")
+  debug_assert(t.find(msg("remote_screen_logs_dropped", args=[("count", "3")])).is_some(), "dropped")
+  debug_assert(log_short_time(rv_line(1).at) == "11:30:15.123", "millisecond time")
+  let mut red = false
+  for d in t.drawn() { if d.ground == comma_ui::colors().utility_error_50 { red = true } }
+  debug_assert(red, "crash highlight")
+  let recent = fn() { screen_recent_logs("dev-rv", "android:A") }
+  debug_assert(recent().contains("record-1") && screen_recent_logs("dev-rv", "android:B") == "", "right screen")
+  t.tap_by_name(msg("remote_screen_logs_pause"))
+  rv_feed(r, 0, 2, 4)
+  debug_assert(t.find(msg("remote_screen_logs_held", args=[("count", "2")])).is_some() && recent().contains("record-3"), "held")
+  t.tap_by_name(msg("remote_screen_logs_resume"))
+  t.run_for(200.0)
+  debug_assert(drawn_words(t).join("|").contains("record-3"), "resumed")
+  let q = match t.query(view::Role::Button, label=msg("remote_screen_logs_clear")) { Some(x) => x.rect; None => abort("clear") }
+  r.free.set(false)
+  t.draw()
+  t.tap(q.0 + q.2 / 2.0, q.1 + q.3 / 2.0)
+  t.run_for(200.0)
+  debug_assert(recent() != "", "inert")
+  r.free.set(true)
+  t.draw()
+  t.tap_by_name(msg("remote_screen_logs_clear"))
+  t.run_for(200.0)
+  debug_assert(recent() == "" && !drawn_words(t).join("|").contains("record-3"), "both cleared")
+  t.dispose()
+}
+
+test "remote logs stale events, stale ends, persisted collapse and disposal" {
+  let r = rv_rig()
+  rv_feed(r, 0, 0, 3)
+  r.instance.set("two")
+  r.t.run_for(200.0)
+  debug_assert(!drawn_words(r.t).join("|").contains("record-2"), "old instance cleared")
+  rv_feed(r, 1, 4, 6)
+  (r.events[0])(ScreenLogEvent::LogStart)
+  (r.ends[0])(true, "")
+  r.t.run_for(200.0)
+  debug_assert(drawn_words(r.t).join("|").contains("record-5") && r.closed.length() == 1, "late callbacks ignored")
+  r.t.tap_text(msg("remote_screen_logs"))
+  r.t.run_for(300.0)
+  debug_assert(!r.m.pref_on(logs_pref, true) && r.closed.length() == 2, "collapsed preference")
+  r.t.tap_text(msg("remote_screen_logs"))
+  r.t.run_for(300.0)
+  r.t.dispose()
+  debug_assert(r.closed.length() == 3, "cancelled on disposal")
+}
+
+test "remote logs leave the final attachment slot for the picture" {
+  let r = rv_rig()
+  rv_feed(r, 0, 0, 2)
+  let full : Array[(String, String, Int64)] = []
+  for i in 1..<comma_app_state::ATTACHMENTS_MAX { full.push((i.to_string(), "a", 1L)) }
+  let (af, _) = comma_app_state::Attachments::new().add(full, true)
+  r.m.sidebar.host.set("c-42")
+  let fx : Array[comma_app_state::Effect] = []
+  r.m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  r.m.more.attachments.set(comma_app_state::ThreadAttachments::new().with("c-42", af))
+  debug_assert(screen_send_to_chat(r.m, "png".to_bytes(), "", ("dev-rv", "android:A", "Phone")) && sp_attached(fx).length() == 1, "only picture")
+  r.t.dispose()
+}
+
+test "remote logs task tabs do not request device logs" {
+  let base = scripted_screen().port()
+  let calls = signals::ref_new(0)
+  set_screen_view(Some(ScreenPort::{ ..base, mount: fn(slot, device, _task, screen, _apps) {
+    bind_screen_logs(slot, ScreenLogTails::new(), device, screen, base.now, fn() { "one" }, fn(_i, _m, _e, _end) {
+      calls.v += 1
+      fn() { () }
+    })
+    true
+  } }))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    screen_panel_node(root, Frame::{ model: comma_app_state::AppModel::new(tasks=[]), layer: own_layer(root, None) }, comma_app_state::ScreenTab::{ device: "dev-task", task: "task", screen: "display", apps: [] })
+  }, w=560.0, h=720.0)
+  t.draw()
+  debug_assert(calls.v == 0, "task")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "remote logs cancel when just the drawer owner goes away" {
+  let mounted = signals::signal(true)
+  let closes = signals::ref_new(0)
+  let port = scripted_screen().port()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let s = comma_app_state::ScreenTab::{ device: "dev-owner", task: "", screen: "android:A", apps: [] }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let f = Frame::{ model: m, layer: own_layer(root, None) }
+    bind_screen_logs(root, ScreenLogTails::new(), s.device, s.screen, port.now, fn() { "one" }, fn(_i, _m, _e, _end) {
+      fn() { closes.v += 1 }
+    })
+    root.show(fn() { mounted.get() }, fn(col : view::View) { screen_logs(col, f, s, port, fn() { true }) })
+  }, w=520.0, h=500.0)
+  t.draw()
+  mounted.set(false)
+  t.run_for(300.0)
+  debug_assert(closes.v == 1, "disposed before the port")
+  t.dispose()
+}
+
+test "remote logs sent with the last picture of each screen are numbered again after removal" {
+  let a = comma_app_state::DraftScreenNote::{ ..sp_note("a", ""), log_key: "log-a" }
+  let b = comma_app_state::DraftScreenNote::{ ..sp_note("b", ""), screen: "phone", log_key: "log-b" }
+  let c = comma_app_state::DraftScreenNote::{ ..a, key: "c" }
+  let names = comma_app_state::screen_picture_names([a, b, c])
+  debug_assert(names.length() == 5 && names.contains(("log-b", "app-logs-2.txt")) && names.contains(("log-a", "app-logs-3.txt")), "one per screen")
+  debug_assert(comma_app_state::screen_picture_names([a, c]).contains(("log-a", "app-logs.txt")), "single screen")
+}
+
+test "remote logs coalesce bursts into one draw per 100 ms" {
+  let r = rv_rig()
+  let emit = r.events[0]
+  emit(ScreenLogEvent::LogBatch([rv_line(1)], 0L))
+  r.t.run_for(60.0)
+  emit(ScreenLogEvent::LogBatch([rv_line(2)], 0L))
+  r.t.run_for(60.0)
+  debug_assert(drawn_words(r.t).join("|").contains("record-2"), "first draw includes the burst")
+  emit(ScreenLogEvent::LogBatch([rv_line(3)], 0L))
+  r.t.run_for(65.0)
+  debug_assert(!drawn_words(r.t).join("|").contains("record-3"), "no second timer from the first burst")
+  r.t.run_for(80.0)
+  debug_assert(drawn_words(r.t).join("|").contains("record-3"), "next draw")
+  r.t.dispose()
+}
+
+test "remote logs tooltip: resting on a row says its whole time" {
+  let r = rv_rig()
+  (r.events[0])(ScreenLogEvent::LogStart)
+  rv_feed(r, 0, 0, 3)
+  let q = match rect_of_words(r.t, "record-1") { Some(x) => x; None => abort("row") }
+  r.t.move_to(q.0 + 5.0, q.1 + q.3 * 0.5)
+  r.t.run_for(1500.0)
+  debug_assert(drawn_words(r.t).join("|").contains(rv_line(1).at), drawn_words(r.t).join("|"))
+  r.t.dispose()
+}

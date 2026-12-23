@@ -3427,6 +3427,202 @@ defmodule CommaWeb.CmftV2ParityTest do
     no_effect.()
   end
 
+  test "a multi-frame Router turn naming frame A with frame A's single-frame token creates A's Task even when A's >4KiB origin is read from PG dedupe without source_message_id",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "task-single-frame-token-a")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, TaskIM)
+
+    human_origin = fn source, user, channel, thread ->
+      %{
+        "provider" => "slack",
+        "source_message_id" => source,
+        "source_actor_type" => "provider_user",
+        "agent_group_id" => project.salix_group_id,
+        "provider_context" => %{
+          "connect_id" => "sl_1",
+          "channel_id" => channel,
+          "thread_ts" => thread,
+          "message_ts" => thread,
+          "user_id" => user,
+          "event_type" => "app_mention"
+        }
+      }
+    end
+
+    # Frame A's origin exceeds 4 KiB (so CmftMcpToken.sign strips inline origin
+    # and forces PG dedupe readback) and omits "source_message_id" (exercising
+    # ExternalToolCall.backfill_origin_source_ids/1).
+    origin_a =
+      human_origin.("src_a", "U_A", "C_A", "1700000100.000100")
+      |> Map.delete("source_message_id")
+      |> Map.put("note", String.duplicate("a", 4_500))
+
+    origin_b = human_origin.("src_b", "U_B", "C_B", "1700000200.000200")
+
+    origin_sys = %{
+      "provider" => "internal",
+      "source_actor_type" => "agent",
+      "source_participant_id" => "ptp_sys",
+      "agent_group_id" => project.salix_group_id
+    }
+
+    inputs = [
+      {"src_a", origin_a},
+      {"src_b", origin_b},
+      {"src_sys", origin_sys}
+    ]
+
+    {_sock, [frame_a, frame_b, frame_sys]} =
+      Enum.reduce(inputs, {sock, []}, fn {source, trusted}, {sock, acc} ->
+        task =
+          Task.async(fn ->
+            SessionDelivery.stage(
+              router_id,
+              %{
+                source_message_id: source,
+                payload: %{
+                  session_id: router_session,
+                  kind: "user",
+                  text: "please look at " <> source,
+                  trusted_origin: trusted
+                }
+              },
+              cmft_check: true,
+              online_station_ids: [station.id]
+            )
+          end)
+
+        {sock, frame} = accept_inbound_frame!(sock)
+        assert {:ok, :committed, []} = Task.await(task, :infinity)
+        {sock, acc ++ [frame]}
+      end)
+
+    token_a = frame_a["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+    token_b = frame_b["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+    token_sys = frame_sys["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+
+    # Each frame keeps the unchanged single-frame token contract; A's >4 KiB
+    # origin was stripped from token_a so execution must read PG dedupe.
+    assert {:ok, %{source_message_ids: ["src_a"], origin: nil}} = CmftMcpToken.verify(token_a)
+    assert {:ok, %{source_message_ids: ["src_b"]}} = CmftMcpToken.verify(token_b)
+    assert {:ok, %{source_message_ids: ["src_sys"]}} = CmftMcpToken.verify(token_sys)
+
+    # Confirm PG dedupe stores A's origin without the "source_message_id" key.
+    assert {:ok, %{"src_a" => %{"origin" => stored_origin_a}}} =
+             SalixAgent.InternalSessionStore.PG.load_dedupe_provenance(
+               router_id,
+               router_session,
+               ["src_a"]
+             )
+
+    refute Map.has_key?(stored_origin_a, "source_message_id")
+
+    create = fn token, meta_ids, args ->
+      resp =
+        mcp_req(
+          station,
+          %{
+            "jsonrpc" => "2.0",
+            "id" => 1,
+            "method" => "tools/call",
+            "params" => %{
+              "name" => "cft_tool_call",
+              "arguments" => %{
+                "name" => "im_api.internal.task.create",
+                "arguments" =>
+                  Map.merge(%{"connect_id" => "internal", "title" => "t", "content" => "c"}, args)
+              },
+              "_meta" => %{"source_message_ids" => meta_ids}
+            }
+          },
+          token: token
+        )
+
+      Jason.decode!(resp.resp_body)["result"]
+    end
+
+    no_effect = fn ->
+      refute_received {:task_im, "internal.task.create", _}
+      refute_received {:task_im, "slack.post_task_card", _}
+    end
+
+    # Multi-human active turn [A, B]:
+    # Positive: carrying frame A's single-frame token_a and naming A succeeds;
+    # both Task ownership and the Slack card belong to A.
+    assert %{"isError" => false} =
+             create.(token_a, ["src_a", "src_b"], %{"source_message_id" => "src_a"})
+
+    assert_received {:task_im, "internal.task.create", task_args_ab}
+
+    assert %{
+             "kind" => "person",
+             "source_message_id" => "src_a",
+             "origin" => %{
+               "source_message_id" => "src_a",
+               "provider_context" => %{"user_id" => "U_A", "channel_id" => "C_A"}
+             }
+           } = task_args_ab["tool_context"]["acting"]
+
+    assert task_args_ab["tool_context"]["source_message_ids"] == ["src_a"]
+    assert_received {:task_im, "slack.post_task_card", card_ab}
+    assert %{"channel" => "C_A", "thread_ts" => "1700000100.000100"} = card_ab["params"]
+    no_effect.()
+
+    # Negative: carrying frame B's single-frame token_b while naming A is
+    # refused with task_source_invalid.
+    assert %{"isError" => true, "content" => [%{"text" => err_b_for_a}]} =
+             create.(token_b, ["src_a", "src_b"], %{"source_message_id" => "src_a"})
+
+    assert err_b_for_a =~ "task_source_invalid"
+    no_effect.()
+
+    # Negative: carrying token_a for an unnamed task.create while two people
+    # wait is refused with acting_source_required.
+    assert %{"isError" => true, "content" => [%{"text" => err_unnamed_ab}]} =
+             create.(token_a, ["src_a", "src_b"], %{})
+
+    assert err_unnamed_ab =~ "acting_source_required"
+    no_effect.()
+
+    # Mixed human + non-human/system active turn [A, sys]:
+    # Positive: carrying token_a and naming A succeeds with A's ownership & card.
+    assert %{"isError" => false} =
+             create.(token_a, ["src_a", "src_sys"], %{"source_message_id" => "src_a"})
+
+    assert_received {:task_im, "internal.task.create", task_args_sys}
+
+    assert %{
+             "kind" => "person",
+             "source_message_id" => "src_a",
+             "origin" => %{
+               "source_message_id" => "src_a",
+               "provider_context" => %{"user_id" => "U_A", "channel_id" => "C_A"}
+             }
+           } = task_args_sys["tool_context"]["acting"]
+
+    assert_received {:task_im, "slack.post_task_card", card_sys}
+    assert %{"channel" => "C_A", "thread_ts" => "1700000100.000100"} = card_sys["params"]
+    no_effect.()
+
+    # Negative: carrying frame sys's single-frame token_sys while naming A is
+    # refused with task_source_invalid.
+    assert %{"isError" => true, "content" => [%{"text" => err_sys_for_a}]} =
+             create.(token_sys, ["src_a", "src_sys"], %{"source_message_id" => "src_a"})
+
+    assert err_sys_for_a =~ "task_source_invalid"
+    no_effect.()
+
+    # Negative: carrying token_a for an unnamed task.create in a mixed turn is
+    # refused with acting_source_required.
+    assert %{"isError" => true, "content" => [%{"text" => err_unnamed_sys}]} =
+             create.(token_a, ["src_a", "src_sys"], %{})
+
+    assert err_unnamed_sys =~ "acting_source_required"
+    no_effect.()
+  end
+
   defp assert_no_session_state!(agent_id, session_id) do
     {:ok, session} = SalixAgent.InternalSessionStore.read(agent_id, session_id)
     assert SalixAgent.InternalSession.get(session, :messages) == []

@@ -7,6 +7,8 @@ import {
   HelperMicrophoneCapture,
   Int16FrameDecoder,
   MicrophoneDeniedError,
+  MicrophoneRestartError,
+  MicrophoneStartAbortedError,
   type MicrophoneHostProcess,
 } from "../modules/audio-capture/microphone";
 import { mixMono } from "../modules/audio-capture/mix";
@@ -206,13 +208,341 @@ describe("HelperMicrophoneCapture", () => {
     expect(host.signals).toEqual([]);
   });
 
-  it("escalates a timed-out initialization even without a returned session", async () => {
-    vi.useFakeTimers();
-    const host = new FakeHost();
+  it("retries once with --no-voice-processing within the same ready budget when the first attempt times out", async () => {
+    const hosts: FakeHost[] = [];
+    const spawn = vi.fn(() => {
+      const host = new FakeHost();
+      hosts.push(host);
+      return host;
+    });
     const capture = new HelperMicrophoneCapture({
       executablePath,
       readyTimeoutMs: 20,
-      spawn: () => host,
+      spawn,
+    });
+    const pending = capture.start({
+      deviceId: "BuiltInMicrophoneDevice",
+      onError: vi.fn(),
+      onFrames: vi.fn(),
+      sampleRate: 48_000,
+    });
+
+    await vi.advanceTimersByTimeAsync(10);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(spawn).toHaveBeenNthCalledWith(1, executablePath, [
+      "--sample-rate",
+      "48000",
+      "--device",
+      "BuiltInMicrophoneDevice",
+    ]);
+    expect(spawn).toHaveBeenNthCalledWith(2, executablePath, [
+      "--sample-rate",
+      "48000",
+      "--device",
+      "BuiltInMicrophoneDevice",
+      "--no-voice-processing",
+    ]);
+    expect(hosts[0]?.signals).toEqual(["SIGTERM"]);
+
+    hosts[1]?.ready();
+    const session = await pending;
+    hosts[0]?.emit("exit", null);
+    hosts[1]?.exit(0);
+    await session.stop();
+  });
+
+  it("retries once with --no-voice-processing when the first helper crashes by signal before ready", async () => {
+    const hosts: FakeHost[] = [];
+    const spawn = vi.fn(() => {
+      const host = new FakeHost();
+      hosts.push(host);
+      return host;
+    });
+    const capture = new HelperMicrophoneCapture({
+      executablePath,
+      readyTimeoutMs: 20,
+      spawn,
+    });
+    const pending = capture.start({
+      onError: vi.fn(),
+      onFrames: vi.fn(),
+      sampleRate: 48_000,
+    });
+    hosts[0]?.emit("exit", null);
+    await Promise.resolve();
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(spawn).toHaveBeenNthCalledWith(2, executablePath, [
+      "--sample-rate",
+      "48000",
+      "--no-voice-processing",
+    ]);
+    hosts[1]?.ready();
+    const session = await pending;
+    hosts[1]?.exit(0);
+    await session.stop();
+  });
+
+  it("uses monotonic clock for retry budget and ignores delayed exit of the timed-out helper", async () => {
+    let wallNowMs = 1_700_000_000_000;
+    let monoNowMs = 100;
+    const timers: Array<{ at: number; run: () => void; cancelled: boolean }> = [];
+    const clock = {
+      now: () => wallNowMs,
+      monotonicNowMs: () => monoNowMs,
+      setTimer: (ms: number, run: () => void) => {
+        const entry = { at: monoNowMs + ms, run, cancelled: false };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    };
+    const advanceMono = (ms: number) => {
+      monoNowMs += ms;
+      for (const entry of timers) {
+        if (!entry.cancelled && entry.at <= monoNowMs) {
+          entry.cancelled = true;
+          entry.run();
+        }
+      }
+    };
+
+    const hosts: FakeHost[] = [];
+    const onError = vi.fn();
+    const capture = new HelperMicrophoneCapture({
+      clock,
+      executablePath,
+      readyTimeoutMs: 20,
+      spawn: () => {
+        const host = new FakeHost();
+        hosts.push(host);
+        return host;
+      },
+    });
+    const pending = capture.start({
+      onError,
+      onFrames: vi.fn(),
+      sampleRate: 48_000,
+    });
+
+    wallNowMs -= 60_000;
+    advanceMono(10);
+    await Promise.resolve();
+    expect(hosts).toHaveLength(2);
+    const retryTimer = timers.at(-1);
+    expect(retryTimer?.at).toBe(120);
+
+    hosts[1]?.ready();
+    const session = await pending;
+    hosts[0]?.exit(2);
+    expect(onError).not.toHaveBeenCalled();
+
+    hosts[1]?.exit(0);
+    await session.stop();
+  });
+
+  it("keeps the full ready budget without spawning a duplicate retry when the helper is already on direct input", async () => {
+    let monoNowMs = 100;
+    const timers: Array<{ at: number; run: () => void; cancelled: boolean }> = [];
+    const clock = {
+      now: () => 1_700_000_000_000,
+      monotonicNowMs: () => monoNowMs,
+      setTimer: (ms: number, run: () => void) => {
+        const entry = { at: monoNowMs + ms, run, cancelled: false };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    };
+    const advanceMono = (ms: number) => {
+      monoNowMs += ms;
+      for (const entry of timers) {
+        if (!entry.cancelled && entry.at <= monoNowMs) {
+          entry.cancelled = true;
+          entry.run();
+        }
+      }
+    };
+
+    const hosts: FakeHost[] = [];
+    const capture = new HelperMicrophoneCapture({
+      clock,
+      executablePath,
+      readyTimeoutMs: 20,
+      spawn: () => {
+        const host = new FakeHost();
+        hosts.push(host);
+        return host;
+      },
+    });
+    const pending = capture.start({
+      onError: vi.fn(),
+      onFrames: vi.fn(),
+      sampleRate: 48_000,
+    });
+
+    advanceMono(2);
+    hosts[0]?.stderr.write(
+      `${JSON.stringify({ event: "starting", backend: "audio_queue", voiceProcessing: false })}
+`
+    );
+    advanceMono(12);
+    await Promise.resolve();
+    expect(hosts).toHaveLength(1);
+    expect(hosts[0]?.signals).toEqual([]);
+
+    hosts[0]?.ready();
+    const session = await pending;
+    hosts[0]?.exit(0);
+    await session.stop();
+  });
+
+  it("starts directly with --no-voice-processing without retry when forceDirect is set", async () => {
+    const hosts: FakeHost[] = [];
+    const spawn = vi.fn(() => {
+      const host = new FakeHost();
+      hosts.push(host);
+      return host;
+    });
+    const capture = new HelperMicrophoneCapture({
+      executablePath,
+      readyTimeoutMs: 20,
+      spawn,
+    });
+    const pending = capture.start({
+      deviceId: "BuiltInMicrophoneDevice",
+      forceDirect: true,
+      onError: vi.fn(),
+      onFrames: vi.fn(),
+      sampleRate: 48_000,
+    });
+    expect(spawn).toHaveBeenCalledWith(executablePath, [
+      "--sample-rate",
+      "48000",
+      "--device",
+      "BuiltInMicrophoneDevice",
+      "--no-voice-processing",
+    ]);
+    await vi.advanceTimersByTimeAsync(15);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    hosts[0]?.ready();
+    const session = await pending;
+    hosts[0]?.exit(0);
+    await session.stop();
+  });
+
+  it("maps post-ready VPIO silence (code 4) and AudioQueue stop (code 5) to a single MicrophoneRestartError and drains tail stdout PCM first", async () => {
+    const hosts: FakeHost[] = [];
+    const capture = new HelperMicrophoneCapture({
+      executablePath,
+      spawn: () => {
+        const host = new FakeHost();
+        hosts.push(host);
+        return host;
+      },
+    });
+
+    // Case 1: stderr error + exit arrive BEFORE tail stdout PCM finishes draining.
+    const onError1 = vi.fn();
+    const received1: number[] = [];
+    const p1 = capture.start({
+      onError: onError1,
+      onFrames: (frames) => received1.push(...frames),
+      sampleRate: 48_000,
+    });
+    hosts[0]?.ready();
+    await p1;
+    hosts[0]?.stderr.write(
+      `${JSON.stringify({ event: "error", message: "voice_processing_silent" })}\n`
+    );
+    hosts[0]?.exit(4);
+    // Still draining stdout: error has not fired yet and tail PCM is accepted.
+    expect(onError1).not.toHaveBeenCalled();
+    const ended = new Promise<void>((resolve) => {
+      hosts[0]?.stdout.once("end", resolve);
+    });
+    hosts[0]?.stdout.write(int16Bytes([0x4000, -0x4000]));
+    hosts[0]?.stdout.end();
+    await ended;
+    expect(received1).toEqual([0.5, -0.5]);
+    expect(onError1).toHaveBeenCalledTimes(1);
+    const err1 = onError1.mock.calls[0]?.[0];
+    expect(err1).toBeInstanceOf(MicrophoneRestartError);
+    expect((err1 as MicrophoneRestartError).mode).toBe("direct");
+
+    // Case 2: stuck helper sends error + exit without closing stdout -> bounded drain timer fires.
+    const onError2 = vi.fn();
+    const p2 = capture.start({
+      forceDirect: true,
+      onError: onError2,
+      onFrames: vi.fn(),
+      sampleRate: 48_000,
+    });
+    hosts[1]?.ready();
+    await p2;
+    hosts[1]?.stderr.write(
+      `${JSON.stringify({ event: "error", message: "audio_queue_stopped" })}\n`
+    );
+    hosts[1]?.exit(5);
+    expect(onError2).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(100);
+    expect(onError2).toHaveBeenCalledTimes(1);
+    const err2 = onError2.mock.calls[0]?.[0];
+    expect(err2).toBeInstanceOf(MicrophoneRestartError);
+    expect((err2 as MicrophoneRestartError).mode).toBe("reopen");
+  });
+
+  it("does not retry when microphone permission is denied", async () => {
+    const spawn = vi.fn(() => {
+      const host = new FakeHost();
+      queueMicrotask(() => host.exit(3));
+      return host;
+    });
+    const capture = new HelperMicrophoneCapture({
+      executablePath,
+      readyTimeoutMs: 20,
+      spawn,
+    });
+    await expect(
+      capture.start({ onError: vi.fn(), onFrames: vi.fn(), sampleRate: 48_000 })
+    ).rejects.toBeInstanceOf(MicrophoneDeniedError);
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts pending startup immediately without retrying when signal fires", async () => {
+    const host = new FakeHost();
+    const spawn = vi.fn(() => host);
+    const controller = new AbortController();
+    const capture = new HelperMicrophoneCapture({
+      executablePath,
+      readyTimeoutMs: 8_000,
+      spawn,
+    });
+    const pending = capture.start({
+      onError: vi.fn(),
+      onFrames: vi.fn(),
+      sampleRate: 48_000,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(pending).rejects.toBeInstanceOf(MicrophoneStartAbortedError);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(host.signals).toEqual(["SIGTERM"]);
+    host.emit("exit", null);
+  });
+
+  it("escalates timed-out initializations even without a returned session", async () => {
+    vi.useFakeTimers();
+    const hosts: FakeHost[] = [];
+    const capture = new HelperMicrophoneCapture({
+      executablePath,
+      readyTimeoutMs: 20,
+      spawn: () => {
+        const host = new FakeHost();
+        hosts.push(host);
+        return host;
+      },
     });
     const pending = capture.start({
       onError: vi.fn(),
@@ -223,21 +553,28 @@ describe("HelperMicrophoneCapture", () => {
     await vi.advanceTimersByTimeAsync(20);
     await rejected;
     await vi.advanceTimersByTimeAsync(1_500);
-    expect(host.signals).toEqual(["SIGTERM", "SIGKILL"]);
-    host.emit("exit", null);
+    expect(hosts).toHaveLength(2);
+    expect(hosts[0]?.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(hosts[1]?.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    for (const host of hosts) host.emit("exit", null);
   });
 
   it("gives up on a helper that never reports ready", async () => {
-    const host = new FakeHost();
+    const hosts: FakeHost[] = [];
     const capture = new HelperMicrophoneCapture({
       executablePath,
       readyTimeoutMs: 20,
-      spawn: () => host,
+      spawn: () => {
+        const host = new FakeHost();
+        hosts.push(host);
+        return host;
+      },
     });
     await expect(
       settle(capture.start({ onError: vi.fn(), onFrames: vi.fn(), sampleRate: 48_000 }))
     ).rejects.toThrow(/did not become ready/);
-    expect(host.killed).toBe(true);
+    expect(hosts).toHaveLength(2);
+    expect(hosts.every((host) => host.killed)).toBe(true);
   });
 });
 

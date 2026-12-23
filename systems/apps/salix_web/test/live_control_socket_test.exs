@@ -2677,4 +2677,67 @@ defmodule SalixWeb.LiveControl.SocketTest do
              "action" => %{type: :batch}
            }) == 16_000
   end
+
+  test "AdapterB.select accepts deferred platform_only Anthropic route and falls back for non-Anthropic primary" do
+    alias SalixAgent.AccountPool
+    {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "LiveControlDeferred"})
+    {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Example"}, tenant)
+    scope = %{tenant_id: tenant, group_id: group}
+    platform = AccountPool.platform_tenant()
+
+    on_exit(fn ->
+      SalixAgent.SubscriptionStore.query(
+        "DELETE FROM subscription_accounts WHERE tenant_id=$1",
+        [platform]
+      )
+    end)
+
+    deferred = %{
+      "catalog_tenant" => platform,
+      "catalog_model" => "claude-haiku-5-5",
+      "base_url" => "catalog://",
+      "provider" => "anthropic",
+      "model" => "claude-haiku-5-5",
+      "credential_scope" => "platform",
+      "platform" => true,
+      "platform_only" => true
+    }
+
+    resolve = fn
+      %{"model" => "claude-haiku-5-5"}, ^tenant -> {:ok, deferred}
+      _, ^tenant -> {:ok, %{"provider" => "openai", "protocol" => "responses"}}
+    end
+
+    call = fn _, space -> {:ok, space, %{ttft_ms: 2, elapsed_ms: 5}} end
+
+    {:ok, anthropic_key} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "anthropic",
+        "api_key" => "sk-live-control-anthropic",
+        "priority" => 10
+      })
+
+    assert {:ok, :pixel, %{provider: "anthropic", model: "claude-haiku-5-5", fallback: false}} =
+             AdapterB.select(scope, resolve, call)
+
+    SalixAgent.SubscriptionStore.query(
+      "DELETE FROM subscription_accounts WHERE tenant_id=$1 AND id=$2",
+      [platform, anthropic_key["id"]]
+    )
+
+    {:ok, _chat_key} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "custom",
+        "api_key" => "sk-live-control-chat",
+        "base_url" => "https://gateway.example.test/v1",
+        "protocol" => "chat_completions",
+        "models" => ["claude-haiku-5-5"],
+        "priority" => 10
+      })
+
+    assert {:ok, :normalized_1000, %{model: "gpt-6.1-terra", provider: "openai", fallback: true}} =
+             AdapterB.select(scope, resolve, call)
+  end
 end

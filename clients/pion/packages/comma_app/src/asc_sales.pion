@@ -1,0 +1,455 @@
+import "comma_app_state"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "comma_i18n"
+import "signals"
+import "view"
+import "paint"
+import "headless"
+import "ui"
+import "color"
+
+struct AscWindow {
+  start : Int
+  first : Int
+  peak : Int
+  units : Int
+  previous : Int
+  proceeds : Array[(String, Double)]
+}
+
+fn asc_window(days : Array[comma_protocol::AscDay], span : Int) -> AscWindow {
+  let end = days.length()
+  let mut start = if end > span { end - span } else { 0 }
+  let mut first = -1
+  let mut peak = -1
+  let mut units = 0
+  let mut previous = 0
+  let sums : Map[String, Double] = Map::new()
+  for i in 0..<end {
+    let d = days[i]
+    if first < 0 && d.units > 0 { first = i }
+    if i < start {
+      if i >= start - span { previous += d.units }
+      continue
+    }
+    if d.units > 0 && (peak < 0 || d.units >= days[peak].units) { peak = i }
+    units += d.units
+    for pair in d.proceeds { sums.set(pair.0, sums.get(pair.0).unwrap_or(0.0) + pair.1) }
+  }
+  // Only trim the chart. Even a newly launched app keeps at least a week.
+  let trim = if first - 1 < end - 7 { first - 1 } else { end - 7 }
+  if trim > start { start = trim }
+  let proceeds : Array[(String, Double)] = []
+  for code in sums.keys() {
+    let amount = sums.get(code).unwrap_or(0.0)
+    if amount == 0.0 { continue }
+    let mut i = proceeds.length()
+    proceeds.push((code, amount))
+    while i > 0 && proceeds[i - 1].0 != "USD" && (code == "USD" || proceeds[i - 1].1 < amount) {
+      proceeds[i] = proceeds[i - 1]
+      i -= 1
+    }
+    proceeds[i] = (code, amount)
+  }
+  AscWindow::{ start, first, peak, units, previous, proceeds }
+}
+
+fn asc_day(date : String, weekday~ : Bool = false) -> String {
+  guard parse_iso_date(date) is Some(d) else { return date }
+  if weekday { return short_weekday(weekday_of(d.0, d.1, d.2)) }
+  if locale() == comma_i18n::Locale::ZhCn { "\{d.1}月\{d.2}日" } else { short_month(d.1) + " " + d.2.to_string() }
+}
+
+fn asc_money(pair : (String, Double)) -> String {
+  let zh = locale() == comma_i18n::Locale::ZhCn
+  let prefix = match pair.0 {
+    "USD" => if zh { "US$" } else { "$" }
+    "CNY" => if zh { "¥" } else { "CN¥" }
+    "EUR" => "€"
+    "GBP" => "£"
+    "JPY" => if zh { "JP¥" } else { "¥" }
+    "KRW" => "₩"
+    "CAD" => "CA$"
+    "AUD" => if zh { "AU$" } else { "A$" }
+    "PHP" => if zh { "PHP " } else { "₱" }
+    "ILS" => "₪"
+    "VND" => "₫"
+    "HKD" => "HK$"
+    "NZD" => "NZ$"
+    "TWD" => "NT$"
+    "BRL" => "R$"
+    "INR" => "₹"
+    "MXN" => "MX$"
+    _ => pair.0 + " "
+  }
+  let scale = match pair.0 {
+    "HUF" | "IDR" | "COP" | "PKR" | "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" |
+    "UGX" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 1L
+    "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 1000L
+    "CLF" | "UYW" => 10000L
+    _ => 100L
+  }
+  let n = (pair.1.abs() * scale.to_double()).round().to_int64()
+  let integer = n / scale
+  let raw = integer.to_string()
+  let mut whole = ""
+  let mut end = raw.length()
+  while end > 3 {
+    whole = "," + raw.slice(end - 3, end).to_string() + whole
+    end -= 3
+  }
+  whole = raw.slice(0, end).to_string() + whole
+  let fraction = (scale + n % scale).to_string()
+  (if n > 0L && pair.1 < 0.0 { "-" } else { "" }) + prefix + whole +
+    (if scale == 1L { "" } else { "." + fraction.slice(1, fraction.length()).to_string() })
+}
+
+fn asc_metric(p : view::View, label : String, value : () -> String, range : signals::Signal[Int], context_of : (Int) -> (String, Option[Int])) -> Unit {
+  let _ = p.box(fn(col : view::View) {
+    let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+    asc_note(col, label)
+    let _ = comma_ui::title_swap_node(col, value,
+      fn() { { ..comma_ui::words_in(comma_tokens::type_title2, weight=comma_tokens::weight_semibold, max_lines=1), tabular: Some(true) } },
+      fn() { comma_ui::colors().text_primary })
+    col.switch_by(fn() { range.get() }, fn(context : view::View, chosen : Int) {
+      let (note, delta) = context_of(chosen)
+      asc_row(context, comma_tokens::space_xs)
+      let _ = context.height(view::Live::Is(Some(comma_ui::tw(5.0))))
+      if delta is Some(pct) {
+        let _ = comma_ui::badge_node(context, fn() { (if pct > 0 { "+" } else { "" }) + pct.to_string() + "%" },
+          tone=if pct > 0 { comma_ui::Tone::Success } else if pct < 0 { comma_ui::Tone::Error } else { comma_ui::Tone::Gray })
+      }
+      let hint = words_node(context, fn() { note }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      let _ = hint.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    })
+  })
+}
+
+fn asc_top(days : Array[comma_protocol::AscDay], window : AscWindow) -> Int {
+  let peak = if window.peak < 0 { 0 } else { days[window.peak].units }
+  if peak < 4 { 4 } else { ((peak + 3) / 4) * 4 }
+}
+
+fn asc_y(height : Double, units : Int, scale : Double) -> Double {
+  height - units.to_double() * scale
+}
+
+fn asc_tick(p : view::View, value : String) -> Unit {
+  let tick = words_node(p, fn() { value }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+  let _ = tick.words_tabular(view::Live::Is(Some(true)))
+}
+
+fn asc_graph(p : view::View, days : Array[comma_protocol::AscDay], window : AscWindow, week : AscWindow, month : AscWindow, glide : () -> Double, focus~ : signals::Ref[Int] = signals::ref_new(-1)) -> Unit {
+  let start = window.start
+  let end = days.length()
+  let count = end - start
+  if count == 0 { return }
+  let empty = window.units == 0
+  let top = asc_top(days, window)
+  let resume = focus.v >= 0 && !empty
+  let picked = signals::signal(if resume && focus.v >= start && focus.v < end { focus.v } else { -1 })
+  let label = msg("asc_sales_chart_label", args=[("start", asc_day(days[start].date)), ("end", asc_day(days[end - 1].date))])
+  let readout = fn() {
+    if picked.get() < start {
+      if window.peak < 0 { return "" }
+      let peak = days[window.peak]
+      return msg("asc_sales_best_day", args=[("date", asc_day(peak.date)), ("units", asc_count("asc_sales_units_n", peak.units))])
+    }
+    let d = days[picked.get()]
+    let amounts = asc_window([d], 1).proceeds
+    asc_day(d.date) + " " + asc_count("asc_sales_units_n", d.units) + (if amounts.is_empty() { "" } else { " " + asc_money(amounts[0]) })
+  }
+  p.switch_by(fn() { picked.get() }, fn(row : view::View, i : Int) {
+    asc_row(row, comma_tokens::space_sm)
+    let _ = row.height(view::Live::Is(Some(comma_ui::tw(5.0))))
+    if i < start { asc_note(row, readout()); return }
+    let d = days[i]
+    asc_note(row, asc_day(d.date))
+    let _ = words_node(row, fn() { asc_count("asc_sales_units_n", d.units) }, comma_tokens::type_mini,
+      fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+    let amounts = asc_window([d], 1).proceeds
+    if !amounts.is_empty() { asc_note(row, asc_money(amounts[0])) }
+  })
+  let _ = p.box(fn(holder : view::View) {
+    let _ = holder.by_room(fn(host : view::View, room : view::Room) {
+      host.switch_by(fn() { room.width() - comma_ui::tw(6.0) - comma_tokens::space_sm }, fn(r : view::View, w : Double) {
+        if w <= 0.0 { return }
+        let h = comma_ui::tw(32.0)
+        let dx = w / count.to_double()
+        let week_top = asc_top(days, week).to_double()
+        let month_top = asc_top(days, month).to_double()
+        let shapes = fn() {
+          let c = comma_ui::colors()
+          let out : Array[paint::Shape] = []
+          if !empty {
+            // Interpolate the full series in screen space. The plot clips the
+            // leading days and the card masks the gradient above the curve.
+            let t = glide()
+            let step = w * ((1.0 - t) / (end - week.start).to_double() + t / (end - month.start).to_double())
+            let scale = h * ((1.0 - t) / week_top + t / month_top)
+            let curve : Array[Double] = []
+            // Intersect the segment entering the plot with x=0. Shape strokes
+            // can otherwise reach into the card padding on the Metal backend.
+            for i in 0..<end {
+              let x = w - (end - i).to_double() * step + step * 0.5
+              if x < 0.0 { continue }
+              let y = asc_y(h, days[i].units, scale)
+              if curve.is_empty() && i > 0 {
+                let prev = asc_y(h, days[i - 1].units, scale)
+                curve.push(0.0)
+                curve.push(y + (prev - y) * x / step)
+              }
+              curve.push(x)
+              curve.push(y)
+            }
+            let mask = curve.copy()
+            for n in [curve[curve.length() - 2], h, w, h, w, 0.0, curve[0], 0.0] { mask.push(n) }
+            if curve[0] > 0.0 {
+              out.push(paint::shape_of([([0.0, 0.0, curve[0], 0.0, curve[0], h, 0.0, h], true)], fill=asc_surface()))
+            }
+            out.push(paint::shape_of([(mask, true)], fill=asc_surface()))
+            let grid : Array[(Array[Double], Bool)] = []
+            for i in 0..<4 {
+              let y = h * i.to_double() / 4.0
+              let mut x = 0.0
+              while x < w { grid.push(([x, y, x + 2.0, y], false)); x += 4.0 }
+            }
+            out.push(paint::shape_of(grid, stroke=asc_mix(0.07, 0.07), width=comma_tokens::border_width_0_5))
+            out.push(paint::shape_of([(curve, false)], stroke=c.fg_primary, width=1.5))
+          }
+          out.push(paint::shape_of([([0.0, h, w, h], false)], stroke=c.fg_senary, width=comma_tokens::border_width_0_5))
+          out
+        }
+        let _ = r.box(fn(line : view::View) {
+          asc_row(line, comma_tokens::space_sm)
+          let _ = headless::slider(line, fn() { label },
+            fn() { (if picked.get() < start { end - 1 } else { picked.get() }).to_double() },
+            min=start.to_double(), max=(end - 1).to_double(), step=1.0, fn(v : Double) { picked.set(v.round().to_int()) },
+            thumb_room=dx, disabled=fn() { empty }, value_text=fn(_v : Double) { readout() },
+            fn(plot : view::View, slider : headless::Slider) {
+              let _ = plot.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h))).radius(view::Live::Is(comma_tokens::radius_xs))
+                .ring(view::Live::By(fn() { if slider.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+                .on_pointer_moved(fn() {
+                  if !empty && plot.pointer_here() is Some(pos) && pos.0 >= 0.0 && pos.0 < w {
+                    picked.set(start + (pos.0 / dx).to_int())
+                  }
+                })
+              plot.reacts(fn() { plot.pointed() }, fn(over : Bool) { if !over { picked.set(-1) } }, at_start=false)
+              // Restore after the outgoing slider has released its keyboard focus.
+              if focus.v >= 0 && !empty {
+                let _ = plot.at_moment(0.0, fn() { let _ = plot.ask_focus(visible=true) })
+              }
+              plot.reacts(fn() { (plot.focused(), picked.get()) }, fn(state : (Bool, Int)) {
+                focus.v = if !state.0 { -1 } else if state.1 < start { end - 1 } else { state.1 }
+              })
+              plot.reacts(fn() { plot.focused() }, fn(on : Bool) { if !on { picked.set(-1) } }, at_start=false)
+              let _ = plot.box(fn(bg : view::View) {
+                let _ = bg.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false)).clips(view::Live::Is(true))
+                  .width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h)))
+                let _ = bg.box(fn(ink : view::View) {
+                  let _ = ink.fill().shapes(view::Live::By(shapes))
+                })
+                if !empty {
+                  let _ = bg.gradient(view::Live::By(fn() {
+                    let ink = comma_ui::colors().fg_primary
+                    Some(paint::linear_gradient(from=comma_ui::alpha(ink, 0.14), to=comma_ui::alpha(ink, 0.0), angle=180.0))
+                  }))
+                }
+              })
+              plot.switch_by(fn() { picked.get() }, fn(mark : view::View, i : Int) {
+                let _ = mark.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false))
+                if i < start || empty { return }
+                let x = ((i - start).to_double() + 0.5) * dx
+                let y = h - days[i].units.to_double() * h / top.to_double()
+                let _ = mark.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h))).shapes(view::Live::By(fn() {
+                  let guide : Array[(Array[Double], Bool)] = []
+                  let mut v = 0.0
+                  while v < h { guide.push(([x, v, x, v + 2.0], false)); v += 4.0 }
+                  [paint::shape_of(guide, stroke=comma_ui::colors().fg_quinary, width=comma_tokens::border_width_0_5)]
+                }))
+                let _ = mark.box(fn(dot : view::View) {
+                  let r = comma_ui::tw(1.5)
+                  let _ = dot.over(view::Live::Is(true), edges=(Some(x - r), Some(y - r), None, None))
+                    .width(view::Live::Is(Some(r * 2.0))).height(view::Live::Is(Some(r * 2.0)))
+                  comma_ui::face(dot, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_primary }, edge=fn() { (comma_ui::tw(0.5), asc_surface()) })
+                })
+              })
+              if empty {
+                let _ = plot.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                let _ = words_node(plot, fn() { msg("asc_sales_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+              }
+            })
+          let _ = line.box(fn(axis : view::View) {
+            let _ = axis.height(view::Live::Is(Some(h))).width(view::Live::Is(Some(comma_ui::tw(6.0))))
+            for i in 0..<5 {
+              if empty && i != 4 { continue }
+              let _ = axis.box(fn(tick : view::View) {
+                let y = h * i.to_double() / 4.0 - comma_tokens::type_mini.line * 0.5
+                let _ = tick.over(view::Live::Is(true), edges=(None, Some(y), Some(0.0), None))
+                asc_tick(tick, browser_import_format_count(top - i * top / 4))
+              })
+            }
+          })
+        })
+        let _ = r.box(fn(ticks : view::View) {
+          asc_row(ticks, 0.0)
+          let _ = ticks.width(view::Live::Is(Some(w)))
+          let n = if count <= 7 { count } else { 4 }
+          for i in 0..<n {
+            if count > 7 && i > 0 { let _ = spring_node(ticks) }
+            let index = if count <= 7 { i } else { (i * (count - 1) + 1) / 3 }
+            if count <= 7 {
+              let _ = ticks.box(fn(cell : view::View) {
+                let _ = cell.width(view::Live::Is(Some(dx))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                asc_tick(cell, asc_day(days[start + index].date, weekday=true))
+              })
+            } else { asc_tick(ticks, asc_day(days[start + index].date)) }
+          }
+        })
+      })
+    })
+  })
+}
+
+fn asc_countries(p : view::View, countries : Array[(String, Int)], all : signals::Signal[Bool]) -> Unit {
+  if countries.is_empty() { return }
+  let rows = countries.copy()
+  let mut total = 0
+  for i in 0..<rows.length() {
+    let item = rows[i]
+    total += item.1
+    let mut j = i
+    while j > 0 && rows[j - 1].1 < item.1 { rows[j] = rows[j - 1]; j -= 1 }
+    rows[j] = item
+  }
+  let sum = total
+  asc_section(p, msg("asc_sales_countries"), fn(c : view::View) {
+    let render = fn(list : view::View, begin : Int, limit : Int) {
+      for i in begin..<limit {
+        let row = rows[i]
+        if i > 0 { asc_divider(list, comma_tokens::space_lg) }
+        let _ = list.box(fn(r : view::View) {
+          asc_row(r, comma_tokens::space_md)
+          asc_pad(r, comma_tokens::space_lg, comma_tokens::space_md)
+          let _ = r.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+          let _ = r.box(fn(label : view::View) {
+            let _ = label.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).clips(view::Live::Is(true))
+            let _ = words_node(label, fn() { asc_region(row.0) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+          })
+          let _ = r.box(fn(bar : view::View) {
+            let _ = bar.width(view::Live::Is(Some(comma_ui::tw(16.0))))
+            asc_track(bar, row.1, sum, country=true)
+          })
+          for share in [false, true] {
+            let _ = r.box(fn(number : view::View) {
+              let _ = number.min_width(view::Live::Is(Some(comma_ui::tw(10.0)))).lines_up(view::Live::Is(Some(view::Along::End)))
+              let _ = words_node(number, fn() {
+                if !share { browser_import_format_count(row.1) } else if sum == 0 { "0%" }
+                else { (row.1.to_double() * 100.0 / sum.to_double()).round().to_int().to_string() + "%" }
+              }, comma_tokens::type_small, fn() { if share { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_primary } })
+            })
+          }
+        })
+      }
+    }
+    render(c, 0, if rows.length() > 5 { 5 } else { rows.length() })
+    if rows.length() > 5 {
+      let progress = comma_ui::eased_by(c, fn() { all.get() }, comma_tokens::ms_spatial_move, comma_tokens::ease_spatial_move)
+      c.show(fn() { all.get() }, leave=comma_tokens::ms_spatial_move, fn(extra : view::View) {
+        let height = (rows.length() - 5).to_double() * (comma_ui::tw(11.0) + comma_tokens::border_width_0_5)
+        let _ = extra.clips(view::Live::Is(true)).height(view::Live::By(fn() { Some(height * progress.shown(c)) }))
+        render(extra, 5, rows.length())
+      })
+      asc_divider(c, comma_tokens::space_lg)
+      let label = fn() { if all.get() { msg("asc_sales_show_fewer") } else { asc_count("asc_sales_show_all", rows.length()) } }
+      let _ = plain_button(c, label, fn() { comma_ui::cause(fn() { all.set(!all.get()) }) }, fn(b : view::View) {
+        asc_row(b, comma_tokens::space_xs)
+        let _ = b.height(view::Live::Is(Some(comma_ui::tw(11.0)))).lies_along(view::Live::Is(view::Lies::Middle))
+          .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), expanded=all.get())) }))
+        let _ = words_node(b, label, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+      })
+    }
+  }, hint=msg("asc_sales_last30"))
+}
+
+fn asc_sales(p : view::View, m : comma_app_state::AppModel, vendor : Bool, days : Array[comma_protocol::AscDay],
+  countries : Array[(String, Int)], range : signals::Signal[Int], expanded : signals::Signal[Bool], focus : signals::Ref[Int]) -> Unit {
+  if !vendor {
+    asc_empty_view(p, "sales-reports", msg("asc_sales_no_vendor_title"), msg("asc_sales_no_vendor"))
+    let _ = comma_ui::button_node(p, fn() { if m.asc.get().task.is_some() { msg("asc_shell_connect_open_task") } else { msg("asc_sales_reconnect") } }, fn() {
+      match m.asc.get().task {
+        Some(t) => asc_act(m, comma_app_state::SidebarAct::AscTask(t.0, t.1, msg("asc_connect_task_title")))
+        None => asc_act(m, comma_app_state::SidebarAct::AscDo("connect", "vendor_number"))
+      }
+    }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { m.asc.get().acting != "" })
+    return
+  }
+  let week = asc_window(days, 7)
+  let month = asc_window(days, 30)
+  let selected = fn() { if range.get() == 0 { week } else { month } }
+  let _ = p.box(fn(hero : view::View) {
+    let motion = comma_ui::eased_by(hero, fn() { range.get() == 1 }, comma_tokens::ms_spatial_move, comma_tokens::ease_spatial_move)
+    let glide = fn() { if ui::reduced_motion() { range.get().to_double() } else { motion.shown(hero) } }
+    let _ = hero.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = hero.box(fn(row : view::View) {
+      asc_row(row, comma_tokens::space_md)
+      let segment = comma_ui::segmented_button_group_node(row, [msg("asc_sales_range_7"), msg("asc_sales_range_30")], range, label=msg("asc_sales_range_label"))
+      if segment.indicator.parent() is Some(track) {
+        let _ = track.ground(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          if comma_ui::is_dark() { color::mix_rgba_oklab(c.bg_primary, 0.7, c.main_panel_bg) } else { c.bg_tertiary }
+        }))
+      }
+      let _ = spring_node(row)
+      if !days.is_empty() {
+        let _ = words_node(row, fn() {
+          let start = selected().start
+          msg("asc_sales_range", args=[("start", asc_day(days[start].date)), ("end", asc_day(days[days.length() - 1].date))])
+        }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      }
+    })
+    asc_card(hero, fn(card : view::View) {
+      asc_pad(card, comma_tokens::space_lg, comma_tokens::space_lg)
+      let _ = card.gap(view::Live::Is(comma_tokens::space_md))
+      let _ = card.box(fn(row : view::View) {
+        asc_row(row, comma_tokens::space_lg)
+        let _ = row.margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xs)))
+        asc_metric(row, msg("asc_sales_units_title"), fn() { browser_import_format_count(selected().units) }, range, fn(chosen : Int) {
+          let span = if chosen == 0 { 7 } else { 30 }
+          let data = if chosen == 0 { week } else { month }
+          let compare = days.length() >= 2 * span
+          let delta = if compare && data.previous != 0 { Some(((data.units - data.previous).to_double() * 100.0 / data.previous.to_double()).round().to_int()) } else { None }
+          let note = if delta.is_some() { msg("asc_sales_vs_previous", args=[("units", asc_count("asc_sales_units_n", data.previous))]) }
+            else if compare && data.units > 0 { msg("asc_sales_none_before") }
+            else if data.first > 0 && span == 30 { msg("asc_sales_first_sale", args=[("date", asc_day(days[data.first].date))]) } else { "" }
+          (note, delta)
+        })
+        asc_metric(row, msg("asc_sales_proceeds"), fn() {
+          let amounts = selected().proceeds
+          if amounts.is_empty() { "–" } else { asc_money(amounts[0]) }
+        }, range, fn(chosen : Int) {
+          let count = (if chosen == 0 { week } else { month }).proceeds.length()
+          (if count > 1 { asc_count("asc_sales_more_currencies", count - 1) } else { "" }, None)
+        })
+      })
+      if !days.is_empty() {
+        asc_divider(card, 0.0)
+        card.switch_by(fn() { range.get() }, fn(chart : view::View, chosen : Int) {
+          let _ = chart.gap(view::Live::Is(comma_tokens::space_sm))
+          asc_graph(chart, days, if chosen == 0 { week } else { month }, week, month, glide, focus~)
+        })
+      }
+    }, hero=true)
+  })
+  asc_countries(p, countries, expanded)
+  p.switch_by(fn() { range.get() }, fn(slot : view::View, chosen : Int) {
+    let amounts = (if chosen == 0 { week } else { month }).proceeds
+    if !amounts.is_empty() {
+      asc_section(slot, msg("asc_sales_by_currency"), fn(c : view::View) {
+        for i in 0..<amounts.length() { asc_field(c, asc_currency(amounts[i].0), asc_money(amounts[i]), first=i == 0) }
+      }, hint=if chosen == 0 { msg("asc_sales_last7") } else { msg("asc_sales_last30") })
+    }
+  })
+}

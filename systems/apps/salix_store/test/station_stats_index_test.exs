@@ -574,6 +574,83 @@ defmodule SalixStore.StationStatsIndexTest do
     assert through == max_single + 1
   end
 
+  test "strips NUL bytes from identifiers and row fields and rejects NUL bytes in epoch" do
+    rows = [
+      %{
+        "key" => "self|usage|2026-10\0-28|ann\0@x|m\01",
+        "source" => "se\0lf",
+        "kind" => "usage",
+        "rev" => 1,
+        "row" => %{
+          "day" => "2026-10\0-28",
+          "person" => "ann\0@x",
+          "model" => "m\01",
+          "note\0key" => "a\0b",
+          "calls" => 1
+        }
+      },
+      %{
+        "key" => "self|task|t1",
+        "source" => "self",
+        "kind" => "task",
+        "rev" => 2,
+        "row" => %{
+          "thread" => "t1",
+          "title" => "hello\0world",
+          "creator" => "\0",
+          "state" => "all_done",
+          "createdAt" => 1,
+          "lastActiveAt" => 2
+        }
+      }
+    ]
+
+    assert {:ok, %{"epoch" => "e1", "through" => 2}} = apply_page(1, rows, reset: true)
+
+    saved =
+      SalixStore.Repo.get_by!(StationStatsIndex.Row,
+        station_id: id(1),
+        key: "self|usage|2026-10-28|ann@x|m1"
+      )
+
+    assert saved.source == "self"
+    assert saved.day == "2026-10-28"
+    assert saved.person == "ann@x"
+    assert saved.model == "m1"
+    assert saved.row["notekey"] == "ab"
+
+    saved_task =
+      SalixStore.Repo.get_by!(StationStatsIndex.Row,
+        station_id: id(1),
+        key: "self|task|t1"
+      )
+
+    assert saved_task.person == nil
+    assert saved_task.row["title"] == "helloworld"
+
+    tombstone = %{
+      "key" => "self|usage|2026-10\0-28|ann\0@x|m\01",
+      "source" => "se\0lf",
+      "kind" => "usage",
+      "rev" => 3,
+      "removed" => true
+    }
+
+    assert {:ok, %{"epoch" => "e1", "through" => 3}} =
+             apply_page(1, [tombstone], epoch: "e1", since: 2)
+
+    refute SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "self|usage|2026-10-28|ann@x|m1"
+           )
+
+    assert {:error, :invalid_page} =
+             apply_page(1, [usage("self", "2026-10-28", "ann@x", "m1", 1, 0.1, 4)],
+               epoch: "e\01",
+               since: 3
+             )
+  end
+
   defp row_count(station_id) do
     import Ecto.Query
 
